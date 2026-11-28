@@ -1183,8 +1183,11 @@ function TrainingRunsTab() {
     <div className="space-y-4">
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="text-sm text-fg-muted">{runs.length} runs</span>
+          <span className="text-[11px] text-fg-muted" title="The LSTM has not passed the promotion gate">
+            Scheduled LSTM retraining is paused; runs are manual only.
+          </span>
           {triggerMsg && (
             <motion.span
               initial={{ opacity: 0, x: -8 }}
