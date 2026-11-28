@@ -19,6 +19,10 @@ logger = logging.getLogger("email_service")
 
 BREVO_SEND_URL = "https://api.brevo.com/v3/smtp/email"
 RESEND_SEND_URL = "https://api.resend.com/emails"
+# Sent on every Brevo / Resend request. api.resend.com sits behind Cloudflare,
+# which answers HTTP 403 "error code: 1010" to some default library user
+# agents (Python-urllib); a named client is never mistaken for a bot.
+USER_AGENT = "QuantTrade/1.0 (+https://www.quanttrade.us)"
 
 
 def _strip_key(key: Optional[str]) -> Optional[str]:
@@ -80,49 +84,132 @@ def _failure_hint(provider: str, status_code: int, key_var: str, from_var: str) 
     return f"{provider} returned an unexpected error."
 
 
-_KEY_CHECK_TTL = 900  # seconds
-_key_check_cache: dict[str, Any] = {"at": 0.0, "result": None}
+_KEY_CHECK_TTL = 900  # seconds, once a provider gave a definite answer
+_KEY_RETRY_TTL = 60   # seconds, when no provider could be reached (timeout, DNS, 5xx)
+_KEY_CHECK_TIMEOUT = 8.0
+_key_check_cache: dict[str, Any] = {"at": 0.0, "result": None, "details": {}}
+
+# verdicts of one key check
+KEY_OK, KEY_REJECTED, KEY_UNREACHABLE = "ok", "rejected", "unreachable"
+
+
+def _provider_error(r: Any) -> Tuple[str, str]:
+    """(code, message) from a provider error body: Brevo {"code","message"},
+    Resend {"name","message"}. Neither API echoes key material.
+
+    Only the code goes to the public status page; the message (Brevo's IP
+    message names the server's IP) goes to the server log only."""
+    try:
+        data = r.json()
+    except Exception:
+        return "", _truncate_body(getattr(r, "text", "") or "", 160)
+    if not isinstance(data, dict):
+        return "", ""
+    code = str(data.get("code") or data.get("name") or "")[:40]
+    return code, _truncate_body(str(data.get("message") or ""), 160)
+
+
+def _is_edge_block(r: Any) -> bool:
+    text = (getattr(r, "text", "") or "")[:512].lower()
+    server = str((getattr(r, "headers", None) or {}).get("server", "")).lower()
+    return "error code: 1010" in text or ("cloudflare" in server and "<html" in text)
+
+
+def _check_key(provider: str, key: str) -> Tuple[str, str]:
+    """(verdict, detail) from a cheap read-only call.
+
+    KEY_OK on HTTP 200; KEY_REJECTED on 401/403 (revoked or wrong key, or
+    an IP Brevo does not allow: the server log has the provider's message);
+    KEY_UNREACHABLE on a timeout, network error or 5xx, which says nothing
+    about the key. The old check returned False for a 3 s timeout too, so a
+    slow answer during a container start was reported as "every key was
+    rejected" and cached for 15 minutes."""
+    if provider == "brevo":
+        url, headers = "https://api.brevo.com/v3/account", {"api-key": key, "Accept": "application/json",
+                                                              "User-Agent": USER_AGENT}
+    else:
+        url, headers = "https://api.resend.com/domains", {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
+    try:
+        r = httpx.get(url, headers=headers, timeout=_KEY_CHECK_TIMEOUT)
+    except Exception as exc:
+        return KEY_UNREACHABLE, type(exc).__name__
+    status = r.status_code
+    if status == 200:
+        return KEY_OK, "HTTP 200"
+    code, msg = _provider_error(r)
+    if status == 403 and _is_edge_block(r):
+        # Cloudflare in front of the provider refused the client (bot check,
+        # "error code: 1010"); the key was never looked at.
+        logger.warning("Email key check: %s request blocked at the provider's CDN (HTTP 403 1010)", provider)
+        return KEY_UNREACHABLE, "HTTP 403 blocked by CDN (1010)"
+    detail = f"HTTP {status}" + (f" {code}" if code else "")
+    logger.warning("Email key check: %s answered %s%s", provider, detail, f" ({msg})" if msg else "")
+    # Resend: a key limited to "Sending access" may not list domains, but it
+    # can still send, which is all we need it for.
+    if provider == "resend" and status in (401, 403) and code == "restricted_api_key":
+        return KEY_OK, "send-only key"
+    if status in (401, 403):
+        return KEY_REJECTED, detail
+    if status == 429:
+        return KEY_OK, detail  # rate limited: the key itself was accepted
+    if status >= 500:
+        return KEY_UNREACHABLE, detail
+    return KEY_REJECTED, detail
 
 
 def _key_is_valid(provider: str, key: str) -> bool:
     """Cheap read-only call that only succeeds with a valid, enabled key."""
-    if provider == "brevo":
-        url, headers = "https://api.brevo.com/v3/account", {"api-key": key}
-    else:
-        url, headers = "https://api.resend.com/domains", {"Authorization": f"Bearer {key}"}
-    try:
-        return httpx.get(url, headers=headers, timeout=3.0).status_code == 200
-    except Exception:
-        return False
+    return _check_key(provider, key)[0] == KEY_OK
+
+
+def email_provider_details() -> dict[str, str]:
+    """Per-provider result of the last key check, e.g. {"brevo": "HTTP 401 unauthorized"}.
+
+    HTTP status and the provider's error code only: no key material and no
+    provider message (those go to the server log)."""
+    email_provider_status()
+    return dict(_key_check_cache.get("details") or {})
 
 
 def email_provider_status() -> str:
     """'ok' if at least one configured provider accepts its key, 'degraded' if
-    keys are configured but all are rejected, 'not_configured' otherwise.
+    keys are configured and every provider answered that it rejects its key,
+    'unreachable' if no provider accepted a key and at least one could not be
+    reached (so nothing is known about that key), 'not_configured' otherwise.
 
-    Cached for 15 minutes so /health does not call the providers on every probe.
-    Never includes key material in the result.
+    Cached for 15 minutes (60 s while a provider is unreachable) so /health
+    does not call the providers on every probe. Never includes key material.
     """
     import time
 
     now = time.monotonic()
     cached = _key_check_cache["result"]
-    if cached is not None and now - _key_check_cache["at"] < _KEY_CHECK_TTL:
+    ttl = _KEY_RETRY_TTL if cached == "unreachable" else _KEY_CHECK_TTL
+    if cached is not None and now - _key_check_cache["at"] < ttl:
         return cached
     keys = {
         "brevo": _strip_key(getattr(settings, "BREVO_API_KEY", None)),
         "resend": _strip_key(getattr(settings, "RESEND_API_KEY", None)),
     }
     configured = {name: key for name, key in keys.items() if key}
+    details: dict[str, str] = {}
     if not configured:
         result = "not_configured"
     else:
-        valid = [name for name, key in configured.items() if _key_is_valid(name, key)]
-        rejected = sorted(set(configured) - set(valid))
-        if rejected:
-            logger.warning("Email provider key(s) rejected: %s", ", ".join(rejected))
-        result = "ok" if valid else "degraded"
-    _key_check_cache.update(at=now, result=result)
+        verdicts = {}
+        for name, key in configured.items():
+            verdicts[name], details[name] = _check_key(name, key)
+        bad = {n: details[n] for n, v in verdicts.items() if v != KEY_OK}
+        if bad:
+            logger.warning("Email provider key check failed: %s",
+                           "; ".join(f"{n} {d}" for n, d in sorted(bad.items())))
+        if any(v == KEY_OK for v in verdicts.values()):
+            result = "ok"
+        elif any(v == KEY_UNREACHABLE for v in verdicts.values()):
+            result = "unreachable"
+        else:
+            result = "degraded"
+    _key_check_cache.update(at=now, result=result, details=details)
     return result
 
 
@@ -157,6 +244,7 @@ def _send_brevo_sync(
                 "api-key": brevo_key,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                "User-Agent": USER_AGENT,
             },
             timeout=15.0,
         )
@@ -203,6 +291,7 @@ def _send_resend_sync(
             headers={
                 "Authorization": f"Bearer {resend_key}",
                 "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
             },
             timeout=15.0,
         )

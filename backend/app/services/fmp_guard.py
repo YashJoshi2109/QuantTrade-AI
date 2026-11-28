@@ -21,7 +21,12 @@ Every call now goes through :func:`get_json`:
   callers fall through to their other providers.
 * **Daily budget.** Live calls are counted per UTC day across processes. At
   ``FMP_DAILY_BUDGET`` (default 240) the breaker opens before FMP has to say
-  no.
+  no. The count is the larger of this guard's own counter and the provider
+  meter's count of every request to financialmodelingprep.com (any client,
+  any process that publishes its meter). So calls the guard did not make
+  (calls made earlier in the day by an older build, or a future call site that
+  skips the guard) still use up the budget, and the breaker opens when the
+  status page shows the quota as used up.
 * **Outage breaker.** Three network errors / 5xx in a row open the breaker
   for 2 minutes (doubling up to 30 minutes). A rejected key (401) opens it for
   1 hour.
@@ -70,6 +75,10 @@ SHARED_REFRESH_S = 15.0
 CACHE_PREFIX = "qt:fmp:c:"
 BREAKER_KEY = "qt:fmp:breaker"
 CALLS_PREFIX = "qt:fmp:calls:"   # + YYYY-MM-DD
+# provider_meter's shared daily counter (hash provider -> count); kept in sync
+# with provider_meter.REDIS_DAILY (a test checks this).
+METER_DAILY_PREFIX = "qt:system:meter_daily:"   # + YYYY-MM-DD
+METER_PROVIDER = "fmp"
 
 _EMPTY = {"__fmp_empty__": True}
 
@@ -152,6 +161,7 @@ class MemoryStore:
         self._lock = threading.Lock()
         self._kv: Dict[str, Tuple[Any, float]] = {}
         self._counts: Dict[str, int] = {}
+        self._hashes: Dict[str, Dict[str, int]] = {}
 
     def get(self, key: str) -> Optional[Any]:
         with self._lock:
@@ -179,6 +189,15 @@ class MemoryStore:
     def count(self, key: str) -> int:
         with self._lock:
             return self._counts.get(key, 0)
+
+    def hincr(self, key: str, field: str, n: int = 1) -> None:
+        with self._lock:
+            h = self._hashes.setdefault(key, {})
+            h[field] = h.get(field, 0) + n
+
+    def hcount(self, key: str, field: str) -> int:
+        with self._lock:
+            return int(self._hashes.get(key, {}).get(field, 0))
 
 
 class RedisStore:
@@ -262,6 +281,16 @@ class RedisStore:
             return None
         try:
             return int(r.get(key) or 0)
+        except Exception as e:  # noqa: BLE001
+            self._down(e)
+            return None
+
+    def hcount(self, key: str, field: str) -> Optional[int]:
+        r = self._r()
+        if r is None:
+            return None
+        try:
+            return int(r.hget(key, field) or 0)
         except Exception as e:  # noqa: BLE001
             self._down(e)
             return None
@@ -367,13 +396,42 @@ class FMPGuard:
 
     # daily budget
     def calls_today(self) -> int:
+        """FMP calls made today (UTC), by any path.
+
+        The larger of the guard's own shared counter and the provider meter's
+        count of every request to financialmodelingprep.com (shared daily hash
+        in Redis plus this process's not-yet-published calls). The meter sees
+        calls the guard did not make, so a bypass cannot run past the budget."""
         day = _utc_day(self.clock())
+        return max(self._guard_calls(day), self._metered_calls(day))
+
+    def _guard_calls(self, day: str) -> int:
         shared = None
         try:
             shared = self.store.count(CALLS_PREFIX + day)
         except Exception:  # noqa: BLE001
             pass
         return max(int(shared or 0), self._local_calls.get(day, 0))
+
+    def _metered_calls(self, day: str) -> int:
+        shared = None
+        try:
+            hcount = getattr(self.store, "hcount", None)
+            if hcount is not None:
+                shared = hcount(METER_DAILY_PREFIX + day, METER_PROVIDER)
+        except Exception:  # noqa: BLE001
+            pass
+        local = 0
+        try:
+            from app.services import provider_meter as pm
+
+            local = pm.meter.day_count(METER_PROVIDER, day)
+        except Exception:  # noqa: BLE001
+            pass
+        # The shared hash already holds this process's published calls; the
+        # local count adds the ones not yet published. Max, not sum: the two
+        # overlap and over-counting would close FMP early for no reason.
+        return max(int(shared or 0), int(local or 0))
 
     def _count_call(self) -> int:
         now = self.clock()
@@ -459,12 +517,21 @@ class FMPGuard:
                 self._flights.pop(key, None)
             ev.set()
 
+    def _budget_exhausted(self) -> None:
+        self.trip_quota(detail=f"QuantTrade daily FMP budget reached ({daily_budget()} calls)")
+        self.stats["skipped"] += 1
+
     def _fetch(self, path, params, api_key, key, ttl, negative_ttl, timeout) -> Optional[Any]:
-        if self.calls_today() >= daily_budget():
-            self.trip_quota(detail=f"QuantTrade daily FMP budget reached ({daily_budget()} calls)")
-            self.stats["skipped"] += 1
+        budget = daily_budget()
+        if self.calls_today() >= budget:
+            self._budget_exhausted()
             return None
-        self._count_call()
+        # Reserve the call before making it: concurrent callers in other
+        # processes each get a distinct number from the shared counter, so
+        # together they cannot overshoot the budget.
+        if self._count_call() > budget:
+            self._budget_exhausted()
+            return None
         self.stats["live"] += 1
         import requests
 

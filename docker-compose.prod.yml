@@ -60,7 +60,13 @@ services:
       # Live visitor heartbeat Worker
       - NEXT_PUBLIC_LIVE_VISITORS_WORKER_URL=${NEXT_PUBLIC_LIVE_VISITORS_WORKER_URL:-https://quanttrade-live-visitors.yashjosh7486.workers.dev}
       # Stock market data API keys (server-side Next.js routes)
-      - FMP_API_KEY=${FMP_API_KEY:-}
+      # FMP is deliberately blank here (this also overrides the value from
+      # env_file .env). The free key allows 250 calls/day and only the backend
+      # counts and limits them (app/services/fmp_guard.py). Next routes that
+      # called FMP directly spent that quota where nothing counted it and
+      # mostly hit /api/v3 endpoints FMP no longer serves to new keys. With
+      # no key they use their Yahoo / Finnhub / Twelve Data paths.
+      - FMP_API_KEY=
       - TWELVE_DATA_API_KEY=${TWELVEDATA_API_KEY:-}
       - EODHD_API_KEY=${EODHD_API_KEY:-}
       - APILAYER_CURRENCY_KEY=${APILAYER_CURRENCY_KEY:-}

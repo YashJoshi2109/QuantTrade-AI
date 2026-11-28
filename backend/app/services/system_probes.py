@@ -188,7 +188,7 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
 
 async def probe_email(ctx: ProbeContext) -> ProbeResult:
     from app.config import settings
-    from app.services.email_service import email_provider_status
+    from app.services.email_service import email_provider_details, email_provider_status
     configured = [n for n, k in (("Brevo", settings.BREVO_API_KEY), ("Resend", settings.RESEND_API_KEY))
                   if k and k.strip()]
     if not configured:
@@ -202,7 +202,14 @@ async def probe_email(ctx: ProbeContext) -> ProbeResult:
     names = " + ".join(configured)
     if state == "ok":
         return ProbeResult(OK, f"{names} key accepted (checked every 15 min)" + (" · " + " · ".join(sends) if sends else ""))
-    return ProbeResult(DOWN, f"{names}: every configured key was rejected; sign-up codes and resets cannot be sent")
+    details = await asyncio.to_thread(email_provider_details)
+    why = " · ".join(f"{n.capitalize()} {d}" for n, d in sorted(details.items()) if d)
+    meta = {"providers": details}
+    if state == "unreachable":
+        return ProbeResult(DEGRADED, f"{names}: no provider could be reached to check the key (retrying every minute)"
+                           + (f" · {why}" if why else ""), meta=meta)
+    return ProbeResult(DOWN, f"{names}: every configured key was rejected; sign-up codes and resets cannot be sent"
+                       + (f" · {why}" if why else ""), meta=meta)
 
 
 # ── market data ──────────────────────────────────────────────────────────
