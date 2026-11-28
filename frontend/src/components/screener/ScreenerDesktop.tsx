@@ -14,6 +14,7 @@ import {
   SecurityOverview, Sheet, StatCards, SUBTITLE, ViewTabs, useFilterDraft, usePanelCollapsed, useRowActions, useScreenerController,
   type ScreenerController,
 } from './ScreenerParts'
+import NlScreener from './NlScreener'
 
 function SortHeader({ c, field, label, title, align = 'right', className = '' }: {
   c: ScreenerController; field: SortField; label: string; title?: string; align?: 'left' | 'right'; className?: string
@@ -115,6 +116,7 @@ export default function ScreenerDesktop() {
         </header>
 
         <StatCards c={c} />
+        <NlScreener c={c} />
         <PresetBar c={c} />
 
         <div className="flex items-start gap-4">

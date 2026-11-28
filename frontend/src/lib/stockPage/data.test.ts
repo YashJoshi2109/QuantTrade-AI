@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import fixture from '../__fixtures__/stockPageNVDA.json'
+import briefFixture from '../__fixtures__/stockBriefNVDA.json'
 import { loadStockPage, resolveExistence, StockPageUnavailableError, type Fetched, type JsonFetcher } from './data'
 
 type Routes = Record<string, Fetched<unknown>>
@@ -52,6 +53,15 @@ describe('resolveExistence', () => {
 })
 
 describe('loadStockPage', () => {
+  it('loads the stored AI summary, and treats none / malformed as no summary', async () => {
+    const withBrief = await loadStockPage('NVDA', fakeBackend({ ...nvdaRoutes, '/api/v1/briefs/NVDA': ok(briefFixture) }))
+    expect(withBrief.kind === 'ok' && withBrief.data.brief?.bullets.length).toBe(5)
+    const none = await loadStockPage('NVDA', fakeBackend({ ...nvdaRoutes, '/api/v1/briefs/NVDA': ok({ status: 'none' }) }))
+    expect(none.kind === 'ok' && none.data.brief).toBeNull()
+    const missing = await loadStockPage('NVDA', fakeBackend(nvdaRoutes))
+    expect(missing.kind === 'ok' && missing.data.brief).toBeNull()
+  })
+
   it('assembles every source for a known ticker', async () => {
     const r = await loadStockPage('NVDA', fakeBackend(nvdaRoutes))
     expect(r.kind).toBe('ok')

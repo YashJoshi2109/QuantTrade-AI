@@ -99,6 +99,7 @@ export default async function StockPage({ params }: { params: Promise<Params> })
         peers={peers}
         etfs={etfs}
         fetchedAt={data.fetchedAt}
+        brief={data.brief ?? null}
       />
     </AppLayout>
   )

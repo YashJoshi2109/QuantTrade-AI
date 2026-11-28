@@ -3,7 +3,7 @@
  *
  * Reads the same backend endpoints the Research page uses (canonical quote,
  * fundamentals, indicators, earnings, dividends, SEC Form 4 / 13F data sets,
- * news feed, cached statistical forecast). Every source is optional: a failed
+ * news feed, cached statistical forecast, stored AI summary). Every source is optional: a failed
  * source drops its section, it never becomes a made-up number.
  *
  * Existence is decided first with two cheap DB-backed calls (ticker identity +
@@ -11,6 +11,7 @@
  * lookups. Retired tickers (renamed / acquired / delisted / reused) 404.
  */
 import { RETIRED_SYMBOLS } from './universe'
+import { parseBrief } from '@/lib/stockBrief'
 import type {
   CompanyOverviewPayload,
   DividendsPayload,
@@ -144,7 +145,7 @@ export async function loadStockPage(symbol: string, fetchJson: JsonFetcher = mak
 
   const [
     quote, fundamentals, indicators, earningsNext, earningsHistory, dividends,
-    insiders, institutional, feed, forecast, overview, bars,
+    insiders, institutional, feed, forecast, overview, bars, brief,
   ] = await Promise.all([
     fetchJson<QuotePayload>(`/api/v1/quotes/${enc}`),
     fetchJson<FundamentalsPayload>(`/api/v1/enhanced/fundamentals/${enc}`),
@@ -159,6 +160,8 @@ export async function loadStockPage(symbol: string, fetchJson: JsonFetcher = mak
     fetchJson<ForecastSummaryResponse>(`/api/v1/forecasts/summary?tickers=${enc}`),
     fetchJson<CompanyOverviewPayload>(`/api/v1/research/${enc}/company-overview`),
     fetchJson<PriceBar[]>(`/api/v1/prices/${enc}?limit=260&auto_sync=false`),
+    // Stored nightly AI summary (DB read, no model call on the page path).
+    fetchJson<unknown>(`/api/v1/briefs/${enc}`),
   ])
 
   const quoteBody = quote.body && quote.body.unavailable !== true ? quote.body : null
@@ -199,6 +202,7 @@ export async function loadStockPage(symbol: string, fetchJson: JsonFetcher = mak
       forecast: fc,
       overview: overview.body,
       bars: barList,
+      brief: parseBrief(brief.body),
       fetchedAt: new Date().toISOString(),
     },
   }

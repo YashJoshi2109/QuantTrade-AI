@@ -522,3 +522,81 @@ export function missingReason(r: ScreenerRow, key: RowKey): string | null {
   if (key === 'dividend_yield_pct') return 'Unavailable: no dividend yield reported (the company may not pay one)'
   return 'Unavailable from our data sources'
 }
+
+// ── natural-language screen (POST /api/v1/screener/nl) ───────────────────────
+
+export type NlSource = 'llm' | 'cache' | 'rules'
+
+export interface NlScreenResponse {
+  status: 'ok' | 'empty'
+  query: string
+  /** screener URL params, already validated by the backend's parse_screen */
+  params: Record<string, string>
+  notes: string[]
+  source: NlSource
+  fallback_reason?: string
+  limit_per_day?: number
+  remaining_today?: number
+}
+
+export const NL_MAX_CHARS = 300
+
+export const NL_EXAMPLES = [
+  'large-cap tech with P/E under 25 and rising earnings',
+  'dividend stocks yielding over 4% with debt/equity under 1',
+  'oversold small-caps above the 200-day average',
+] as const
+
+export const NL_SOURCE_LABEL: Record<NlSource, string> = {
+  llm: 'AI',
+  cache: 'AI · cached',
+  rules: 'Keyword match',
+}
+
+export async function nlScreen(query: string, signal?: AbortSignal): Promise<NlScreenResponse> {
+  const res = await fetch(`${API_URL}/api/v1/screener/nl`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: query.slice(0, NL_MAX_CHARS) }),
+    signal,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const d = (data as { detail?: unknown })?.detail
+    const msg = res.status === 401 ? 'Sign in to search in plain English.'
+      : typeof d === 'string' ? d : `AI search failed (${res.status})`
+    throw new ScreenerApiError(msg, res.status)
+  }
+  return data as NlScreenResponse
+}
+
+/**
+ * The screen an NL answer describes. Goes through parseScreenerParams, so any
+ * key or value the client does not know is dropped exactly like a bad URL.
+ * A fresh screen: no preset, first page.
+ */
+export function nlParamsToState(params: Record<string, string>): ScreenerState {
+  const p = new URLSearchParams()
+  for (const [k, v] of Object.entries(params || {})) if (typeof v === 'string' && k !== 'preset' && k !== 'page') p.set(k, v)
+  return { ...parseScreenerParams(p), preset: undefined, page: 1 }
+}
+
+/** Range bounds behind a `range:<key>` chip (for the inline chip editor). */
+export function chipRange(s: ScreenerState, chipId: string): { spec: RangeSpec; min?: number; max?: number } | null {
+  if (!chipId.startsWith('range:')) return null
+  const spec = RANGE_BY_KEY[chipId.slice(6) as RangeKey]
+  if (!spec) return null
+  return { spec, ...(s.ranges[spec.key] || {}) }
+}
+
+/** Apply an edited chip (both bounds; empty string = no bound). Invalid input returns null. */
+export function editRangeChip(s: ScreenerState, chipId: string, minRaw: string, maxRaw: string): ScreenerState | null {
+  const r = chipRange(s, chipId)
+  if (!r) return null
+  if (validateRangeInput(r.spec.key, minRaw) || validateRangeInput(r.spec.key, maxRaw)) return null
+  const lo = minRaw.trim() === '' ? undefined : Number(minRaw)
+  const hi = maxRaw.trim() === '' ? undefined : Number(maxRaw)
+  if (lo != null && hi != null && lo > hi) return null
+  return setRange(setRange(s, r.spec.key, 'min', lo), r.spec.key, 'max', hi)
+}

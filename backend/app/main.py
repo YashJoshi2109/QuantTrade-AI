@@ -313,6 +313,14 @@ def _start_scheduler():
             _schedule_public_data(sched)
         except Exception as e:
             print(f"⚠️ Public-data jobs not scheduled: {e}")
+        # AI stock briefs: nightly Message Batch after the US close + a 15-min
+        # result collector. Kill switch STOCK_BRIEFS_ENABLED (default off) and
+        # STOCK_BRIEF_NIGHTLY_BUDGET_USD are read at run time.
+        try:
+            from app.services.stock_briefs import schedule as _schedule_stock_briefs
+            _schedule_stock_briefs(sched)
+        except Exception as e:
+            print(f"⚠️ Stock brief jobs not scheduled: {e}")
 
         sched.start()
         _scheduler = sched
@@ -736,6 +744,10 @@ app.include_router(marketwatch_api.router, prefix="/api/v1")
 # Stock screener — fundamental + technical filters over a DB-built snapshot
 from app.api import screener as screener_api  # noqa: E402
 app.include_router(screener_api.router, prefix="/api/v1")
+
+# AI stock briefs (read side; nightly batch job in app.services.stock_briefs)
+from app.api import briefs as briefs_api  # noqa: E402
+app.include_router(briefs_api.router, prefix="/api/v1")
 
 # Earnings calendar (Finnhub + Nasdaq, Redis-cached) and the Research "earnings in N days" badge
 from app.api import earnings as earnings_api  # noqa: E402

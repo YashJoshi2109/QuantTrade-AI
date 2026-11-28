@@ -96,6 +96,56 @@ export default function AiPage() {
           </div>
         </>
       )}
+      <BriefsCard />
+    </div>
+  )
+}
+
+/** Nightly AI stock brief job (GET /admin/ai/briefs): config, batch runs, cost, reject reasons. */
+function BriefsCard() {
+  const { data, error, refetch } = useAdminQuery<any>('/ai/briefs')
+  const cfg = data?.config || {}
+  const off = !cfg.enabled ? 'STOCK_BRIEFS_ENABLED=0' : !cfg.nightly_budget_usd ? 'STOCK_BRIEF_NIGHTLY_BUDGET_USD=0' : !cfg.anthropic_key ? 'ANTHROPIC_API_KEY missing' : null
+  return (
+    <div className="mt-4">
+      <Card title="Nightly AI stock briefs" subtitle="Message Batches job after the US close; only briefs that pass the citation and numeric-grounding postcheck are published">
+        {error && <ErrorBox error={error} onRetry={() => refetch()} />}
+        {!data ? <CardSkeleton rows={3} /> : (
+          <>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+              <StatusPill status={off ? 'down' : 'ok'} label={off ? `Off: ${off}` : 'Enabled'} />
+              <span>Model <b>{cfg.model}</b> · effort {cfg.effort}</span>
+              <span>Budget {fmtUsd(cfg.nightly_budget_usd)}/night · max {fmtInt(cfg.max_symbols)} symbols</span>
+              <span>Published (7d) <b>{fmtInt(data.published_symbols_7d)}</b> symbols</span>
+              <span>Cost (30d) <b>{fmtUsd(data.cost_30d_usd, 4)}</b></span>
+            </div>
+            <TableWrap>
+              <thead><tr>{['Started', 'Status', 'Batch', 'Submitted', 'Unchanged', 'Published', 'Rejected', 'Errored', 'Reserved', 'Cost', 'Note'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                {data.runs.length === 0 && <tr><td className={td} colSpan={11}>No runs yet</td></tr>}
+                {data.runs.map((r: any) => (
+                  <tr key={r.id}>
+                    <td className={td}>{fmtDate(r.started_at)}</td>
+                    <td className={td}><StatusPill status={r.status === 'ended' ? 'ok' : r.status === 'failed' ? 'down' : 'degraded'} label={r.status} /></td>
+                    <td className={`${td} font-mono text-[11px]`}>{r.batch_id || '—'}</td>
+                    <td className={td}>{fmtInt(r.submitted)}</td>
+                    <td className={td}>{fmtInt(r.unchanged)}</td>
+                    <td className={td}>{fmtInt(r.published)}</td>
+                    <td className={td}>{fmtInt(r.rejected)}</td>
+                    <td className={td}>{fmtInt(r.errored)}</td>
+                    <td className={td}>{fmtUsd(r.reserved_usd, 4)}</td>
+                    <td className={td}>{fmtUsd(r.cost_usd, 4)}</td>
+                    <td className={`${td} whitespace-normal text-slate-500`}>{r.note || ''}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </TableWrap>
+            {data.top_reject_reasons?.length > 0 && (
+              <Note>Top reject reasons (30d): {data.top_reject_reasons.map((x: any) => `${x.reason} (${x.count})`).join(' · ')}</Note>
+            )}
+          </>
+        )}
+      </Card>
     </div>
   )
 }
