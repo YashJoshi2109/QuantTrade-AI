@@ -80,6 +80,8 @@ import { buildMarketTape, type MarketTapeItem } from '@/lib/market-tape'
 import { QuoteActivityFlash, moversActivityFingerprint } from '@/components/QuoteActivityFlash'
 import { GlassMoversPanel } from '@/components/continent-dashboard'
 import { useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
+import { LivePrice } from '@/components/motion/PriceFlash'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 /** Local clock: morning 5–11, afternoon 12–16, evening otherwise. */
 function getTimeBasedGreeting(d = new Date()): string {
@@ -348,30 +350,33 @@ function ContinentTabBar({
   active: Continent
   onChange: (c: Continent) => void
 }) {
-  const tabs = CONTINENTS.map((c) => (
-    <button
-      key={c.id}
-      type="button"
-      onClick={() => onChange(c.id)}
-      className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-all ${
-        active === c.id
-          ? 'bg-[#007AFF] text-white shadow-lg shadow-[rgba(0,122,255,0.25)]'
-          : 'text-fg-muted hover:text-fg-primary hover:bg-surface-hover'
-      }`}
-    >
-      <span>{c.emoji}</span>
-      <span>{c.label}</span>
-    </button>
-  ))
+  // Rendered twice (desktop / phone rows); each copy gets its own TabGroup so
+  // the indicators never try to glide between the two.
+  const tabs = () =>
+    CONTINENTS.map((c) => (
+      <button
+        key={c.id}
+        type="button"
+        onClick={() => onChange(c.id)}
+        aria-pressed={active === c.id}
+        className={`relative shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors ${
+          active === c.id ? 'text-white' : 'text-fg-muted hover:text-fg-primary hover:bg-surface-hover'
+        }`}
+      >
+        {active === c.id && <TabIndicator className="rounded-md bg-[#007AFF] shadow-lg shadow-[rgba(0,122,255,0.25)]" />}
+        <span className="relative">{c.emoji}</span>
+        <span className="relative">{c.label}</span>
+      </button>
+    ))
 
   return (
     <div className="border-b border-line-subtle">
-      <div className="hidden md:flex flex-wrap items-center justify-center gap-1.5 py-2.5 px-4">
-        {tabs}
-      </div>
-      <div className="flex md:hidden items-center gap-1 overflow-x-auto scrollbar-none px-4 py-2 justify-center">
-        {tabs}
-      </div>
+      <TabGroup>
+        <div className="hidden md:flex flex-wrap items-center justify-center gap-1.5 py-2.5 px-4">{tabs()}</div>
+      </TabGroup>
+      <TabGroup>
+        <div className="flex md:hidden items-center gap-1 overflow-x-auto scrollbar-none px-4 py-2 justify-center">{tabs()}</div>
+      </TabGroup>
     </div>
   )
 }
@@ -1055,7 +1060,10 @@ function MajorIndicesMacroGrid({
                   </span>
                 </div>
                 <div className="text-lg sm:text-xl font-bold font-mono text-fg-primary group-hover:text-[#007AFF] transition-colors">
-                  {formatLevelOrPrice(displayPrice, level, currSymbol, displayPrice > 10_000 ? 0 : 2)}
+                  <LivePrice
+                    value={displayPrice}
+                    format={(v) => formatLevelOrPrice(v, level, currSymbol, v > 10_000 ? 0 : 2)}
+                  />
                 </div>
                 <div className="text-[10px] text-fg-muted truncate mt-0.5">
                   {q.is_proxy ? q.name : q.exchangeName}

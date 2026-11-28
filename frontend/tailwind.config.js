@@ -86,9 +86,10 @@ module.exports = {
         safe: 'env(safe-area-inset-bottom)',
       },
       keyframes: {
+        // Transform-only drift (compositor), not background-position (repaints every frame).
         researchFlow: {
-          '0%, 100%': { backgroundPosition: '0% 50%' },
-          '50%': { backgroundPosition: '100% 50%' },
+          '0%, 100%': { transform: 'translate3d(-12%, 0, 0)' },
+          '50%': { transform: 'translate3d(12%, 0, 0)' },
         },
         researchSheen: {
           '0%': { transform: 'translateX(-100%) skewX(-12deg)' },

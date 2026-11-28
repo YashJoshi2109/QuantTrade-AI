@@ -16,6 +16,7 @@ import {
   SecurityOverview, Sheet, StatCards, SUBTITLE, ViewTabs, useFilterDraft, useRowActions, useScreenerController,
   type ScreenerController,
 } from './ScreenerParts'
+import { LivePrice } from '@/components/motion/PriceFlash'
 
 function FilterSheet({ c, open, onClose }: { c: ScreenerController; open: boolean; onClose: () => void }) {
   const d = useFilterDraft(c)
@@ -122,6 +123,9 @@ export default function ScreenerMobile() {
         </div>
         <div className="border-b border-line-subtle px-3 py-2"><ViewTabs c={c} scroll /></div>
 
+        {/* Reserve the skeleton's height: an error or empty result used to pull
+            the footer up into view after load (CLS 0.15). */}
+        <div className="min-h-[70dvh]">
         {c.error ? (
           <ErrorState c={c} />
         ) : c.loading ? (
@@ -142,7 +146,7 @@ export default function ScreenerMobile() {
                         <span className="block truncate text-[11px] text-fg-muted">{r.name ?? ''}</span>
                       </span>
                       <span className="shrink-0 text-right">
-                        <span className="block text-sm font-semibold tabular-nums text-fg-primary">{fmtPrice(r.price)}</span>
+                        <LivePrice value={r.price} format={fmtPrice} className="block text-sm font-semibold tabular-nums text-fg-primary" />
                         <span className={`block text-[11px] font-medium tabular-nums ${toneClass(r.change_1d_pct)}`}>{fmtPct(r.change_1d_pct, true, 2)}</span>
                       </span>
                     </span>
@@ -165,6 +169,7 @@ export default function ScreenerMobile() {
             })}
           </ul>
         )}
+        </div>
         <Pager c={c} className="border-t border-line-subtle px-3 py-2.5" />
       </section>
 

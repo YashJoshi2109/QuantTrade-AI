@@ -17,6 +17,8 @@ vi.mock('next/navigation', () => ({
   permanentRedirect: (to: string) => {
     throw new Error(`REDIRECT:${to}`)
   },
+  // The Research link is a TransitionLink (client island using the router).
+  useRouter: () => ({ push: () => {}, replace: () => {}, prefetch: () => {} }),
 }))
 
 import StockPage, { generateMetadata, generateStaticParams } from './page'

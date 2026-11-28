@@ -11,6 +11,7 @@ import BrandIntroPoster from '@/components/BrandIntroPoster'
 import { StockSnapshotProvider } from '@/context/StockSnapshotContext'
 import { ThemeProvider } from '@/components/ThemeProvider'
 import { ThemeSyncProvider } from '@/components/ThemeSyncProvider'
+import { MotionProvider } from '@/components/motion/MotionProvider'
 import VisitorHeartbeat from '@/components/VisitorHeartbeat'
 import { JsonLd } from '@/components/seo/JsonLd'
 import { OG_IMAGE, SITE_URL } from '@/lib/seo'
@@ -120,6 +121,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <BrandIntroPoster />
         <ThemeProvider>
           <ThemeSyncProvider>
+            <MotionProvider>
             <ErrorBoundary>
               <AuthProvider>
                 <ReactQueryProvider>
@@ -133,6 +135,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 </ReactQueryProvider>
               </AuthProvider>
             </ErrorBoundary>
+            </MotionProvider>
           </ThemeSyncProvider>
         </ThemeProvider>
       </body>

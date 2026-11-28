@@ -17,6 +17,12 @@ import { stockPath } from '@/lib/stockPage/symbol'
 import type { ExtendedBadge } from '@/lib/canonicalQuote'
 import { DESKTOP_PERIODS } from '@/lib/researchPrefs'
 import { exchangeLabel, fmtChange, fmtNum, fmtSigned, toneText } from '@/lib/researchTechnicals'
+import { LivePrice } from '@/components/motion/PriceFlash'
+import { StarPop } from '@/components/motion/PressScale'
+import { FadeSwap } from '@/components/motion/FadeSwap'
+import { VT_LOGO, VT_TICKER } from '@/lib/routeTransition'
+
+const fmtPrice2 = (v: number) => '$' + fmtNum(v, 2)
 
 export type ResearchChartPeriod = '1D' | '5D' | '1M' | '3M' | '6M' | '1Y' | '2Y' | '5Y'
 
@@ -238,7 +244,6 @@ export interface ResearchPriceHeaderProps {
     extended?: ExtendedBadge | null
   }
   quoteLoading: boolean
-  priceTick: 'up' | 'down' | null
   inWatchlist: boolean
   watchlistBusy: boolean
   onWatchlistToggle: () => void
@@ -256,11 +261,14 @@ export function ResearchPriceHeader(p: ResearchPriceHeaderProps) {
   const up = p.priceInfo.percent >= 0
   const hasPrice = p.priceInfo.hasPrice ?? p.priceInfo.price > 0
   return (
-    <header className="space-y-3" data-testid="research-header">
+    <header className="space-y-3" data-testid="research-header" data-vt-dest>
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
-          <TickerLogo symbol={p.symbol} companyName={name || undefined} size={48} className="rounded-xl border border-line-subtle" />
-          <div className="min-w-0">
+          {/* Shared-element targets for RouteTransition (logo + title morph in from the tapped row). */}
+          <span className="shrink-0" style={{ viewTransitionName: VT_LOGO }}>
+            <TickerLogo symbol={p.symbol} companyName={name || undefined} size={48} className="rounded-xl border border-line-subtle" />
+          </span>
+          <div className="min-w-0" style={{ viewTransitionName: VT_TICKER }}>
             {name ? (
               <h1 className="truncate text-2xl font-bold leading-tight tracking-tight text-fg-primary">{name}</h1>
             ) : p.profileLoading ? (
@@ -289,7 +297,9 @@ export function ResearchPriceHeader(p: ResearchPriceHeaderProps) {
             {p.watchlistBusy ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
-              <Star className={cn('h-4 w-4', p.inWatchlist && 'fill-amber-400 text-amber-500')} />
+              <StarPop on={!!p.inWatchlist}>
+                <Star className={cn('h-4 w-4', p.inWatchlist && 'fill-amber-400 text-amber-500')} />
+              </StarPop>
             )}
           </button>
           <IntentLink href={compareHref([p.symbol])} className={iconBtn} aria-label={`Compare ${p.symbol}`} title="Compare">
@@ -322,28 +332,24 @@ export function ResearchPriceHeader(p: ResearchPriceHeaderProps) {
       </div>
 
       <div className="flex flex-wrap items-end justify-between gap-3">
-        {hasPrice ? (
+        <FadeSwap loading={!hasPrice} className="min-h-10" skeleton={
+          <div className="flex items-baseline gap-3" aria-busy="true" aria-label="Loading quote">
+            <Skeleton className="h-10 w-40" />
+            <Skeleton className="h-6 w-32" />
+          </div>
+        }>
           <div className="flex items-baseline gap-3 tabular-nums" data-testid="research-price">
-            <span
-              className={cn(
-                'text-4xl font-semibold tracking-tight text-fg-primary',
-                p.priceTick === 'up' && 'quote-price-flash-up',
-                p.priceTick === 'down' && 'quote-price-flash-down',
-              )}
-            >
-              ${fmtNum(p.priceInfo.price, 2)}
-            </span>
+            <LivePrice
+              value={p.priceInfo.price}
+              format={fmtPrice2}
+              className="text-4xl font-semibold tracking-tight text-fg-primary"
+            />
             <span className={cn('text-lg font-medium', toneText(up ? 'up' : 'down'))} data-testid="research-change">
               {fmtChange(p.priceInfo.change, p.priceInfo.percent)}
             </span>
             {p.quoteLoading && <Loader2 className="h-4 w-4 animate-spin self-center text-fg-muted" aria-label="Updating quote" />}
           </div>
-        ) : (
-          <div className="flex items-baseline gap-3" aria-busy="true" aria-label="Loading quote">
-            <Skeleton className="h-10 w-40" />
-            <Skeleton className="h-6 w-32" />
-          </div>
-        )}
+        </FadeSwap>
         <div className="flex items-center gap-3">
           {p.tickerInfo && p.tickerInfo.target_price > 0 && (
             <span className="text-[12px] tabular-nums text-fg-muted" title="Mean analyst price target">

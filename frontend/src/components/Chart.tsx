@@ -7,7 +7,10 @@ import {
   IChartApi,
   ISeriesApi,
   Time,
+  type MouseEventParams,
 } from 'lightweight-charts'
+import type { ScrubPoint } from '@/lib/chartScrub'
+import { tapFeedback } from '@/lib/motion'
 import { PriceBar } from '@/lib/api'
 import { useChartSync } from '@/hooks/useChartSync'
 import { useTheme } from 'next-themes'
@@ -41,6 +44,11 @@ interface ChartProps {
   trend?: 'up' | 'down'
   /** Airy sheet look (mobile): no axis borders, ~4 right-axis labels, thin volume strip. */
   minimal?: boolean
+  /**
+   * Scrub callback: the bar under the pointer (mouse hover or a finger dragged
+   * across the chart), or null when the pointer leaves / the finger lifts.
+   */
+  onScrub?: (p: ScrubPoint | null) => void
 }
 
 const TREND = {
@@ -104,6 +112,7 @@ function ChartInner({
   exchangeTimezone = 'America/New_York',
   trend,
   minimal = false,
+  onScrub,
 }: ChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
@@ -179,6 +188,12 @@ function ChartInner({
     mapped.sort((a, b) => (a.time as number) - (b.time as number))
     return mapped.filter((c, i) => i === mapped.length - 1 || (mapped[i + 1].time as number) !== (c.time as number))
   }, [data, exchangeTimezone])
+
+  const candlesRef = useRef(rawCandles)
+  candlesRef.current = rawCandles
+  const onScrubRef = useRef(onScrub)
+  onScrubRef.current = onScrub
+  const scrubbable = !!onScrub
 
   // Create chart instance
   useEffect(() => {
@@ -478,9 +493,87 @@ function ChartInner({
     chart.timeScale().fitContent()
   }, [rawCandles, seriesType, overlays, panes, comparisonData, symbol, trend, minimal, isDark])
 
+  // Scrub: hover (mouse) via the crosshair event; touch via our own pointer
+  // handlers, so one finger dragged sideways moves the crosshair immediately
+  // (no long-press) while vertical swipes still scroll the page.
+  useEffect(() => {
+    const chart = chartRef.current
+    const el = chartContainerRef.current
+    if (!chart || !el || !scrubbable) return
+    const emit = (p: ScrubPoint | null) => onScrubRef.current?.(p)
+    let touching = false
+
+    const onMove = (param: MouseEventParams) => {
+      if (touching) return
+      const main = mainSeriesRef.current
+      if (!main || param.time === undefined || !param.point) {
+        emit(null)
+        return
+      }
+      const d = param.seriesData.get(main) as { close?: number; value?: number } | undefined
+      const price = d ? (typeof d.close === 'number' ? d.close : d.value) : undefined
+      if (typeof price === 'number') emit({ price, time: param.time as number, index: param.logical ?? undefined })
+    }
+    chart.subscribeCrosshairMove(onMove)
+
+    const fromX = (clientX: number) => {
+      const candles = candlesRef.current
+      const main = mainSeriesRef.current
+      if (!candles.length || !main) return
+      const rect = el.getBoundingClientRect()
+      const logical = chart.timeScale().coordinateToLogical(clientX - rect.left)
+      if (logical === null) return
+      const i = Math.max(0, Math.min(candles.length - 1, Math.round(logical)))
+      const c = candles[i]
+      try {
+        chart.setCrosshairPosition(c.close, c.time, main)
+      } catch {
+        /* series removed mid-gesture */
+      }
+      emit({ price: c.close, time: c.time as number, index: i })
+    }
+    // Touch events, not pointer events: lightweight-charts' own touch
+    // handling makes Chrome fire pointercancel a few moves into a drag, while
+    // touchmove keeps flowing for the whole gesture.
+    const down = (e: TouchEvent) => {
+      // Full charts (desktop/tablet) keep touch for panning and zooming.
+      if (!minimal || e.touches.length !== 1) return
+      touching = true
+      tapFeedback()
+      fromX(e.touches[0].clientX)
+    }
+    const move = (e: TouchEvent) => {
+      if (touching && e.touches.length === 1) fromX(e.touches[0].clientX)
+    }
+    const up = () => {
+      if (!touching) return
+      touching = false
+      try {
+        chart.clearCrosshairPosition()
+      } catch {
+        /* chart gone */
+      }
+      emit(null)
+    }
+    const opts = { passive: true, capture: true } as const
+    el.addEventListener('touchstart', down, opts)
+    el.addEventListener('touchmove', move, opts)
+    el.addEventListener('touchend', up, opts)
+    el.addEventListener('touchcancel', up, opts)
+    return () => {
+      chart.unsubscribeCrosshairMove(onMove)
+      el.removeEventListener('touchstart', down, opts)
+      el.removeEventListener('touchmove', move, opts)
+      el.removeEventListener('touchend', up, opts)
+      el.removeEventListener('touchcancel', up, opts)
+      emit(null)
+    }
+  }, [showGrid, logScale, chartId, isDark, minimal, scrubbable])
+
   return (
     <div className="w-full h-full">
-      <div ref={chartContainerRef} className="w-full h-full" />
+      {/* pan-y: a sideways drag scrubs, an up/down swipe still scrolls the page. */}
+      <div ref={chartContainerRef} className="w-full h-full" style={scrubbable && minimal ? { touchAction: 'pan-y' } : undefined} />
     </div>
   )
 }

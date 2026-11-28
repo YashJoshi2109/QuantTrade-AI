@@ -11,6 +11,9 @@ import { DESKTOP_PERIOD_TABS } from '@/lib/researchPrefs'
 import { cn } from '@/lib/utils'
 import IndicatorToolbar from './IndicatorToolbar'
 import { AnchoredPopover, ChartSettingsPanel, type ChartSettingsProps, type ResearchChartPeriod } from './ResearchChartHeader'
+import { ScrubPrice, ScrubSwap, useScrubStore } from '@/components/motion/ChartScrub'
+import { ChartReveal } from '@/components/motion/ChartReveal'
+import { scrubChange, scrubDateLabel } from '@/lib/chartScrub'
 
 const iconBtn = (active = false) =>
   cn(
@@ -40,7 +43,12 @@ export interface ResearchChartCardProps extends Omit<ChartSettingsProps, 'onClos
 }
 
 /** Desktop chart card: range tabs, indicator/settings/full-screen icons, the existing Chart. */
+const fmtScrubPrice = (v: number) => '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
 export function ResearchChartCard(p: ResearchChartCardProps) {
+  const scrub = useScrubStore()
+  const scrubBase = p.priceData.length > 0 ? p.priceData[0].close : null
+  const intraday = p.chartPeriod === '1D' || p.chartPeriod === '5D'
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [showIndicators, setShowIndicators] = useState(true)
   const settingsBtn = useRef<HTMLButtonElement>(null)
@@ -159,16 +167,36 @@ export function ResearchChartCard(p: ResearchChartCardProps) {
             </button>
           </div>
         ) : (
-          <Chart
-            data={p.priceData}
-            symbol={p.symbol}
-            seriesType={p.chartSeriesType as ChartSeriesType}
-            activeOverlays={overlays}
-            activePanes={panes}
-            logScale={p.chartLogScale}
-            showGrid={p.chartShowGrid}
-            exchangeTimezone={p.exchangeTimezone}
-          />
+          <>
+            <ChartReveal revealKey={`${p.symbol}:${p.chartPeriod}`} ready={p.priceData.length > 0}>
+              <Chart
+                data={p.priceData}
+                symbol={p.symbol}
+                seriesType={p.chartSeriesType as ChartSeriesType}
+                activeOverlays={overlays}
+                activePanes={panes}
+                logScale={p.chartLogScale}
+                showGrid={p.chartShowGrid}
+                exchangeTimezone={p.exchangeTimezone}
+                onScrub={scrub.set}
+              />
+            </ChartReveal>
+            {/* Hover readout: the close under the cursor rolls in place (same scrub store as mobile). */}
+            <ScrubSwap
+              store={scrub}
+              idle={null}
+              active={(pt) => {
+                const chg = scrubChange(pt.price, scrubBase)
+                return (
+                  <div className="pointer-events-none absolute left-3 top-2 z-10 flex items-baseline gap-2 rounded-lg border border-line-subtle bg-chrome/90 px-2.5 py-1 text-[13px] tabular-nums shadow-sm backdrop-blur" data-testid="chart-scrub-readout">
+                    <ScrubPrice store={scrub} live={pt.price} format={fmtScrubPrice} className="font-semibold text-fg-primary" />
+                    {chg && <span className={chg.change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>{(chg.pct >= 0 ? '+' : '') + chg.pct.toFixed(2)}%</span>}
+                    <span className="text-[12px] text-fg-muted">{scrubDateLabel(pt.time, intraday)}</span>
+                  </div>
+                )
+              }}
+            />
+          </>
         )}
       </div>
 

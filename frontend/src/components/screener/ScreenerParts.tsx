@@ -56,6 +56,8 @@ import {
   type SortOrder,
   type ViewId,
 } from '@/lib/screener'
+import { LivePrice } from '@/components/motion/PriceFlash'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
 
@@ -292,6 +294,7 @@ export function ScreenSummary({ c, className = '' }: { c: ScreenerController; cl
 
 export function ViewTabs({ c, scroll = false }: { c: ScreenerController; scroll?: boolean }) {
   return (
+    <TabGroup>
     <div role="tablist" aria-label="Column set" className={`flex gap-1 ${scroll ? '-mx-4 overflow-x-auto px-4 scrollbar-hide' : ''}`}>
       {VIEWS.map((v) => {
         const on = c.view === v.id
@@ -302,15 +305,17 @@ export function ViewTabs({ c, scroll = false }: { c: ScreenerController; scroll?
             role="tab"
             aria-selected={on}
             onClick={() => c.setView(v.id)}
-            className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-              on ? 'bg-indigo-500/10 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300' : 'text-fg-muted hover:bg-surface-hover hover:text-fg-primary'
+            className={`relative shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+              on ? 'text-indigo-700 dark:text-indigo-300' : 'text-fg-muted hover:bg-surface-hover hover:text-fg-primary'
             }`}
           >
-            {v.label}
+            {on && <TabIndicator className="rounded-lg bg-indigo-500/10 dark:bg-indigo-500/20" />}
+            <span className="relative">{v.label}</span>
           </button>
         )
       })}
     </div>
+    </TabGroup>
   )
 }
 
@@ -318,6 +323,7 @@ export function ViewTabs({ c, scroll = false }: { c: ScreenerController; scroll?
 export function MetricValue({ r, col }: { r: ScreenerRow; col: MetricColumn }) {
   const reason = missingReason(r, col.key)
   if (reason) return <span title={reason} className="cursor-help text-fg-muted">{DASH}</span>
+  if (col.key === 'price') return <LivePrice value={r.price} format={fmtPrice} className={col.tone ? col.tone(r) : 'text-fg-primary'} />
   return <span className={col.tone ? col.tone(r) : 'text-fg-primary'}>{col.format(r)}</span>
 }
 
@@ -563,7 +569,7 @@ export function SecurityOverview({ r, actions, onClose, sheet = false }: { r: Sc
           </div>
         </div>
         <div className="mt-4 flex items-baseline gap-2">
-          <span className="text-2xl font-semibold tabular-nums text-fg-primary">{fmtPrice(r.price)}</span>
+          <LivePrice value={r.price} format={fmtPrice} className="text-2xl font-semibold tabular-nums text-fg-primary" />
           <span className={`text-sm font-semibold tabular-nums ${toneClass(r.change_1d_pct)}`} title="Change on the day">{fmtPct(r.change_1d_pct, true, 2)}</span>
         </div>
         <p className="mt-1 text-[11px] leading-relaxed text-fg-muted">

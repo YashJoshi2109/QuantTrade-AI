@@ -20,6 +20,7 @@ import { Skeleton } from '@/components/Skeleton'
 import TickerLogo from '@/components/TickerLogo'
 import InstrumentForecast from '@/components/forecast/InstrumentForecast'
 import { researchHref } from './MarketwatchParts'
+import { LivePrice } from '@/components/motion/PriceFlash'
 
 const W = 320
 const H = 96
@@ -102,7 +103,7 @@ export default function InstrumentPanel({
         ) : (
           <>
             <div className="flex items-baseline gap-2">
-              <span className="tabular-nums text-2xl font-semibold text-fg-primary">{fmtLtp(quote.price)}</span>
+              <LivePrice value={quote.price} format={fmtLtp} className="tabular-nums text-2xl font-semibold text-fg-primary" />
               <span className={`tabular-nums text-sm font-medium ${dirClass(quote.change)}`}>
                 {fmtSigned(quote.change)} ({fmtSigned(quote.change_percent)}%)
               </span>

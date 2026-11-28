@@ -1,5 +1,6 @@
 'use client'
 
+import { BottomSheet, SheetDragZone } from '@/components/motion/BottomSheet'
 import { useMemo, useState, useRef, useEffect } from 'react'
 import IntentLink from '@/components/nav/IntentLink'
 import CollapsingHeader from '@/components/layout/CollapsingHeader'
@@ -77,6 +78,12 @@ import {
   type MobileTimeframe,
 } from '@/lib/researchPrefs'
 import { exchangeLabel, fmtChange, fmtNum, toneText } from '@/lib/researchTechnicals'
+import { ScrubPrice, ScrubSwap, useScrubStore } from '@/components/motion/ChartScrub'
+import { ChartReveal } from '@/components/motion/ChartReveal'
+import { scrubChange, scrubDateLabel } from '@/lib/chartScrub'
+import { StarPop } from '@/components/motion/PressScale'
+import { FadeSwap } from '@/components/motion/FadeSwap'
+import { VT_LOGO, VT_TICKER } from '@/lib/routeTransition'
 
 const VOLUME_PANE: PaneIndicatorId[] = ['volume']
 const NO_PANES: PaneIndicatorId[] = []
@@ -106,6 +113,9 @@ function mobilePriceRange(tf: MobileTimeframe): PriceRange {
   const days = Math.round((now.getTime() - mobileRangeStart(tf, now).getTime()) / 86_400_000)
   return { kind: 'daily', days, limit: tf === 'ALL' ? 5000 : 500 }
 }
+
+
+const fmtPrice2 = (v: number) => '$' + fmtNum(v, 2)
 
 export default function MobileResearch() {
   const searchParams = useSearchParams()
@@ -230,6 +240,9 @@ export default function MobileResearch() {
   const keyStats = keyStatsSource(tickerInfo, priceInfo, fundamentals)
   // Chart colour follows the range shown: green when the range closed at or above where it opened.
   const rangeUp = prices && prices.length > 1 ? prices[prices.length - 1].close >= prices[0].close : isUp
+  // Finger on the chart: the header price rolls to that bar (lib/chartScrub).
+  const scrub = useScrubStore()
+  const rangeBase = prices && prices.length > 0 ? prices[0].close : null
   const live = !!priceInfo.dataSource && !priceInfo.stale && !!realtimeQuote
 
   const handleSync = async () => {
@@ -269,9 +282,11 @@ export default function MobileResearch() {
         secondaryProps={{ 'data-testid': 'mobile-action-bar' }}
         title={
           <>
-            <div className="flex items-center gap-2.5 pt-2">
-              <TickerLogo symbol={symbolFromUrl} companyName={companyName || undefined} size={40} className="rounded-xl border border-line-subtle" />
-              <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2.5 pt-2" data-vt-dest>
+              <span className="shrink-0" style={{ viewTransitionName: VT_LOGO }}>
+                <TickerLogo symbol={symbolFromUrl} companyName={companyName || undefined} size={40} className="rounded-xl border border-line-subtle" />
+              </span>
+              <div className="min-w-0 flex-1" style={{ viewTransitionName: VT_TICKER }}>
                 {companyName ? (
                   <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary" data-testid="mobile-research-name">
                     {companyName}
@@ -293,7 +308,7 @@ export default function MobileResearch() {
                 aria-label={isWatched ? 'Remove from watchlist' : 'Add to watchlist'}
                 className={roundBtn}
               >
-                {watchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Star className={cn('h-4 w-4', isWatched && 'fill-amber-400 text-amber-500')} />}
+                {watchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <StarPop on={isWatched}><Star className={cn('h-4 w-4', isWatched && 'fill-amber-400 text-amber-500')} /></StarPop>}
               </button>
               <div className="relative" ref={menuRef}>
                 <button
@@ -382,20 +397,34 @@ export default function MobileResearch() {
       <>
       {/* ── Price ── */}
       <section className="space-y-2" aria-label="Quote">
-        {priceInfo.hasPrice ? (
-          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 tabular-nums">
-            <span className="text-[32px] font-semibold leading-none tracking-tight text-fg-primary">${fmtNum(priceInfo.price, 2)}</span>
-            <span data-testid="mobile-research-change" className={cn('inline-flex items-center gap-0.5 text-[15px] font-medium', toneText(isUp ? 'up' : 'down'))}>
-              {isUp ? <ArrowUpRight className="h-4 w-4" aria-hidden /> : <ArrowDownRight className="h-4 w-4" aria-hidden />}
-              {fmtChange(priceInfo.change, priceInfo.percent)}
-            </span>
-          </div>
-        ) : (
+        <FadeSwap loading={!priceInfo.hasPrice} className="min-h-8" skeleton={
           <div className="flex items-baseline gap-2" aria-busy="true" aria-label="Loading quote">
             <Skeleton className="h-8 w-32" />
             <Skeleton className="h-4 w-24" />
           </div>
-        )}
+        }>
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 tabular-nums">
+            <ScrubPrice store={scrub} live={priceInfo.price} format={fmtPrice2} className="text-[32px] font-semibold leading-none tracking-tight text-fg-primary" />
+            <ScrubSwap
+              store={scrub}
+              idle={
+                <span data-testid="mobile-research-change" className={cn('inline-flex items-center gap-0.5 text-[15px] font-medium', toneText(isUp ? 'up' : 'down'))}>
+                  {isUp ? <ArrowUpRight className="h-4 w-4" aria-hidden /> : <ArrowDownRight className="h-4 w-4" aria-hidden />}
+                  {fmtChange(priceInfo.change, priceInfo.percent)}
+                </span>
+              }
+              active={(pt) => {
+                const chg = scrubChange(pt.price, rangeBase)
+                return (
+                  <span className="inline-flex items-center gap-1.5 text-[15px] font-medium" data-testid="mobile-research-scrub">
+                    {chg && <span className={toneText(chg.change >= 0 ? 'up' : 'down')}>{fmtChange(chg.change, chg.pct)}</span>}
+                    <span className="text-[13px] font-normal text-fg-muted">{scrubDateLabel(pt.time, priceRange.kind === 'intraday')}</span>
+                  </span>
+                )
+              }}
+            />
+          </div>
+        </FadeSwap>
         {/* Outside regular hours the extended-hours pill (28px) usually lands with the
             quote; reserve its row height while loading so the cards below don't shift. */}
         <div className={cn('flex flex-wrap items-center gap-2', !priceInfo.hasPrice && clockMarketPhase() !== 'open' && 'min-h-7')}>
@@ -458,15 +487,18 @@ export default function MobileResearch() {
         </div>
         <div className="mt-2 h-[240px]">
           {prices && prices.length > 0 ? (
-            <Chart
-              data={prices}
-              symbol={symbolFromUrl}
-              seriesType={chartPrefs.type}
-              trend={rangeUp ? 'up' : 'down'}
-              activePanes={chartPrefs.volume ? VOLUME_PANE : NO_PANES}
-              showGrid={false}
-              minimal
-            />
+            <ChartReveal revealKey={`${symbolFromUrl}:${timeframe}`}>
+              <Chart
+                data={prices}
+                symbol={symbolFromUrl}
+                seriesType={chartPrefs.type}
+                trend={rangeUp ? 'up' : 'down'}
+                activePanes={chartPrefs.volume ? VOLUME_PANE : NO_PANES}
+                showGrid={false}
+                minimal
+                onScrub={scrub.set}
+              />
+            </ChartReveal>
           ) : pricesLoading ? (
             <div className="flex h-full flex-col gap-2 p-3" aria-busy="true" aria-label="Loading chart">
               <Skeleton className="w-full flex-1" />
@@ -529,20 +561,21 @@ export default function MobileResearch() {
       />
 
       {/* ── Chart settings sheet ── */}
-      {settingsOpen && (
-        <div className="fixed inset-0 z-50 flex items-end bg-black/40" onClick={() => setSettingsOpen(false)} role="presentation">
-          <div
-            role="dialog"
-            aria-label="Chart settings"
-            className="w-full rounded-t-2xl bg-white p-4 pb-[calc(env(safe-area-inset-bottom,0px)+16px)] dark:bg-[#0f1520]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-3 flex items-center justify-between">
+      <BottomSheet
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        label="Chart settings"
+        zClassName="z-50"
+        panelClassName="bg-white dark:bg-[#0f1520]"
+        className="rounded-t-2xl"
+      >
+          <div className="px-4 pb-4">
+            <SheetDragZone className="mb-3 flex items-center justify-between">
               <h2 className="text-[15px] font-semibold text-fg-primary">Chart settings</h2>
-              <button type="button" onClick={() => setSettingsOpen(false)} aria-label="Close" className="p-1 text-fg-muted">
+              <button type="button" onClick={() => setSettingsOpen(false)} aria-label="Close" className="-mr-2 flex h-11 w-11 items-center justify-center text-fg-muted">
                 <X className="h-5 w-5" />
               </button>
-            </div>
+            </SheetDragZone>
             <div className="mb-2 text-[11px] uppercase tracking-wide text-fg-muted">Chart type</div>
             <div className="mb-4 grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2">
               {MOBILE_CHART_TYPES.map((t) => (
@@ -573,8 +606,7 @@ export default function MobileResearch() {
               Reset chart settings
             </button>
           </div>
-        </div>
-      )}
+      </BottomSheet>
 
       <FullscreenChartModal
         isOpen={fullscreen}

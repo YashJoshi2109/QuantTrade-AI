@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'react'
 import { ArrowLeft, Loader2, Search, X } from 'lucide-react'
 import { SearchResultsList } from './SearchResultsList'
 import { useSearchController } from './useSearchController'
+import { BottomSheet } from '@/components/motion/BottomSheet'
 
 /**
  * Full-screen search sheet (phones). Same results UI and data as the desktop
@@ -48,12 +49,9 @@ export default function MobileSearchSheet({
     }
     window.addEventListener('popstate', onPop)
     const t = setTimeout(() => inputRef.current?.focus(), 60)
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
     return () => {
       clearTimeout(t)
       window.removeEventListener('popstate', onPop)
-      document.body.style.overflow = prevOverflow
       // Closed from the UI: pop the entry we pushed.
       if (pushedRef.current) {
         pushedRef.current = false
@@ -67,17 +65,19 @@ export default function MobileSearchSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  if (!open) return null
-
   const busy = ctl.hasQuery && ctl.pending
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Search"
-      className="fixed inset-0 z-[70] flex flex-col bg-white dark:bg-[#0b0f17]"
-      data-testid="mobile-search-sheet"
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      label="Search"
+      size="full"
+      zClassName="z-[70]"
+      panelClassName="bg-white dark:bg-[#0b0f17]"
+      className="border-0 shadow-none"
+      autoFocus={false}
+      testId="mobile-search-sheet"
     >
       <div className="border-b border-slate-200 px-3 pb-2.5 pt-safe dark:border-white/10">
         <div className="flex items-center gap-2 pt-2">
@@ -133,6 +133,6 @@ export default function MobileSearchSheet({
       <div className="flex-1 overflow-y-auto overscroll-contain pb-safe">
         <SearchResultsList ctl={ctl} listboxId={listboxId} size="lg" />
       </div>
-    </div>
+    </BottomSheet>
   )
 }

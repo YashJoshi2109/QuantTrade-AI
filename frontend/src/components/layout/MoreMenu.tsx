@@ -32,6 +32,8 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useEffect, useState } from 'react'
 import { getSubscriptionStatus, SubscriptionStatus } from '@/lib/api'
 import { useIntentPrefetch } from '@/lib/intentPrefetch'
+import { tapFeedback } from '@/lib/motion'
+import { BottomSheet } from '@/components/motion/BottomSheet'
 
 interface MoreMenuProps {
   open: boolean
@@ -64,6 +66,7 @@ function MenuItem({
   const intent = useIntentPrefetch(danger ? null : href)
 
   const handleClick = () => {
+    tapFeedback()
     if (danger && onClick) {
       onClick()
       return
@@ -84,27 +87,28 @@ function MenuItem({
       className={cn(
         'w-full flex items-center justify-between rounded-2xl px-3 py-3 mb-2',
         'bg-surface-raised border border-line-subtle backdrop-blur-xl',
-        'active:scale-[0.97] transition-all duration-150 text-left',
+        'active:scale-[0.97] transition-transform duration-150 text-left',
         danger && 'bg-red-500/5 border-red-500/30 text-red-400'
       )}
     >
-      <div className="flex items-center gap-3">
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        {/* shrink-0: long descriptions used to squeeze the icon, so text started at x=90 on some rows and x=94 on others. */}
         <div
           className={cn(
-            'w-9 h-9 rounded-full flex items-center justify-center',
+            'w-9 h-9 shrink-0 rounded-full flex items-center justify-center',
             danger ? 'bg-red-500/20 text-red-400' : 'bg-surface-overlay text-fg-primary'
           )}
         >
           {icon}
         </div>
-        <div className="flex flex-col">
+        <div className="flex min-w-0 flex-col">
           <span className={cn('text-sm font-medium text-fg-primary', danger && 'text-red-400')}>{title}</span>
           <span className={cn('text-[11px] text-fg-secondary', danger && 'text-red-300/80')}>
             {description}
           </span>
         </div>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="ml-2 flex shrink-0 items-center gap-2">
         {badge && (
           <span
             className={cn(
@@ -148,31 +152,19 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
     }
   }, [isAuthenticated, open])
 
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [open, onClose])
-
   const hasActiveSubscription = !!subscription?.has_active
 
-  if (!open) return null
-
   return (
-    <div
-      className="md:hidden fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm animate-fade-in"
-      onClick={(e) => e.target === e.currentTarget && onClose()}
-      role="presentation"
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="more-menu-title"
-        className="w-full max-w-md rounded-t-3xl bg-chrome border-t border-line-default pb-safe shadow-[0_-12px_40px_rgba(0,0,0,0.35)] animate-slide-in-bottom"
-      >
-        <div className="flex flex-col px-4 pt-3 pb-2">
-          <div className="mx-auto h-1 w-10 rounded-full bg-surface-active mb-3" />
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      labelledBy="more-menu-title"
+      mobileOnly
+      zClassName="z-50"
+      className="max-w-md"
+      testId="more-menu"
+      header={
+        <div className="flex flex-col px-4 pb-2 pt-1">
           <div className="flex items-center justify-between mb-2">
             <div>
               <h2 id="more-menu-title" className="text-sm font-semibold tracking-wide text-fg-primary">More</h2>
@@ -188,8 +180,9 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
             </button>
           </div>
         </div>
-
-        <div className="px-4 pb-3 space-y-4 max-h-[70vh] overflow-y-auto scrollbar-hide">
+      }
+    >
+        <div className="min-h-0 flex-1 px-4 pb-3 space-y-4 max-h-[70dvh] overflow-y-auto overscroll-contain scrollbar-hide">
           {/* Trading & Game */}
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-fg-muted mb-1.5">
@@ -379,8 +372,7 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
           <span>QuantTrade AI v1.0 • Next-gen trading copilot</span>
           <span>© {new Date().getFullYear()} QuantTrade Labs</span>
         </div>
-      </div>
-    </div>
+    </BottomSheet>
   )
 }
 

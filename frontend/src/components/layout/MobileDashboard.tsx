@@ -43,6 +43,7 @@ import IpoRadarWidget from '@/components/IpoRadarWidget'
 import PredictionAlertCenter from '@/components/PredictionAlertCenter'
 import { useMarketIndices, useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
 import { useMarketStatus } from '@/hooks/useMarketRefresh'
+import { LivePrice } from '@/components/motion/PriceFlash'
 
 // Time-dependent strings render only after mount: the server's clock and zone
 // differ from the browser's, which caused hydration error #418.
@@ -114,7 +115,7 @@ function DashboardIndexCard({ index, label }: DashboardIndexCardProps) {
       </div>
       <div className="mt-1">
         <div className="text-[14px] font-semibold text-fg-primary font-mono">
-          {formatLevelOrPrice(value, level)}
+          <LivePrice value={value} format={(v) => formatLevelOrPrice(v, level)} />
         </div>
         <p className="mt-1 text-[10px] text-fg-muted">
           {index?.timestamp
@@ -447,17 +448,19 @@ export default function MobileDashboard() {
         </div>
       </section>
 
-      <section className="px-1 pb-4">
+      {/* Below the fold: content-visibility skips layout/paint until near the
+          viewport; `auto` sizes remember the real height once rendered. */}
+      <section className="cv-auto px-1 pb-4" style={{ containIntrinsicSize: 'auto 320px' }}>
         <IpoRadarWidget />
       </section>
 
       {/* Global macro globe snapshot */}
-      <section className="px-1">
+      <section className="cv-auto px-1" style={{ containIntrinsicSize: 'auto 340px' }}>
         <MiniWorldMonitorSnapshot />
       </section>
 
       {/* Breaking news */}
-      <section className="px-1 pb-4">
+      <section className="cv-auto px-1 pb-4" style={{ containIntrinsicSize: 'auto 480px' }}>
         <div className="flex items-center justify-between mb-2 px-0.5">
           <div className="flex items-center gap-2">
             <div className="h-6 w-6 rounded-xl bg-surface-raised flex items-center justify-center border border-amber-400/40">
@@ -496,12 +499,12 @@ export default function MobileDashboard() {
       </section>
 
       {/* Economic Calendar */}
-      <section className="px-1 pb-3">
+      <section className="cv-auto px-1 pb-3" style={{ containIntrinsicSize: 'auto 220px' }}>
         <EconomicCalendarStrip />
       </section>
 
       {/* Market Intelligence & News – full editorial grid */}
-      <section className="px-1 pb-6">
+      <section className="cv-auto px-1 pb-6" style={{ containIntrinsicSize: 'auto 900px' }}>
         <MarketNewsGrid />
       </section>
     </div>

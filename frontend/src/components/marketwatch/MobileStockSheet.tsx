@@ -6,7 +6,7 @@
  * gradient line chart with a right axis; compact 3-column stat grid. Actions:
  * Research, price alert, add holding. Values are real or "—".
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useQuery } from '@tanstack/react-query'
 import { BellRing, Briefcase, Share2, X } from 'lucide-react'
@@ -18,8 +18,10 @@ import { extendedBadge } from '@/lib/canonicalQuote'
 import { usePersistentState, oneOf } from '@/lib/persistentState'
 import { Skeleton } from '@/components/Skeleton'
 import InstrumentForecast from '@/components/forecast/InstrumentForecast'
+import { BottomSheet, SheetDragZone } from '@/components/motion/BottomSheet'
 import { useBars } from './useBars'
 import { researchHref } from './MarketwatchParts'
+import { LivePrice } from '@/components/motion/PriceFlash'
 
 const W = 340
 const H = 180
@@ -77,9 +79,27 @@ function Cell({ k, v }: { k: string; v: string }) {
   )
 }
 
-export default function MobileStockSheet({
-  symbol, name, quote, positions, open, onClose, onAlert, onHolding,
-}: {
+export default function MobileStockSheet(props: StockSheetProps) {
+  // Keep the last symbol so the sheet can animate out after the parent clears it.
+  const last = useRef<StockSheetProps | null>(null)
+  if (props.open && props.symbol) last.current = props
+  const shown = props.open && props.symbol ? props : last.current
+  return (
+    <BottomSheet
+      open={props.open && !!props.symbol}
+      onClose={props.onClose}
+      label={`${shown?.symbol ?? 'Stock'} details`}
+      zClassName="z-[70]"
+      panelClassName="bg-white dark:bg-slate-900"
+      className="max-h-[92dvh] rounded-t-[28px] border-line-subtle"
+      testId="stock-sheet"
+    >
+      {shown?.symbol ? <StockSheetBody {...shown} symbol={shown.symbol} /> : null}
+    </BottomSheet>
+  )
+}
+
+interface StockSheetProps {
   symbol: string | null
   name?: string | null
   quote?: WatchQuote
@@ -88,7 +108,11 @@ export default function MobileStockSheet({
   onClose: () => void
   onAlert: (s: string) => void
   onHolding: (s: string) => void
-}) {
+}
+
+function StockSheetBody({
+  symbol, name, quote, positions, open, onClose, onAlert, onHolding,
+}: StockSheetProps & { symbol: string }) {
   const [range, setRange] = usePersistentState<RangeKey>('marketwatch.mobile.range', '3M', { validate: oneOf(RANGES) })
   const [shared, setShared] = useState(false)
   const fund = useQuery({
@@ -98,19 +122,6 @@ export default function MobileStockSheet({
     staleTime: 30 * 60_000,
   })
 
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
-    window.addEventListener('keydown', onKey)
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      document.body.style.overflow = prev
-    }
-  }, [open, onClose])
-
-  if (!open || !symbol) return null
   const f = fund.data
   const ext = extendedBadge(quote?.extended ? { ...quote.extended, change: null, time: null } : null)
   const dash = fund.isLoading ? '…' : '—'
@@ -130,23 +141,21 @@ export default function MobileStockSheet({
   }
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-end bg-black/60 backdrop-blur-sm" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div role="dialog" aria-modal="true" aria-label={`${symbol} details`} className="max-h-[92vh] w-full overflow-y-auto rounded-t-[28px] border-t border-line-subtle bg-white px-4 pb-[max(2rem,env(safe-area-inset-bottom))] pt-2 shadow-2xl dark:bg-slate-900">
-        <div className="mx-auto mb-2 h-1 w-9 rounded-full bg-surface-active" aria-hidden />
-        <div className="flex items-start justify-between">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-8">
+        <SheetDragZone className="flex items-start justify-between">
           <div className="min-w-0">
             <h2 className="text-2xl font-bold tracking-tight text-fg-primary">{symbol}</h2>
             <p className="truncate text-sm text-fg-muted">{name ?? f?.company_name ?? ' '}</p>
           </div>
           <div className="flex items-center gap-2">
-            <button type="button" onClick={share} aria-label={shared ? 'Link copied' : 'Share'} className="flex h-8 w-8 items-center justify-center rounded-full bg-surface-raised text-fg-secondary">
+            <button type="button" onClick={share} aria-label={shared ? 'Link copied' : 'Share'} className="flex h-10 w-10 items-center justify-center rounded-full bg-surface-raised text-fg-secondary">
               <Share2 className="h-4 w-4" />
             </button>
-            <button type="button" onClick={onClose} aria-label="Close" className="flex h-8 w-8 items-center justify-center rounded-full bg-surface-raised text-fg-secondary">
+            <button type="button" onClick={onClose} aria-label="Close" className="flex h-10 w-10 items-center justify-center rounded-full bg-surface-raised text-fg-secondary">
               <X className="h-4 w-4" />
             </button>
           </div>
-        </div>
+        </SheetDragZone>
 
         <div className="mt-3 min-h-[3.5rem]">
           {!quote ? (
@@ -156,7 +165,7 @@ export default function MobileStockSheet({
           ) : (
             <>
               <div className="flex items-baseline gap-2">
-                <span className="text-[32px] font-semibold leading-none tabular-nums text-fg-primary">{fmtLtp(quote.price)}</span>
+                <LivePrice value={quote.price} format={fmtLtp} className="text-[32px] font-semibold leading-none tabular-nums text-fg-primary" />
                 <span className={`text-base font-medium tabular-nums ${dirClass(quote.change)}`}>
                   {fmtSigned(quote.change)} ({fmtSigned(quote.change_percent)}%)
                 </span>
@@ -237,6 +246,5 @@ export default function MobileStockSheet({
           </button>
         </div>
       </div>
-    </div>
   )
 }
