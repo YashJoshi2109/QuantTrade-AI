@@ -1,5 +1,5 @@
 {
-  "served_model": "lstm_prod_300 (h1/h7) via /api/v1/predictions and lstm_prediction_service",
+  "served_model": "lstm_prod_300 (h7) - not deployed: /api/v1/predictions returns not_ready, nightly retraining paused",
   "verdict": "NOT_READY",
   "gates_passed": null,
   "gates_total": 10,

@@ -168,6 +168,8 @@ class ScriptedLLM:
             yield AIMessageChunk(content="", tool_call_chunks=[{
                 "name": call["name"], "args": json.dumps(call.get("args", {})),
                 "id": f"call_{self.i}_{n}", "index": n}])
+        if step.get("stop_reason"):           # e.g. "refusal" (5.5-family safety classifiers)
+            yield AIMessageChunk(content="", response_metadata={"stop_reason": step["stop_reason"]})
 
 
 # ── run + checks ─────────────────────────────────────────────────────────────

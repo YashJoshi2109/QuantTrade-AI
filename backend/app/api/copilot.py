@@ -276,17 +276,31 @@ def ingestion_status(_user: User = Depends(_require_admin)):
 
 @router.get("/health")
 def health_check():
+    """``healthy`` is true only when every check is ok; ``status`` is "degraded"
+    otherwise: filing questions are still answered by the live BM25 fallback
+    (``filings_retrieval``).
+    The Qdrant state is cached (vector_health), so this never waits more than
+    one short probe."""
+    from app.services.copilot import vector_health
     checks: dict[str, str] = {}
-    try:
-        from app.services.copilot.sec_index import CHUNKS_COLLECTION, qdrant
-        n = qdrant().count(CHUNKS_COLLECTION, exact=False).count
-        checks["qdrant"] = f"ok ({n} chunks)"
-    except Exception as e:
-        checks["qdrant"] = f"error: {type(e).__name__}"
+    vs = vector_health.refresh()
+    if vs["status"] == vector_health.OK:
+        checks["qdrant"] = f"ok ({vs.get('detail')})"
+    elif vs["status"] == vector_health.UNCONFIGURED:
+        checks["qdrant"] = "not configured (QDRANT_API_KEY not set)"
+    else:
+        checks["qdrant"] = f"error: {vs.get('detail')}"
     try:
         from app.services.agentic.bedrock_client import embedding_spec, get_embedder
         get_embedder()
         checks["embedder"] = f"ok ({embedding_spec().key})"
     except Exception as e:
         checks["embedder"] = f"error: {e}"
-    return {"healthy": all(v.startswith("ok") for v in checks.values()), "checks": checks}
+    healthy = all(v.startswith("ok") for v in checks.values())
+    # neither check can stop an answer: both only feed the filing search, which
+    # falls back to live BM25, so the worst state here is "degraded"
+    status_ = "ok" if healthy else "degraded"
+    pub = vector_health.state()
+    return {"healthy": healthy, "status": status_, "checks": checks,
+            "filings_retrieval": pub["retrieval"], "fallback": pub["fallback"] if pub["retrieval"] != "qdrant_hybrid" else None,
+            "vector_index": {k: pub[k] for k in ("status", "detail", "chunks", "checked_at", "down_since")}}

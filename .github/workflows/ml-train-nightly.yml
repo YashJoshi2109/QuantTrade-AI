@@ -1,9 +1,18 @@
 name: ML Train Nightly
 
 on:
-  schedule:
-    - cron: '0 3 * * 1-5'   # Weekdays 03:00 UTC — train tier_2 (~230 stocks)
-    - cron: '0 3 * * 0'      # Sunday 03:00 UTC — full retrain via 5 parallel shard jobs
+  # Schedule PAUSED (2026-11): this workflow retrains the LSTM, which has never
+  # passed the 10-condition walk-forward promotion gate and shows no edge over
+  # the ARIMA(0,1,0) random walk (backend/app/services/ml_promotion_status.json,
+  # /mlops, /methodology).  Nothing serves it: /api/v1/predictions returns
+  # "not_ready" when no checkpoint is deployed.
+  # Nightly runs only spent runner minutes and AWS compute.  The research model
+  # is the LightGBM gate pipeline (scripts/run_ml_gate.sh), run manually.
+  # Run this by hand (Actions -> ML Train Nightly -> Run workflow) if needed;
+  # restore the cron lines only once a model is promoted.
+  #   schedule:
+  #     - cron: '0 3 * * 1-5'   # Weekdays 03:00 UTC — train tier_2 (~230 stocks)
+  #     - cron: '0 3 * * 0'      # Sunday 03:00 UTC — full retrain via 5 parallel shard jobs
   workflow_dispatch:
     inputs:
       symbol_tier:

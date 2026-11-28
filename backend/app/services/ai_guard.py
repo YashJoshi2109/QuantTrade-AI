@@ -51,21 +51,36 @@ Prompt caching and token accounting:
 
   Usage is reconciled from the provider's metadata split into uncached input,
   cache reads, cache writes and output (usage_breakdown_from_langchain).  USD
-  cost prices reads at CACHE_READ_PRICE_MULT (0.1x input) and writes at
-  CACHE_WRITE_PRICE_MULT (1.25x); the per-user tokens_per_day counter uses
-  the same weights (weighted_tokens: "input-equivalent tokens", output 1x).
+  cost prices reads and writes with cache_multipliers(model): writes 1.25x
+  input, reads 0.1x by default and 0.05x on Sonnet 5.5 / Opus 5.5; the per-user
+  tokens_per_day counter uses the same weights (weighted_tokens:
+  "input-equivalent tokens", output 1x).
 
-Cost envelope (defaults, copilot on Claude Sonnet 5 at $2 / $10 per 1M):
+Cost envelope (defaults, copilot on Claude Sonnet 5 at $2 / $10 per 1M;
+token counts are the guard's chars/4 estimate, Claude's tokenizer counts
+~5-15% more):
 
-  * Typical question: ~1.2k cached prefix (system + tool schemas, 0.1x),
-    ~3-4.5k per-request context (history + ticker pack, written to cache at
-    1.25x so a tool round re-reads it at 0.1x), ~400-600 output tokens
-    => ~5-7k input-equivalent tokens, ~$0.015-0.022 per question.
-  * Free tier: 20 requests/day, 160k tokens/day.  Expected spend per fully
-    active free user ~$0.30-0.45/day.  Worst case (every counted token billed
-    as output) is capped by tokens_per_day: 160k x $10/1M = $1.60/user/day.
+  * Cached prefix = system prompt (~0.9k) + one fixed tool profile
+    (copilot.tools.TOOL_PROFILES): simple questions bind ``core`` (11 tools,
+    prefix ~2.1k), portfolio questions ``portfolio`` (~2.9k), deep questions
+    all 38 tools + the deep addendum (~6.7k, ~7.3k Claude tokens).  Before
+    the profiles every call carried the ~6.4k full prefix.
+  * Typical question: the prefix above (0.1x when warm; 1.25x the first call
+    in a 5-minute window), ~2.9-4.4k per-request context (history + ticker
+    pack, written at 1.25x so a tool round re-reads it at 0.1x), ~400-600
+    output tokens => ~6.3-8.6k input-equivalent tokens; ~$0.017 (no tool
+    round) to ~$0.027 (one tool round) warm, ~$0.022 on a cold prefix
+    (was ~$0.033 with the full prefix).
+  * Free tier: 20 requests/day, 160k tokens/day: 20 x ~7.4k + one call's
+    reservation (~6.5k prompt + 2048 max_tokens) = ~157k, so the quota fits
+    its request allowance (tests/copilot/test_prompt_cost.py).  Expected spend
+    per fully active free user ~$0.35-0.55/day.  Worst case (every counted
+    token billed as output) is capped by tokens_per_day: $1.60/user/day.
+  * Deep questions (pro / admin): full prefix, planner prefetch, up to
+    LLM_MAX_TOKENS_DEEP output: ~$0.15-0.20 on Sonnet, ~$0.30-0.40 on Opus 5.5
+    (COPILOT_MODEL_DEEP).
   * The global breaker (LLM_DAILY_BUDGET_USD, default $5/day; hourly $1.5)
-    still bounds the whole fleet: ~250-330 typical questions/day, or ~3 free
+    still bounds the whole fleet: ~200-300 typical questions/day, or ~3 free
     users at the theoretical per-user worst case, before AI is paused (503).
 """
 from __future__ import annotations
@@ -187,9 +202,24 @@ def io_caps() -> Dict[str, int]:
 # Token models: USD per 1M tokens (input, output).  Matched by longest
 # substring of the lower-cased model id.  Override/extend with
 # AI_PRICES_JSON='{"claude-haiku-4-5": [1, 5], "flux/schnell": 0.003}'.
+# Claude rows are Anthropic first-party list prices (claude-api model table,
+# cached 2026-11-03).  Bedrock is partner-priced (aws.amazon.com/bedrock/pricing);
+# these rows are the estimate for both until AI_PRICES_JSON says otherwise.
 TOKEN_PRICES: Dict[str, Tuple[float, float]] = {
+    "claude-fable-5-2": (8.0, 40.0),
+    "claude-fable-5-1": (10.0, 50.0),
+    "claude-fable-5": (10.0, 50.0),
+    "claude-opus-5-5": (4.0, 20.0),
+    "claude-opus-5": (5.0, 25.0),
+    "claude-opus-4-8": (5.0, 25.0),
+    "claude-opus-4-7": (5.0, 25.0),
+    "claude-opus-4-6": (5.0, 25.0),
+    "claude-opus-4": (15.0, 75.0),          # Opus 4 / 4.1 (older ids); conservative
+    "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-4": (3.0, 15.0),
+    # Haiku 5.5 for prompts <= 100K tokens ($0.50 / $2.50 above; copilot prompts are < 20K)
+    "claude-haiku-5-5": (0.10, 0.50),
     "claude-3.5-sonnet": (3.0, 15.0),
     "claude-3-5-sonnet": (3.0, 15.0),
     "claude-haiku-4-5": (1.0, 5.0),
@@ -219,10 +249,20 @@ UNIT_PRICES: Dict[str, float] = {
 }
 _FALLBACK_TOKEN_PRICE = (3.0, 15.0)  # unknown model → priced like Sonnet (conservative)
 
-# Anthropic prompt caching (direct API and Bedrock): reading a cached prefix
-# costs 10% of the input price, writing it (5-minute TTL) 125%.
+# Anthropic prompt caching (direct API and Bedrock), as multiples of the input
+# price: writes (5-minute TTL) 1.25x on every model; reads 0.1x by default but
+# cheaper on the newest models (Sonnet 5.5 $0.10 and Opus 5.5 $0.20 per MTok =
+# 0.05x; Fable 5.2 $0.20 and Fable 5.1 $0.25 = 0.025x).  Haiku 5.5's read rate
+# is not in the reference used here, so it keeps the 0.1x default (over-, never
+# under-counts).  AI_CACHE_READ/WRITE_PRICE_MULT override the defaults.
 CACHE_READ_PRICE_MULT = _env_float("AI_CACHE_READ_PRICE_MULT", 0.1)
 CACHE_WRITE_PRICE_MULT = _env_float("AI_CACHE_WRITE_PRICE_MULT", 1.25)
+CACHE_READ_MULTS: Dict[str, float] = {
+    "claude-fable-5-2": 0.025,
+    "claude-fable-5-1": 0.025,
+    "claude-opus-5-5": 0.05,
+    "claude-sonnet-5-5": 0.05,
+}
 
 
 def _price_tables() -> Tuple[Dict[str, Tuple[float, float]], Dict[str, float]]:
@@ -249,10 +289,28 @@ def _longest_match(model: str, keys: Iterable[str]) -> Optional[str]:
     return best
 
 
+def cache_multipliers(model: Optional[str]) -> Tuple[float, float]:
+    """(read, write) prompt-cache price multipliers for ``model``."""
+    k = _longest_match(model or "", CACHE_READ_MULTS) if model else None
+    return (CACHE_READ_MULTS[k] if k else CACHE_READ_PRICE_MULT), CACHE_WRITE_PRICE_MULT
+
+
+def price_key(model: str) -> Optional[str]:
+    """The TOKEN_PRICES key that prices ``model`` (None = billed at the fallback)."""
+    tok, _ = _price_tables()
+    return _longest_match(model, tok)
+
+
+def unpriced_models(models: Iterable[str]) -> List[str]:
+    """Configured chat / embedding model ids with no price row (they would be
+    billed at _FALLBACK_TOKEN_PRICE).  Checked at startup and in tests."""
+    return [m for m in dict.fromkeys(m for m in models if m) if price_key(m) is None]
+
+
 def estimate_cost(model: str, input_tokens: int = 0, output_tokens: int = 0, units: float = 0.0,
                   cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float:
     """USD cost for one call.  ``input_tokens`` are the *uncached* input tokens;
-    prompt-cache reads / writes are priced at CACHE_READ/WRITE_PRICE_MULT x input."""
+    prompt-cache reads / writes are priced at cache_multipliers(model) x input."""
     tok, unit = _price_tables()
     cost = 0.0
     if units:
@@ -261,19 +319,21 @@ def estimate_cost(model: str, input_tokens: int = 0, output_tokens: int = 0, uni
     if input_tokens or output_tokens or cache_read_tokens or cache_write_tokens:
         k = _longest_match(model, tok)
         pin, pout = tok[k] if k else _FALLBACK_TOKEN_PRICE
-        cost += (input_tokens + cache_read_tokens * CACHE_READ_PRICE_MULT
-                 + cache_write_tokens * CACHE_WRITE_PRICE_MULT) / 1e6 * pin
+        r_mult, w_mult = cache_multipliers(model)
+        cost += (input_tokens + cache_read_tokens * r_mult + cache_write_tokens * w_mult) / 1e6 * pin
         cost += output_tokens / 1e6 * pout
     return cost
 
 
 def weighted_tokens(input_tokens: int = 0, output_tokens: int = 0, cache_read_tokens: int = 0,
-                    cache_write_tokens: int = 0) -> int:
+                    cache_write_tokens: int = 0, model: Optional[str] = None) -> int:
     """Input-equivalent tokens charged to a user's tokens_per_day: prompt-cache
-    reads and writes are weighted by their price relative to uncached input."""
+    reads and writes are weighted by their price relative to uncached input
+    (that model's multipliers when ``model`` is given)."""
+    r_mult, w_mult = cache_multipliers(model)
     return int(input_tokens + output_tokens
-               + math.ceil(cache_read_tokens * CACHE_READ_PRICE_MULT)
-               + math.ceil(cache_write_tokens * CACHE_WRITE_PRICE_MULT))
+               + math.ceil(cache_read_tokens * r_mult)
+               + math.ceil(cache_write_tokens * w_mult))
 
 
 def estimate_tokens(text_or_chars: Any) -> int:
@@ -799,7 +859,8 @@ class Reservation:
                                  cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens)
         self.cost_usd = cost
         actual_micro = _micro(cost)
-        charged = weighted_tokens(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+        charged = weighted_tokens(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                                  model=self.model)
         total_in = int(input_tokens) + int(cache_read_tokens) + int(cache_write_tokens)
         self._adjust(
             actual_micro - self.reserved_micro,

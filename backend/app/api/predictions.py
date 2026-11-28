@@ -182,6 +182,42 @@ def _run_inference(symbol: str, horizon: int) -> dict:
     }
 
 
+METHODOLOGY_URL = "/methodology"
+
+
+def _checkpoint_present(horizon: int) -> bool:
+    """Same file pattern as ml.checkpoint.find_latest_checkpoint, without
+    importing torch."""
+    d = Path(DEFAULT_CHECKPOINT_DIR)
+    try:
+        return d.is_dir() and any(d.glob(f"*_h{horizon}_*.pt"))
+    except OSError:
+        return False
+
+
+def not_ready(symbol: str, horizon: int) -> dict:
+    """200 body when no model is deployed for this horizon."""
+    try:
+        from app.services.model_status import ml_status_summary
+        status_summary = ml_status_summary()
+    except Exception:  # noqa: BLE001
+        status_summary = None
+    return {
+        "symbol": symbol,
+        "horizon": horizon,
+        "status": "not_ready",
+        "reason": ("No price-prediction model is deployed. The LSTM never passed the walk-forward "
+                   "promotion gate (no edge over a random walk), so its scheduled retraining is paused; "
+                   "the research model has not passed the gate either."),
+        "methodology_url": METHODOLOGY_URL,
+        "predicted_return": None,
+        "predicted_direction": None,
+        "confidence": None,
+        "experimental": True,
+        "model_status": status_summary,
+    }
+
+
 @router.get("/predictions/{symbol}")
 def get_prediction(
     symbol: str,
@@ -199,6 +235,11 @@ def get_prediction(
             status_code=422,
             detail=f"horizon must be one of {DEFAULT_HORIZONS}, got {horizon}.",
         )
+
+    # No deployed checkpoint: answer at once (no torch import, which took ~15 s
+    # on the first call) with a 200 the UI can render, instead of a slow 404.
+    if not _checkpoint_present(horizon):
+        return not_ready(symbol, horizon)
 
     cache_key = (symbol, horizon)
     now = time.monotonic()

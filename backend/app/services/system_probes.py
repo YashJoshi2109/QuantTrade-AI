@@ -676,6 +676,52 @@ async def probe_copilot(ctx: ProbeContext) -> ProbeResult:
                              "synthetic_interval_s": synthetic_interval_s()})
 
 
+async def probe_copilot_rag(ctx: ProbeContext) -> ProbeResult:
+    """Qdrant filing index behind the copilot's filing search (count on the
+    chunks collection, free).  Down = degraded, not down: filing questions are
+    answered by the live BM25 fallback.  Each transition becomes an ops_events
+    row through the status-snapshot loop, and the state is published as the
+    CloudWatch metric QuantTrade/Copilot VectorIndexUp when enabled."""
+    from app.services.copilot import vector_health as vh
+    st = await asyncio.to_thread(vh.refresh, True)
+    await asyncio.to_thread(publish_copilot_metric, st["status"])
+    meta = {"retrieval": "qdrant_hybrid" if st["status"] == vh.OK else "bm25_live_edgar",
+            "chunks": st.get("chunks")}
+    if st["status"] == vh.UNCONFIGURED:
+        return ProbeResult(NOT_CONFIGURED, f"QDRANT_API_KEY not set; filing search uses {vh.FALLBACK}", meta=meta)
+    if st["status"] == vh.OK:
+        return ProbeResult(OK, f"Qdrant index {st.get('detail')}", latency_ms=st.get("latency_ms"),
+                           last_ok_at=st.get("checked_at"), meta=meta)
+    since = st.get("down_since")
+    age = f" for {fmt_age(ctx.now() - since)}" if since else ""
+    return ProbeResult(DEGRADED, f"Qdrant unreachable{age} ({st.get('detail')}); filing search falls back to "
+                                 f"{vh.FALLBACK}", latency_ms=st.get("latency_ms"), meta=meta)
+
+
+_CW: Dict[str, Any] = {"client": None, "disabled": False}
+
+
+def publish_copilot_metric(status: str) -> None:
+    """QuantTrade/Copilot VectorIndexUp = 1 (ok) / 0 (down) for the CloudWatch
+    alarm in infra/monitoring-stack.yaml.  Opt-in (COPILOT_CLOUDWATCH_METRICS=1;
+    the EC2 role needs cloudwatch:PutMetricData on that namespace).  Unconfigured
+    publishes nothing.  One permission error disables publishing for the process."""
+    if os.environ.get("COPILOT_CLOUDWATCH_METRICS", "0") != "1" or _CW["disabled"] or status not in ("ok", "down"):
+        return
+    try:
+        if _CW["client"] is None:
+            import boto3
+            _CW["client"] = boto3.client("cloudwatch", region_name=os.environ.get("CLOUDWATCH_REGION")
+                                         or os.environ.get("AWS_REGION") or "us-east-2")
+        _CW["client"].put_metric_data(Namespace="QuantTrade/Copilot", MetricData=[{
+            "MetricName": "VectorIndexUp", "Value": 1.0 if status == "ok" else 0.0, "Unit": "Count"}])
+    except Exception as e:  # noqa: BLE001
+        if "AccessDenied" in str(e) or "UnauthorizedOperation" in str(e):
+            _CW["disabled"] = True
+        import logging
+        logging.getLogger(__name__).info("copilot metric not published: %s", type(e).__name__)
+
+
 # ── registry ─────────────────────────────────────────────────────────────
 
 def _db_label() -> str:
@@ -727,6 +773,8 @@ def default_probes() -> List[Probe]:
         P("copilot_llm", "AI Copilot (LLM)", "intelligence", 5, probe_copilot, timeout_s=10,
           method="Ring buffer of real Copilot answers + breaker state; synthetic completion every 5 min",
           can_cost=True),
+        P("copilot_rag", "AI Copilot filing index (Qdrant)", "intelligence", 60, probe_copilot_rag, timeout_s=8,
+          method="Point count on the Qdrant chunks collection (free); BM25 fallback when down", can_cost=False),
         P("news_worker", "News intelligence worker", "intelligence", 15, probe_news_worker, timeout_s=8,
           method="Worker heartbeat in Redis + newest ingested item", can_cost=False),
         P("forecast", "Forecasts", "intelligence", 30, probe_forecast, timeout_s=5,

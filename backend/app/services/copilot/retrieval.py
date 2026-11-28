@@ -10,6 +10,10 @@
 
 No HyDE / multi-query: the ticker context pack answers most questions and each
 extra LLM hop added ~1s before the first token.
+
+When Qdrant is unreachable (vector_health), ``search_filings`` raises
+VectorIndexUnavailable at once instead of waiting on both legs; callers
+(LiveSources.filings, filings_rag tools) fall back to live BM25 over EDGAR.
 """
 from __future__ import annotations
 
@@ -31,6 +35,10 @@ RRF_K = 60
 HALF_LIFE_DAYS = float(os.getenv("COPILOT_RECENCY_HALF_LIFE_DAYS", "540"))
 CONTEXT_TOKEN_BUDGET = int(os.getenv("COPILOT_FILING_TOKEN_BUDGET", "3500"))
 CANDIDATES = 30
+
+
+class VectorIndexUnavailable(RuntimeError):
+    """The Qdrant filing index cannot be used for this request."""
 
 
 @dataclass
@@ -112,6 +120,9 @@ async def search_filings(query: str, tickers: Sequence[str], *, filing_types: Op
         return []
     from app.services.agentic.bedrock_client import (EmbeddingUnavailable, embed_query,
                                                      embedding_spec, rerank, rerank_configured)
+    from app.services.copilot import vector_health
+    if not await asyncio.to_thread(vector_health.available):
+        raise VectorIndexUnavailable(vector_health.state().get("detail") or "vector index unavailable")
     flt = _filter(tickers, filing_types, section)
     spec = embedding_spec()
 
@@ -128,11 +139,18 @@ async def search_filings(query: str, tickers: Sequence[str], *, filing_types: Op
         return await asyncio.to_thread(_sparse, idx, val, flt, CANDIDATES) if idx else []
 
     lists: List[List[Hit]] = []
+    failures: List[BaseException] = []
     for r in await asyncio.gather(dense(), sparse(), return_exceptions=True):
         if isinstance(r, Exception):
             logger.warning("filing search leg failed: %s", r)
+            failures.append(r)
         elif r:
             lists.append(r)
+    if len(failures) == 2:
+        # both Qdrant legs failed: remember it so the next requests skip Qdrant
+        vector_health.mark_down(failures[-1])
+        raise VectorIndexUnavailable(type(failures[-1]).__name__)
+    vector_health.mark_ok()
     if not lists:
         return []
 

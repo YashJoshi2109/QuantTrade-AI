@@ -23,9 +23,22 @@ PREFER_OPENAI=1.  All ids are env-configurable:
   COPILOT_MODEL_FALLBACK    (default us.anthropic.claude-sonnet-4-6)
   COPILOT_MODEL_ANTHROPIC   (default claude-sonnet-5, direct API)
   COPILOT_MODEL_OPENAI      (default gpt-4o)
-  COPILOT_MODEL_DEEP        (optional "provider:model", e.g. "bedrock:us.anthropic.claude-opus-4-1";
-                             tried FIRST for long multi-part questions, then the normal chain)
+  COPILOT_MODEL_DEEP        (optional "provider:model", e.g. "bedrock:us.anthropic.claude-opus-5-5";
+                             tried FIRST for long multi-part questions from pro / admin users
+                             and eval runs, then the normal chain)
   LLM_MAX_TOKENS_DEEP       (output cap for deep answers, default 6144)
+
+Claude 5.5 family (claude-sonnet-5-5 / claude-opus-5-5 / claude-haiku-5-5; Bedrock
+profiles us.anthropic.claude-sonnet-5-5, us.anthropic.claude-opus-5-5): opt in with
+COPILOT_MODEL_PRIMARY / COPILOT_MODEL_DEEP.  Request shape (model_traits):
+  * thinking cannot be disabled -> no ``thinking`` param is ever sent (adaptive);
+    depth is set with output_config.effort: COPILOT_EFFORT (default low) for
+    answers, COPILOT_DEEP_EFFORT (default medium) for deep answers
+  * thinking tokens count against max_tokens -> cap max(base cap,
+    LLM_MAX_TOKENS_THINKING, default 3072) on always-thinking models
+  * sampling params are rejected -> never sent (accepts_sampling)
+  * forced tool_choice (any / tool) is a 400 -> tools are bound with auto only
+  * stop_reason "refusal" -> the copilot engine retries on the next chain entry
 
 Embeddings: ONE pinned model (EMBED_MODEL, default
 ``openai:text-embedding-3-small:1536``; ``bedrock:amazon.titan-embed-text-v2:0:1024``
@@ -226,18 +239,76 @@ def _timeout() -> int:
     return io_caps()["timeout_s"]
 
 
-def _bedrock_llm(model_id: str, temperature: float | None, max_tokens: int, streaming: bool):
+# ─── Model traits ─────────────────────────────────────────────────────────────
+# Substrings of the lower-cased model id (works for first-party, Bedrock profile
+# and OpenRouter ids alike).
+_NO_SAMPLING = ("sonnet-5", "opus-5", "haiku-5", "fable-5", "mythos", "opus-4-7", "opus-4-8")
+_ALWAYS_THINKING = ("sonnet-5-5", "opus-5-5", "fable-5", "mythos")      # thinking can't be disabled
+_EFFORT_DEFAULT_MODELS = ("sonnet-5-5", "opus-5-5", "haiku-5-5")          # we always send effort
+_NO_FORCED_TOOL_CHOICE = ("sonnet-5-5", "opus-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def accepts_sampling(model: str) -> bool:
+    """False for models that 400 on temperature / top_p / top_k."""
+    m = (model or "").lower()
+    return not any(x in m for x in _NO_SAMPLING)
+
+
+def thinking_always_on(model: str) -> bool:
+    m = (model or "").lower()
+    return any(x in m for x in _ALWAYS_THINKING)
+
+
+def forced_tool_choice_allowed(model: str) -> bool:
+    m = (model or "").lower()
+    return not any(x in m for x in _NO_FORCED_TOOL_CHOICE)
+
+
+def copilot_effort(model: str, deep: bool = False) -> str | None:
+    """output_config.effort for one copilot call, or None (send nothing).
+
+    Only the 5.5 family gets an explicit effort by default (Opus 5.5 defaults to
+    medium, Sonnet 5.5 to a recalibrated high): answers COPILOT_EFFORT (low),
+    deep answers COPILOT_DEEP_EFFORT (medium).  An invalid value or "off" sends
+    nothing.  Other models keep their current request shape."""
+    m = (model or "").lower()
+    if not any(x in m for x in _EFFORT_DEFAULT_MODELS):
+        return None
+    raw = os.getenv("COPILOT_DEEP_EFFORT" if deep else "COPILOT_EFFORT", "medium" if deep else "low").strip().lower()
+    return raw if raw in EFFORT_LEVELS else None
+
+
+def thinking_max_tokens(model: str, cap: int) -> int:
+    """Thinking tokens are billed as output and count against max_tokens, so an
+    always-thinking model needs headroom above the visible-answer cap."""
+    if not thinking_always_on(model):
+        return cap
+    try:
+        return max(cap, int(os.getenv("LLM_MAX_TOKENS_THINKING", "3072")))
+    except ValueError:
+        return cap
+
+
+def _bedrock_llm(model_id: str, temperature: float | None, max_tokens: int, streaming: bool,
+                 effort: str | None = None):
     """Bedrock Converse API (tool use + streaming for every Claude model).
-    ``streaming`` is accepted for signature parity; Converse streams on astream()."""
+    ``streaming`` is accepted for signature parity; Converse streams on astream().
+    Sampling params are dropped for models that reject them; ``effort`` goes in
+    additionalModelRequestFields.output_config (Anthropic request field)."""
     from botocore.config import Config
     from langchain_aws import ChatBedrockConverse
+    kw: dict = {}
+    if effort:
+        kw["additional_model_request_fields"] = {"output_config": {"effort": effort}}
     return ChatBedrockConverse(
         model=model_id,
         region_name=REGION,
-        temperature=temperature,
+        temperature=temperature if accepts_sampling(model_id) else None,
         max_tokens=max_tokens,
         config=Config(read_timeout=_timeout(), connect_timeout=10, retries={"max_attempts": 2}),
         callbacks=_guard("bedrock", model_id, max_tokens) + [BedrockBreakerCallback(model_id)],
+        **kw,
     )
 
 
@@ -378,11 +449,14 @@ def get_llm_haiku(streaming: bool = False, max_tokens: int | None = None):
 
 
 
-def _anthropic_llm(model: str, max_tokens: int, temperature: float | None, streaming: bool = False):
+def _anthropic_llm(model: str, max_tokens: int, temperature: float | None, streaming: bool = False,
+                   effort: str | None = None):
     """The one place a direct-Anthropic chat model is constructed (guarded)."""
     from app.config import settings
     from langchain_anthropic import ChatAnthropic
-    kw = {} if temperature is None else {"temperature": temperature}
+    kw: dict = {} if temperature is None or not accepts_sampling(model) else {"temperature": temperature}
+    if effort:
+        kw["effort"] = effort
     return ChatAnthropic(
         model=model,
         api_key=settings.ANTHROPIC_API_KEY or os.getenv("ANTHROPIC_API_KEY", ""),
@@ -415,7 +489,7 @@ def get_llm_anthropic(model: str = ANTHROPIC_HAIKU_MODEL, max_tokens: int | None
     cap = caps["max_tokens_sonnet"] if "sonnet" in model else caps["max_tokens_haiku"]
     mt = min(max_tokens or cap, cap)
     # Sonnet 5 / newer models reject sampling params; only send temperature where accepted.
-    temp = None if any(x in model for x in ("sonnet-5", "opus-5", "haiku-5")) else temperature
+    temp = temperature if accepts_sampling(model) else None
     return _anthropic_llm(model, mt, temp)
 
 
@@ -446,14 +520,27 @@ def copilot_llm_candidates() -> list[LLMCandidate]:
     return out
 
 
-def copilot_deep_candidates() -> list[LLMCandidate]:
+DEEP_MODEL_TIERS = ("pro", "admin")
+
+
+def _deep_model_allowed(tier: str | None, is_eval: bool) -> bool:
+    """The (pricier) deep model is for pro / admin users and eval runs only.
+    tier None = caller did not say (scripts, tests): allowed."""
+    if is_eval or tier is None:
+        return True
+    tiers = [t.strip() for t in os.getenv("COPILOT_DEEP_MODEL_TIERS", ",".join(DEEP_MODEL_TIERS)).split(",")]
+    return tier in tiers
+
+
+def copilot_deep_candidates(tier: str | None = None, is_eval: bool = False) -> list[LLMCandidate]:
     """Answer-model chain for deep (multi-part institutional) questions:
-    COPILOT_MODEL_DEEP first when it is configured and its provider is
-    available, then the normal copilot chain.  Unset = same chain."""
+    COPILOT_MODEL_DEEP first when it is configured, its provider is available
+    and the user's tier may use it (pro / admin, eval runs), then the normal
+    copilot chain.  Unset = same chain."""
     base = copilot_llm_candidates()
     raw = os.getenv("COPILOT_MODEL_DEEP", "").strip()
     provider, _, model = raw.partition(":")
-    if not raw or not model:
+    if not raw or not model or not _deep_model_allowed(tier, is_eval):
         return base
     ok = ((provider == "bedrock" and not _flag("PREFER_OPENAI") and _aws_credentials_available()
            and bedrock_model_available(model))
@@ -475,16 +562,41 @@ def deep_max_tokens() -> int:
 def build_copilot_llm(candidate: LLMCandidate, max_tokens: int | None = None, deep: bool = False):
     """Guarded chat model for one chain entry.  No temperature is sent to
     Claude: Sonnet 5 rejects sampling parameters.  ``deep`` raises the output
-    cap to LLM_MAX_TOKENS_DEEP (structured multi-section answers)."""
+    cap to LLM_MAX_TOKENS_DEEP (structured multi-section answers).  5.5-family
+    models get an explicit effort and room for thinking (model_traits)."""
     cap = deep_max_tokens() if deep else _caps()["max_tokens_sonnet"]
+    cap = thinking_max_tokens(candidate.model, cap)
     mt = min(max_tokens or cap, cap)
+    effort = copilot_effort(candidate.model, deep=deep)
     if candidate.provider == "bedrock":
-        return _bedrock_llm(candidate.model, None, mt, True)
+        return _bedrock_llm(candidate.model, None, mt, True, effort=effort)
     if candidate.provider == "anthropic":
-        return _anthropic_llm(candidate.model, mt, None, streaming=True)
+        return _anthropic_llm(candidate.model, mt, None, streaming=True, effort=effort)
     if candidate.provider == "openai":
         return _openai_llm(candidate.model, 0.1, mt, True)
     raise ValueError(f"unknown provider {candidate.provider}")
+
+
+def configured_model_ids() -> list[str]:
+    """Every chat / embedding model id this process may call (for the price check)."""
+    ids = [BEDROCK_SONNET_MODEL, BEDROCK_HAIKU_MODEL, COPILOT_MODEL_PRIMARY, COPILOT_MODEL_FALLBACK,
+           COPILOT_MODEL_ANTHROPIC, COPILOT_MODEL_OPENAI, ANTHROPIC_HAIKU_MODEL, ANTHROPIC_SONNET_MODEL,
+           OPENAI_SONNET_EQUIV, OPENAI_HAIKU_EQUIV, OPENROUTER_SONNET_MODEL, OPENROUTER_HAIKU_MODEL]
+    ids += [m for flag, m in ((USE_NOVA_MICRO, BEDROCK_NOVA_MICRO_MODEL), (USE_NOVA_LITE, BEDROCK_NOVA_LITE_MODEL),
+                              (USE_NOVA_PRO, BEDROCK_NOVA_PRO_MODEL)) if flag]
+    deep = os.getenv("COPILOT_MODEL_DEEP", "").strip().partition(":")[2]
+    if deep:
+        ids.append(deep)
+    try:
+        ids.append(embedding_spec().model)
+    except Exception:
+        pass
+    return list(dict.fromkeys(i for i in ids if i))
+
+
+def unpriced_configured_models() -> list[str]:
+    from app.services.ai_guard import unpriced_models
+    return unpriced_models(configured_model_ids())
 
 
 # ─── Embeddings ───────────────────────────────────────────────────────────────
