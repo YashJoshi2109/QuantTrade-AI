@@ -84,6 +84,9 @@ const navItems: NavItem[] = [
   },
 ]
 
+/** Active tab color: #0369a1 on white (5.9:1), #22d3ee on dark chrome (10:1). */
+const ACTIVE_TEXT = 'text-sky-700 dark:text-cyan-400'
+
 export default function BottomNav() {
   const pathname = usePathname()
   const router = useRouter()
@@ -91,37 +94,18 @@ export default function BottomNav() {
 
   return (
     <>
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe">
+      <nav aria-label="Primary" className="md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe">
         <div className="mx-auto max-w-md px-4 mb-2">
-          {/* Glass nav bar */}
+          {/* Opaque bar: the old glass (surface-glass + blur) let heatmap and
+              table colors bleed through and made labels unreadable. */}
           <div
             className={cn(
-              'relative grid grid-cols-5 items-center rounded-[2rem] py-2 overflow-visible',
-              'border border-line-subtle',
-              'bg-surface-glass',
-              'shadow-[0_6px_24px_rgba(0,0,0,0.18)]'
+              'relative grid grid-cols-5 items-center rounded-[2rem] py-1.5 overflow-visible',
+              'border border-line-default',
+              'bg-chrome/95 backdrop-blur-xl',
+              'shadow-[0_6px_24px_rgba(15,23,42,0.18)] dark:shadow-[0_6px_24px_rgba(0,0,0,0.5)]'
             )}
-            style={{
-              backdropFilter: 'blur(32px) saturate(2)',
-              WebkitBackdropFilter: 'blur(32px) saturate(2)',
-            }}
           >
-            {/* Glass shine layers */}
-            <div
-              className="absolute inset-0 z-0 rounded-[2rem] pointer-events-none"
-              style={{
-                boxShadow:
-                  'inset 0 1px 0 rgba(255,255,255,0.15), inset 1px 0 0 rgba(255,255,255,0.08)',
-              }}
-            />
-            <div
-              className="absolute inset-0 z-0 rounded-[2rem] pointer-events-none"
-              style={{
-                background:
-                  'linear-gradient(180deg, rgba(255,255,255,0.08) 0%, transparent 50%)',
-              }}
-            />
-
             {navItems.map((item) => {
               const isActive = item.match(pathname)
 
@@ -151,7 +135,8 @@ export default function BottomNav() {
                       onMouseEnter={prefetchIntent}
                       onFocus={prefetchIntent}
                       onTouchStart={prefetchIntent}
-                      className="absolute -top-7 flex flex-col items-center justify-center outline-none"
+                      aria-current={isActive ? 'page' : undefined}
+                      className="absolute -top-7 flex flex-col items-center justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                     >
                       <motion.div
                         whileTap={{ scale: 0.85 }}
@@ -179,8 +164,8 @@ export default function BottomNav() {
                       </motion.div>
                       <span
                         className={cn(
-                          'text-[9px] mt-1 font-semibold transition-colors',
-                          isActive ? 'text-[#00D9FF]' : 'text-fg-secondary'
+                          'text-[11px] leading-none mt-1 font-semibold transition-colors',
+                          isActive ? ACTIVE_TEXT : 'text-fg-secondary'
                         )}
                       >
                         {item.label}
@@ -198,7 +183,9 @@ export default function BottomNav() {
                   onMouseEnter={prefetchIntent}
                   onFocus={prefetchIntent}
                   onTouchStart={prefetchIntent}
-                  className="relative flex flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium transition-all z-10 w-full outline-none"
+                  aria-current={isActive && !item.isMore ? 'page' : undefined}
+                  aria-haspopup={item.isMore ? 'dialog' : undefined}
+                  className="relative flex min-h-[3.25rem] flex-col items-center justify-center gap-0.5 py-1 text-[11px] leading-none font-medium transition-all z-10 w-full rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                 >
                   <motion.div
                     whileTap={{ scale: 0.9 }}
@@ -207,15 +194,15 @@ export default function BottomNav() {
                     {isActive && (
                       <motion.div
                         layoutId="active-nav-indicator"
-                        className="absolute inset-0 bg-[#00D9FF]/15 rounded-2xl"
+                        className="absolute inset-0 bg-sky-600/10 dark:bg-cyan-400/15 rounded-2xl"
                         transition={{ type: 'spring', bounce: 0.25, duration: 0.5 }}
                       />
                     )}
-                    <span className={cn('relative z-10 transition-colors', isActive ? 'text-[#00D9FF]' : 'text-fg-secondary')}>
+                    <span className={cn('relative z-10 transition-colors', isActive ? ACTIVE_TEXT : 'text-fg-secondary')}>
                       {item.icon}
                     </span>
                   </motion.div>
-                  <span className={cn('mt-0.5 transition-colors', isActive ? 'text-[#00D9FF] font-semibold' : 'text-fg-secondary')}>
+                  <span className={cn('mt-0.5 transition-colors', isActive ? cn(ACTIVE_TEXT, 'font-semibold') : 'text-fg-secondary')}>
                     {item.label}
                   </span>
                 </button>

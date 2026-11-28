@@ -185,7 +185,7 @@ export default function CompareView({ symbols, variant }: { symbols: string[]; v
               <table className={`w-full ${mobile ? 'text-xs' : 'text-sm'}`}>
                 <thead>
                   <tr className="border-b border-line-subtle">
-                    <th className={`sticky left-0 z-10 bg-surface-base text-left text-[11px] font-medium uppercase tracking-wide text-fg-muted ${cell} ${mobile ? 'min-w-[112px]' : 'min-w-[180px]'}`}>
+                    <th className={`sticky left-0 z-10 bg-chrome text-left text-[11px] font-medium uppercase tracking-wide text-fg-muted ${cell} ${mobile ? 'min-w-[112px]' : 'min-w-[180px]'}`}>
                       Metric
                     </th>
                     {symbols.map((s, i) => {
@@ -220,7 +220,7 @@ export default function CompareView({ symbols, variant }: { symbols: string[]; v
                     </td>
                   </tr>
                   <tr className="border-t border-line-subtle">
-                    <td className={`sticky left-0 z-10 bg-surface-base text-fg-secondary ${cell}`}>Expected move</td>
+                    <td className={`sticky left-0 z-10 bg-chrome text-fg-secondary ${cell}`}>Expected move</td>
                     {symbols.map((s, i) => {
                       const q = forecasts[i]
                       const f = forecastCell(q?.data)
@@ -279,7 +279,7 @@ function GroupRows({
       </tr>
       {rows.map((r) => (
         <tr key={r.def.key} className="border-t border-line-subtle">
-          <td className={`sticky left-0 z-10 bg-surface-base text-fg-secondary ${cell}`} title={r.def.hint}>
+          <td className={`sticky left-0 z-10 bg-chrome text-fg-secondary ${cell}`} title={r.def.hint}>
             {r.def.label}
           </td>
           {r.display.map((d, i) => {

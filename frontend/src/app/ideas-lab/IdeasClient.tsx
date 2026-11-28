@@ -18,7 +18,6 @@ import {
   ArrowDownRight, Flame, Brain, Info,
 } from 'lucide-react'
 import MobileLayout from '@/components/layout/MobileLayout'
-import BottomNav from '@/components/layout/BottomNav'
 import { getUser } from '@/lib/auth'
 import TickerLogo from '@/components/TickerLogo'
 import {
@@ -1533,7 +1532,6 @@ function MobileIdeasLab() {
           </span>
         </div>
       </div>
-      <BottomNav />
     </MobileLayout>
   )
 }

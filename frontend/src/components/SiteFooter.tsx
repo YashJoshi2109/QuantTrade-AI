@@ -3,6 +3,8 @@
 import { useState } from 'react'
 import IntentLink from '@/components/nav/IntentLink'
 
+const FOOTER_LINK = 'inline-flex min-h-[44px] items-center md:min-h-0 hover:text-fg-secondary transition-colors'
+
 export default function SiteFooter() {
   const [email, setEmail] = useState('')
   const [status, setStatus] = useState<'idle' | 'submitting' | 'success' | 'error'>('idle')
@@ -173,8 +175,8 @@ export default function SiteFooter() {
 
           {/* Financial disclaimer */}
           <div className="mt-3 md:mt-4 mb-2 md:mb-3 p-2.5 md:p-3 rounded-xl border border-amber-500/15 bg-amber-500/[0.03]">
-            <p className="text-[10px] text-fg-muted leading-relaxed">
-              <span className="text-amber-400/80 font-semibold">Not financial advice.</span>{' '}
+            <p className="text-[11px] text-fg-muted leading-relaxed">
+              <span className="text-amber-700 dark:text-amber-400/80 font-semibold">Not financial advice.</span>{' '}
               QuantTrade AI provides market data, research tools, and AI-generated analysis for informational and educational purposes only.
               Quotes may be delayed.
               Nothing on this platform constitutes personalized investment, tax, or legal advice.
@@ -192,18 +194,19 @@ export default function SiteFooter() {
                 href="https://www.github.com/YashJoshi2109"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-sky-400 hover:text-sky-300 underline decoration-sky-500/60 decoration-dotted"
+                className="text-sky-700 hover:text-sky-600 dark:text-sky-400 dark:hover:text-sky-300 underline decoration-sky-500/60 decoration-dotted"
               >
                 Yash Joshi
               </IntentLink>
               .
             </p>
-            <div className="flex flex-wrap gap-3 text-[11px] text-fg-muted">
-              <IntentLink href="/methodology" className="md:hidden hover:text-fg-secondary transition-colors">Methodology</IntentLink>
-              <IntentLink href="/glossary" className="md:hidden hover:text-fg-secondary transition-colors">Glossary</IntentLink>
-              <IntentLink href="/privacy" className="hover:text-fg-secondary transition-colors">Privacy Policy</IntentLink>
-              <IntentLink href="/terms" className="hover:text-fg-secondary transition-colors">Terms of Service</IntentLink>
-              <IntentLink href="/terms#risk" className="hover:text-fg-secondary transition-colors">Risk Disclosure</IntentLink>
+            {/* 44px tall tap targets on phones; compact on desktop */}
+            <div className="flex flex-wrap gap-x-4 gap-y-0 md:gap-3 text-[12px] md:text-[11px] text-fg-muted">
+              <IntentLink href="/methodology" className={`md:hidden ${FOOTER_LINK}`}>Methodology</IntentLink>
+              <IntentLink href="/glossary" className={`md:hidden ${FOOTER_LINK}`}>Glossary</IntentLink>
+              <IntentLink href="/privacy" className={FOOTER_LINK}>Privacy Policy</IntentLink>
+              <IntentLink href="/terms" className={FOOTER_LINK}>Terms of Service</IntentLink>
+              <IntentLink href="/terms#risk" className={FOOTER_LINK}>Risk Disclosure</IntentLink>
             </div>
           </div>
         </div>

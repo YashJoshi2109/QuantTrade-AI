@@ -2,10 +2,13 @@
 @tailwind components;
 @tailwind utilities;
 
-*, *::before, *::after {
-  transition-property: background-color, border-color, color, fill, stroke, box-shadow;
-  transition-duration: 200ms;
-  transition-timing-function: ease;
+/* Theme cross-fade only while the theme is switching (html.theme-switching is
+   set for ~300ms by lib/themeTransition.ts). A permanent `*` transition made
+   every live price color change lag by 200ms and cost style work on scroll. */
+html.theme-switching *, html.theme-switching *::before, html.theme-switching *::after {
+  transition-property: background-color, border-color, color, fill, stroke, box-shadow !important;
+  transition-duration: 200ms !important;
+  transition-timing-function: ease !important;
 }
 
 /* Restore snappier transitions on interactive elements */
@@ -19,6 +22,12 @@ button, a, input, textarea, select,
 :root {
   /* ── Surfaces (frosted glass panels over gradient bg) ── */
   --surface-base:         rgba(255, 255, 255, 0.78);
+  /* Opaque chrome (sticky headers, sheets, bottom nav). RGB channels, used as
+     rgb(var(--surface-chrome) / <alpha>) by the Tailwind `chrome` color. */
+  --surface-chrome:       255 255 255;
+  /* Height reserved under page content for the fixed mobile bottom nav,
+     including the home-indicator safe area. */
+  --bottom-nav-h:         calc(5.75rem + env(safe-area-inset-bottom, 0px));
   --surface-raised:       rgba(255, 255, 255, 0.92);
   --surface-overlay:      rgba(255, 255, 255, 0.97);
   --surface-glass:        rgba(255, 255, 255, 0.72);
@@ -150,6 +159,7 @@ button, a, input, textarea, select,
 .dark {
   /* ── Surfaces (glassmorphic) ── */
   --surface-base:         transparent;
+  --surface-chrome:       11 17 32;
   --surface-raised:       rgba(255, 255, 255, 0.13);
   --surface-overlay:      rgba(255, 255, 255, 0.18);
   --surface-glass:        rgba(255, 255, 255, 0.16);
@@ -160,7 +170,8 @@ button, a, input, textarea, select,
   /* ── Typography ── */
   --text-primary:   #f1f5f9;
   --text-secondary: #94a3b8;
-  --text-muted:     #64748b;
+  /* >= 4.5:1 on the dark canvas and on --surface-chrome (was #64748b, 3.8:1) */
+  --text-muted:     #8b98ad;
   --text-inverted:  #0f172a;
 
   /* ── Borders ── */
@@ -611,6 +622,15 @@ body > div > div,
   background: transparent !important;
 }
 
+/* iOS Safari zooms in on focus when a field's font-size is below 16px. */
+@media (max-width: 767px) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='button']):not([type='submit']),
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
+}
+
 @layer utilities {
   .text-balance {
     text-wrap: balance;
@@ -618,27 +638,19 @@ body > div > div,
 }
 
 /* Research: brief green/red flash when live price ticks */
+/* No 100% keyframe: the animation returns to the element's own color, so the
+   flash works on light backgrounds too (it used to end on white text). */
 @keyframes qt-quote-up {
   0% {
-    color: rgb(74 222 128);
+    color: rgb(22 163 74);
     text-shadow: 0 0 14px rgba(74, 222, 128, 0.45);
-  }
-
-  100% {
-    color: rgb(255 255 255);
-    text-shadow: none;
   }
 }
 
 @keyframes qt-quote-down {
   0% {
-    color: rgb(248 113 113);
+    color: rgb(220 38 38);
     text-shadow: 0 0 14px rgba(248, 113, 113, 0.4);
-  }
-
-  100% {
-    color: rgb(255 255 255);
-    text-shadow: none;
   }
 }
 
@@ -2766,3 +2778,35 @@ html[data-brand-intro] .brand-intro-poster {
     visibility: hidden;
   }
 }
+
+/* .auth-surface: /auth follows the app theme (it used to be dark-only). The
+   page's colors are these variables; the desktop brand panel stays a dark
+   band via .force-dark. Muted ink is >= 4.5:1 on its panel in both themes. */
+.auth-surface {
+  --auth-bg: #060b12;
+  --auth-panel: #0d1828;
+  --auth-line: #1e293b;
+  --auth-line-strong: #334155;
+  --auth-ink: #f0f6ff;
+  --auth-ink-2: #a3b1c6;
+  --auth-ink-3: #8b98ad;
+  --auth-accent: #00d4ff;
+  --auth-ok: #00e5a0;
+  --auth-err: #ff6b78;
+  color-scheme: dark;
+}
+html.light .auth-surface {
+  --auth-bg: #f5f7fb;
+  --auth-panel: #ffffff;
+  --auth-line: #d7dde7;
+  --auth-line-strong: #a8b3c4;
+  --auth-ink: #0f172a;
+  --auth-ink-2: #334155;
+  --auth-ink-3: #556070;
+  --auth-accent: #0369a1;
+  --auth-ok: #047857;
+  --auth-err: #be123c;
+  color-scheme: light;
+}
+/* body > div wrappers are forced transparent globally; keep the auth canvas. */
+html .auth-surface { background-color: var(--auth-bg) !important; }

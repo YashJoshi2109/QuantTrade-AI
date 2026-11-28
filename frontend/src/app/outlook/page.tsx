@@ -26,7 +26,7 @@ export default function OutlookPage() {
       <div className="md:hidden">
         {desktop !== true && (
           <MobileLayout>
-            <OutlookMobile />
+            <OutlookMobile soleTree={desktop === false} />
           </MobileLayout>
         )}
       </div>

@@ -603,7 +603,7 @@ export default function EventImpactPanel({ selectedEvent, selectedCountry, mapDa
   const mode = selectedEvent ? 'event' : selectedCountry ? 'country' : 'overview'
 
   return (
-    <div className="h-full bg-surface-base/98 border border-line-subtle rounded-xl overflow-hidden flex flex-col">
+    <div className="h-full border border-line-subtle rounded-xl overflow-hidden flex flex-col">
       <AnimatePresence mode="wait">
         {mode === 'event' && selectedEvent ? (
           <motion.div

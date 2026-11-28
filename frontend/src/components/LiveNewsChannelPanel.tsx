@@ -268,7 +268,7 @@ export default function LiveNewsChannelPanel({ continent }: { continent?: Contin
               className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-[10px] font-medium transition-all ${
                 sentimentFilter !== 'all'
                   ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
-                  : 'border-line-subtle bg-surface-base/60 text-fg-muted hover:text-fg-primary hover:border-slate-500'
+                  : 'border-line-subtle text-fg-muted hover:text-fg-primary hover:border-slate-500'
               }`}
             >
               <Filter className="h-3.5 w-3.5" />
@@ -278,7 +278,7 @@ export default function LiveNewsChannelPanel({ continent }: { continent?: Contin
             {filterOpen && (
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setFilterOpen(false)} />
-                <div className="absolute right-0 top-full mt-1 w-40 rounded-lg border border-line-subtle bg-surface-base/98 shadow-xl z-50 py-1">
+                <div className="absolute right-0 top-full mt-1 w-40 rounded-lg border border-line-subtle bg-chrome/95 shadow-xl z-50 py-1">
                   {filters.map((f) => (
                     <button
                       key={f.id}
@@ -318,7 +318,7 @@ export default function LiveNewsChannelPanel({ continent }: { continent?: Contin
             type="button"
             onClick={() => refetch()}
             disabled={isFetching}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line-subtle bg-surface-base/60 text-fg-muted hover:text-fg-primary hover:border-slate-500 transition-colors disabled:opacity-40"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line-subtle text-fg-muted hover:text-fg-primary hover:border-slate-500 transition-colors disabled:opacity-40"
             aria-label="Refresh news"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />

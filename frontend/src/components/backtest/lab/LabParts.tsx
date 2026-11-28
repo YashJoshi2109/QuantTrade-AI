@@ -148,7 +148,7 @@ function OperandEditor({ o, onChange, meta, side }: { o: Operand; onChange: (o: 
 
 function ConditionRow({ cond, onChange, onRemove, meta }: { cond: Condition; onChange: (c: Condition) => void; onRemove: () => void; meta?: LabMeta }) {
   return (
-    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line-subtle bg-surface-base/60 p-2">
+    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line-subtle p-2">
       <OperandEditor side="Left" o={cond.left} meta={meta} onChange={(left) => onChange({ ...cond, left })} />
       <select aria-label="Operator" className={inlineCls} value={cond.op} onChange={(e) => onChange({ ...cond, op: e.target.value as Op })}>
         {(Object.keys(OP_LABELS) as Op[]).map((op) => <option key={op} value={op}>{OP_LABELS[op]}</option>)}
@@ -475,7 +475,7 @@ export function MetricsGrid({ r, columns = 'grid-cols-[repeat(2,minmax(0,1fr))] 
         const bench = b && d.key in b ? b[d.key] : undefined
         const color = d.format === 'pct' && (d.key === 'max_drawdown_pct' ? 'text-fg-primary' : pnlClass(num(v)))
         return (
-          <div key={d.key} className="rounded-xl border border-line-subtle bg-surface-base/60 px-3 py-2" title={d.hint}>
+          <div key={d.key} className="rounded-xl border border-line-subtle px-3 py-2" title={d.hint}>
             <div className="truncate text-[10px] font-medium uppercase tracking-wide text-fg-muted">{metricLabel(d, m)}</div>
             <div className={`mt-0.5 text-base font-semibold tabular-nums ${color || 'text-fg-primary'}`}>{formatMetric(v, d.format)}</div>
             {bench !== undefined && <div className="truncate text-[10px] text-fg-muted">{r.metrics.benchmark ? 'Bench ' : ''}{formatMetric(bench, d.format)}</div>}
@@ -640,7 +640,7 @@ export function TradeTable({ trades }: { trades: LabTrade[] }) {
   return (
     <div className="-mx-1 max-h-[560px] overflow-auto px-1">
       <table className="w-full text-xs tabular-nums">
-        <thead className="sticky top-0 bg-surface-base text-left text-[10px] uppercase tracking-wide text-fg-muted">
+        <thead className="sticky top-0 bg-chrome text-left text-[10px] uppercase tracking-wide text-fg-muted">
           <tr>
             {['#', 'Symbol', 'Side', 'Signal', 'Entry', 'Entry px', 'Exit', 'Exit px', 'Qty', 'Net P&L', 'Return', 'Bars', 'Exit reason'].map((h) => (
               <th key={h} className="whitespace-nowrap px-2 py-1.5 font-medium">{h}</th>
@@ -677,7 +677,7 @@ export function TradeCards({ trades, limit = 100 }: { trades: LabTrade[]; limit?
   return (
     <div className="space-y-2">
       {shown.map((t, i) => (
-        <div key={i} className="rounded-xl border border-line-subtle bg-surface-base/60 p-3 text-xs">
+        <div key={i} className="rounded-xl border border-line-subtle p-3 text-xs">
           <div className="flex items-center justify-between">
             <span className="font-semibold text-fg-primary">{t.symbol} <span className="font-normal text-fg-muted">· {t.side}</span></span>
             <span className={`font-semibold tabular-nums ${pnlClass(t.pnl)}`}>{fmtMoney(t.pnl, { signed: true })} ({fmtPct(t.return_pct)})</span>
@@ -786,7 +786,7 @@ export function RobustnessPanel({ r, stacked = false }: { r: LabResult; stacked?
           </p>
           <div className="-mx-1 max-h-72 overflow-auto px-1">
             <table className="w-full text-xs tabular-nums">
-              <thead className="sticky top-0 bg-surface-base text-left text-[10px] uppercase tracking-wide text-fg-muted">
+              <thead className="sticky top-0 bg-chrome text-left text-[10px] uppercase tracking-wide text-fg-muted">
                 <tr><th className="px-2 py-1">Parameters</th><th className="px-2 py-1 text-right">IS {sw.objective}</th><th className="px-2 py-1 text-right">OOS {sw.objective}</th><th className="px-2 py-1 text-right">Return</th><th className="px-2 py-1 text-right">Max DD</th><th className="px-2 py-1 text-right">Trades</th></tr>
               </thead>
               <tbody>

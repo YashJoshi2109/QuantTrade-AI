@@ -4,7 +4,6 @@ import { useMemo, useState, useRef, useEffect, useCallback } from 'react'
 import MobileSearchSheet from '@/components/search/MobileSearchSheet'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
   Search,
@@ -25,7 +24,6 @@ import {
   fetchMarketMovers,
   fetchMarketIndices,
   fetchSectorPerformance,
-  fetchPredictionAlerts,
   MarketStatus,
   MarketMovers,
   MarketIndex,
@@ -42,7 +40,7 @@ import MarketNewsGrid from '@/components/MarketNewsGrid'
 import EconomicCalendarStrip from '@/components/EconomicCalendarStrip'
 import MiniWorldMonitorSnapshot from '@/components/MiniWorldMonitorSnapshot'
 import IpoRadarWidget from '@/components/IpoRadarWidget'
-import { useToast } from '@/components/Toast'
+import PredictionAlertCenter from '@/components/PredictionAlertCenter'
 import { useMarketIndices, useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
 import { useMarketStatus } from '@/hooks/useMarketRefresh'
 
@@ -134,7 +132,6 @@ function DashboardIndexCard({ index, label }: DashboardIndexCardProps) {
 export default function MobileDashboard() {
   const router = useRouter()
   const { user } = useAuth()
-  const { warning } = useToast()
   const greeting = useGreeting(user?.full_name || user?.username)
   const timeString = useCurrentTime()
 
@@ -150,22 +147,7 @@ export default function MobileDashboard() {
   // Same cache entry as desktop home + MarketNewsGrid (unified feed, latest, limit 50).
   const breakingFeed = useNewsFeed({ limit: 50 })
   const newsLoading = breakingFeed.isLoading
-  const { data: predictionAlerts = [] } = useQuery({
-    queryKey: ['predictionAlerts'],
-    queryFn: () => fetchPredictionAlerts(0.65, 2.0),
-    refetchInterval: 90000,
-    staleTime: 45000,
-  })
-
-  useEffect(() => {
-    const firstHigh = predictionAlerts.find((a) => a.severity === 'high')
-    if (!firstHigh) return
-    const key = `mobile-pred-alert-${firstHigh.symbol}-${firstHigh.timeframe}-${firstHigh.direction}`
-    if (!localStorage.getItem(key)) {
-      warning(`Signal alert: ${firstHigh.message}`, 6000)
-      localStorage.setItem(key, '1')
-    }
-  }, [predictionAlerts, warning])
+  // Signal alerts live behind the header bell (PredictionAlertCenter), never a toast.
 
   const clientNow = useClientNow()
   const dateString = useMemo(() => {
@@ -208,7 +190,7 @@ export default function MobileDashboard() {
   return (
     <div className="space-y-5">
       {/* Header */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
+      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-[#00D9FF] via-[#4c6fff] to-[#00D9FF] p-[1px]">
@@ -228,18 +210,19 @@ export default function MobileDashboard() {
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <PredictionAlertCenter />
             <button
               type="button"
               onClick={() => setShowSearch(true)}
               aria-label="Search stocks"
-              className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center active:scale-95"
+              className="h-11 w-11 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center active:scale-95"
             >
               <Search className="w-4 h-4 text-fg-primary" aria-hidden />
             </button>
             <Link
               href="/settings"
               aria-label="Account settings"
-              className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center active:scale-95"
+              className="h-11 w-11 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center active:scale-95"
             >
               <User className="w-4 h-4 text-fg-primary" aria-hidden />
             </Link>
@@ -310,7 +293,7 @@ export default function MobileDashboard() {
               <BarChart3 className="w-4 h-4 text-[#00D9FF]" />
               <h3 className="text-[13px] font-semibold text-fg-primary">Top Sectors</h3>
             </div>
-            <Link href="/markets" className="text-[11px] text-[#00D9FF]">
+            <Link href="/markets" className="-my-2 inline-flex min-h-[44px] items-center px-2 text-[12px] font-medium text-sky-700 dark:text-[#00D9FF]">
               View all
             </Link>
           </div>
@@ -352,7 +335,7 @@ export default function MobileDashboard() {
               <TrendingUp className="w-4 h-4 text-emerald-400" />
               <h3 className="text-[13px] font-semibold text-fg-primary">Top Gainers</h3>
             </div>
-            <Link href="/markets" className="text-[11px] text-[#00D9FF]">
+            <Link href="/markets" className="-my-2 inline-flex min-h-[44px] items-center px-2 text-[12px] font-medium text-sky-700 dark:text-[#00D9FF]">
               View all
             </Link>
           </div>
@@ -411,7 +394,7 @@ export default function MobileDashboard() {
               <TrendingDown className="w-4 h-4 text-red-400" />
               <h3 className="text-[13px] font-semibold text-fg-primary">Top Losers</h3>
             </div>
-            <Link href="/markets" className="text-[11px] text-[#00D9FF]">
+            <Link href="/markets" className="-my-2 inline-flex min-h-[44px] items-center px-2 text-[12px] font-medium text-sky-700 dark:text-[#00D9FF]">
               View all
             </Link>
           </div>

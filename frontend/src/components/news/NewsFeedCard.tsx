@@ -265,7 +265,7 @@ export function NewsFallbackTile({ item, size = 'md' }: { item: ThumbItem; size?
             <PublisherMark
               logo={logo}
               initials={initials}
-              className="h-9 w-9 rounded-md bg-surface-base/80 ring-1 ring-line-subtle"
+              className="h-9 w-9 rounded-md ring-1 ring-line-subtle"
               textClass={`font-bold tracking-tight ${theme.accent} ${initials.length > 2 ? 'text-[11px]' : 'text-sm'}`}
             />
           </span>
@@ -289,7 +289,7 @@ export function NewsFallbackTile({ item, size = 'md' }: { item: ThumbItem; size?
             <PublisherMark
               logo={logo}
               initials={initials}
-              className={`rounded-md bg-surface-base/75 ring-1 ring-line-subtle ${
+              className={`rounded-md ring-1 ring-line-subtle ${
                 size === 'lg' ? 'h-10 w-10' : 'h-6 w-6 sm:h-7 sm:w-7'
               }`}
               textClass={`font-bold ${theme.accent} ${size === 'lg' ? 'text-sm' : 'text-[9px] sm:text-[10px]'}`}
@@ -423,7 +423,7 @@ export default function NewsFeedCard({
 
   return (
     <article
-      className={`group relative flex rounded-xl ${sideThumb ? `flex-row items-start ${isRow ? 'gap-3' : 'gap-2.5'}` : 'flex-col'} border border-line-subtle bg-surface-base/40 transition-colors hover:border-line-default ${
+      className={`group relative flex rounded-xl ${sideThumb ? `flex-row items-start ${isRow ? 'gap-3' : 'gap-2.5'}` : 'flex-col'} border border-line-subtle transition-colors hover:border-line-default ${
         isHero ? 'p-4' : isCompact ? 'p-2.5' : 'p-3'
       } ${isNew ? 'motion-safe:animate-news-arrive motion-reduce:ring-1 motion-reduce:ring-sky-400/50' : ''}`}
       data-cluster-id={item.cluster_id}

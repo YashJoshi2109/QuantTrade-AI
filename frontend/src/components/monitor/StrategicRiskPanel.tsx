@@ -36,7 +36,7 @@ export default function StrategicRiskPanel() {
     .slice(0, 8)
 
   return (
-    <div className="hud-panel flex flex-col overflow-hidden bg-surface-base/95 border border-line-subtle rounded-xl">
+    <div className="hud-panel flex flex-col overflow-hidden border border-line-subtle rounded-xl">
       {/* Header */}
       <div className="px-4 py-2.5 border-b border-line-subtle bg-surface-raised/80 flex items-center justify-between">
         <div className="flex items-center gap-2">

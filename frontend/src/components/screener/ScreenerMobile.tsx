@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import PageHeading from '@/components/seo/PageHeading'
 import { ArrowDown, ArrowUp, Filter, Loader2, RotateCcw, SlidersHorizontal, X } from 'lucide-react'
 import ForecastBadge from '@/components/forecast/ForecastBadge'
 import { useForecastSummaries } from '@/lib/useForecastSummaries'
@@ -67,7 +68,7 @@ export default function ScreenerMobile() {
           <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 p-1.5">
             <Filter className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
           </div>
-          <h1 className="text-xl font-bold text-fg-primary">Stock screener</h1>
+          <PageHeading mobile className="text-xl font-bold text-fg-primary">Stock screener</PageHeading>
         </div>
         <p className="mt-1 text-xs text-fg-muted">{SUBTITLE}</p>
       </header>

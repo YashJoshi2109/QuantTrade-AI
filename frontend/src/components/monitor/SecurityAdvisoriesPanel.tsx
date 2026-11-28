@@ -53,7 +53,7 @@ export default function SecurityAdvisoriesPanel() {
   const isLoading = outagesLoading || energyLoading
 
   return (
-    <div className="hud-panel bg-surface-base/95 border border-line-subtle rounded-xl overflow-hidden">
+    <div className="hud-panel border border-line-subtle rounded-xl overflow-hidden">
       {/* Header */}
       <div className="px-4 py-2.5 border-b border-line-subtle bg-surface-raised/80 flex items-center justify-between">
         <div className="flex items-center gap-2">

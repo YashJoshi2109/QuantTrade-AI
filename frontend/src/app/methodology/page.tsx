@@ -35,7 +35,7 @@ export default function MethodologyPage() {
       <article className="mx-auto w-full max-w-3xl space-y-4 px-0 py-4 sm:px-4 md:space-y-5 md:px-6 md:py-6">
         <header className="rs-card p-4 md:p-6">
           <nav aria-label="Breadcrumb" className="mb-3 text-[12px] text-fg-muted">
-            <Link prefetch={false} href="/" className="hover:underline">Home</Link>
+            <Link prefetch={false} href="/" className="-my-3 inline-flex min-h-[44px] items-center hover:underline md:my-0 md:min-h-0">Home</Link>
             <span className="mx-2" aria-hidden>/</span>
             <span className="text-fg-secondary">Methodology</span>
           </nav>

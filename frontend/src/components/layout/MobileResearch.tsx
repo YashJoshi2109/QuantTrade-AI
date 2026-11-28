@@ -2,6 +2,7 @@
 
 import { useMemo, useState, useRef, useEffect } from 'react'
 import IntentLink from '@/components/nav/IntentLink'
+import CollapsingHeader from '@/components/layout/CollapsingHeader'
 import { useSearchParams } from 'next/navigation'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -88,7 +89,7 @@ const DEFAULT_MOBILE_CHART: MobileChartPrefs = { type: 'area', volume: true }
 const parseMobileChart = objectOf<MobileChartPrefs>(DEFAULT_MOBILE_CHART, { type: oneOf(MOBILE_CHART_TYPES), volume: isBool })
 
 const roundBtn =
-  'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line-subtle text-fg-primary active:scale-95 disabled:opacity-60'
+  'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line-subtle text-fg-primary active:scale-95 disabled:opacity-60'
 
 /**
  * Mobile Research (design mock): header, price + extended pill, 4-stat row with
@@ -257,87 +258,118 @@ export default function MobileResearch() {
   }
 
   return (
-    <div className="space-y-3 pb-20" data-testid="mobile-research">
+    <div className="space-y-3 pb-4" data-testid="mobile-research">
       {/* ── Header ── */}
-      <header className="sticky top-0 z-30 -mx-4 border-b border-line-subtle bg-white/95 px-4 pb-2.5 pt-safe backdrop-blur-xl dark:bg-[#0b0f17]/95">
-        <div className="flex items-center gap-2.5 pt-2">
-          <TickerLogo symbol={symbolFromUrl} companyName={companyName || undefined} size={40} className="rounded-xl border border-line-subtle" />
-          <div className="min-w-0 flex-1">
-            {companyName ? (
-              <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary" data-testid="mobile-research-name">
-                {companyName}
-              </h1>
-            ) : tickerInfoLoading ? (
-              <Skeleton className="h-5 w-36" />
-            ) : (
-              <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary">{symbolFromUrl}</h1>
-            )}
-            <p className="truncate text-[12px] text-fg-muted" data-testid="mobile-research-venue">
-              {meta}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={toggleWatch}
-            disabled={watchBusy}
-            aria-pressed={isWatched}
-            aria-label={isWatched ? 'Remove from watchlist' : 'Add to watchlist'}
-            className={roundBtn}
-          >
-            {watchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Star className={cn('h-4 w-4', isWatched && 'fill-amber-400 text-amber-500')} />}
-          </button>
-          <div className="relative" ref={menuRef}>
-            <button
-              type="button"
-              onClick={() => setMenuOpen((o) => !o)}
-              aria-expanded={menuOpen}
-              aria-haspopup="menu"
-              aria-label="More actions"
-              className={roundBtn}
-            >
-              <MoreHorizontal className="h-4 w-4" />
-            </button>
-            {menuOpen && (
-              <div role="menu" className="rs-card absolute right-0 top-11 z-40 w-48 overflow-hidden py-1 shadow-theme-lg">
-                <button
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    setShowSearch(true)
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-fg-primary"
-                >
-                  <Search className="h-4 w-4 text-fg-muted" /> Search symbols
-                </button>
-                <button
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false)
-                    handleSync()
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-fg-primary"
-                >
-                  <RefreshCw className="h-4 w-4 text-fg-muted" /> Sync data
-                </button>
-                <IntentLink role="menuitem" href={compareHref([symbolFromUrl])} className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
-                  <GitCompareArrows className="h-4 w-4 text-fg-muted" /> Compare
-                </IntentLink>
-                {stockPath(symbolFromUrl) && (
-                  <IntentLink role="menuitem" href={stockPath(symbolFromUrl) as string} className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
-                    <Link2 className="h-4 w-4 text-fg-muted" /> Shareable page
-                  </IntentLink>
+      {/* Title row pinned; the action row (Copilot, compare, chart settings,
+          refresh) is part of the header and slides away on scroll-down, so
+          nothing floats over the chart axis. */}
+      <CollapsingHeader
+        titleClassName="-mx-4 px-4 pb-2.5 pt-safe"
+        secondaryClassName="-mx-4 !mt-0 px-4 py-2"
+        secondaryProps={{ 'data-testid': 'mobile-action-bar' }}
+        title={
+          <>
+            <div className="flex items-center gap-2.5 pt-2">
+              <TickerLogo symbol={symbolFromUrl} companyName={companyName || undefined} size={40} className="rounded-xl border border-line-subtle" />
+              <div className="min-w-0 flex-1">
+                {companyName ? (
+                  <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary" data-testid="mobile-research-name">
+                    {companyName}
+                  </h1>
+                ) : tickerInfoLoading ? (
+                  <Skeleton className="h-5 w-36" />
+                ) : (
+                  <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary">{symbolFromUrl}</h1>
                 )}
-                <IntentLink role="menuitem" href="/" className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
-                  <Home className="h-4 w-4 text-fg-muted" /> Home
-                </IntentLink>
+                <p className="truncate text-[12px] text-fg-muted" data-testid="mobile-research-venue">
+                  {meta}
+                </p>
               </div>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={toggleWatch}
+                disabled={watchBusy}
+                aria-pressed={isWatched}
+                aria-label={isWatched ? 'Remove from watchlist' : 'Add to watchlist'}
+                className={roundBtn}
+              >
+                {watchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Star className={cn('h-4 w-4', isWatched && 'fill-amber-400 text-amber-500')} />}
+              </button>
+              <div className="relative" ref={menuRef}>
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((o) => !o)}
+                  aria-expanded={menuOpen}
+                  aria-haspopup="menu"
+                  aria-label="More actions"
+                  className={roundBtn}
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+                {menuOpen && (
+                  <div role="menu" className="rs-card absolute right-0 top-11 z-40 w-48 overflow-hidden py-1 shadow-theme-lg">
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        setShowSearch(true)
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-fg-primary"
+                    >
+                      <Search className="h-4 w-4 text-fg-muted" /> Search symbols
+                    </button>
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        handleSync()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-fg-primary"
+                    >
+                      <RefreshCw className="h-4 w-4 text-fg-muted" /> Sync data
+                    </button>
+                    <IntentLink role="menuitem" href={compareHref([symbolFromUrl])} className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
+                      <GitCompareArrows className="h-4 w-4 text-fg-muted" /> Compare
+                    </IntentLink>
+                    {stockPath(symbolFromUrl) && (
+                      <IntentLink role="menuitem" href={stockPath(symbolFromUrl) as string} className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
+                        <Link2 className="h-4 w-4 text-fg-muted" /> Shareable page
+                      </IntentLink>
+                    )}
+                    <IntentLink role="menuitem" href="/" className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
+                      <Home className="h-4 w-4 text-fg-muted" /> Home
+                    </IntentLink>
+                  </div>
+                )}
+              </div>
+            </div>
+            <EarningsBadge symbol={symbolFromUrl} variant="mobile" className="ml-[50px] mt-1" />
+          </>
+        }
+      >
+        <div className="mx-auto flex max-w-md items-center gap-2">
+          <IntentLink
+            href={buildCopilotHref(symbolFromUrl.toUpperCase())}
+            data-testid="ask-copilot"
+            aria-label={`Ask AI Copilot about ${symbolFromUrl.toUpperCase()}`}
+            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 text-[14px] font-semibold text-white active:scale-[0.98]"
+          >
+            <Sparkles className="h-4 w-4 shrink-0" aria-hidden />
+            <span className="truncate">Ask AI Copilot</span>
+          </IntentLink>
+          <IntentLink href={compareHref([symbolFromUrl])} aria-label={`Compare ${symbolFromUrl}`} className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
+            <GitCompareArrows className="h-4 w-4" />
+          </IntentLink>
+          <button type="button" onClick={() => setSettingsOpen(true)} aria-label="Chart settings" className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
+            <Settings2 className="h-4 w-4" />
+          </button>
+          <button type="button" onClick={handleSync} disabled={syncing} aria-label="Refresh data" className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
+            {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+          </button>
         </div>
-        <EarningsBadge symbol={symbolFromUrl} variant="mobile" className="ml-[50px] mt-1" />
-      </header>
+      </CollapsingHeader>
       <ResearchStatusBanner status={researchStatus} compact />
 
       <TickerIdentityBanner identity={tickerIdentity} compact />
@@ -397,25 +429,30 @@ export default function MobileResearch() {
               onClick={() => setFullscreen(true)}
               disabled={!prices || prices.length === 0}
               aria-label="Full screen chart"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted active:scale-95 disabled:opacity-40"
+              className="-m-1.5 inline-flex h-11 w-11 items-center justify-center rounded-lg text-fg-muted active:scale-95 disabled:opacity-40"
             >
               <Maximize2 className="h-4 w-4" />
             </button>
           </div>
         </div>
-        <div className="flex items-center justify-between gap-0.5 px-2 pt-2" role="group" aria-label="Chart range">
+        <div className="flex items-center justify-between gap-0.5 px-2 pt-0.5" role="group" aria-label="Chart range">
           {MOBILE_TIMEFRAMES.map((tf) => (
             <button
               key={tf}
               type="button"
               aria-pressed={timeframe === tf}
               onClick={() => setTimeframe(tf)}
-              className={cn(
-                'h-7 min-h-0 flex-1 rounded-full text-[12px] font-semibold tabular-nums transition-colors',
-                timeframe === tf ? 'bg-blue-600 text-white dark:bg-blue-500' : 'text-fg-muted',
-              )}
+              // 44px hit area, 28px visual pill
+              className="group flex h-11 min-h-0 flex-1 items-center justify-center"
             >
-              {tf}
+              <span
+                className={cn(
+                  'flex h-7 w-full items-center justify-center rounded-full text-[12px] font-semibold tabular-nums transition-colors',
+                  timeframe === tf ? 'bg-blue-600 text-white dark:bg-blue-500' : 'text-fg-muted group-active:bg-surface-hover',
+                )}
+              >
+                {tf}
+              </span>
             </button>
           ))}
         </div>
@@ -490,34 +527,6 @@ export default function MobileResearch() {
         testIdPrefix="mobile-research-tab"
         newsLimit={12}
       />
-
-      {/* ── Sticky action bar (sits above the bottom nav) ── */}
-      <div
-        className="fixed inset-x-0 z-30 px-4 md:hidden"
-        style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 136px)' }}
-        data-testid="mobile-action-bar"
-      >
-        <div className="rs-card mx-auto flex max-w-md items-center gap-2 p-2 shadow-theme-lg">
-          <IntentLink
-            href={buildCopilotHref(symbolFromUrl.toUpperCase())}
-            data-testid="ask-copilot"
-            aria-label={`Ask AI Copilot about ${symbolFromUrl.toUpperCase()}`}
-            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 text-[14px] font-semibold text-white active:scale-[0.98]"
-          >
-            <Sparkles className="h-4 w-4 shrink-0" aria-hidden />
-            <span className="truncate">Ask AI Copilot</span>
-          </IntentLink>
-          <IntentLink href={compareHref([symbolFromUrl])} aria-label={`Compare ${symbolFromUrl}`} className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
-            <GitCompareArrows className="h-4 w-4" />
-          </IntentLink>
-          <button type="button" onClick={() => setSettingsOpen(true)} aria-label="Chart settings" className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
-            <Settings2 className="h-4 w-4" />
-          </button>
-          <button type="button" onClick={handleSync} disabled={syncing} aria-label="Refresh data" className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
-            {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-          </button>
-        </div>
-      </div>
 
       {/* ── Chart settings sheet ── */}
       {settingsOpen && (

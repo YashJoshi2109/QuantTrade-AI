@@ -5,9 +5,8 @@
  * sparkline per service from the last ~5 minutes (kept in this browser only).
  */
 import AppLayout from '@/components/AppLayout'
-import BottomNav from '@/components/layout/BottomNav'
 import SystemStatusList, { StatusDot, SystemStatusSkeleton } from '@/components/status/SystemStatusList'
-import { useNow, useSystemStatus } from '@/components/status/SystemStatusProvider'
+import { useLiveSystemStatus, useNow, useSystemStatus } from '@/components/status/SystemStatusProvider'
 import { formatAge, issueServices, pillView, secondsSince } from '@/lib/systemStatus'
 import { cn } from '@/lib/utils'
 
@@ -20,6 +19,7 @@ const BANNER = {
 
 export default function StatusPage() {
   const { data, receivedAt, failed, history } = useSystemStatus()
+  useLiveSystemStatus()
   const now = useNow(1000)
   const view = pillView(data, failed)
   const issues = issueServices(data)
@@ -27,7 +27,7 @@ export default function StatusPage() {
 
   return (
     <AppLayout>
-      <div className="mx-auto max-w-3xl pb-24 md:pb-8">
+      <div className="mx-auto max-w-3xl pb-8">
         <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">System status</h1>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
           Every service QuantTrade depends on, checked continuously by the API. Quota-metered providers are
@@ -70,7 +70,6 @@ export default function StatusPage() {
           the page.
         </p>
       </div>
-      <BottomNav />
     </AppLayout>
   )
 }

@@ -272,7 +272,7 @@ export default function UnifiedNotificationCenter() {
           </div>
 
           {/* Tabs */}
-          <div className="flex border-b border-line-subtle bg-surface-base/80">
+          <div className="flex border-b border-line-subtle bg-chrome/95">
             {tabs.map((t) => (
               <button
                 key={t.id}
@@ -376,7 +376,7 @@ export default function UnifiedNotificationCenter() {
           </div>
 
           {/* Footer */}
-          <div className="border-t border-line-subtle bg-surface-base/80">
+          <div className="border-t border-line-subtle bg-chrome/95">
             <Link
               href="/notifications"
               onClick={() => setOpen(false)}

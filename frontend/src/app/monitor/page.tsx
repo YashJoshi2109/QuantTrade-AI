@@ -13,6 +13,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
 import MobileLayout from '@/components/layout/MobileLayout'
+import CollapsingHeader from '@/components/layout/CollapsingHeader'
 import {
   Globe, Activity, AlertTriangle, TrendingDown, TrendingUp, Zap, Filter,
   RefreshCw, Maximize2, Minimize2, Radio, Crosshair, Landmark, CloudLightning,
@@ -284,7 +285,7 @@ function MonitorDesktop() {
       <div className="min-h-screen bg-surface-base text-fg-primary flex flex-col -mx-4 md:-mx-6 -my-4 md:-my-6">
 
         {/* ── TOP STATUS BAR ─────────────────────────────────────── */}
-        <div className="border-b border-line-subtle bg-surface-base/98 backdrop-blur-xl sticky top-0 z-30 shrink-0">
+        <div className="border-b border-line-subtle bg-chrome/95 backdrop-blur-xl sticky top-0 z-30 shrink-0">
 
           {/* World clock strip */}
           <div className="border-b border-line-subtle/50 px-4 py-1 flex justify-center">
@@ -537,7 +538,7 @@ function MonitorDesktop() {
               >
                 {/* LEFT: Live events feed */}
                 {!globeExpanded && (
-                  <div className="bg-surface-base/90 border border-line-subtle rounded-2xl overflow-hidden flex flex-col" style={{ height: '540px' }}>
+                  <div className="border border-line-subtle rounded-2xl overflow-hidden flex flex-col" style={{ height: '540px' }}>
                     <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between shrink-0">
                       <div className="flex items-center gap-2">
                         <Radio className="w-3.5 h-3.5 text-sky-400 animate-pulse" />
@@ -623,7 +624,7 @@ function MonitorDesktop() {
               {/* Expanded mode: Live Events + Event Impact side by side below map */}
               {globeExpanded && (
                 <div className="grid grid-cols-2 gap-4">
-                  <div className="bg-surface-base/90 border border-line-subtle rounded-2xl overflow-hidden flex flex-col" style={{ height: '400px' }}>
+                  <div className="border border-line-subtle rounded-2xl overflow-hidden flex flex-col" style={{ height: '400px' }}>
                     <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between shrink-0">
                       <div className="flex items-center gap-2">
                         <Radio className="w-3.5 h-3.5 text-sky-400 animate-pulse" />
@@ -738,10 +739,11 @@ function MonitorMobile() {
 
   return (
     <MobileLayout>
-      <div className="flex flex-col min-h-screen pb-20 bg-surface-base">
-        {/* Sticky header */}
-        <div className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle">
-          <div className="px-4 pt-4 pb-3">
+      <div className="flex flex-col min-h-screen bg-surface-base">
+        {/* Header: title row pinned; stats + section tabs collapse on scroll-down */}
+        <CollapsingHeader
+          titleClassName="px-4 pt-3 pb-2"
+          title={
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="w-8 h-8 rounded-lg overflow-hidden bg-surface-raised border border-cyan-500/20">
@@ -758,11 +760,13 @@ function MonitorMobile() {
                   </div>
                 </div>
               </div>
-              <button onClick={() => refetch()} className="p-2 rounded-xl bg-surface-hover border border-line-default text-fg-secondary active:scale-90 transition-all">
+              <button onClick={() => refetch()} aria-label="Refresh events" className="flex h-11 w-11 items-center justify-center rounded-xl bg-surface-hover border border-line-default text-fg-secondary active:scale-90 transition-all">
                 <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-sky-400' : ''}`} />
               </button>
             </div>
-
+          }
+        >
+          <div className="px-4 pb-1">
             {/* Stat pills */}
             {mapData && feedDown && (feedState === 'offline' || feedState === 'stale') && (
               <div className="mt-3">
@@ -773,9 +777,9 @@ function MonitorMobile() {
               <div className="flex gap-2 mt-3 overflow-x-auto no-scrollbar pb-1">
                 {[
                   { label: 'Events', value: mapData.stats.total_events, color: 'text-fg-primary' },
-                  { label: 'Critical', value: mapData.stats.critical_events, color: 'text-red-400' },
-                  { label: 'High', value: mapData.stats.high_threat_events, color: 'text-orange-400' },
-                  { label: 'At Risk', value: mapData.stats.high_risk_countries, color: 'text-yellow-400' },
+                  { label: 'Critical', value: mapData.stats.critical_events, color: 'text-red-600 dark:text-red-400' },
+                  { label: 'High', value: mapData.stats.high_threat_events, color: 'text-orange-600 dark:text-orange-400' },
+                  { label: 'At Risk', value: mapData.stats.high_risk_countries, color: 'text-amber-700 dark:text-yellow-400' },
                 ].map(s => (
                   <div key={s.label} className="shrink-0 px-3 py-1.5 rounded-full bg-surface-hover border border-line-subtle flex items-center gap-1.5">
                     <span className={`text-xs font-black ${s.color} font-mono`}>{s.value}</span>
@@ -785,19 +789,18 @@ function MonitorMobile() {
               </div>
             )}
           </div>
-
           {/* Section tabs */}
-          <nav className="flex gap-1 px-4 pb-3 overflow-x-auto no-scrollbar">
+          <nav aria-label="Monitor sections" className="flex gap-1 px-4 pb-3 overflow-x-auto no-scrollbar">
             {sections.map((sec, i) => (
               <a key={sec.id} href={`#mobile-${sec.id}`} onClick={() => setActiveSection(i)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-bold whitespace-nowrap transition-all border ${activeSection === i ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-surface-hover text-fg-secondary border-line-subtle active:scale-95'}`}
+                className={`flex items-center gap-1.5 min-h-[2.75rem] px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-all border ${activeSection === i ? 'bg-sky-500/15 text-sky-800 border-sky-600/40 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-500/40' : 'bg-surface-hover text-fg-secondary border-line-subtle active:scale-95'}`}
               >
                 <sec.Icon className="w-3 h-3" />
                 {sec.label}
               </a>
             ))}
           </nav>
-        </div>
+        </CollapsingHeader>
 
         {/* Content sections */}
         <div className="flex-1 px-4 py-4 space-y-4">

@@ -126,11 +126,14 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
   const router = useRouter()
   const [subscription, setSubscription] = useState<SubscriptionStatus | null>(null)
 
+  // Only fetch while the sheet is open: BottomNav is mounted on every page
+  // (and twice where a page renders both the desktop and mobile shells).
   useEffect(() => {
     if (!isAuthenticated) {
       setSubscription(null)
       return
     }
+    if (!open) return
     let cancelled = false
     ;(async () => {
       try {
@@ -143,26 +146,43 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
     return () => {
       cancelled = true
     }
-  }, [isAuthenticated])
+  }, [isAuthenticated, open])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open, onClose])
 
   const hasActiveSubscription = !!subscription?.has_active
 
   if (!open) return null
 
   return (
-    <div className="md:hidden fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-md rounded-t-3xl bg-surface-base border-t border-line-subtle pb-safe animate-slide-in-bottom">
+    <div
+      className="md:hidden fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm animate-fade-in"
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+      role="presentation"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="more-menu-title"
+        className="w-full max-w-md rounded-t-3xl bg-chrome border-t border-line-default pb-safe shadow-[0_-12px_40px_rgba(0,0,0,0.35)] animate-slide-in-bottom"
+      >
         <div className="flex flex-col px-4 pt-3 pb-2">
           <div className="mx-auto h-1 w-10 rounded-full bg-surface-active mb-3" />
           <div className="flex items-center justify-between mb-2">
             <div>
-              <h2 className="text-sm font-semibold tracking-wide text-fg-primary">More</h2>
+              <h2 id="more-menu-title" className="text-sm font-semibold tracking-wide text-fg-primary">More</h2>
               <p className="text-[11px] text-fg-secondary">Explore tools, settings and help.</p>
             </div>
             <button
               type="button"
               onClick={onClose}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-surface-raised border border-line-subtle text-fg-secondary active:scale-95"
+              aria-label="Close menu"
+              className="flex h-11 w-11 items-center justify-center rounded-full bg-surface-raised border border-line-subtle text-fg-secondary active:scale-95"
             >
               <X className="w-4 h-4" />
             </button>

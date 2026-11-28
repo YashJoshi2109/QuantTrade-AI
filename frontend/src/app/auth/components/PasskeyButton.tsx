@@ -63,7 +63,7 @@ export function PasskeyButton({ onSuccess, onError, label = 'Sign in with Passke
         type="button"
         disabled
         aria-label="Passkey not supported on this device"
-        className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl border border-[#1E293B] bg-[#0D1828]/30 text-[#334155] text-sm cursor-not-allowed"
+        className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl border border-[var(--auth-line)] bg-[#0D1828]/30 text-[var(--auth-ink-3)] text-sm cursor-not-allowed"
       >
         <KeyRound className="w-4 h-4" />
         <span>Passkey not available on this device</span>
@@ -83,12 +83,12 @@ export function PasskeyButton({ onSuccess, onError, label = 'Sign in with Passke
         className={[
           'w-full relative flex items-center justify-center gap-3 py-3 px-4 rounded-xl border text-sm font-medium transition-all duration-200 overflow-hidden',
           state === 'success'
-            ? 'border-[#00E5A0] bg-[#00E5A0]/10 text-[#00E5A0]'
+            ? 'border-[#00E5A0] bg-[#00E5A0]/10 text-[var(--auth-ok)]'
             : state === 'error'
-            ? 'border-[#FF4757] bg-[#FF4757]/10 text-[#FF4757]'
+            ? 'border-[#FF4757] bg-[#FF4757]/10 text-[var(--auth-err)]'
             : state === 'prompting' || state === 'checking'
-            ? 'border-[#00D4FF]/40 bg-[#00D4FF]/5 text-[#00D4FF] cursor-wait'
-            : 'border-[#1E2D45] bg-[#0D1828] text-[#94A3B8] hover:border-[#00D4FF]/40 hover:text-white hover:bg-[#00D4FF]/5',
+            ? 'border-[#00D4FF]/40 bg-[#00D4FF]/5 text-[var(--auth-accent)] cursor-wait'
+            : 'border-[var(--auth-line)] bg-[var(--auth-panel)] text-[var(--auth-ink-2)] hover:border-[#00D4FF]/40 hover:text-[var(--auth-ink)] hover:bg-[#00D4FF]/5',
         ].join(' ')}
       >
         {/* Shimmer on idle */}
@@ -140,7 +140,7 @@ export function PasskeyButton({ onSuccess, onError, label = 'Sign in with Passke
       </motion.button>
 
       {state === 'idle' && (
-        <p className="text-center text-[10px] text-[#334155]">
+        <p className="text-center text-[10px] text-[var(--auth-ink-3)]">
           Uses your device's biometrics — fingerprint or face ID
         </p>
       )}

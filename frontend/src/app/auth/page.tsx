@@ -363,14 +363,14 @@ export default function AuthPage() {
   // Block auth page for already-authenticated users
   if (isLoading || isAuthenticated) {
     return (
-      <div className="force-dark min-h-screen bg-[#0A0E1A] flex items-center justify-center">
+      <div className="auth-surface min-h-screen bg-[var(--auth-bg)] flex items-center justify-center">
         <Loader2 className="w-8 h-8 text-[#007AFF] animate-spin" />
       </div>
     )
   }
 
   return (
-    <div className="force-dark min-h-[100dvh] bg-[#060B12] flex flex-col lg:flex-row lg:items-stretch" style={{ fontFamily: "'DM Sans', system-ui, sans-serif" }}>
+    <div className="auth-surface min-h-[100dvh] bg-[var(--auth-bg)] flex flex-col lg:flex-row lg:items-stretch" style={{ fontFamily: "'DM Sans', system-ui, sans-serif" }}>
       {/* Google font imports */}
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
@@ -378,16 +378,16 @@ export default function AuthPage() {
         .qt-input {
           width: 100%;
           padding: 12px 16px 12px 44px;
-          background: #0D1828;
-          border: 1px solid #1E293B;
+          background: var(--auth-panel);
+          border: 1px solid var(--auth-line);
           border-radius: 12px;
-          color: #F0F6FF;
+          color: var(--auth-ink);
           font-size: 14px;
           font-family: 'DM Sans', system-ui, sans-serif;
           outline: none;
           transition: border-color 0.2s, box-shadow 0.2s;
         }
-        .qt-input::placeholder { color: #334155; }
+        .qt-input::placeholder { color: var(--auth-ink-3); }
         .qt-input:focus {
           border-color: rgba(0,212,255,0.6);
           box-shadow: 0 0 0 3px rgba(0,212,255,0.08);
@@ -423,9 +423,9 @@ export default function AuthPage() {
           width: 100%;
           padding: 12px 24px;
           background: transparent;
-          border: 1px solid #1E293B;
+          border: 1px solid var(--auth-line);
           border-radius: 12px;
-          color: #94A3B8;
+          color: var(--auth-ink-2);
           font-size: 14px;
           font-weight: 500;
           font-family: 'DM Sans', system-ui, sans-serif;
@@ -436,38 +436,38 @@ export default function AuthPage() {
           gap: 8px;
           transition: background 0.2s, border-color 0.2s, color 0.2s;
         }
-        .qt-btn-secondary:hover { background: #0D1828; border-color: #334155; color: #E2E8F0; }
+        .qt-btn-secondary:hover { background: var(--auth-panel); border-color: var(--auth-line-strong); color: var(--auth-ink); }
 
         .qt-divider {
           display: flex;
           align-items: center;
           gap: 12px;
           margin: 16px 0;
-          color: #334155;
+          color: var(--auth-ink-3);
           font-size: 12px;
         }
         .qt-divider::before, .qt-divider::after {
           content: '';
           flex: 1;
           height: 1px;
-          background: #1E293B;
+          background: var(--auth-line);
         }
 
         .tab-active {
           background: rgba(0,212,255,0.1);
-          color: #00D4FF;
+          color: var(--auth-accent);
           border-color: rgba(0,212,255,0.25);
         }
         .tab-inactive {
           background: transparent;
-          color: #475569;
+          color: var(--auth-ink-3);
           border-color: transparent;
         }
-        .tab-inactive:hover { color: #94A3B8; }
+        .tab-inactive:hover { color: var(--auth-ink-2); }
       `}</style>
 
       {/* ── Left Brand Panel (desktop only) ── */}
-      <div className="hidden lg:flex w-[480px] shrink-0 border-r border-[#0D1828] lg:min-h-0 lg:h-[100dvh] lg:sticky lg:top-0">
+      <div className="force-dark force-dark-band hidden lg:flex w-[480px] shrink-0 border-r border-[var(--auth-line)] lg:min-h-0 lg:h-[100dvh] lg:sticky lg:top-0">
         <AuthBrandPanel />
       </div>
 
@@ -482,15 +482,15 @@ export default function AuthPage() {
           {/* ── Mobile logo ── */}
           <div className="lg:hidden flex items-center gap-2 mb-8">
             <div className="w-7 h-7 rounded-lg bg-[#00D4FF]/10 border border-[#00D4FF]/30 flex items-center justify-center">
-              <TrendingUp className="w-4 h-4 text-[#00D4FF]" />
+              <TrendingUp className="w-4 h-4 text-[var(--auth-accent)]" />
             </div>
-            <span className="text-white font-bold" style={{ fontFamily: 'Syne, sans-serif' }}>
+            <span className="text-[var(--auth-ink)] font-bold" style={{ fontFamily: 'Syne, sans-serif' }}>
               QuantTrade AI
             </span>
           </div>
 
           {/* ── Mode tab switcher ── */}
-          <div className="flex gap-2 p-1 bg-[#0D1828] border border-[#1E293B] rounded-2xl mb-5 lg:mb-6">
+          <div className="flex gap-2 p-1 bg-[var(--auth-panel)] border border-[var(--auth-line)] rounded-2xl mb-5 lg:mb-6">
             {(['signin', 'signup'] as const).map((m) => (
               <button
                 key={m}
@@ -514,10 +514,10 @@ export default function AuthPage() {
               <motion.div key="method" variants={pageVariants} initial="initial" animate="animate" exit="exit">
                 {/* Heading */}
                 <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(0)} className="mb-6">
-                  <h2 className="text-2xl font-bold text-[#F0F6FF]" style={{ fontFamily: 'Syne, sans-serif' }}>
+                  <h2 className="text-2xl font-bold text-[var(--auth-ink)]" style={{ fontFamily: 'Syne, sans-serif' }}>
                     {mode === 'signin' ? 'Welcome back' : 'Create account'}
                   </h2>
-                  <p className="text-[#94A3B8] text-sm mt-1">
+                  <p className="text-[var(--auth-ink-2)] text-sm mt-1">
                     {mode === 'signin'
                       ? 'Sign in to your research workspace'
                       : 'Free account: AI research, backtests and alerts'}
@@ -529,7 +529,7 @@ export default function AuthPage() {
                   {error && (
                     <motion.div
                       initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}
-                      className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[#FF4757] text-sm"
+                      className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[var(--auth-err)] text-sm"
                     >
                       <AlertCircle className="w-4 h-4 shrink-0" />
                       {error}
@@ -557,7 +557,7 @@ export default function AuthPage() {
                       {GOOGLE_CLIENT_ID && (
                         <div className="relative mb-3">
                           {googleLoading ? (
-                            <div className="w-full py-3 flex items-center justify-center gap-2 rounded-xl border border-[#1E293B] bg-[#0D1828] text-[#94A3B8] text-sm">
+                            <div className="w-full py-3 flex items-center justify-center gap-2 rounded-xl border border-[var(--auth-line)] bg-[var(--auth-panel)] text-[var(--auth-ink-2)] text-sm">
                               <Loader2 className="w-4 h-4 animate-spin" />
                               Signing in with Google…
                             </div>
@@ -582,13 +582,13 @@ export default function AuthPage() {
                 {/* Terms hint */}
                 {mode === 'signup' && (
                   <motion.p initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(2)}
-                    className="text-center text-[11px] text-[#334155] mt-5">
+                    className="text-center text-[11px] text-[var(--auth-ink-3)] mt-5">
                     By continuing you agree to our{' '}
                     <Link href="/terms" target="_blank" rel="noopener noreferrer"
-                      className="text-[#00D4FF] hover:underline">Terms of Service</Link>
+                      className="text-[var(--auth-accent)] hover:underline">Terms of Service</Link>
                     {' '}and{' '}
                     <Link href="/privacy" target="_blank" rel="noopener noreferrer"
-                      className="text-[#00D4FF] hover:underline">Privacy Policy</Link>
+                      className="text-[var(--auth-accent)] hover:underline">Privacy Policy</Link>
                   </motion.p>
                 )}
               </motion.div>
@@ -603,12 +603,12 @@ export default function AuthPage() {
                   <button
                     type="button"
                     onClick={() => { setStep('METHOD'); setError('') }}
-                    className="flex items-center gap-1.5 text-[#475569] text-sm mb-3 hover:text-[#94A3B8] transition-colors"
+                    className="flex items-center gap-1.5 text-[var(--auth-ink-3)] text-sm mb-3 hover:text-[var(--auth-ink-2)] transition-colors"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                     Back
                   </button>
-                  <h2 className="text-2xl font-bold text-[#F0F6FF]" style={{ fontFamily: 'Syne, sans-serif' }}>
+                  <h2 className="text-2xl font-bold text-[var(--auth-ink)]" style={{ fontFamily: 'Syne, sans-serif' }}>
                     {mode === 'signin' ? 'Sign in with email' : 'Create your account'}
                   </h2>
                 </motion.div>
@@ -618,7 +618,7 @@ export default function AuthPage() {
                   {error && (
                     <motion.div
                       initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}
-                      className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[#FF4757] text-sm"
+                      className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[var(--auth-err)] text-sm"
                     >
                       <AlertCircle className="w-4 h-4 shrink-0" />
                       {error}
@@ -632,11 +632,11 @@ export default function AuthPage() {
                   {mode === 'signup' && (
                     <>
                       <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(1)}>
-                        <label className="block text-xs font-semibold text-[#64748B] uppercase tracking-widest mb-1.5">
+                        <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                           Full Name
                         </label>
                         <div className="relative">
-                          <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#334155] pointer-events-none" />
+                          <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--auth-ink-3)] pointer-events-none" />
                           <input
                             type="text"
                             value={fullName}
@@ -651,11 +651,11 @@ export default function AuthPage() {
                       </motion.div>
 
                       <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(2)}>
-                        <label className="block text-xs font-semibold text-[#64748B] uppercase tracking-widest mb-1.5">
+                        <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                           Username
                         </label>
                         <div className="relative">
-                          <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#334155] text-sm pointer-events-none">@</span>
+                          <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--auth-ink-3)] text-sm pointer-events-none">@</span>
                           <input
                             type="text"
                             value={username}
@@ -671,8 +671,8 @@ export default function AuthPage() {
 
                       {/* DOB — used for automatic life-stage assignment in QLife game */}
                       <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(3)}>
-                        <label className="block text-xs font-semibold text-[#64748B] uppercase tracking-widest mb-1.5">
-                          Date of Birth <span className="normal-case text-[#334155] font-normal">(for QuantTrade Life)</span>
+                        <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
+                          Date of Birth <span className="normal-case text-[var(--auth-ink-3)] font-normal">(for QuantTrade Life)</span>
                         </label>
                         <input
                           type="date"
@@ -687,8 +687,8 @@ export default function AuthPage() {
 
                       {/* Gender — used only for avatar presentation defaults */}
                       <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(4)}>
-                        <label className="block text-xs font-semibold text-[#64748B] uppercase tracking-widest mb-1.5">
-                          Gender <span className="normal-case text-[#334155] font-normal">(avatar only)</span>
+                        <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
+                          Gender <span className="normal-case text-[var(--auth-ink-3)] font-normal">(avatar only)</span>
                         </label>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
@@ -699,15 +699,15 @@ export default function AuthPage() {
                             >
                               <span className="flex items-center gap-2">
                                 <span>{GENDER_OPTIONS.find(g => g.value === gender)?.emoji}</span>
-                                <span className={gender ? 'text-[#F0F6FF]' : 'text-[#334155]'}>
+                                <span className={gender ? 'text-[var(--auth-ink)]' : 'text-[var(--auth-ink-3)]'}>
                                   {GENDER_OPTIONS.find(g => g.value === gender)?.label || 'Prefer not to say'}
                                 </span>
                               </span>
-                              <ChevronDown className="w-4 h-4 text-[#334155] shrink-0" />
+                              <ChevronDown className="w-4 h-4 text-[var(--auth-ink-3)] shrink-0" />
                             </button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent
-                            className="w-[var(--radix-dropdown-menu-trigger-width)] bg-[#0D1828] border-[#1E293B] text-[#F0F6FF] rounded-xl shadow-xl shadow-black/40"
+                            className="w-[var(--radix-dropdown-menu-trigger-width)] bg-[var(--auth-panel)] border-[var(--auth-line)] text-[var(--auth-ink)] rounded-xl shadow-xl shadow-black/40"
                             sideOffset={4}
                           >
                             {GENDER_OPTIONS.map((opt) => (
@@ -716,14 +716,14 @@ export default function AuthPage() {
                                 onSelect={() => setGender(opt.value)}
                                 className={`flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer transition-colors ${
                                   gender === opt.value
-                                    ? 'bg-[#00D4FF]/15 text-[#00D4FF]'
-                                    : 'hover:bg-white/5 text-[#94A3B8] hover:text-white'
+                                    ? 'bg-[#00D4FF]/15 text-[var(--auth-accent)]'
+                                    : 'hover:bg-white/5 text-[var(--auth-ink-2)] hover:text-[var(--auth-ink)]'
                                 }`}
                               >
                                 <span className="text-base leading-none">{opt.emoji}</span>
                                 <span className="text-sm font-medium">{opt.label}</span>
                                 {gender === opt.value && (
-                                  <CheckCircle2 className="w-3.5 h-3.5 ml-auto text-[#00D4FF]" />
+                                  <CheckCircle2 className="w-3.5 h-3.5 ml-auto text-[var(--auth-accent)]" />
                                 )}
                               </DropdownMenuItem>
                             ))}
@@ -735,11 +735,11 @@ export default function AuthPage() {
 
                   {/* Email */}
                   <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(mode === 'signup' ? 3 : 1)}>
-                    <label className="block text-xs font-semibold text-[#64748B] uppercase tracking-widest mb-1.5">
+                    <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                       Email address
                     </label>
                     <div className="relative">
-                      <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#334155] pointer-events-none" />
+                      <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--auth-ink-3)] pointer-events-none" />
                       <input
                         type="email"
                         value={email}
@@ -755,11 +755,11 @@ export default function AuthPage() {
 
                   {/* Password */}
                   <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(mode === 'signup' ? 4 : 2)}>
-                    <label className="block text-xs font-semibold text-[#64748B] uppercase tracking-widest mb-1.5">
+                    <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                       Password
                     </label>
                     <div className="relative">
-                      <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#334155] pointer-events-none" />
+                      <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--auth-ink-3)] pointer-events-none" />
                       <input
                         type={showPw ? 'text' : 'password'}
                         value={password}
@@ -773,7 +773,7 @@ export default function AuthPage() {
                       <button
                         type="button"
                         onClick={() => setShowPw(!showPw)}
-                        className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#334155] hover:text-[#94A3B8] transition-colors"
+                        className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[var(--auth-ink-3)] hover:text-[var(--auth-ink-2)] transition-colors"
                         aria-label={showPw ? 'Hide password' : 'Show password'}
                       >
                         {showPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -788,7 +788,7 @@ export default function AuthPage() {
                     {/* Forgot password (sign-in only) */}
                     {mode === 'signin' && (
                       <div className="flex justify-end mt-1.5">
-                        <Link href="/auth/forgot-password" className="text-xs text-[#00D4FF] hover:text-[#00D4FF]/80 transition-colors">
+                        <Link href="/auth/forgot-password" className="text-xs text-[var(--auth-accent)] hover:text-[#00D4FF]/80 transition-colors">
                           Forgot password?
                         </Link>
                       </div>
@@ -805,17 +805,17 @@ export default function AuthPage() {
                       }`}>
                       <div className="flex items-center justify-between">
                         <div>
-                          <p className="text-xs font-semibold text-[#64748B] uppercase tracking-widest flex items-center gap-1.5">
+                          <p className="text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest flex items-center gap-1.5">
                             Email Verification
-                            <span className="text-[#FF4757] text-[10px] normal-case font-bold tracking-normal">required</span>
+                            <span className="text-[var(--auth-err)] text-[10px] normal-case font-bold tracking-normal">required</span>
                           </p>
-                          <p className="text-[11px] text-[#334155] mt-0.5">
+                          <p className="text-[11px] text-[var(--auth-ink-3)] mt-0.5">
                             {otpVerified ? 'Email verified successfully' : 'Step 1 of 2 — verify your email to continue'}
                           </p>
                         </div>
                         {otpVerified
-                          ? <CheckCircle2 className="w-5 h-5 text-[#00E5A0] shrink-0" />
-                          : <span className="text-[10px] text-[#334155] border border-[#1E293B] rounded-full px-2 py-0.5">1/2</span>
+                          ? <CheckCircle2 className="w-5 h-5 text-[var(--auth-ok)] shrink-0" />
+                          : <span className="text-[10px] text-[var(--auth-ink-3)] border border-[var(--auth-line)] rounded-full px-2 py-0.5">1/2</span>
                         }
                       </div>
                       {!otpVerified && (
@@ -848,7 +848,7 @@ export default function AuthPage() {
                             className={`w-4.5 h-4.5 rounded-md border transition-all duration-200 flex items-center justify-center ${
                               termsAccepted
                                 ? 'bg-[#00D4FF] border-[#00D4FF]'
-                                : 'border-[#1E293B] bg-[#0D1828] group-hover:border-[#334155]'
+                                : 'border-[var(--auth-line)] bg-[var(--auth-panel)] group-hover:border-[var(--auth-line-strong)]'
                             }`}
                             style={{ width: 18, height: 18 }}
                             onClick={() => setTermsAccepted(!termsAccepted)}
@@ -862,15 +862,15 @@ export default function AuthPage() {
                             )}
                           </div>
                         </div>
-                        <span className="text-[12px] text-[#475569] leading-relaxed" onClick={() => setTermsAccepted(!termsAccepted)}>
+                        <span className="text-[12px] text-[var(--auth-ink-3)] leading-relaxed" onClick={() => setTermsAccepted(!termsAccepted)}>
                           I agree to the{' '}
                           <Link href="/terms" target="_blank" rel="noopener noreferrer"
-                            className="text-[#00D4FF] hover:underline" onClick={(e) => e.stopPropagation()}>
+                            className="text-[var(--auth-accent)] hover:underline" onClick={(e) => e.stopPropagation()}>
                             Terms of Service
                           </Link>
                           {' '}and{' '}
                           <Link href="/privacy" target="_blank" rel="noopener noreferrer"
-                            className="text-[#00D4FF] hover:underline" onClick={(e) => e.stopPropagation()}>
+                            className="text-[var(--auth-accent)] hover:underline" onClick={(e) => e.stopPropagation()}>
                             Privacy Policy
                           </Link>
                           . I understand this is a financial information platform, not investment advice.
@@ -905,7 +905,7 @@ export default function AuthPage() {
                       )}
                     </button>
                     {mode === 'signup' && !otpVerified && (
-                      <p className="text-center text-[11px] text-[#334155] mt-2">
+                      <p className="text-center text-[11px] text-[var(--auth-ink-3)] mt-2">
                         Verify your email above to continue
                       </p>
                     )}
@@ -920,22 +920,22 @@ export default function AuthPage() {
                 <button
                   type="button"
                   onClick={() => { setStep('EMAIL_FORM'); setOtpError('') }}
-                  className="flex items-center gap-1.5 text-[#475569] text-sm mb-6 hover:text-[#94A3B8] transition-colors"
+                  className="flex items-center gap-1.5 text-[var(--auth-ink-3)] text-sm mb-6 hover:text-[var(--auth-ink-2)] transition-colors"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   Back
                 </button>
                 <div className="mb-6">
-                  <h2 className="text-2xl font-bold text-[#F0F6FF]" style={{ fontFamily: 'Syne, sans-serif' }}>
+                  <h2 className="text-2xl font-bold text-[var(--auth-ink)]" style={{ fontFamily: 'Syne, sans-serif' }}>
                     Check your inbox
                   </h2>
-                  <p className="text-[#475569] text-sm mt-2">
+                  <p className="text-[var(--auth-ink-3)] text-sm mt-2">
                     We sent a 6-digit code to{' '}
-                    <span className="text-[#94A3B8] font-medium" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
+                    <span className="text-[var(--auth-ink-2)] font-medium" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
                       {email}
                     </span>
                   </p>
-                  <p className="text-[#334155] text-xs mt-1">Check your spam folder if you don't see it.</p>
+                  <p className="text-[var(--auth-ink-3)] text-xs mt-1">Check your spam folder if you don't see it.</p>
                 </div>
 
                 <OtpInput
@@ -959,16 +959,16 @@ export default function AuthPage() {
                 <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(0)} className="mb-6">
                   <div className="flex items-center gap-3 mb-4">
                     <div className="w-10 h-10 rounded-xl bg-[#00D4FF]/10 border border-[#00D4FF]/20 flex items-center justify-center">
-                      <Fingerprint className="w-5 h-5 text-[#00D4FF]" />
+                      <Fingerprint className="w-5 h-5 text-[var(--auth-accent)]" />
                     </div>
                     <div>
-                      <div className="text-[10px] text-[#334155] uppercase tracking-widest font-semibold">Step 2 of 2</div>
-                      <h2 className="text-xl font-bold text-[#F0F6FF]" style={{ fontFamily: 'Syne, sans-serif' }}>
+                      <div className="text-[10px] text-[var(--auth-ink-3)] uppercase tracking-widest font-semibold">Step 2 of 2</div>
+                      <h2 className="text-xl font-bold text-[var(--auth-ink)]" style={{ fontFamily: 'Syne, sans-serif' }}>
                         Secure with Passkey
                       </h2>
                     </div>
                   </div>
-                  <p className="text-[#475569] text-sm leading-relaxed">
+                  <p className="text-[var(--auth-ink-3)] text-sm leading-relaxed">
                     Add biometric authentication — fingerprint or Face ID — for faster, password-free logins.
                     Your credentials never leave your device.
                   </p>
@@ -977,7 +977,7 @@ export default function AuthPage() {
                 {error && (
                   <motion.div
                     initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }}
-                    className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[#FF4757] text-sm"
+                    className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[var(--auth-err)] text-sm"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0" />
                     {error}
@@ -999,7 +999,7 @@ export default function AuthPage() {
                       )}
                     </button>
                   ) : (
-                    <div className="w-full py-3 px-4 rounded-xl border border-[#1E293B] bg-[#0D1828]/50 text-[#475569] text-sm text-center">
+                    <div className="w-full py-3 px-4 rounded-xl border border-[var(--auth-line)] bg-[#0D1828]/50 text-[var(--auth-ink-3)] text-sm text-center">
                       Passkey not available on this device
                     </div>
                   )}
@@ -1012,7 +1012,7 @@ export default function AuthPage() {
                     Skip for now
                   </button>
 
-                  <p className="text-center text-[11px] text-[#334155]">
+                  <p className="text-center text-[11px] text-[var(--auth-ink-3)]">
                     You can always set up a passkey later in Settings
                   </p>
                 </motion.div>
@@ -1033,12 +1033,12 @@ export default function AuthPage() {
                   transition={{ type: 'spring', stiffness: 300, damping: 20 }}
                   className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-[#00E5A0]/15 border border-[#00E5A0]/40 mb-5"
                 >
-                  <CheckCircle2 className="w-8 h-8 text-[#00E5A0]" />
+                  <CheckCircle2 className="w-8 h-8 text-[var(--auth-ok)]" />
                 </motion.div>
-                <h2 className="text-2xl font-bold text-[#F0F6FF] mb-2" style={{ fontFamily: 'Syne, sans-serif' }}>
+                <h2 className="text-2xl font-bold text-[var(--auth-ink)] mb-2" style={{ fontFamily: 'Syne, sans-serif' }}>
                   {mode === 'signup' ? 'Account created!' : 'Welcome back!'}
                 </h2>
-                <p className="text-[#475569] text-sm">Redirecting to your dashboard…</p>
+                <p className="text-[var(--auth-ink-3)] text-sm">Redirecting to your dashboard…</p>
                 <div className="mt-4 flex justify-center">
                   <motion.div
                     className="h-0.5 bg-gradient-to-r from-[#00D4FF] to-[#00E5A0] rounded-full"
@@ -1054,12 +1054,12 @@ export default function AuthPage() {
 
           {/* ── Footer nav ── */}
           {step !== 'SUCCESS' && step !== 'PASSKEY_SETUP' && (
-            <div className="mt-6 pt-5 border-t border-[#0D1828] flex items-center justify-center gap-4 text-xs text-[#334155] shrink-0">
-              <Link href="/" className="hover:text-[#64748B] transition-colors">← Dashboard</Link>
+            <div className="mt-6 pt-5 border-t border-[var(--auth-line)] flex items-center justify-center gap-4 text-xs text-[var(--auth-ink-3)] shrink-0">
+              <Link href="/" className="inline-flex min-h-[44px] items-center px-1 hover:text-[var(--auth-ink)] transition-colors">← Dashboard</Link>
               <span>·</span>
-              <Link href="/terms" className="hover:text-[#64748B] transition-colors">Terms</Link>
+              <Link href="/terms" className="inline-flex min-h-[44px] items-center px-1 hover:text-[var(--auth-ink)] transition-colors">Terms</Link>
               <span>·</span>
-              <Link href="/privacy" className="hover:text-[#64748B] transition-colors">Privacy</Link>
+              <Link href="/privacy" className="inline-flex min-h-[44px] items-center px-1 hover:text-[var(--auth-ink)] transition-colors">Privacy</Link>
             </div>
           )}
 

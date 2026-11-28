@@ -117,8 +117,8 @@ function NewsCard({
         isHero
           ? 'flex-col gap-4 p-4 border-amber-500/20 bg-gradient-to-br from-amber-500/[0.03] via-slate-900/60 to-slate-950 shadow-lg hover:shadow-[0_0_30px_-10px_rgba(251,191,36,0.2)] hover:border-amber-500/40 hover:bg-gradient-to-br hover:from-amber-500/[0.06]'
           : isWire
-            ? 'flex-row items-center gap-3 py-2.5 px-3 border-line-subtle bg-surface-base/40 hover:border-amber-500/30 hover:bg-amber-500/[0.04]'
-            : 'flex-row items-start gap-3.5 p-3 border-line-subtle/50 bg-surface-base/40 hover:border-amber-500/30 hover:bg-amber-500/[0.05]'
+            ? 'flex-row items-center gap-3 py-2.5 px-3 border-line-subtle hover:border-amber-500/30 hover:bg-amber-500/[0.04]'
+            : 'flex-row items-start gap-3.5 p-3 border-line-subtle/50 hover:border-amber-500/30 hover:bg-amber-500/[0.05]'
       }`}
     >
       <HeadlineThumb src={news.imageUrl} alt={imgAlt} layout={layout} />
@@ -319,7 +319,7 @@ export default function DashboardMagicNewsPanel({
                       {continentLabel} · Guardian wire
                     </div>
                     {continentNewsLoading && !hero ? (
-                      <div className="rounded-xl border border-dashed border-amber-500/25 bg-surface-base/40 p-6 text-center text-sm text-fg-muted">
+                      <div className="rounded-xl border border-dashed border-amber-500/25 p-6 text-center text-sm text-fg-muted">
                         Pulling regional headlines…
                       </div>
                     ) : hero ? (
@@ -327,7 +327,7 @@ export default function DashboardMagicNewsPanel({
                         <NewsCard news={hero} layout="hero" />
                       </motion.div>
                     ) : (
-                      <div className="rounded-xl border border-line-subtle bg-surface-base/30 p-4 text-sm text-fg-muted">
+                      <div className="rounded-xl border border-line-subtle p-4 text-sm text-fg-muted">
                         No regional desk file for this tab yet. Wire feed still updates live.
                       </div>
                     )}

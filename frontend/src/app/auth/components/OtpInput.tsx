@@ -127,7 +127,7 @@ export function OtpInput({
               aria-label={`OTP digit ${i + 1}`}
               className={[
                 'w-11 h-13 text-center text-lg font-bold rounded-xl border outline-none transition-all duration-200',
-                'bg-[#0D1828] text-white',
+                'bg-[var(--auth-panel)] text-[var(--auth-ink)]',
                 'focus:border-[#00D4FF] focus:shadow-[0_0_0_3px_rgba(0,212,255,0.12)]',
                 'disabled:opacity-60 disabled:cursor-not-allowed',
                 error
@@ -136,7 +136,7 @@ export function OtpInput({
                   ? 'border-[#00E5A0]'
                   : digit
                   ? 'border-[#00D4FF]/60'
-                  : 'border-[#1E293B]',
+                  : 'border-[var(--auth-line)]',
               ].join(' ')}
               style={{ fontFamily: 'JetBrains Mono, monospace', height: '52px', width: '44px' }}
             />
@@ -168,7 +168,7 @@ export function OtpInput({
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
-            className="text-[#FF4757] text-xs text-center"
+            className="text-[var(--auth-err)] text-xs text-center"
           >
             {error}
           </motion.p>
@@ -181,7 +181,7 @@ export function OtpInput({
           <motion.div
             initial={{ opacity: 0, scale: 0.8 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="flex items-center justify-center gap-2 text-[#00E5A0] text-sm font-medium"
+            className="flex items-center justify-center gap-2 text-[var(--auth-ok)] text-sm font-medium"
           >
             <CheckCircle2 className="w-4 h-4" />
             Email verified!
@@ -196,15 +196,15 @@ export function OtpInput({
             <button
               type="button"
               onClick={handleResend}
-              className="inline-flex items-center gap-1.5 text-[#00D4FF] text-xs font-medium hover:text-[#00D4FF]/80 transition-colors"
+              className="inline-flex items-center gap-1.5 text-[var(--auth-accent)] text-xs font-medium hover:text-[#00D4FF]/80 transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Resend code
             </button>
           ) : (
-            <p className="text-[#475569] text-xs">
+            <p className="text-[var(--auth-ink-3)] text-xs">
               Resend in{' '}
-              <span className="text-[#64748B] font-semibold" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
+              <span className="text-[var(--auth-ink-3)] font-semibold" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
                 {timerText}
               </span>
             </p>

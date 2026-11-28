@@ -462,7 +462,7 @@ export default function PostThreadPage() {
   const content = (
     <div className="min-h-screen pb-safe">
       {/* Mobile Header */}
-      <header className="md:hidden sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle px-3 py-2.5 flex items-center gap-3">
+      <header className="md:hidden sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle px-3 py-2.5 flex items-center gap-3">
         <button
           onClick={() => router.back()}
           className="p-1.5 -ml-1.5 rounded-full text-fg-muted hover:text-fg-primary transition-colors min-w-[36px] min-h-[36px] flex items-center justify-center"

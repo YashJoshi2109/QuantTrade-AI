@@ -8,15 +8,19 @@ import { Disclaimer, SymbolBar, TABS, useOutlookController } from './OutlookPart
 import { ScenarioPanel } from './ScenarioPanel'
 import PageHeading from '@/components/seo/PageHeading'
 
-export default function OutlookMobile() {
+/**
+ * soleTree: the desktop tree is not mounted (after hydration on a phone), so
+ * this heading is the page's only one and renders as a real <h1>.
+ */
+export default function OutlookMobile({ soleTree = false }: { soleTree?: boolean }) {
   const c = useOutlookController()
   const sym = c.ready ? c.symbol : ''
   const active = TABS.find((t) => t.id === c.tab) ?? TABS[0]
   return (
     <div className="space-y-4 pt-4">
       <header>
-        <PageHeading mobile className="flex items-center gap-2 text-xl font-bold tracking-tight text-fg-primary">
-          <Compass className="h-5 w-5 text-indigo-500" /> Outlook
+        <PageHeading mobile={!soleTree} className="flex items-center gap-2 text-xl font-bold tracking-tight text-fg-primary">
+          <Compass className="h-5 w-5 text-indigo-500" aria-hidden /> Outlook
         </PageHeading>
         <p className="mt-1 text-xs text-fg-muted">What option markets price in, beside our model. Educational only: no orders are placed.</p>
       </header>

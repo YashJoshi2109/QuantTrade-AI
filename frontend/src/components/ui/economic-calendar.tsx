@@ -147,7 +147,7 @@ export const EconomicCalendar = React.forwardRef<HTMLDivElement, EconomicCalenda
                   hidden: { y: 14, opacity: 0 },
                   visible: { y: 0, opacity: 1, transition: { type: "spring" as const, stiffness: 120, damping: 16 } },
                 }}
-                className="flex-shrink-0 w-56 rounded-xl border border-line-subtle bg-surface-base/60 p-3 hover:border-line-default transition-colors duration-200"
+                className="flex-shrink-0 w-56 rounded-xl border border-line-subtle p-3 hover:border-line-default transition-colors duration-200"
               >
                 {/* Top row: time + impact */}
                 <div className="flex items-center justify-between mb-2">

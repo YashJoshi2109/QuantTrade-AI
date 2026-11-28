@@ -1,16 +1,21 @@
 "use client";
 
 /**
- * Top-bar status pill: overall state of every probed dependency (replaces the
- * old Finnhub-only "60/60" chip). Desktop: click opens a popover. Mobile
- * (< md): it opens a bottom sheet. Same list component in both.
+ * Top-bar status control: overall state of every probed dependency. By default
+ * it is a quiet dot; it grows into the labelled pill only when a service the
+ * current page depends on is degraded or down (lib/statusScope.ts), so an
+ * unrelated quota warning does not alarm someone reading /glossary.
+ * Desktop: click opens a popover. Mobile (< md): a bottom sheet. Same list
+ * component in both.
  */
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { ChevronRight, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { formatAge, pillView, secondsSince } from "@/lib/systemStatus";
+import { STATE_DOT, formatAge, pillView, secondsSince } from "@/lib/systemStatus";
+import { shouldEscalateStatus } from "@/lib/statusScope";
 import {
   Sheet,
   SheetContent,
@@ -21,7 +26,7 @@ import SystemStatusList, {
   StatusDot,
   SystemStatusSkeleton,
 } from "./SystemStatusList";
-import { useNow, useSystemStatus } from "./SystemStatusProvider";
+import { useLiveSystemStatus, useNow, useSystemStatus } from "./SystemStatusProvider";
 
 const PILL_TONE = {
   ok: "border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300",
@@ -83,6 +88,9 @@ export default function SystemStatusPill({
   const isMobile = useMediaQuery("(max-width: 767px)");
   const ref = useRef<HTMLDivElement>(null);
   const view = pillView(data, failed);
+  const pathname = usePathname();
+  const escalate = shouldEscalateStatus(data, failed, pathname);
+  useLiveSystemStatus(open);
 
   useEffect(() => {
     if (!open || isMobile) return;
@@ -101,36 +109,51 @@ export default function SystemStatusPill({
 
   return (
     <div ref={ref} className={cn("relative", className)}>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label={`System status: ${view.label}. Open details`}
-        title={view.label}
-        className={cn(
-          "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap",
-          "transition-colors hover:brightness-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-500",
-          PILL_TONE[view.tone],
-        )}
-        data-testid="system-status-pill"
-        data-state={view.tone}
-      >
-        {view.tone === "unknown" && !data ? (
+      {escalate ? (
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-label={`System status: ${view.label}. Open details`}
+          title={view.label}
+          className={cn(
+            "flex min-h-[2.75rem] md:min-h-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap",
+            "transition-colors hover:brightness-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-500",
+            PILL_TONE[view.tone],
+          )}
+          data-testid="system-status-pill"
+          data-state={view.tone}
+          data-escalated="true"
+        >
+          <StatusDot state={view.tone === "unknown" ? "pending" : view.tone} />
+          <span className="hidden xl:inline">{view.label}</span>
+          <span className="xl:hidden">{view.short}</span>
+        </button>
+      ) : (
+        // Quiet mode: a 10px dot in a 44px (mobile) / 32px (desktop) hit area.
+        // No ping animation: nothing on this page is affected.
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-label={`System status: ${view.label}. Open details`}
+          title={view.label}
+          className="flex h-11 w-11 md:h-8 md:w-8 items-center justify-center rounded-full hover:bg-surface-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-500"
+          data-testid="system-status-pill"
+          data-state={view.tone}
+          data-escalated="false"
+        >
           <span
-            className="h-2.5 w-14 rounded bg-slate-200 dark:bg-slate-700 animate-pulse"
+            className={cn(
+              "h-2.5 w-2.5 rounded-full ring-2 ring-white/70 dark:ring-slate-900/70",
+              view.tone === "unknown" ? "bg-slate-400" : STATE_DOT[view.tone],
+            )}
             aria-hidden
           />
-        ) : (
-          <>
-            <StatusDot
-              state={view.tone === "unknown" ? "pending" : view.tone}
-            />
-            <span className="hidden xl:inline">{view.label}</span>
-            <span className="xl:hidden">{view.short}</span>
-          </>
-        )}
-      </button>
+        </button>
+      )}
 
       {open && !isMobile && (
         <div

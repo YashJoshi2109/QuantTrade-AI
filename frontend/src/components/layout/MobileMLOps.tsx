@@ -207,9 +207,9 @@ export default function MobileMLOps() {
   const activeAlerts = alerts.filter(a => !a.resolved)
 
   return (
-    <div className="flex flex-col min-h-screen bg-surface-base pb-24">
+    <div className="flex flex-col min-h-screen bg-surface-base pb-[var(--bottom-nav-h)]">
       {/* Header */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe px-4 py-3 shrink-0">
+      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe px-4 py-3 shrink-0">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-purple-500/20 to-cyan-500/20 border border-purple-500/20 flex items-center justify-center">

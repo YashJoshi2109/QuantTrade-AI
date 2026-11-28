@@ -47,7 +47,7 @@ export default function CommoditiesWidget() {
   })
 
   return (
-    <div className="hud-panel bg-surface-base/95 border border-line-subtle rounded-xl overflow-hidden">
+    <div className="hud-panel border border-line-subtle rounded-xl overflow-hidden">
       <div className="px-4 py-2.5 border-b border-line-subtle bg-surface-raised/80 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <BarChart2 className="w-3.5 h-3.5 text-amber-400" />

@@ -62,7 +62,7 @@ export default function PolymarketHeatmap() {
             </span>
           </div>
         </div>
-        <span className="inline-flex items-center gap-1 rounded-full bg-surface-base/80 border border-line-subtle px-2 py-0.5 text-[10px] text-fg-muted">
+        <span className="inline-flex items-center gap-1 rounded-full border border-line-subtle px-2 py-0.5 text-[10px] text-fg-muted">
           <Activity className="w-3 h-3 text-emerald-400" />
           Live
         </span>

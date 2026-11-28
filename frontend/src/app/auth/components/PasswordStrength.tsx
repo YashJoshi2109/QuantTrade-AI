@@ -46,7 +46,7 @@ export function PasswordStrength({ password, className = '' }: PasswordStrengthP
         {/* Strength bar */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <p className="text-[11px] text-[#475569]">Password strength</p>
+            <p className="text-[11px] text-[var(--auth-ink-3)]">Password strength</p>
             <AnimatePresence mode="wait">
               <motion.p
                 key={label}
@@ -85,11 +85,11 @@ export function PasswordStrength({ password, className = '' }: PasswordStrengthP
             >
               <CheckCircle2
                 className="w-3.5 h-3.5 shrink-0 transition-colors duration-300"
-                style={{ color: rule.met ? '#00E5A0' : '#334155' }}
+                style={{ color: rule.met ? 'var(--auth-ok)' : 'var(--auth-ink-3)' }}
               />
               <span
                 className="text-[11px] transition-colors duration-300"
-                style={{ color: rule.met ? '#94A3B8' : '#475569' }}
+                style={{ color: rule.met ? 'var(--auth-ink-2)' : 'var(--auth-ink-3)' }}
               >
                 {rule.label}
               </span>

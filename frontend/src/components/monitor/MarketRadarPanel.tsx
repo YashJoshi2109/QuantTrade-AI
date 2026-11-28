@@ -33,7 +33,7 @@ export default function MarketRadarPanel() {
   })
 
   return (
-    <div className="hud-panel flex flex-col overflow-hidden bg-surface-base/95 border border-line-subtle rounded-xl">
+    <div className="hud-panel flex flex-col overflow-hidden border border-line-subtle rounded-xl">
       {/* Header */}
       <div className="px-4 py-2.5 border-b border-line-subtle bg-surface-raised/80">
         <span className="text-[11px] font-bold uppercase tracking-[0.2em] text-fg-primary font-mono">
