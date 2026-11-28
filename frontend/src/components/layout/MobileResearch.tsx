@@ -54,6 +54,7 @@ import {
   type PriceRange,
 } from '@/lib/researchData'
 import { ResearchStatusBanner } from '@/components/research/ResearchStatusBanner'
+import AiBriefCard from '@/components/research/AiBriefCard'
 import UnknownTicker from '@/components/research/UnknownTicker'
 import EarningsBadge from '@/components/earnings/EarningsBadge'
 import FullscreenChartModal from '@/components/research/FullscreenChartModal'
@@ -438,6 +439,8 @@ export default function MobileResearch() {
       </section>
 
       <ResearchStatsCard source={keyStats} price={livePrice} loading={tickerInfoLoading && !tickerInfo} variant="mobile" fieldNotes={fundamentals?.field_notes} />
+
+      <AiBriefCard symbol={symbolFromUrl} compact />
 
       {/* ── Price performance ── */}
       <section className="rs-card overflow-hidden" data-testid="mobile-chart-card">

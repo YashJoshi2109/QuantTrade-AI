@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import fixture from '@/lib/__fixtures__/stockPageNVDA.json'
+import briefFixture from '@/lib/__fixtures__/stockBriefNVDA.json'
+import { parseBrief } from '@/lib/stockBrief'
 import type { LoadResult } from '@/lib/stockPage/data'
 
 const loadStockPage = vi.fn<(symbol: string) => Promise<LoadResult>>()
@@ -81,6 +83,20 @@ describe('StockPage', () => {
     expect(ld).not.toBeNull()
     const graph = JSON.parse(ld![1])['@graph']
     expect(graph.map((g: { '@type': string }) => g['@type'])).toEqual(['BreadcrumbList', 'WebPage', 'FAQPage'])
+  })
+})
+
+describe('StockPage AI summary', () => {
+  it('server-renders the stored brief with citation chips, or the empty state', async () => {
+    loadStockPage.mockResolvedValue({ kind: 'ok', data: { ...(fixture as object), brief: parseBrief(briefFixture) } as never })
+    const html = renderToStaticMarkup(await StockPage(params('NVDA')))
+    expect(html).toContain('data-testid="stock-brief"')
+    expect(html).toContain('NVDA AI summary')
+    expect(html).toContain('data-citation="quote:NVDA"')
+    expect(html.indexOf('data-testid="stock-brief"')).toBeLessThan(html.indexOf('id="stats"'))
+    loadStockPage.mockResolvedValue(okNvda)
+    const empty = renderToStaticMarkup(await StockPage(params('NVDA')))
+    expect(empty).toContain('data-testid="stock-brief-empty"')
   })
 })
 

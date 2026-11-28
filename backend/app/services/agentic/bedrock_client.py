@@ -587,6 +587,12 @@ def configured_model_ids() -> list[str]:
     deep = os.getenv("COPILOT_MODEL_DEEP", "").strip().partition(":")[2]
     if deep:
         ids.append(deep)
+    # direct-API background / feature models (stock briefs batch, NL screener)
+    try:
+        from app.services import nl_screener, stock_briefs
+        ids += [stock_briefs.model_id(), nl_screener.model_id()]
+    except Exception:
+        pass
     try:
         ids.append(embedding_spec().model)
     except Exception:

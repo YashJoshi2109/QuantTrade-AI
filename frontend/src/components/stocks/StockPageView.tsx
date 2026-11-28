@@ -12,6 +12,8 @@ import type { UniverseEntry } from '@/lib/stockPage/universe'
 import { formatMarketCap } from '@/lib/valuation'
 import { StockScrubPrice, StockScrubScope } from './StockScrub'
 import { TransitionLink } from '@/components/motion/RouteTransition'
+import StockBrief from './StockBrief'
+import type { StockBrief as Brief } from '@/lib/stockBrief'
 
 interface Props {
   facts: StockFacts
@@ -21,6 +23,8 @@ interface Props {
   peers: UniverseEntry[]
   etfs: UniverseEntry[]
   fetchedAt: string
+  /** stored nightly AI summary; null renders the honest empty state */
+  brief?: Brief | null
 }
 
 const card = 'rs-card p-4 md:p-6'
@@ -42,7 +46,7 @@ function changeClass(v: number | null): string {
   return v > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
 }
 
-export default function StockPageView({ facts: f, sections, faq, bars, peers, etfs, fetchedAt }: Props) {
+export default function StockPageView({ facts: f, sections, faq, bars, peers, etfs, fetchedAt, brief = null }: Props) {
   const T = f.symbol
   const asOf = formatEt(f.asOf) ?? formatDate(f.sessionDate)
   const stats: Array<[string, string | null, string?]> = [
@@ -132,6 +136,9 @@ export default function StockPageView({ facts: f, sections, faq, bars, peers, et
         )}
       </header>
       </StockScrubScope>
+
+      {/* AI summary (server-rendered, cited) */}
+      <StockBrief symbol={T} brief={brief} context="stocks" />
 
       {/* Key stats */}
       <section aria-labelledby="stats" className={card}>

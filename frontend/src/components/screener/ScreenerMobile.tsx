@@ -17,6 +17,7 @@ import {
   type ScreenerController,
 } from './ScreenerParts'
 import { LivePrice } from '@/components/motion/PriceFlash'
+import NlScreener from './NlScreener'
 
 function FilterSheet({ c, open, onClose }: { c: ScreenerController; open: boolean; onClose: () => void }) {
   const d = useFilterDraft(c)
@@ -75,6 +76,7 @@ export default function ScreenerMobile() {
       </header>
 
       <StatCards c={c} compact />
+      <NlScreener c={c} compact />
       <PresetBar c={c} scroll />
 
       <div className="flex items-center gap-2">

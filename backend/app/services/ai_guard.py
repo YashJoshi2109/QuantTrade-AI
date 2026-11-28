@@ -248,6 +248,8 @@ UNIT_PRICES: Dict[str, float] = {
     "eleven": 0.0003,         # ElevenLabs: ~$0.30 / 1k characters (overage rate)
 }
 _FALLBACK_TOKEN_PRICE = (3.0, 15.0)  # unknown model → priced like Sonnet (conservative)
+# Anthropic Message Batches bill every token (input, output, cache) at 50%.
+BATCH_PRICE_MULT = 0.5
 
 # Anthropic prompt caching (direct API and Bedrock), as multiples of the input
 # price: writes (5-minute TTL) 1.25x on every model; reads 0.1x by default but
@@ -774,6 +776,51 @@ def admit_request(ctx: GuardContext, kind: str = "llm") -> None:
         raise _user_error(reason, ctx.tier, lim["req_per_day"] if reason == "req_day" else "")
 
 
+def feature_limit(feature: str, tier: str, defaults: Dict[str, int]) -> int:
+    """Per-user daily cap for one feature (env ``<FEATURE>_<TIER>_PER_DAY``, -1 = unlimited)."""
+    tier = tier if tier in defaults else "free"
+    return _env_int(f"{feature.upper()}_{tier.upper()}_PER_DAY", defaults.get(tier, defaults.get("free", 0)))
+
+
+def admit_feature(ctx: GuardContext, feature: str, per_day: int, per_min: int = 5) -> None:
+    """Count one user request against a feature's OWN quota (not the copilot
+    request counters): global breaker, burst per minute, per-user daily cap
+    (-1 = unlimited) and the shared per-IP daily cap.  Raises AIQuotaError."""
+    paused = budget_paused()
+    if paused:
+        _record_denial(ctx, paused)
+        raise _budget_error(paused)
+    if ctx.system or ctx.user_id is None:
+        return
+    now = _now()
+    glim = global_limits()
+    reasons = ["rpm", "feature_day"]
+    items: List[CheckItem] = [
+        (_k("u", ctx.user_id, feature, "rpm", _minute(now)), 1, per_min, 120),
+        (_k("u", ctx.user_id, feature, "req", _day(now)), 1, per_day, _DAY_TTL),
+    ]
+    if ctx.ip:
+        items.append((_k("ip", _ip_hash(ctx.ip), "req", _day(now)), 1, int(glim["ip_req_per_day"]), _DAY_TTL))
+        reasons.append("ip_day")
+    failed, _ = _run(lambda st: st.check_and_incr([(k, i, _scale(lim, st), t) for k, i, lim, t in items]))
+    if failed:
+        reason = reasons[failed - 1]
+        _record_denial(ctx, reason)
+        if reason == "feature_day":
+            raise AIQuotaError(status.HTTP_429_TOO_MANY_REQUESTS,
+                               f"Daily limit reached for this AI feature ({per_day}/day on the {ctx.tier} tier).",
+                               reason, retry_after=_seconds_to_midnight())
+        raise _user_error(reason, ctx.tier)
+
+
+def feature_used(user_id: int, feature: str) -> int:
+    try:
+        (v,), _ = _run(lambda st: st.get_many([_k("u", user_id, feature, "req", _day())]))
+        return int(v)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 # ─── Reservations (one per provider call) ───────────────────────────────────
 
 _persist_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ai-usage")
@@ -820,6 +867,8 @@ class Reservation:
     done: bool = False
     cost_usd: float = 0.0
     cost_per_unit_usd: Optional[float] = None
+    # Token-price multiplier for the whole call (Message Batches: BATCH_PRICE_MULT).
+    price_mult: float = 1.0
 
     def _adjust(self, cost_delta: int, token_delta: int, unit_delta: int) -> None:
         def op(st):
@@ -857,6 +906,7 @@ class Reservation:
         else:
             cost = estimate_cost(self.model, input_tokens, output_tokens, priced_units,
                                  cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens)
+            cost *= self.price_mult
         self.cost_usd = cost
         actual_micro = _micro(cost)
         charged = weighted_tokens(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -919,6 +969,7 @@ def reserve(
     unit_kind: Optional[str] = None,   # "images" | "tts_chars" | "og_images" | "embed_tokens" | "searches"
     ctx: Optional[GuardContext] = None,
     cost_per_unit_usd: Optional[float] = None,  # explicit unit price (e.g. fal image at its size)
+    price_mult: float = 1.0,           # e.g. BATCH_PRICE_MULT for a Message Batches submission
 ) -> Reservation:
     """Reserve the estimated cost of one provider call (raises AIQuotaError)."""
     ctx = _resolve_ctx(ctx)
@@ -927,7 +978,7 @@ def reserve(
     if cost_per_unit_usd is not None:
         est_cost = _micro(units * cost_per_unit_usd)
     else:
-        est_cost = _micro(estimate_cost(model, est_input_tokens, est_output_tokens, priced_units))
+        est_cost = _micro(estimate_cost(model, est_input_tokens, est_output_tokens, priced_units) * price_mult)
     est_tokens = int(est_input_tokens + est_output_tokens)
     glim = global_limits()
     now = _now()
@@ -990,7 +1041,7 @@ def reserve(
         ctx=ctx, provider=provider, model=model, reserved_micro=est_cost,
         reserved_tokens=est_tokens if unit_kind is None else 0,
         unit_kind=unit_kind, reserved_units=float(units), keys=keys,
-        cost_per_unit_usd=cost_per_unit_usd,
+        cost_per_unit_usd=cost_per_unit_usd, price_mult=price_mult,
     )
 
 
