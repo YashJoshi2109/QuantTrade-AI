@@ -1,4 +1,4 @@
-import type { Metadata } from 'next'
+import type { Metadata, Viewport } from 'next'
 import Script from 'next/script'
 import localFont from 'next/font/local'
 import './globals.css'
@@ -31,6 +31,19 @@ const inter = localFont({
   variable: '--font-inter',
   display: 'swap',
 })
+
+// viewportFit 'cover' makes env(safe-area-inset-*) non-zero on notched phones,
+// which the bottom nav, sticky headers and --bottom-nav-h rely on. The theme
+// colors match --surface-chrome so the browser UI blends with the app chrome.
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
+    { media: '(prefers-color-scheme: dark)', color: '#0b1120' },
+  ],
+}
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),

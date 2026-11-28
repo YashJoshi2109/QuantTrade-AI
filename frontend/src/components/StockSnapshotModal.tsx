@@ -41,8 +41,8 @@ interface Props {
 function fmt(n: number | undefined, digits = 2, prefix = '$') {
   if (n == null || !Number.isFinite(n)) return '—'
   if (n >= 1e12) return `${prefix}${(n / 1e12).toFixed(2)}T`
-  if (n >= 1e9)  return `${prefix}${(n / 1e9).toFixed(2)}B`
-  if (n >= 1e6)  return `${prefix}${(n / 1e6).toFixed(2)}M`
+  if (n >= 1e9) return `${prefix}${(n / 1e9).toFixed(2)}B`
+  if (n >= 1e6) return `${prefix}${(n / 1e6).toFixed(2)}M`
   return `${prefix}${n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
 }
 function fmtVol(n: number | undefined) {
@@ -430,7 +430,7 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
                   {/* Chart toolbar */}
                   <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-line-subtle shrink-0 overflow-x-auto mac-scrollbar">
                     {/* Time tabs (Segmented Style) */}
-                    <div className="flex items-center bg-surface-base/60 p-1 rounded-xl border border-line-subtle shadow-inner shrink-0">
+                    <div className="flex items-center p-1 rounded-xl border border-line-subtle shadow-inner shrink-0">
                       {CHART_TABS.map(tab => (
                         <button key={tab} onClick={() => setChartTab(tab)}
                           className={`relative flex items-center justify-center min-w-[34px] px-2 h-7 rounded-lg text-[10px] font-mono font-black transition-all ${
@@ -448,7 +448,7 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
 
                     <div className="flex items-center gap-3 shrink-0">
                       {/* Chart type (Segmented Style) */}
-                      <div className="flex items-center bg-surface-base/60 p-1 rounded-xl border border-line-subtle shadow-inner">
+                      <div className="flex items-center p-1 rounded-xl border border-line-subtle shadow-inner">
                         <button onClick={() => setChartType('line')}
                           className={`relative flex items-center justify-center w-[34px] h-7 rounded-lg transition-all ${
                             chartType === 'line'

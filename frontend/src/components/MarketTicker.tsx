@@ -127,7 +127,7 @@ export default function MarketTicker() {
   const duplicated = [...tickerItems, ...tickerItems]
 
   return (
-    <div className="w-full min-h-[2.75rem] py-1 bg-surface-base/80 backdrop-blur-xl border-b border-line-subtle overflow-hidden relative">
+    <div className="w-full min-h-[2.75rem] py-1 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle overflow-hidden relative">
       <div className="absolute left-0 top-0 bottom-0 w-8 sm:w-12 lg:w-16 bg-gradient-to-r from-surface-base to-transparent z-10 pointer-events-none" />
       <div className="absolute right-0 top-0 bottom-0 w-8 sm:w-12 lg:w-16 bg-gradient-to-l from-surface-base to-transparent z-10 pointer-events-none" />
 

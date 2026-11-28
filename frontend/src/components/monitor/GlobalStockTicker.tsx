@@ -139,7 +139,7 @@ export default function GlobalStockTicker({ events }: Props) {
 
   if (tickers.length === 0) {
     return (
-      <div className="flex items-center gap-2 px-4 py-2 bg-surface-base/80">
+      <div className="flex items-center gap-2 px-4 py-2">
         <BarChart2 className="w-3 h-3 text-fg-muted shrink-0" />
         <span className="text-[10px] text-fg-muted font-mono">Loading impact signals...</span>
       </div>
@@ -147,7 +147,7 @@ export default function GlobalStockTicker({ events }: Props) {
   }
 
   return (
-    <div className="flex items-center bg-surface-base/90 border-b border-line-subtle overflow-hidden">
+    <div className="flex items-center border-b border-line-subtle overflow-hidden">
       {/* Label */}
       <div className="shrink-0 flex items-center gap-2 px-3 py-1.5 border-r border-line-subtle bg-sky-500/10">
         <BarChart2 className="w-3 h-3 text-sky-400" />

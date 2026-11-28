@@ -679,7 +679,7 @@ export default function RiskManager({ result, initialCapital }: RiskManagerProps
         </div>
 
         {/* Kelly Criterion */}
-        <div className="mt-2 rounded-xl border border-line-subtle bg-surface-base/30 p-4 space-y-4">
+        <div className="mt-2 rounded-xl border border-line-subtle p-4 space-y-4">
           <div className="flex items-center gap-2">
             <Zap className="w-4 h-4 text-amber-400" />
             <span className="text-xs font-semibold text-fg-secondary">
@@ -734,7 +734,7 @@ export default function RiskManager({ result, initialCapital }: RiskManagerProps
             ].map((k) => (
               <div
                 key={k.label}
-                className="rounded-lg border border-line-subtle bg-surface-base/50 p-3 text-center"
+                className="rounded-lg border border-line-subtle p-3 text-center"
               >
                 <div className={`text-lg font-mono tabular-nums font-bold ${k.color}`}>
                   {fmt(k.value)}%
@@ -856,7 +856,7 @@ export default function RiskManager({ result, initialCapital }: RiskManagerProps
           4. DRAWDOWN SIMULATOR
          ══════════════════════════════════════════════════════ */}
       <SectionCard title="Drawdown Simulator" icon={TrendingDown} badge="Scenario">
-        <div className="rounded-xl border border-line-subtle bg-surface-base/30 p-4 space-y-4">
+        <div className="rounded-xl border border-line-subtle p-4 space-y-4">
           <SimulatorSlider
             label="What if the market drops..."
             value={marketDrop}
@@ -938,7 +938,7 @@ export default function RiskManager({ result, initialCapital }: RiskManagerProps
 
           {/* Historical comparison */}
           {result && (
-            <div className="rounded-lg border border-line-subtle bg-surface-base/20 px-3 py-2 flex items-center gap-2">
+            <div className="rounded-lg border border-line-subtle px-3 py-2 flex items-center gap-2">
               <Info className="w-3.5 h-3.5 text-fg-muted shrink-0" />
               <span className="text-[10px] text-fg-muted">
                 Historical max drawdown for this strategy was{' '}
@@ -979,7 +979,7 @@ export default function RiskManager({ result, initialCapital }: RiskManagerProps
             </div>
 
             {/* Suggested diversification */}
-            <div className="rounded-lg border border-line-subtle bg-surface-base/30 p-3 space-y-2">
+            <div className="rounded-lg border border-line-subtle p-3 space-y-2">
               <span className="text-xs font-semibold text-fg-secondary">
                 Diversification Recommendations
               </span>

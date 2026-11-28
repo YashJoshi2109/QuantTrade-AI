@@ -3,6 +3,7 @@
 import { CornerDownLeft } from 'lucide-react'
 import type { StarterPromptGroup } from '@/lib/copilot-prompts'
 import { cn } from '@/lib/utils'
+import PageHeading from '@/components/seo/PageHeading'
 
 /**
  * Empty state: plain-language promise, honest limits, then personal starter
@@ -14,7 +15,14 @@ export default function CopilotEmptyState({
   disabled,
   loadingPersonal,
   compact,
+  headingAs = 'h2',
 }: {
+  /**
+   * 'h1' when the empty state is the page's main heading (signed-out view);
+   * 'mobile-h1' for the mobile tree, which renders next to a hidden desktop
+   * tree and must not emit a second <h1> (see components/seo/PageHeading).
+   */
+  headingAs?: 'h1' | 'h2' | 'mobile-h1'
   groups: StarterPromptGroup[]
   onAsk: (text: string) => void
   disabled?: boolean
@@ -23,9 +31,9 @@ export default function CopilotEmptyState({
 }) {
   return (
     <div className={cn('mx-auto w-full max-w-[44rem]', compact ? 'pt-2' : 'pt-[clamp(1rem,6vh,4rem)]')}>
-      <h2 className={cn('cp-serif font-semibold tracking-[-0.01em] text-[var(--cp-ink)]', compact ? 'text-[1.75rem] leading-[1.15]' : 'text-[2.5rem] leading-[1.1]')}>
+      <Heading as={headingAs} className={cn('cp-serif font-semibold tracking-[-0.01em] text-[var(--cp-ink)]', compact ? 'text-[1.75rem] leading-[1.15]' : 'text-[2.5rem] leading-[1.1]')}>
         Ask about any US stock.
-      </h2>
+      </Heading>
       <p className={cn('mt-3 max-w-[36rem] text-[var(--cp-ink-2)]', compact ? 'text-[15px] leading-6' : 'text-[17px] leading-7')}>
         Answers cite their sources, with dates you can check: filings, financial statements, quotes and news.
         Forecasts are experimental ranges, and nothing here is financial advice.
@@ -72,4 +80,10 @@ export default function CopilotEmptyState({
       </div>
     </div>
   )
+}
+
+function Heading({ as, className, children }: { as: 'h1' | 'h2' | 'mobile-h1'; className?: string; children: React.ReactNode }) {
+  if (as === 'mobile-h1') return <PageHeading mobile className={className}>{children}</PageHeading>
+  if (as === 'h1') return <h1 className={className}>{children}</h1>
+  return <h2 className={className}>{children}</h2>
 }

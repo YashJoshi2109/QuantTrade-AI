@@ -133,7 +133,7 @@ export default function CommunityDetailPage() {
     <div className="min-h-screen pb-safe">
       
       {/* ── Mobile Header ── */}
-      <header className="md:hidden sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle px-3 py-2.5 flex items-center justify-between">
+      <header className="md:hidden sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle px-3 py-2.5 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <button 
             onClick={() => router.back()}

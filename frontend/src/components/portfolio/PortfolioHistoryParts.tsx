@@ -286,7 +286,7 @@ export function ImportTradesForm({ portfolioId, onDone }: { portfolioId: number;
           {preview.ledger_error && <p className="text-xs text-red-600 dark:text-red-400">{preview.ledger_error}</p>}
           <div className="max-h-64 overflow-auto rounded-lg border border-line-subtle">
             <table className="w-full text-xs">
-              <thead className="sticky top-0 bg-surface-base">
+              <thead className="sticky top-0 bg-chrome">
                 <tr className="text-left text-[10px] uppercase tracking-wide text-fg-muted">
                   <th className="px-2 py-1.5 font-medium">Line</th>
                   <th className="px-2 py-1.5 font-medium">Date</th>

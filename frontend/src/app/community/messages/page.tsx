@@ -300,7 +300,7 @@ function MessageThread({
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Thread Header */}
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-line-subtle bg-surface-base/80 backdrop-blur-sm">
+      <div className="flex items-center gap-3 px-4 py-3 border-b border-line-subtle bg-chrome/95 backdrop-blur-sm">
         <button onClick={onBack} className="lg:hidden p-1 rounded-lg text-fg-muted hover:text-white">
           <ArrowLeft className="w-5 h-5" />
         </button>
@@ -366,7 +366,7 @@ function MessageThread({
       </div>
 
       {/* Input */}
-      <div className="px-4 py-3 border-t border-line-subtle bg-surface-base/80 backdrop-blur-sm">
+      <div className="px-4 py-3 border-t border-line-subtle bg-chrome/95 backdrop-blur-sm">
         <div className="flex items-center gap-2">
           <div className="flex-1 flex items-center bg-surface-raised rounded-full border border-line-subtle focus-within:border-blue-500/40 transition-colors">
             <input
@@ -514,7 +514,7 @@ export default function MessagesPage() {
   return (
     <>
       <div className="hidden lg:block"><DesktopMessages /></div>
-      <div className="lg:hidden flex flex-col bg-surface-base" style={{ height: '100dvh' }}>
+      <div className="lg:hidden flex flex-col bg-surface-base pb-[var(--bottom-nav-h)]" style={{ height: '100dvh' }}>
         <div className="flex-1 min-h-0">
           <MobileCommunityMessages />
         </div>

@@ -322,15 +322,17 @@ function MobilePricingView({ state }: { state: ReturnType<typeof usePricingLogic
 
   return (
     <div className="space-y-4 pb-4">
-      <header className="sticky top-0 z-30 bg-surface-base border-b border-line-subtle pt-safe pb-3 px-2">
+      {/* Not sticky: a 160px pinned block took a fifth of the screen on a
+          short page; the plan cards sit right under the billing toggle. */}
+      <header className="pt-safe pb-3 px-2">
         <PageHeading mobile className="text-[20px] font-bold text-fg-primary text-center">Choose Your Plan</PageHeading>
         <p className="text-[12px] text-fg-muted text-center mb-4 px-1 leading-relaxed">
           Pro is one bill for research tools and the full CoinRealm game—nothing extra for the game.
         </p>
         {onPro && (
-          <div className="mx-2 mb-2 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-3 py-2.5 text-center text-[11px] text-cyan-100">
+          <div className="mx-2 mb-2 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-3 py-2.5 text-center text-[11px] text-cyan-900 dark:text-cyan-100">
             You&apos;re on <strong>{subStatus?.plan_label || 'QuantTrade Pro'}</strong>.
-            <Link href="/settings" className="block mt-1 text-cyan-300 font-semibold underline">
+            <Link href="/settings" className="block mt-1 py-2 text-cyan-700 dark:text-cyan-300 font-semibold underline">
               Manage billing
             </Link>
           </div>
@@ -341,7 +343,7 @@ function MobilePricingView({ state }: { state: ReturnType<typeof usePricingLogic
             <button
               type="button"
               onClick={() => setBillingInterval('monthly')}
-              className={`px-5 py-1.5 text-[11px] font-bold rounded-full transition-colors ${
+              className={`h-11 px-5 text-[12px] font-bold rounded-full transition-colors ${
                 billingInterval === 'monthly' ? 'bg-[#00D9FF] text-[#0A0E1A]' : 'text-fg-muted'
               }`}
             >
@@ -350,18 +352,18 @@ function MobilePricingView({ state }: { state: ReturnType<typeof usePricingLogic
             <button
               type="button"
               onClick={() => setBillingInterval('yearly')}
-              className={`px-4 py-1.5 text-[11px] font-bold rounded-full transition-colors flex items-center gap-1.5 ${
+              className={`h-11 px-4 text-[12px] font-bold rounded-full transition-colors flex items-center gap-1.5 ${
                 billingInterval === 'yearly' ? 'bg-[#00D9FF] text-[#0A0E1A]' : 'text-fg-muted'
               }`}
             >
               Yearly
-              <span className="text-[9px] px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-400">
+              <span className="text-[11px] px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-800 dark:text-emerald-400">
                 Save {SAVE_PERCENT_LABEL}%
               </span>
             </button>
           </div>
           {billingInterval === 'yearly' && (
-            <p className="text-[11px] text-emerald-400/90 text-center px-2">
+            <p className="text-[11px] text-emerald-700 dark:text-emerald-400/90 text-center px-2">
               10-day free trial, then ${PRO_YEARLY_TOTAL}/year.
             </p>
           )}
@@ -370,7 +372,7 @@ function MobilePricingView({ state }: { state: ReturnType<typeof usePricingLogic
 
       {error && (
         <section className="px-3">
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2.5 text-[11px] text-amber-200 flex items-start gap-2">
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2.5 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
             <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
             <span>{error}</span>
           </div>

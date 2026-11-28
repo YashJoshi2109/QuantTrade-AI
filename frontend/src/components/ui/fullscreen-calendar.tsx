@@ -393,7 +393,6 @@ export function FullScreenCalendar({ data: initialData, onClose }: FullScreenCal
                   className={cn(
                     "relative flex flex-col border-b border-r border-slate-800/30 p-1.5 text-left transition-colors min-h-[90px] cursor-pointer",
                     idx === 0 && colStartClasses[getDay(day)],
-                    !inMonth && "bg-surface-base/30",
                     isSelected && "bg-cyan-500/5 ring-1 ring-inset ring-cyan-500/30",
                     !isSelected && "hover:bg-surface-raised/30",
                   )}

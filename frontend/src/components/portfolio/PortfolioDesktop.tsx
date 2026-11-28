@@ -210,7 +210,7 @@ export default function PortfolioDesktop() {
                   ) : (
                     <div className="max-h-[420px] overflow-auto">
                       <table className="w-full text-sm">
-                        <thead className="sticky top-0 bg-surface-base">
+                        <thead className="sticky top-0 bg-chrome">
                           <tr className="whitespace-nowrap text-left text-[11px] uppercase tracking-wide text-fg-muted">
                             <th className="px-4 py-2 font-medium">Date</th>
                             <th className="px-3 py-2 font-medium">Type</th>

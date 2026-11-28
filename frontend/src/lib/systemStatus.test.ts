@@ -60,6 +60,9 @@ describe('pillView', () => {
 it('pollInterval backs off to 10 s after an error', () => {
   expect(pollInterval(false)).toBe(1000)
   expect(pollInterval(true)).toBe(10000)
+  // nobody looking at the details: 5 s; errors still back off to 10 s
+  expect(pollInterval(false, false)).toBe(5000)
+  expect(pollInterval(true, false)).toBe(10000)
 })
 
 it('issueServices ignores not_configured and pending', () => {

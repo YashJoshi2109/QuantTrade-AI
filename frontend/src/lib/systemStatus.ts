@@ -43,7 +43,10 @@ export interface SystemStatus {
 }
 
 export const STATUS_PATH = '/api/v1/system/status'
+/** While someone is looking at the details (status page, open popover/sheet). */
 export const POLL_MS = 1_000
+/** Background cadence: the top-bar dot only needs to notice a change within seconds. */
+export const IDLE_POLL_MS = 5_000
 export const ERROR_POLL_MS = 10_000
 export const HISTORY_WINDOW_MS = 5 * 60_000
 
@@ -61,9 +64,14 @@ export async function fetchSystemStatus(signal?: AbortSignal): Promise<SystemSta
   return body
 }
 
-/** Poll cadence: 1 s normally, 10 s after a failed request. */
-export function pollInterval(failed: boolean): number {
-  return failed ? ERROR_POLL_MS : POLL_MS
+/**
+ * Poll cadence: 1 s while the details are on screen (`live`), 5 s otherwise,
+ * 10 s after a failed request. Every open tab polls, so the idle cadence is
+ * what the API sees most of the time.
+ */
+export function pollInterval(failed: boolean, live = true): number {
+  if (failed) return ERROR_POLL_MS
+  return live ? POLL_MS : IDLE_POLL_MS
 }
 
 /** Configured services that are degraded or down. */

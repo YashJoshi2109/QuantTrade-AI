@@ -10,7 +10,7 @@ import { useRef } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
-import BottomNav from '@/components/layout/BottomNav'
+import MobileLayout from '@/components/layout/MobileLayout'
 import { motion, useInView } from 'framer-motion'
 import {
   Globe, BarChart3, Brain, Zap, TrendingUp, Layers, Database,
@@ -84,12 +84,15 @@ function FadeIn({ children, delay = 0 }: { children: React.ReactNode; delay?: nu
 export default function AboutPage() {
   return (
     <>
-      {/* ─── Mobile view ─────────────────────────────── */}
-      <MobileAbout />
+      {/* ─── Mobile view (MobileLayout: status row, footer, bottom nav) ─── */}
+      <MobileLayout className="px-0">
+        <MobileAbout />
+      </MobileLayout>
 
       {/* ─── Desktop / tablet view ───────────────────── */}
+    <div className="hidden md:block">
     <AppLayout>
-      <div className="hidden md:block min-h-screen bg-surface-base -mx-4 md:-mx-6 -my-4 md:-my-6">
+      <div className="min-h-screen bg-surface-base -mx-4 md:-mx-6 -my-4 md:-my-6">
         <div className="max-w-4xl mx-auto px-6 py-16">
 
           {/* HERO */}
@@ -311,6 +314,7 @@ export default function AboutPage() {
         </div>
       </div>
     </AppLayout>
+    </div>
     </>
   )
 }
@@ -335,9 +339,9 @@ function MobileAbout() {
   ]
 
   return (
-    <div className="md:hidden min-h-screen bg-surface-base text-fg-primary flex flex-col pb-28">
+    <div className="text-fg-primary flex flex-col">
       {/* Hero */}
-      <div className="relative overflow-hidden px-5 pt-14 pb-10">
+      <div className="relative overflow-hidden px-5 pt-4 pb-10">
         <div className="absolute inset-0 opacity-20">
           <div className="absolute top-0 left-1/2 -translate-x-1/2 w-96 h-64 bg-cyan-500 rounded-full blur-3xl" />
           <div className="absolute bottom-0 right-0 w-64 h-48 bg-blue-600 rounded-full blur-3xl" />
@@ -435,15 +439,15 @@ function MobileAbout() {
       <div className="px-5 mb-6">
         <div className="bg-amber-500/5 border border-amber-500/15 rounded-2xl p-4">
           <div className="flex items-center gap-2 mb-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span className="text-[11px] font-bold text-amber-300">Not investment advice</span>
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300">Not investment advice</span>
           </div>
           <p className="text-[11px] text-fg-muted leading-relaxed">
             All data is sourced from third parties and provided "as is". Market data may be delayed. QuantTrade AI is not a registered investment adviser or broker-dealer.
           </p>
           <p className="text-[11px] text-fg-muted leading-relaxed mt-2">
-            See the <Link href="/methodology" className="text-cyan-500 underline">methodology</Link> and the{' '}
-            <Link href="/glossary" className="text-cyan-500 underline">glossary</Link>.
+            See the <Link href="/methodology" className="text-cyan-700 dark:text-cyan-400 underline">methodology</Link> and the{' '}
+            <Link href="/glossary" className="text-cyan-700 dark:text-cyan-400 underline">glossary</Link>.
           </p>
         </div>
       </div>
@@ -463,8 +467,6 @@ function MobileAbout() {
           Open Dashboard
         </Link>
       </div>
-
-      <BottomNav />
     </div>
   )
 }

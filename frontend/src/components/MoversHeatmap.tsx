@@ -78,7 +78,7 @@ export default function MoversHeatmap({
 }) {
   if (!rows.length) {
     return (
-      <div className={`rounded-lg border border-line-subtle bg-surface-base/40 py-12 text-center text-xs text-fg-muted ${className}`}>
+      <div className={`rounded-lg border border-line-subtle py-12 text-center text-xs text-fg-muted ${className}`}>
         {emptyLabel}
       </div>
     )

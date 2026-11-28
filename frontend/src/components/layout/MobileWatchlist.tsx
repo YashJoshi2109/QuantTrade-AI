@@ -64,7 +64,7 @@ export default function MobileWatchlist() {
   if (!c.authLoading && !c.isAuthenticated) {
     return (
       <div className="space-y-4">
-        <header className="sticky top-0 z-30 border-b border-line-subtle bg-surface-base/95 px-1 pb-2 pt-safe backdrop-blur-xl">
+        <header className="sticky top-0 z-30 border-b border-line-subtle bg-chrome/95 px-1 pb-2 pt-safe backdrop-blur-xl">
           <PageHeading mobile className="text-xl font-semibold text-fg-primary">Marketwatch</PageHeading>
           <p className="text-[11px] text-fg-secondary">Multiple watchlists, live prices, alerts and holdings.</p>
         </header>
@@ -84,7 +84,7 @@ export default function MobileWatchlist() {
 
   return (
     <div className="space-y-3 pb-4">
-      <header className="sticky top-0 z-30 space-y-2 border-b border-line-subtle bg-surface-base/95 px-1 pb-2 pt-safe backdrop-blur-xl">
+      <header className="sticky top-0 z-30 space-y-2 border-b border-line-subtle bg-chrome/95 px-1 pb-2 pt-safe backdrop-blur-xl">
         <div className="flex items-center justify-between">
           <div className="min-w-0">
             <PageHeading mobile className="text-xl font-semibold text-fg-primary">Marketwatch</PageHeading>

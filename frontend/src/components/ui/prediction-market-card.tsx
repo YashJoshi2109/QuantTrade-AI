@@ -125,8 +125,9 @@ export function PredictionMarketCard({
               href={`https://polymarket.com/event/${slug}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-fg-muted hover:text-sky-400 transition-colors"
+              className="-m-3 inline-flex h-11 w-11 shrink-0 items-center justify-center text-fg-muted hover:text-sky-500 transition-colors"
               title="View on Polymarket"
+              aria-label="View on Polymarket"
             >
               <ExternalLink className="w-3 h-3" />
             </a>

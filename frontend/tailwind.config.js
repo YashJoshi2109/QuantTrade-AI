@@ -5,6 +5,8 @@ module.exports = {
     './src/pages/**/*.{js,ts,jsx,tsx,mdx}',
     './src/components/**/*.{js,ts,jsx,tsx,mdx}',
     './src/app/**/*.{js,ts,jsx,tsx,mdx}',
+    // Class strings shared by desktop + mobile live in lib/ (e.g. lib/toneClasses.ts).
+    './src/lib/**/*.{js,ts,jsx,tsx}',
   ],
   theme: {
     extend: {
@@ -55,6 +57,11 @@ module.exports = {
           accent: 'var(--qa-accent)',
           border: 'var(--qa-border)',
         },
+        // Opaque chrome for sticky headers, sheets, tooltips and the bottom nav.
+        // Channel triplet so opacity modifiers work: bg-chrome/90.
+        // Never use bg-surface-base/NN: surface-base is an rgba() var, so the
+        // modifier generates nothing (see src/lib/chromeTokens.test.ts).
+        chrome: 'rgb(var(--surface-chrome) / <alpha-value>)',
         surface: {
           base:    'var(--surface-base)',
           raised:  'var(--surface-raised)',

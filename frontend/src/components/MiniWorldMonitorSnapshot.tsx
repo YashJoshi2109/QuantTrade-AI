@@ -93,9 +93,9 @@ export default function MiniWorldMonitorSnapshot({ continent = 'global' }: { con
       <div className="pointer-events-none absolute -left-12 bottom-0 h-32 w-32 rounded-full bg-blue-500/10 blur-[60px]" />
 
       {/* Header — h-12 to align with dashboard watchlist / heatmap toolbars */}
-      <div className="relative z-10 flex h-12 shrink-0 items-center justify-between border-b border-line-subtle/40 px-4 bg-surface-base/40 backdrop-blur-sm">
+      <div className="relative z-10 flex h-12 shrink-0 items-center justify-between border-b border-line-subtle/40 px-4 backdrop-blur-sm">
         <div className="flex min-w-0 items-center gap-2">
-          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-500/30 bg-surface-base/90 shadow-md shadow-cyan-500/10">
+          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-500/30 shadow-md shadow-cyan-500/10">
             <Globe2 className="h-4 w-4 text-cyan-400" />
           </div>
           <h3 className="truncate text-sm font-bold tracking-tight text-white">
@@ -124,7 +124,7 @@ export default function MiniWorldMonitorSnapshot({ continent = 'global' }: { con
           {/* Globe Glow Background */}
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[90%] h-[90%] bg-blue-500/10 rounded-full blur-3xl -z-10"></div>
           
-          <div className="relative w-full h-full overflow-hidden rounded-full border border-line-subtle shadow-[0_0_50px_rgba(14,165,233,0.15)] bg-surface-base/50 backdrop-blur-sm">
+          <div className="relative w-full h-full overflow-hidden rounded-full border border-line-subtle shadow-[0_0_50px_rgba(14,165,233,0.15)] backdrop-blur-sm">
             {/* Static poster until the WebGL globe is ready (same footprint, no layout shift) */}
             <div
               aria-hidden
@@ -143,24 +143,24 @@ export default function MiniWorldMonitorSnapshot({ continent = 'global' }: { con
 
           {/* Floating Data Points (Mobile & Desktop) */}
           <div className="absolute top-4 left-0 animate-fade-in-up delay-75 pointer-events-none">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-base/80 border border-yellow-500/30 backdrop-blur-md shadow-lg transform -translate-x-4 md:translate-x-0">
-              <Zap className="h-3 w-3 text-yellow-400" />
-              <span className="text-[10px] font-bold text-yellow-100">Macro Events</span>
-              <span className="text-[10px] bg-yellow-500/20 text-yellow-300 px-1 rounded">12</span>
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full border border-yellow-500/40 bg-white/90 dark:bg-slate-950/70 backdrop-blur-md shadow-lg transform -translate-x-4 md:translate-x-0">
+              <Zap className="h-3 w-3 text-amber-600 dark:text-yellow-400" />
+              <span className="text-[11px] font-bold text-amber-800 dark:text-yellow-100">Macro Events</span>
+              <span className="text-[11px] bg-yellow-500/20 text-amber-900 dark:text-yellow-300 px-1 rounded">12</span>
             </div>
           </div>
 
           <div className="absolute bottom-8 right-0 animate-fade-in-up delay-150 pointer-events-none">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-base/80 border border-red-500/30 backdrop-blur-md shadow-lg transform translate-x-4 md:translate-x-0">
-              <ShieldAlert className="h-3 w-3 text-red-400" />
-              <span className="text-[10px] font-bold text-red-100">Risk Zones</span>
-              <span className="text-[10px] bg-red-500/20 text-red-300 px-1 rounded">3</span>
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full border border-red-500/40 bg-white/90 dark:bg-slate-950/70 backdrop-blur-md shadow-lg transform translate-x-4 md:translate-x-0">
+              <ShieldAlert className="h-3 w-3 text-red-600 dark:text-red-400" />
+              <span className="text-[11px] font-bold text-red-700 dark:text-red-100">Risk Zones</span>
+              <span className="text-[11px] bg-red-500/20 text-red-800 dark:text-red-300 px-1 rounded">3</span>
             </div>
           </div>
         </div>
         
         {/* Mobile Instruction */}
-        <div className="md:hidden absolute bottom-2 text-[10px] text-fg-muted flex items-center gap-1 opacity-60">
+        <div className="md:hidden absolute bottom-2 text-[11px] text-fg-muted flex items-center gap-1">
           <Globe2 className="w-3 h-3" />
           Tap full map to interact
         </div>
@@ -187,7 +187,7 @@ export default function MiniWorldMonitorSnapshot({ continent = 'global' }: { con
       </div>
 
       {/* Footer CTA */}
-      <div className="relative z-10 border-t border-line-subtle/40 bg-surface-base/40 p-2 md:bg-transparent md:p-2.5">
+      <div className="relative z-10 border-t border-line-subtle/40 p-2 md:bg-transparent md:p-2.5">
         <Link
           href="/monitor"
           className="flex items-center justify-between gap-3 w-full group/btn p-1"

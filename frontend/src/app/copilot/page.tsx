@@ -15,6 +15,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/contexts/AuthContext'
 import AppLayout from '@/components/AppLayout'
 import BottomNav from '@/components/layout/BottomNav'
+import MobileLayout from '@/components/layout/MobileLayout'
+import CopilotSignedOut from '@/components/copilot/CopilotSignedOut'
 import {
   Activity,
   BarChart3,
@@ -955,7 +957,11 @@ function CopilotInner({ variant }: { variant: 'desktop' | 'mobile' }) {
   // ── Research handoff: ?symbol= (and optional ?q=) ──
   useEffect(() => {
     const { symbol, q } = parseCopilotParams(window.location.search)
-    if (!symbol) return
+    if (!symbol) {
+      // Back from sign-in (CopilotSignedOut): restore the question, do not send it.
+      if (q) setInput((cur) => (cur.trim() ? cur : q))
+      return
+    }
     setPinnedSymbol(symbol)
     setContextLoading(true)
     fetchCopilotContext(symbol)
@@ -1269,26 +1275,16 @@ export default function CopilotPage() {
   if (isLoading) return null
   if (!isAuthenticated) {
     return (
-      <AppLayout>
-        <div className="cp-scope flex min-h-[70vh] items-center justify-center px-4">
-          <div className="w-full max-w-md rounded-2xl border border-[var(--cp-line)] bg-[var(--cp-panel)] p-8 shadow-[var(--cp-shadow)]">
-            <div className="-mx-8 -mt-8 mb-6 overflow-hidden rounded-t-2xl empty:hidden">
-              <CopilotLlmBanner />
-            </div>
-            <h2 className="cp-serif text-[1.75rem] font-semibold leading-tight text-[var(--cp-ink)]">Ask about any US stock.</h2>
-            <p className="mt-3 text-[15px] leading-relaxed text-[var(--cp-ink-2)]">
-              Copilot answers questions about US stocks and cites its sources: filings, financial statements, quotes and news, each with a date.
-              Forecasts are experimental, and nothing here is financial advice.
-            </p>
-            <a
-              href="/auth"
-              className="mt-6 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[var(--cp-accent)] px-6 text-[15px] font-semibold text-[var(--cp-on-accent)] hover:bg-[var(--cp-accent-hover)]"
-            >
-              Sign in to ask a question
-            </a>
-          </div>
+      <>
+        <div className="hidden md:block">
+          <AppLayout>
+            <CopilotSignedOut variant="desktop" />
+          </AppLayout>
         </div>
-      </AppLayout>
+        <MobileLayout hideFooter className="cp-scope bg-[var(--cp-canvas)] pt-2">
+          <CopilotSignedOut variant="mobile" />
+        </MobileLayout>
+      </>
     )
   }
   return (
@@ -1298,11 +1294,12 @@ export default function CopilotPage() {
           <CopilotInner variant="desktop" />
         </AppLayout>
       </div>
+      <h1 className="sr-only">AI Copilot</h1>
       <div className="cp-scope flex h-[100dvh] flex-col overflow-hidden bg-[var(--cp-canvas)] md:hidden">
         <div className="flex flex-1 flex-col overflow-hidden bg-[var(--cp-canvas)] pt-safe">
           <CopilotInner variant="mobile" />
         </div>
-        <div className="h-[80px] shrink-0 bg-[var(--cp-canvas)] pb-safe" />
+        <div className="h-[var(--bottom-nav-h)] shrink-0 bg-[var(--cp-canvas)]" />
         <BottomNav />
       </div>
     </>

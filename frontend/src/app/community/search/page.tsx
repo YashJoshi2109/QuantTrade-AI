@@ -72,7 +72,7 @@ function MobileCommunitySearchContent() {
     <div className="min-h-screen bg-surface-base pb-safe flex flex-col">
         
         {/* Header / Search Bar */}
-        <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe">
+        <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe">
           <div className="flex items-center gap-3 px-3 py-2.5">
             <button 
               onClick={() => router.back()}

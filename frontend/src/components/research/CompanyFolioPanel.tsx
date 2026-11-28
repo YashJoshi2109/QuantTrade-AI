@@ -19,6 +19,7 @@ import type { CompanyOfficer, TickerInfo } from '@/app/api/quotes/ticker/route'
 import { sanitizeTickerInfo } from '@/lib/fundamentalSanity'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { TONE_TEXT, type Tone } from '@/lib/toneClasses'
 import TickerLogo from '@/components/TickerLogo'
 
 /** Display string is treated as “no data” (hide row/cell). */
@@ -57,6 +58,7 @@ interface ReturnMetric {
   thresholds: Readonly<{ good: number; great: number }>
   suffix: string
   invertThreshold?: boolean
+  tone: Tone
 }
 
 function qualityTag(
@@ -67,13 +69,13 @@ function qualityTag(
   if (!value || !isFinite(value)) return { text: '—', bg: 'bg-surface-raised', fg: 'text-fg-muted' }
   const v = Math.abs(value)
   if (invert) {
-    if (v <= thresholds.great) return { text: 'Excellent', bg: 'bg-emerald-500/15', fg: 'text-emerald-400' }
-    if (v <= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: 'text-cyan-400' }
-    return { text: 'High', bg: 'bg-amber-500/15', fg: 'text-amber-400' }
+    if (v <= thresholds.great) return { text: 'Excellent', bg: 'bg-emerald-500/15', fg: TONE_TEXT.positive }
+    if (v <= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: TONE_TEXT.info }
+    return { text: 'High', bg: 'bg-amber-500/15', fg: TONE_TEXT.caution }
   }
-  if (v >= thresholds.great) return { text: 'Strong', bg: 'bg-emerald-500/15', fg: 'text-emerald-400' }
-  if (v >= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: 'text-cyan-400' }
-  return { text: 'Low', bg: 'bg-amber-500/15', fg: 'text-amber-400' }
+  if (v >= thresholds.great) return { text: 'Strong', bg: 'bg-emerald-500/15', fg: TONE_TEXT.positive }
+  if (v >= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: TONE_TEXT.info }
+  return { text: 'Low', bg: 'bg-amber-500/15', fg: TONE_TEXT.caution }
 }
 
 function ReturnsCard({ metrics }: { metrics: ReturnMetric[] }) {
@@ -82,7 +84,7 @@ function ReturnsCard({ metrics }: { metrics: ReturnMetric[] }) {
   return (
     <div className="rounded-lg border border-line-subtle bg-surface-raised p-4 overflow-hidden">
       <h5 className="mb-4 flex items-center gap-2 text-xs font-bold text-fg-primary">
-        <Target className="h-3.5 w-3.5 text-emerald-400" /> Returns &amp; efficiency
+        <Target className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" /> Returns &amp; efficiency
       </h5>
       <div className="space-y-3.5">
         {metrics.map((m, i) => {
@@ -99,10 +101,9 @@ function ReturnsCard({ metrics }: { metrics: ReturnMetric[] }) {
                   <span className={cn('rounded-full px-2 py-0.5 text-[9px] font-bold', tag.bg, tag.fg)}>
                     {tag.text}
                   </span>
-                  <span
-                    className="font-mono text-xs font-extrabold tabular-nums"
-                    style={{ color: m.colors[1] }}
-                  >
+                  {/* Theme-safe tone (the bar keeps the bright gradient; the 400-shade
+                      text was 1.7-2.7:1 on white). */}
+                  <span className={cn('font-mono text-xs font-extrabold tabular-nums', TONE_TEXT[m.tone])}>
                     {m.displayValue}
                   </span>
                 </div>
@@ -213,10 +214,10 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
 
   const recColor = (r: string) =>
     r === 'buy' || r === 'strongBuy'
-      ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-400'
+      ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
       : r === 'sell' || r === 'strongSell'
-        ? 'border-red-500/20 bg-red-500/10 text-red-400'
-        : 'border-amber-500/20 bg-amber-500/10 text-amber-400'
+        ? 'border-red-500/20 bg-red-500/10 text-red-600 dark:text-red-400'
+        : 'border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-400'
 
   const marginBar = (label: string, value: number) => {
     const color =
@@ -228,7 +229,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
           <span
             className={cn(
               'font-mono text-[10px] font-bold',
-              value > 0 ? 'text-emerald-400' : value < 0 ? 'text-red-400' : 'text-fg-muted',
+              value > 0 ? 'text-emerald-700 dark:text-emerald-400' : value < 0 ? 'text-red-600 dark:text-red-400' : 'text-fg-muted',
             )}
           >
             {value.toFixed(1)}%
@@ -295,6 +296,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
       displayValue: fmtPct(info.return_on_equity),
       maxScale: 60,
       colors: ['#F59E0B', '#FBBF24'] as const,
+      tone: 'caution' as const,
       thresholds: { good: 15, great: 25 } as const,
       suffix: '%',
     },
@@ -304,6 +306,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
       displayValue: fmtPct(info.return_on_assets),
       maxScale: 30,
       colors: ['#10B981', '#34D399'] as const,
+      tone: 'positive' as const,
       thresholds: { good: 5, great: 10 } as const,
       suffix: '%',
     },
@@ -313,6 +316,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
       displayValue: fmtPct(info.revenue_growth),
       maxScale: 50,
       colors: ['#06B6D4', '#22D3EE'] as const,
+      tone: 'info' as const,
       thresholds: { good: 10, great: 20 } as const,
       suffix: '%',
     },
@@ -322,6 +326,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
       displayValue: fmtNum(info.beta),
       maxScale: 3,
       colors: ['#8B5CF6', '#A78BFA'] as const,
+      tone: 'accent' as const,
       thresholds: { good: 1.2, great: 0.8 } as const,
       suffix: '',
       invertThreshold: true,
@@ -426,7 +431,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
 
                 <div className="mb-3 flex flex-wrap gap-2">
                   {info.sector && (
-                    <span className="rounded-md border border-violet-500/25 bg-violet-500/10 px-2 py-0.5 text-[10px] font-bold text-violet-300">
+                    <span className="rounded-md border border-violet-500/25 bg-violet-500/10 px-2 py-0.5 text-[10px] font-bold text-violet-700 dark:text-violet-300">
                       {info.sector}
                     </span>
                   )}
@@ -564,7 +569,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
                   <span
                     className={cn(
                       'font-mono text-xs font-bold',
-                      (m as { highlight?: boolean }).highlight ? 'text-emerald-400' : 'text-fg-primary',
+                      (m as { highlight?: boolean }).highlight ? 'text-emerald-700 dark:text-emerald-400' : 'text-fg-primary',
                     )}
                   >
                     {m.value}
@@ -586,7 +591,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
               {marginEntries.length > 0 && (
                 <div className="rounded-lg border border-line-subtle bg-surface-raised p-4">
                   <h5 className="mb-3 flex items-center gap-2 text-xs font-bold text-fg-primary">
-                    <BarChart3 className="h-3.5 w-3.5 text-cyan-400" /> Profitability margins
+                    <BarChart3 className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-400" /> Profitability margins
                   </h5>
                   <div className="space-y-2.5">
                     {marginEntries.map(([label, v]) => (
@@ -601,7 +606,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
               {showBalanceSheetCard && (
                 <div className="rounded-lg border border-line-subtle bg-surface-raised p-4">
                   <h5 className="mb-3 flex items-center gap-2 text-xs font-bold text-fg-primary">
-                    <DollarSign className="h-3.5 w-3.5 text-amber-400" /> Balance sheet &amp; ownership
+                    <DollarSign className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" /> Balance sheet &amp; ownership
                   </h5>
                   <div className="space-y-2">
                     {balanceSheetRows.map((m) => (

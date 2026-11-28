@@ -133,7 +133,7 @@ function Gauge({ signal, title, subtitle, delay = 0 }: GaugeProps) {
   const gradient = SIGNAL_GRADIENTS[signal.color] ?? ['#475569', '#94A3B8']
 
   return (
-    <div className="flex flex-col items-center relative rounded-xl bg-surface-base/40 border border-line-subtle/35 px-2 pt-3 pb-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] transition-colors duration-500 hover:border-line-default/45">
+    <div className="flex flex-col items-center relative rounded-xl border border-line-subtle/35 px-2 pt-3 pb-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] transition-colors duration-500 hover:border-line-default/45">
       <div className="text-center mb-0.5">
         <div className="text-[10px] font-bold text-fg-muted tracking-[0.18em] uppercase">{title}</div>
         {subtitle && <div className="text-[9px] text-fg-muted mt-0.5 leading-snug px-1">{subtitle}</div>}
@@ -216,7 +216,7 @@ export default function TechnicalAnalysisGauge({
 
   if (loading) {
     return (
-      <div className="hud-panel p-6 h-full bg-surface-base/50 flex flex-col justify-center min-h-[320px]">
+      <div className="hud-panel p-6 h-full flex flex-col justify-center min-h-[320px]">
         <div className="h-4 w-48 bg-surface-raised/80 rounded mb-4 animate-pulse" />
         <div className="h-16 w-full bg-surface-raised/40 rounded-xl mb-6 animate-pulse" />
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -292,7 +292,7 @@ export default function TechnicalAnalysisGauge({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-            className="rounded-xl border border-line-subtle bg-surface-base/40 backdrop-blur-sm px-4 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+            className="rounded-xl border border-line-subtle backdrop-blur-sm px-4 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
           >
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-fg-muted">

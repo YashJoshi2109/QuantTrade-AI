@@ -33,7 +33,7 @@ export default function LabMobile() {
       </div>
       <Disclaimer />
 
-      <div className="sticky top-0 z-10 grid grid-cols-[repeat(4,minmax(0,1fr))] gap-1 rounded-xl border border-line-subtle bg-surface-base/95 p-1 backdrop-blur" role="tablist" aria-label="Strategy Lab sections">
+      <div className="sticky top-0 z-10 grid grid-cols-[repeat(4,minmax(0,1fr))] gap-1 rounded-xl border border-line-subtle bg-chrome/95 p-1 backdrop-blur" role="tablist" aria-label="Strategy Lab sections">
         {TABS.map((t) => (
           <button key={t.id} role="tab" type="button" aria-selected={c.tab === t.id} disabled={t.id !== 'builder' && !r}
             onClick={() => c.setTab(t.id)}

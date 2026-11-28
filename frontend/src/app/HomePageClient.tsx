@@ -225,7 +225,7 @@ function WorldIndicesBar({
     role === 'volume' ? 'VOL' : role === 'gainer' ? '↑' : '↓'
 
   return (
-    <div className="relative w-full min-h-[3.25rem] bg-surface-base/80 border-b border-[rgba(0,122,255,0.12)] overflow-hidden">
+    <div className="relative w-full min-h-[3.25rem] bg-chrome/95 border-b border-[rgba(0,122,255,0.12)] overflow-hidden">
       <div className="pointer-events-none absolute left-0 top-0 bottom-0 w-16 z-10 bg-gradient-to-r from-[#0D1117] via-[#0D1117]/90 to-transparent" />
       <div className="pointer-events-none absolute right-0 top-0 bottom-0 w-16 z-10 bg-gradient-to-l from-[#0D1117] via-[#0D1117]/90 to-transparent" />
 
@@ -365,7 +365,7 @@ function ContinentTabBar({
   ))
 
   return (
-    <div className="border-b border-line-subtle bg-surface-base/60">
+    <div className="border-b border-line-subtle">
       <div className="hidden md:flex flex-wrap items-center justify-center gap-1.5 py-2.5 px-4">
         {tabs}
       </div>
@@ -1993,7 +1993,7 @@ function DesktopHome() {
                           <Link
                             key={href}
                             href={href}
-                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-md border border-line-default/50 bg-surface-base/50 hover:border-line-default hover:bg-surface-raised/50 transition-all group"
+                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-md border border-line-default/50 hover:border-line-default hover:bg-surface-raised/50 transition-all group"
                           >
                             <Icon className={`w-3 h-3 shrink-0 ${color}`} />
                             <span className="text-[10px] text-fg-muted group-hover:text-fg-primary transition-colors font-medium truncate">

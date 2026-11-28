@@ -6,6 +6,9 @@ import SystemStatusPill from './SystemStatusPill'
 import CopilotLlmBanner from './CopilotLlmBanner'
 import { SystemStatusProvider } from './SystemStatusProvider'
 
+let mockPath = '/copilot'
+vi.mock('next/navigation', () => ({ usePathname: () => mockPath }))
+
 vi.mock('next/link', () => ({
   default: ({ children, href, ...rest }: { children: ReactNode; href: string }) => (
     <a href={href} {...rest}>
@@ -47,6 +50,7 @@ describe('SystemStatusPill', () => {
     }))
   })
   afterEach(() => {
+    mockPath = '/copilot'
     cleanup()
     vi.unstubAllGlobals()
   })
@@ -82,5 +86,24 @@ describe('SystemStatusPill', () => {
     const pill = await screen.findByTestId('system-status-pill')
     await waitFor(() => expect(pill.getAttribute('data-state')).toBe('down'))
     expect(pill.textContent).toContain('Outage')
+  })
+
+  it('stays a quiet dot when nothing the page depends on is affected', async () => {
+    mockPath = '/glossary'
+    wrap(<SystemStatusPill />)
+    const pill = await screen.findByTestId('system-status-pill')
+    await waitFor(() => expect(pill.getAttribute('data-state')).toBe('degraded'))
+    expect(pill.getAttribute('data-escalated')).toBe('false')
+    expect(pill.textContent).toBe('')
+    // Still announces the real state and still opens the details.
+    expect(pill.getAttribute('aria-label')).toContain('Degraded: 2')
+  })
+
+  it('escalates to the labelled pill on a page that uses the degraded service', async () => {
+    mockPath = '/dividends'
+    wrap(<SystemStatusPill />)
+    const pill = await screen.findByTestId('system-status-pill')
+    await waitFor(() => expect(pill.getAttribute('data-escalated')).toBe('true'))
+    expect(pill.textContent).toContain('Degraded: 2')
   })
 })

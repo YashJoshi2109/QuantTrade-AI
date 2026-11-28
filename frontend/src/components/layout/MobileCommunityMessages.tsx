@@ -97,7 +97,7 @@ function ConversationList({
   return (
     <div className="flex flex-col h-full bg-surface-base">
       {/* Header */}
-      <div className="px-4 pt-safe pt-4 pb-3 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle shrink-0">
+      <div className="px-4 pt-safe pt-4 pb-3 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle shrink-0">
         <div className="flex items-center justify-between mb-3">
           <h1 className="text-xl font-bold text-fg-primary">Messages</h1>
           <Link
@@ -278,7 +278,7 @@ function MessageThread({
   return (
     <div className="flex flex-col h-full bg-surface-base overflow-hidden">
       {/* Thread Header */}
-      <div className="flex items-center gap-3 px-4 pt-safe py-3 border-b border-line-subtle bg-surface-base/95 backdrop-blur-xl shrink-0">
+      <div className="flex items-center gap-3 px-4 pt-safe py-3 border-b border-line-subtle bg-chrome/95 backdrop-blur-xl shrink-0">
         <button
           onClick={onBack}
           className="w-8 h-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90 shrink-0"
@@ -380,7 +380,7 @@ function MessageThread({
       </div>
 
       {/* Input Bar */}
-      <div className="px-3 py-3 border-t border-line-subtle bg-surface-base/95 backdrop-blur-xl shrink-0" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>
+      <div className="px-3 py-3 border-t border-line-subtle bg-chrome/95 backdrop-blur-xl shrink-0" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>
         <div className="flex items-center gap-2">
           <div className="flex-1 flex items-center bg-surface-raised rounded-full border border-line-subtle focus-within:border-blue-500/40 transition-colors">
             <input

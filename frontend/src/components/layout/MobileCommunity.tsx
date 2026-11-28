@@ -1,5 +1,6 @@
 'use client'
 
+import CollapsingHeader from './CollapsingHeader'
 import { useState, useCallback, useEffect, useRef, useMemo, Suspense } from 'react'
 import Link from 'next/link'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -256,43 +257,46 @@ export default function MobileCommunity() {
 
   return (
     <div className="space-y-0 pb-4">
-      {/* ── Sticky Header ── */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe">
-        <div className="flex items-center justify-between px-4 py-2.5">
+      {/* Header: title row pinned; sort tabs and filters collapse on scroll-down */}
+      <CollapsingHeader
+        titleClassName="pt-safe"
+        title={
+        <div className="flex items-center justify-between px-4 py-1.5">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500/20 to-purple-500/20 border border-blue-500/20 flex items-center justify-center">
-              <MessageCircle className="w-4 h-4 text-blue-400" />
+              <MessageCircle className="w-4 h-4 text-blue-600 dark:text-blue-400" />
             </div>
             <div>
               <h1 className="text-[16px] font-bold text-fg-primary leading-tight">Community</h1>
-              <p className="text-[10px] text-fg-muted leading-none">Financial discussions & ideas</p>
+              <p className="text-[11px] text-fg-muted leading-none">Financial discussions & ideas</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
             <Link
               href="/community/search"
               aria-label="Search community"
-              className="w-8 h-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
+              className="w-11 h-11 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
             >
               <Search className="w-4 h-4" />
             </Link>
             <Link
               href="/community/messages"
               aria-label="Messages"
-              className="w-8 h-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
+              className="w-11 h-11 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
             >
               <MessageCircle className="w-4 h-4" />
             </Link>
             <button
               onClick={() => openComposer()}
               aria-label={isAuthenticated ? 'Create a post' : 'Sign in to post'}
-              className="w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center text-[#fff] active:scale-90"
+              className="w-11 h-11 rounded-full bg-blue-600 flex items-center justify-center text-[#fff] active:scale-90"
             >
               <PenSquare className="w-4 h-4" />
             </button>
           </div>
         </div>
-
+        }
+      >
         {/* Sort Tabs */}
         <div className="flex gap-2 px-4 pb-2.5 overflow-x-auto scrollbar-hide" role="tablist" aria-label="Sort posts">
           {SORT_TABS.map(({ key, label, Icon }) => (
@@ -301,7 +305,7 @@ export default function MobileCommunity() {
               role="tab"
               aria-selected={sort === key}
               onClick={() => { setSort(key); if (key !== 'top') setTimeFilter('all') }}
-              className={`flex-shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[11px] font-medium border transition-all active:scale-95 ${
+              className={`flex-shrink-0 inline-flex min-h-[2.25rem] items-center gap-1 px-3 py-1.5 rounded-full text-[12px] font-medium border transition-all active:scale-95 ${
                 sort === key
                   ? 'bg-blue-600 text-[#fff] border-blue-600'
                   : 'bg-surface-raised text-fg-secondary border-line-subtle'
@@ -324,7 +328,7 @@ export default function MobileCommunity() {
                 key={opt.value}
                 onClick={() => setTimeFilter(opt.value)}
                 className={`flex-shrink-0 px-2.5 py-1 rounded-md text-[10px] font-medium transition-colors ${
-                  timeFilter === opt.value ? 'bg-blue-500/15 text-blue-400' : 'text-fg-muted'
+                  timeFilter === opt.value ? 'bg-blue-500/15 text-blue-700 dark:text-blue-400' : 'text-fg-muted'
                 }`}
               >
                 {opt.label}
@@ -333,7 +337,7 @@ export default function MobileCommunity() {
           </div>
         )}
         <ShowBotsToggle checked={showBots} onChange={setShowBots} className="px-4 pb-2" />
-      </header>
+      </CollapsingHeader>
 
       {/* ── Feed ── */}
       <section className="px-2 pt-3 space-y-2">

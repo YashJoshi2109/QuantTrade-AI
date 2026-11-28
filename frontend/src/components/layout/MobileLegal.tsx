@@ -34,7 +34,7 @@ const docs = [
 export default function MobileLegal() {
   return (
     <div className="space-y-4 pb-4">
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
+      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
         <PageHeading mobile className="text-xl font-semibold text-fg-primary">Legal &amp; Privacy</PageHeading>
         <p className="text-[11px] text-fg-secondary">Important disclosures and policies.</p>
       </header>
