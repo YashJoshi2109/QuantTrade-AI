@@ -19,7 +19,10 @@ const CONTACT_EMAIL = 'quanttrade.us@icloud.com'
  * TODO(owner): add the LinkedIn company page, X/Twitter and YouTube channel
  * URLs here once they are confirmed. Do not add placeholder or guessed URLs.
  */
-export const SAME_AS: readonly string[] = ['https://github.com/YashJoshi2109']
+export const SAME_AS: readonly string[] = [
+  'https://www.instagram.com/quanttrade.ai/',
+  'https://github.com/YashJoshi2109',
+]
 
 export const organizationSchema = {
   '@context': 'https://schema.org',

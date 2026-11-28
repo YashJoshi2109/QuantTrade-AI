@@ -38,7 +38,7 @@ describe('JSON-LD', () => {
     const s = JSON.stringify([organizationSchema, websiteSchema, webAppSchema, breadcrumbSchema([{ name: 'A', path: '/a' }])])
     for (const url of s.match(/https:\/\/[^"]+/g) ?? []) {
       const host = new URL(url).host
-      if (host === 'schema.org' || host === 'github.com') continue
+      if (host === 'schema.org' || host === 'github.com' || host === 'www.instagram.com') continue
       expect(host).toBe('www.quanttrade.us')
     }
   })
