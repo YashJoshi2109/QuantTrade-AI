@@ -170,6 +170,13 @@ class ProviderMeter:
                 }
         return out
 
+    def day_count(self, provider: str, day: Optional[str] = None) -> int:
+        """Calls to ``provider`` recorded by this process on ``day`` (UTC, default today)."""
+        day = day or _utc_day(self._clock())
+        with self._lock:
+            st = self._stats.get(provider)
+            return st.day_count if st is not None and st.day == day else 0
+
     def take_unpublished(self) -> Dict[str, int]:
         """Calls recorded since the last call (for the shared daily counter)."""
         with self._lock:

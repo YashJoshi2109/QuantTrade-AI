@@ -28,9 +28,9 @@ def test_auth_failure_hint_does_not_blame_sender():
 
 @pytest.fixture(autouse=True)
 def _reset_cache():
-    es._key_check_cache.update(at=0.0, result=None)
+    es._key_check_cache.update(at=0.0, result=None, details={})
     yield
-    es._key_check_cache.update(at=0.0, result=None)
+    es._key_check_cache.update(at=0.0, result=None, details={})
 
 
 def _keys(monkeypatch, brevo, resend):
@@ -45,20 +45,20 @@ def test_status_not_configured(monkeypatch):
 
 def test_status_ok_when_any_provider_valid(monkeypatch):
     _keys(monkeypatch, "b", "r")
-    monkeypatch.setattr(es, "_key_is_valid", lambda name, key: name == "resend")
+    monkeypatch.setattr(es, "_check_key", lambda name, key: ("ok" if name == "resend" else "rejected", "HTTP 401"))
     assert es.email_provider_status() == "ok"
 
 
 def test_status_degraded_when_all_rejected(monkeypatch):
     _keys(monkeypatch, "b", "r")
-    monkeypatch.setattr(es, "_key_is_valid", lambda name, key: False)
+    monkeypatch.setattr(es, "_check_key", lambda name, key: ("rejected", "HTTP 401 unauthorized"))
     assert es.email_provider_status() == "degraded"
 
 
 def test_status_is_cached(monkeypatch):
     _keys(monkeypatch, "b", None)
     calls = []
-    monkeypatch.setattr(es, "_key_is_valid", lambda name, key: calls.append(name) or True)
+    monkeypatch.setattr(es, "_check_key", lambda name, key: calls.append(name) or ("ok", "HTTP 200"))
     es.email_provider_status()
     es.email_provider_status()
     assert calls == ["brevo"]
