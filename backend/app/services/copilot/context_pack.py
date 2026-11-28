@@ -16,6 +16,10 @@ logger = logging.getLogger(__name__)
 PACK_TTL_S = int(os.getenv("COPILOT_PACK_TTL_S", "60"))
 SOURCE_TIMEOUT_S = float(os.getenv("COPILOT_SOURCE_TIMEOUT_S", "2.5"))
 FILING_TIMEOUT_S = float(os.getenv("COPILOT_FILING_TIMEOUT_S", "3.5"))
+# Live BM25 fallback (Qdrant down / unconfigured) may download + parse a 10-K on
+# a cold cache; the parse keeps running in its thread and is cached for the next
+# request even when this wait times out.
+FILING_FALLBACK_TIMEOUT_S = float(os.getenv("COPILOT_FILING_FALLBACK_TIMEOUT_S", "6"))
 SYNC_BUDGET_S = float(os.getenv("COPILOT_SYNC_BUDGET_S", "8"))
 _CACHE_VERSION = "v2"
 
@@ -60,6 +64,13 @@ async def _timed(name: str, coro: Awaitable[Any], timeout: float, pack: TickerCo
     return None
 
 
+def filing_timeout() -> float:
+    """Short wait while the vector index is healthy, longer when the request
+    will take the live BM25 path (decided from the cached state, no probe)."""
+    from app.services.copilot import vector_health
+    return FILING_TIMEOUT_S if vector_health.cached_available() else max(FILING_TIMEOUT_S, FILING_FALLBACK_TIMEOUT_S)
+
+
 def _cache_key(ticker: str) -> str:
     return f"copilot:pack:{_CACHE_VERSION}:{ticker}"
 
@@ -74,7 +85,7 @@ async def build_pack(rt: ResolvedTicker, sources, *, filings_query: Optional[str
     filings_task = None
     if filings_query and rt.asset_type == "equity":
         filings_task = asyncio.create_task(_timed(
-            "filings", sources.filings(ticker, filings_query, limit=4), FILING_TIMEOUT_S, holder))
+            "filings", sources.filings(ticker, filings_query, limit=4), filing_timeout(), holder))
     if use_cache:
         hit = await _cache_get(_cache_key(ticker))
         if hit:

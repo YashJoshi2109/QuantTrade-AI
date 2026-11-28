@@ -39,6 +39,9 @@ def test_off_ticker_and_model_drift_dropped(monkeypatch):
                                                              _hit("c", "TSLA", model="bedrock:titan:1024")])
     monkeypatch.setattr(retrieval, "_sparse", lambda i, v, f, n: [_hit("d", "TSLA")])
     monkeypatch.setattr(retrieval, "_parents", lambda ids: {})
+    # Qdrant is mocked above: report the (cached) index health as up
+    from app.services.copilot import vector_health
+    monkeypatch.setattr(vector_health, "available", lambda: True)
     out = asyncio.run(retrieval.search_filings("risk", ["TSLA"], limit=5))
     assert {c.ticker for c in out} == {"TSLA"}
     assert {c.id for c in out} == {"filing:a", "filing:d"}

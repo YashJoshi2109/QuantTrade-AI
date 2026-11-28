@@ -346,8 +346,18 @@ class LiveSources:
     # filings ──────────────────────────────────────────────────────────────
     async def filings(self, ticker: str, query: str, *, filing_types: Optional[List[str]] = None,
                       section: Optional[str] = None, limit: int = 4) -> List[FilingChunkFact]:
-        from app.services.copilot.retrieval import search_filings
-        return await search_filings(query, [ticker], filing_types=filing_types, section=section, limit=limit)
+        """Qdrant hybrid search; live BM25 over EDGAR (filings_rag) when the
+        index is unavailable or has nothing for this ticker."""
+        from app.services.copilot.retrieval import VectorIndexUnavailable, search_filings
+        try:
+            hits = await search_filings(query, [ticker], filing_types=filing_types, section=section, limit=limit)
+        except VectorIndexUnavailable:
+            hits = []
+        if hits or os.getenv("COPILOT_FILINGS_FALLBACK", "1").lower() in ("0", "false", "off"):
+            return hits
+        from app.services.copilot.filings_rag import fallback
+        return await asyncio.to_thread(fallback.search, query, ticker, filing_types=filing_types,
+                                       section=section, limit=limit)
 
     # macro ────────────────────────────────────────────────────────────────
     async def macro(self, indicators: List[str]) -> List[MacroFact]:
