@@ -32,6 +32,7 @@ ALLOWED_BACKEND = {
     "app/services/fal_service.py": "_generate → ai_guard.reserve (images / og_images)",
     "app/services/tts_service.py": "synthesize → ai_guard.reserve (tts_chars)",
     "app/services/threat_classification.py": "Groq call gated by ai_guard.reserve_system",
+    "scripts/eval_faithfulness.py": "opt-in judge: ai_guard.reserve/commit per call inside eval_context (eval budget only)",
 }
 # Another agent owns this package (PR #72); it must use reserve_system / the factories.
 EXCLUDED_DIRS: tuple = ()

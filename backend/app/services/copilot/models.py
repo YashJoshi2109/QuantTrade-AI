@@ -285,6 +285,12 @@ class FilingChunkFact(Fact):
     text: str
     score: float = 0.0
     suspicious: bool = False
+    subheading: Optional[str] = None
+    # span of ``text`` in the parsed filing document (v3 index); not financial
+    # numbers, so excluded from the model payload / numeric grounding pool
+    document: Optional[str] = Field(None, exclude=True)
+    char_start: Optional[int] = Field(None, exclude=True)
+    char_end: Optional[int] = Field(None, exclude=True)
 
     def label(self) -> str:
         return f"{self.ticker} {self.filing_type} {self.fiscal_year or ''} · {self.section or 'filing'}".strip()

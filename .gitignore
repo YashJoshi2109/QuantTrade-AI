@@ -51,6 +51,9 @@ data/raw/
 data/processed/
 *.csv
 *.parquet
+# retrieval eval: local embedding cache (fixtures/ + cases.jsonl are tracked)
+backend/tests/copilot/retrieval_eval/.cache/
+
 # small recorded test fixtures (public datasets) are tracked
 !backend/tests/public_data/fixtures/*.csv
 

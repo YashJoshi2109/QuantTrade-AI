@@ -238,7 +238,12 @@ def llm_status(user: User = Depends(require_auth)):
     return {"answer_chain": chain, "active_provider": chain[0]["provider"] if chain else "none",
             "active_model": chain[0]["model"] if chain else "No LLM provider configured",
             "helper_model": BEDROCK_HAIKU_MODEL, "embedding": embedding_spec().key,
-            "rerank": rerank_configured()}
+            "rerank": rerank_configured(), "rerank_mode": _rerank_mode()}
+
+
+def _rerank_mode() -> str:
+    from app.services.copilot.retrieval import rerank_mode
+    return rerank_mode()
 
 
 def _require_admin(user: User = Depends(require_auth)) -> User:

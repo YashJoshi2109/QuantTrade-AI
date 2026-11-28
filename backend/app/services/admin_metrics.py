@@ -10,7 +10,8 @@ that can fail a user request):
   * status_history_loop(): every SNAPSHOT_EVERY_S the status leader stores a
     system_status_snapshots row and an ops_events row per status transition.
   * record_deploy(): an ops_events "deploy" row when GIT_SHA changes.
-  * record_copilot_trace(trace): one copilot_request_metrics row per request.
+  * record_copilot_trace(trace): one copilot_request_metrics row per request,
+    plus one copilot_request_telemetry row when a model was called.
 
 DB writes go through one background thread with their own session.
 """
@@ -303,19 +304,63 @@ def copilot_row(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def telemetry_row(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """copilot_request_telemetry row from a request trace; None when the
+    request never reached a language model (canned answers)."""
+    if not data.get("llm_calls"):
+        return None
+    from app.services import ai_guard
+    stages = data.get("stages_ms") or {}
+    tools = data.get("tools") or []
+    rt = [t for t in tools if _is_retrieval_tool(str(t.get("name")))]
+    u = data.get("usage") or {}
+    model = data.get("model") or None
+    tin, tout = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+    cr, cw = int(u.get("cache_read_tokens") or 0), int(u.get("cache_write_tokens") or 0)
+    cost = None
+    if model and (tin or tout or cr or cw):
+        cost = round(ai_guard.estimate_cost(model, input_tokens=tin, output_tokens=tout,
+                                            cache_read_tokens=cr, cache_write_tokens=cw), 6)
+    paths = data.get("retrieval_paths") or []
+    err = data.get("error")
+    return {
+        "request_id": (data.get("request_id") or None) and str(data.get("request_id"))[:64],
+        "user_id": data.get("user_id") if isinstance(data.get("user_id"), int) else None,
+        "provider": (data.get("provider") or None) and str(data.get("provider"))[:32],
+        "model": model and str(model)[:120],
+        "deep": bool(data.get("deep")),
+        "ok": not err,
+        "error": (err or None) and str(err)[:64],
+        "ttft_ms": stages.get("first_token"),
+        "total_ms": stages.get("total"),
+        "input_tokens": tin, "output_tokens": tout, "cache_read_tokens": cr, "cache_write_tokens": cw,
+        "cost_usd": cost,
+        "llm_calls": int(data.get("llm_calls") or 0),
+        "tool_calls": len(tools),
+        "retrieval_calls": len(rt),
+        "retrieval_path": "+".join(sorted(paths))[:48] if paths else None,
+        "retrieval_ms": sum(int(t.get("ms") or 0) for t in rt) if rt else None,
+        "citations": len(data.get("cited") or []),
+        "grounding_failures": len(data.get("invalid_citations") or []) + len(data.get("unverified_numbers") or []),
+    }
+
+
 def record_copilot_trace(data: Dict[str, Any]) -> None:
     try:
         row = copilot_row(data)
+        trow = telemetry_row(data)
     except Exception:  # noqa: BLE001
         return
 
     def _write():
-        from app.models.admin import CopilotRequestMetric
+        from app.models.admin import CopilotRequestMetric, CopilotRequestTelemetry
         s = _session()
         if s is None:
             return
         try:
             s.add(CopilotRequestMetric(**row))
+            if trow is not None:
+                s.add(CopilotRequestTelemetry(**trow))
             s.commit()
         finally:
             s.close()

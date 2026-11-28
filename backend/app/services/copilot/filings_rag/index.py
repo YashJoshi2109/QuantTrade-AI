@@ -17,6 +17,7 @@ fusion (k = 60); the excerpt is still the local verbatim span.
 """
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from collections import Counter
@@ -32,6 +33,21 @@ CHUNK_WORDS = 220
 SUBHEADING_MAX_WORDS = 40
 
 
+TABLE_ROWS = 20                 # markdown rows per table chunk (header repeated in each)
+# sections whose tables are financial data (10-K Items 5/7/7A/8/15, 10-Q Part I Items 1-3, Part II Item 2)
+TABLE_SECTIONS = {"10-K": {("II", "5"), ("II", "7"), ("II", "7A"), ("II", "8"), ("IV", "15")},
+                  "10-Q": {("I", "1"), ("I", "2"), ("I", "3"), ("II", "2")}}
+_DIGIT = re.compile(r"\d")
+_ALPHA = re.compile(r"[A-Za-z]")
+# column headers: "2026", "FY2025", "June 30, 2026", "September 26,2026", "Jan 25, 2026"
+_PERIOD = re.compile(r"(?:[A-Za-z]{3,9}\.?\s*\d{1,2},\s*)?(?:FY\s*|Fiscal\s*)?(?:19|20)\d{2}", re.I)
+
+
+def _is_value(cell: str) -> bool:
+    """A table value (has a digit and is not a period / year column header)."""
+    return bool(_DIGIT.search(cell)) and not _PERIOD.fullmatch(cell.strip())
+
+
 @dataclass
 class Chunk:
     start: int
@@ -41,15 +57,21 @@ class Chunk:
     page: Optional[int] = None
     page_label: Optional[str] = None
     anchor: Optional[str] = None
+    kind: str = "text"                   # text | table
+    block: int = 0                       # sub-heading block id (text chunks between two sub-headings)
+    table_md: Optional[str] = None       # table chunks: markdown rows (header repeated)
+
+
+def _is_heading(doc: ParsedDoc, i: int) -> bool:
+    """An emphasized short line that is not a table row (bold column headers are not sub-headings)."""
+    return doc.line_emph[i] and not doc.in_table(i) and len(doc.line(i).split()) <= SUBHEADING_MAX_WORDS
 
 
 def _subheading(doc: ParsedDoc, section: Section, line: int) -> Optional[str]:
     """Closest emphasized short line at or above ``line`` inside the section."""
     for i in range(line, section.start_line, -1):
-        if doc.line_emph[i]:
-            t = doc.line(i)
-            if len(t.split()) <= SUBHEADING_MAX_WORDS:
-                return t
+        if _is_heading(doc, i):
+            return doc.line(i)
     return None
 
 
@@ -60,6 +82,7 @@ def chunk_section(doc: ParsedDoc, section: Section, max_words: int = CHUNK_WORDS
     cur_s = cur_e = None
     cur_line = 0
     words = 0
+    block_starts: List[int] = [section.start_line]
 
     def flush():
         nonlocal cur_s, cur_e, words
@@ -74,9 +97,10 @@ def chunk_section(doc: ParsedDoc, section: Section, max_words: int = CHUNK_WORDS
             continue
         a, b = doc.line_starts[i], doc.line_end(i)
         w = len(doc.text[a:b].split())
-        heading = doc.line_emph[i] and w <= SUBHEADING_MAX_WORDS
-        if heading and cur_s is not None and words > 30:
-            flush()
+        if _is_heading(doc, i):
+            if cur_s is not None and words > 30:
+                flush()
+            block_starts.append(i)
         if w > max_words:
             flush()
             sa = sb = None
@@ -103,9 +127,124 @@ def chunk_section(doc: ParsedDoc, section: Section, max_words: int = CHUNK_WORDS
     out = []
     for s, e, ln in spans:
         page, label = doc.page_at(s)
+        block = bisect.bisect_right(block_starts, ln) - 1
         out.append(Chunk(s, e, section, _subheading(doc, section, ln), page, label,
-                         doc.anchor_near(s) or section.anchor))
+                         doc.anchor_near(s) or section.anchor, block=section.start_line * 10_000 + block))
     return out
+
+
+def _md_row(cells: Sequence[str], n: int) -> str:
+    cells = [c.replace("|", "/") for c in cells] + [""] * (n - len(cells))
+    return "| " + " | ".join(cells[:n]) + " |"
+
+
+def table_chunks(doc: ParsedDoc, section: Section, form: str) -> List[Chunk]:
+    """Financial tables of a 10-K / 10-Q section as row-wise markdown chunks.
+
+    ``start``/``end`` cover the table's rows in ``doc.text`` (the verbatim,
+    space-joined rendering, used for citations); ``table_md`` holds the same
+    rows as markdown with the column header repeated in every chunk (used for
+    embedding, BM25 and the model's context)."""
+    from app.services.copilot.filings_rag.parse import form_family
+    if (section.part, section.item) not in TABLE_SECTIONS.get(form_family(form), set()):
+        return []
+    out: List[Chunk] = []
+    for t0, t1 in doc.tables:
+        if t0 < section.start_line or t1 > section.end_line:
+            continue
+        rows = [i for i in range(t0, t1) if not doc.is_furniture(i)]
+        data = [i for i in rows if len(doc.line_cells.get(i) or []) >= 2
+                and _ALPHA.search(doc.line_cells[i][0]) and any(_is_value(c) for c in doc.line_cells[i][1:])]
+        if len(data) < 2:
+            continue
+        ncols = max(len(doc.line_cells[i]) for i in data)
+        first = data[0]
+        header = [i for i in rows if i < first and doc.line_cells.get(i)]
+        head_md = []
+        for i in header[-2:]:
+            cells = doc.line_cells[i]
+            head_md.append(_md_row(([""] * (ncols - len(cells))) + cells if len(cells) < ncols else cells, ncols))
+        if not head_md:
+            head_md.append(_md_row([""] * ncols, ncols))
+        head_md.insert(1, "|" + "---|" * ncols)
+        body = [i for i in rows if i >= first]
+        cap = None
+        for j in range(t0 - 1, max(section.start_line, t0 - 3) - 1, -1):
+            if not doc.is_furniture(j) and not doc.in_table(j):
+                ln = doc.line(j)
+                if len(ln) <= 300 and (ln.endswith(":") or "table" in ln.lower() or _is_heading(doc, j)):
+                    cap = ln
+                break
+        for k in range(0, len(body), TABLE_ROWS):
+            part = body[k:k + TABLE_ROWS]
+            md_rows = [_md_row(doc.line_cells[i], ncols) if doc.line_cells.get(i)
+                       else _md_row(["**" + doc.line(i)[:200] + "**"], ncols) for i in part]
+            md = "\n".join(([cap] if cap else []) + head_md + md_rows)
+            a, b = doc.line_starts[part[0]], doc.line_end(part[-1])
+            page, label = doc.page_at(a)
+            out.append(Chunk(a, b, section, _subheading(doc, section, part[0]), page, label,
+                             doc.anchor_near(a) or section.anchor, kind="table", block=-1, table_md=md))
+    return out
+
+
+def document_chunks(doc: ParsedDoc, sections: Sequence[Section], form: str,
+                    tables: bool = True) -> List[Chunk]:
+    """All chunks of a filing document: section-bounded text chunks in document
+    order, then the markdown table chunks of its financial sections."""
+    out = [c for s in sections for c in chunk_section(doc, s)]
+    if tables:
+        out += [c for s in sections for c in table_chunks(doc, s, form)]
+    return out
+
+
+def context_header(company: Optional[str], form: Optional[str], fiscal_year: Optional[int],
+                   section: Optional[str], subheading: Optional[str]) -> str:
+    """Retrieval-only context prepended to a chunk before embedding and BM25
+    (never shown to users): "{company} {form} FY{fy} · {section} · {subheading}"."""
+    head = " ".join(x for x in (company or "", form or "", f"FY{fiscal_year}" if fiscal_year else "") if x)
+    return " · ".join(x for x in (head, section or "", subheading or "") if x)
+
+
+def chunk_body(doc: ParsedDoc, c: Chunk) -> str:
+    """What a chunk says: its verbatim text, or the markdown rows of a table chunk."""
+    return c.table_md if c.table_md else doc.text[c.start:c.end]
+
+
+def neighbours(chunks: Sequence[Chunk], i: int) -> Tuple[Optional[int], Optional[int]]:
+    """Indices of the previous / next text chunk inside the same sub-heading block
+    (expansion never crosses a sub-heading or section boundary)."""
+    c = chunks[i]
+    if c.kind != "text":
+        return None, None
+    prev = i - 1 if i > 0 and chunks[i - 1].kind == "text" and chunks[i - 1].block == c.block else None
+    nxt = i + 1 if i + 1 < len(chunks) and chunks[i + 1].kind == "text" and chunks[i + 1].block == c.block else None
+    return prev, nxt
+
+
+def expand_span(chunks: Sequence[Chunk], i: int, max_words: int, doc: ParsedDoc) -> Tuple[int, int]:
+    """(first, last) chunk indices around hit ``i``, grown one neighbour at a time
+    (next first: the text after a hit usually completes it) inside the hit's
+    sub-heading block, while the stitched text stays under ``max_words``."""
+    lo = hi = i
+    words = len(doc.text[chunks[i].start:chunks[i].end].split())
+    grew = True
+    while grew:
+        grew = False
+        for side in ("next", "prev"):
+            p, n = neighbours(chunks, hi if side == "next" else lo)
+            j = n if side == "next" else p
+            if j is None:
+                continue
+            w = len(doc.text[chunks[j].start:chunks[j].end].split())
+            if words + w > max_words:
+                continue
+            words += w
+            if side == "next":
+                hi = j
+            else:
+                lo = j
+            grew = True
+    return lo, hi
 
 
 class BM25Index:
@@ -142,10 +281,10 @@ class BM25Index:
         return res[:top]
 
 
-def chunk_tokens(doc: ParsedDoc, c: Chunk) -> List[str]:
-    # the sub-heading / section title count as context words for ranking only
-    ctx = " ".join(x for x in (c.section.title, c.subheading) if x)
-    return bm25.tokenize(ctx + " " + doc.text[c.start:c.end])
+def chunk_tokens(doc: ParsedDoc, c: Chunk, header: Optional[str] = None) -> List[str]:
+    # the contextual header (default: section title + sub-heading) counts for ranking only
+    ctx = header if header is not None else " ".join(x for x in (c.section.title, c.subheading) if x)
+    return bm25.tokenize(ctx + " " + chunk_body(doc, c))
 
 
 def rrf(rankings: Sequence[Sequence[int]], k: int = 60) -> List[Tuple[int, float]]:

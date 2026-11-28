@@ -1,20 +1,26 @@
 #!/usr/bin/env python
 """Rebuild the copilot's Qdrant SEC filing index (after a Qdrant cluster was
-resumed, recreated or pointed somewhere new).
+resumed, recreated or pointed somewhere new, or after a chunking change).
 
 Runs the same code as the news-worker refresh (app.services.copilot.sec_refresh):
-creates the collections when missing, then indexes, per ticker, the latest 10-K,
-last 3 10-Qs and last 2 8-Ks.  Embeddings go through the guarded embedder on the
-system budget (LLM_SYSTEM_DAILY_BUDGET_USD); a budget stop ends the run and the
-next run continues where it stopped.
+creates the collection when missing (default ``sec_chunks_v3``, override with
+COPILOT_CHUNKS_COLLECTION or --collection), then indexes, per ticker, the latest
+10-K, last 3 10-Qs and last 2 8-Ks (+ EX-99 press releases of earnings 8-Ks)
+through filings_rag (EDGAR with the declared User-Agent, parse, sections,
+unified chunker + table chunks, contextual headers).  Embeddings go through
+the guarded embedder on the system budget (LLM_SYSTEM_DAILY_BUDGET_USD); a
+budget stop ends the run and the next run continues where it stopped.
 
-The worker remembers indexed accessions in Redis (``copilot:sec:seen:{TICKER}``).
-A NEW (empty) cluster needs ``--reset-seen`` or nothing is re-indexed; a resumed
-cluster that kept its data does not.
+The worker remembers indexed accessions in Redis per collection
+(``copilot:sec:seen:{collection}:{TICKER}``), so a NEW collection name starts
+empty by itself.  A new (empty) cluster under the SAME collection name needs
+``--reset-seen`` or nothing is re-indexed; a resumed cluster that kept its data
+does not.
 
   # inside the news-worker or backend container on the app host
   python scripts/reindex_copilot_filings.py --check            # connectivity + counts only
-  python scripts/reindex_copilot_filings.py --reset-seen       # full rebuild, default universe
+  python scripts/reindex_copilot_filings.py                    # build sec_chunks_v3, default universe
+  python scripts/reindex_copilot_filings.py --reset-seen       # full rebuild of the current collection
   python scripts/reindex_copilot_filings.py --tickers AAPL MSFT --reset-seen
 
 Exit code 0 = done, 2 = Qdrant unreachable, 3 = stopped early (budget / embedder).
@@ -53,9 +59,14 @@ async def main(argv=None) -> int:
     ap.add_argument("--tickers", nargs="*", help="default: static universe + recently viewed + queued")
     ap.add_argument("--reset-seen", action="store_true", help="forget indexed accessions (needed for a new cluster)")
     ap.add_argument("--check", action="store_true", help="probe Qdrant and print counts, index nothing")
+    ap.add_argument("--collection", help="Qdrant collection (default: COPILOT_CHUNKS_COLLECTION or sec_chunks_v3)")
     a = ap.parse_args(argv)
+    if a.collection:
+        os.environ["COPILOT_CHUNKS_COLLECTION"] = a.collection   # before sec_index is imported
 
     _inject_secrets()
+    from app.services.copilot.sec_index import CHUNKS_COLLECTION
+    print(f"collection: {CHUNKS_COLLECTION}")
     from app.services.copilot import vector_health
     st = vector_health.refresh(force=True)
     print(json.dumps({"qdrant": st["status"], "detail": st.get("detail")}))
@@ -80,7 +91,7 @@ async def main(argv=None) -> int:
     tickers = [t.upper() for t in a.tickers] if a.tickers else None
     if a.reset_seen and redis is not None:
         keys = [sec_refresh._seen_key(t) for t in (tickers or [])] if tickers else \
-            [k async for k in redis.scan_iter(match="copilot:sec:seen:*")]
+            [k async for k in redis.scan_iter(match=sec_refresh._seen_key("*"))]
         if keys:
             await redis.delete(*keys)
         print(f"reset {len(keys)} seen-set key(s)")

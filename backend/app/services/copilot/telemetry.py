@@ -10,6 +10,7 @@ installed:
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -27,12 +28,41 @@ if not logger.handlers and not logging.getLogger().handlers:
     logger.propagate = False
 
 
+_CURRENT: "contextvars.ContextVar[Optional[Trace]]" = contextvars.ContextVar("copilot_trace", default=None)
+
+
+def note_retrieval(path: str) -> None:
+    """Record which filing-retrieval path served this request ("vector",
+    "bm25_fallback", "bm25_live" ...); a no-op outside a copilot request."""
+    t = _CURRENT.get()
+    if t is not None:
+        paths = t.data.setdefault("retrieval_paths", [])
+        if path not in paths:
+            paths.append(path)
+
+
 class Trace:
     def __init__(self, request_id: str, user_id: Optional[int]):
         self.t0 = time.perf_counter()
         self.data: Dict[str, Any] = {"request_id": request_id, "user_id": user_id,
                                      "stages_ms": {}, "tools": [], "doc_ids": [],
-                                     "llm_calls": 0, "rounds": 0}
+                                     "llm_calls": 0, "rounds": 0,
+                                     "usage": {"input_tokens": 0, "output_tokens": 0,
+                                               "cache_read_tokens": 0, "cache_write_tokens": 0}}
+        _CURRENT.set(self)
+
+    def usage(self, msg: Any) -> None:
+        """Add one model turn's provider usage (uncached in / out / cache read / write)."""
+        try:
+            from app.services.ai_guard import usage_breakdown_from_langchain
+            u = usage_breakdown_from_langchain(msg)
+        except Exception:  # noqa: BLE001 — usage accounting never breaks a request
+            return
+        d = self.data["usage"]
+        d["input_tokens"] += u.input_tokens
+        d["output_tokens"] += u.output_tokens
+        d["cache_read_tokens"] += u.cache_read_tokens
+        d["cache_write_tokens"] += u.cache_write_tokens
 
     @contextlib.contextmanager
     def stage(self, name: str):

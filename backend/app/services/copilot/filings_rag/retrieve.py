@@ -8,7 +8,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from app.services.copilot import bm25
 from app.services.copilot.filings_rag.facts import FilingExcerptFact
-from app.services.copilot.filings_rag.index import BM25Index, locate, rrf
+from app.services.copilot.filings_rag.index import BM25Index, expand_span, locate, rrf
 from app.services.copilot.filings_rag.parse import sentence_spans
 from app.services.copilot.filings_rag.store import FilingRef, FilingsService, LoadedDoc
 
@@ -63,6 +63,20 @@ def select_docs(svc: FilingsService, ticker: str, forms: Sequence[str], filings_
     return sel
 
 
+def dedupe_overlaps(ranking: Sequence, span) -> List:
+    """Keep the ranking order but drop an item whose (doc, start, end) span
+    overlaps a better-ranked one (a table chunk and the text chunk holding the
+    same rows, or neighbouring expansions)."""
+    kept, spans = [], []
+    for item in ranking:
+        d, a, b = span(item)
+        if any(d == d2 and a < b2 and a2 < b for d2, a2, b2 in spans):
+            continue
+        kept.append(item)
+        spans.append((d, a, b))
+    return kept
+
+
 def _query_sentences(ld: LoadedDoc, start: int, end: int, q: set) -> List[str]:
     scored = []
     for a, b in sentence_spans(ld.doc.text, start, end):
@@ -77,11 +91,15 @@ def _query_sentences(ld: LoadedDoc, start: int, end: int, q: set) -> List[str]:
 
 def retrieve(svc: FilingsService, sel: Selection, query: str, *, sections: Optional[Sequence[str]] = None,
              limit: int = 5, vector_hits: Optional[Sequence[Tuple[str, str]]] = None,
-             pattern: Optional[re.Pattern] = None) -> List[FilingExcerptFact]:
+             pattern: Optional[re.Pattern] = None, expand_words: int = 0) -> List[FilingExcerptFact]:
     """Top passages across the selected documents.
 
-    ``vector_hits`` = [(accession, text)] from the Qdrant hybrid index, in rank
-    order; each is mapped back onto the local chunk containing it."""
+    ``vector_hits`` = [(accession, text[, char_start, document])] from the
+    Qdrant hybrid index, in rank order; each is mapped back onto the local
+    chunk containing it (by char offset when the v3 index supplies one, else by
+    locating the text).  ``expand_words`` > 0 grows each text hit with its
+    neighbours inside the same sub-heading block (index.expand_span); the
+    excerpt stays a verbatim slice of the document."""
     flat: List[Tuple[LoadedDoc, int]] = []
     toks: List[List[str]] = []
     for ld in sel.docs:
@@ -114,15 +132,21 @@ def retrieve(svc: FilingsService, sel: Selection, query: str, *, sections: Optio
         vec: List[int] = []
         flat_pos = {(id(ld), ci): i for i, (ld, ci) in enumerate(flat)}
         flat_text = {}                       # "\n" -> " " keeps offsets identical
-        for acc, text in vector_hits:
+        for hit in vector_hits:
+            acc, text = hit[0], hit[1]
+            start = hit[2] if len(hit) > 2 else None          # v3 index: char span in the same parse
+            document = hit[3] if len(hit) > 3 else None
             for ld in sel.docs:
-                if ld.ref.accession != acc:
+                if ld.ref.accession != acc or (document and ld.document != document):
                     continue
-                t = flat_text.setdefault(id(ld), ld.doc.text.replace("\n", " "))
-                pos = locate(t, text)
+                if start is not None and document:
+                    pos = int(start)
+                else:
+                    t = flat_text.setdefault(id(ld), ld.doc.text.replace("\n", " "))
+                    pos = locate(t, text)
                 if pos < 0:
                     continue
-                ci = next((k for k, c in enumerate(ld.chunks) if c.start <= pos < c.end), None)
+                ci = next((k for k, c in enumerate(ld.chunks) if c.start <= pos < c.end and c.kind == "text"), None)
                 i = flat_pos.get((id(ld), ci))
                 if i is not None and i not in vec:
                     vec.append(i)
@@ -131,9 +155,17 @@ def retrieve(svc: FilingsService, sel: Selection, query: str, *, sections: Optio
             ranking = [i for i, _ in rrf([bm, vec])]
     out: List[FilingExcerptFact] = []
     qset = set(q)
-    for i in ranking[:limit]:
+    for i in dedupe_overlaps(ranking, lambda i: (id(flat[i][0]), flat[i][0].chunks[flat[i][1]].start,
+                                                 flat[i][0].chunks[flat[i][1]].end))[:limit]:
         ld, ci = flat[i]
         c = ld.chunks[ci]
-        out.append(svc.excerpt(ld, c.start, c.end, chunk=c, score=round(scores[i], 4),
+        a, b = c.start, c.end
+        if expand_words and c.kind == "text":
+            lo, hi = expand_span(ld.chunks, ci, expand_words, ld.doc)
+            a, b = ld.chunks[lo].start, ld.chunks[hi].end
+            if any(x.accession == ld.ref.accession and x.document == ld.document and a < x.char_end
+                   and x.char_start < b for x in out):
+                a, b = c.start, c.end                 # the expansion would overlap a better hit
+        out.append(svc.excerpt(ld, a, b, chunk=c, score=round(scores[i], 4),
                                matched_sentences=_query_sentences(ld, c.start, c.end, qset) or None))
     return out
