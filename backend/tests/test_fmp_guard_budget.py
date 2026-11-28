@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -141,10 +142,14 @@ def test_quota_resets_at_utc_midnight(monkeypatch, key):
     assert len(http.calls) == 2
 
 
+# Source-code scan for the FMP host (not URL validation).
+_FMP_HOST_RE = re.compile(r"financialmodelingprep\.com")
+
+
 def test_backend_never_calls_fmp_outside_the_guard():
     root = pathlib.Path(fg.__file__).resolve().parents[1]
     hits = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
-                  if "financialmodelingprep.com" in p.read_text(errors="ignore"))
+                  if _FMP_HOST_RE.search(p.read_text(errors="ignore")))
     # fmp_guard makes the calls; provider_meter only maps the host to "fmp";
     # fmp_client keeps a base-URL constant but calls through the guard.
     assert hits == ["services/fmp_client.py", "services/fmp_guard.py", "services/provider_meter.py"]
