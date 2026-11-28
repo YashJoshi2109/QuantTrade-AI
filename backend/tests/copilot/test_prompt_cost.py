@@ -15,7 +15,7 @@ from app.services.ai_guard import GuardContext
 from app.services.copilot.evalkit import FixtureSources, ScriptedLLM, fixture_db
 from app.services.copilot.prompt import (cache_call_kwargs, history_messages, system_message,
                                          system_prompt, user_turn)
-from app.services.copilot.tools import lc_tools
+from app.services.copilot.tools import CORE_TOOLS, TOOL_PROFILES, lc_tools, select_tool_profile
 from .prod_like import prod_like_history, prod_like_pack
 
 QUESTION = "What is Apple's P/E and how did revenue grow last quarter?"
@@ -26,8 +26,12 @@ def _est(s: str) -> int:
 
 
 def _prompt_parts(with_filings: bool):
+    """The prompt the engine really sends for QUESTION: a simple (non-deep)
+    question binds the fixed ``core`` tool profile, not all 38 tool schemas."""
     pack = prod_like_pack(with_filings=with_filings)
-    prefix = system_prompt() + json.dumps(lc_tools(), separators=(",", ":"))
+    profile = select_tool_profile(QUESTION, deep=False)
+    assert profile == "core"
+    prefix = system_prompt() + json.dumps(lc_tools(profile=profile), separators=(",", ":"))
     hist = "".join(c for _, c in history_messages(prod_like_history()))
     turn = user_turn(QUESTION, [pack])
     return prefix, hist, turn
@@ -36,8 +40,18 @@ def _prompt_parts(with_filings: bool):
 # ── prompt budget ────────────────────────────────────────────────────────────
 # Before the trim a production-sized AAPL pack + history was ~8.2k tokens per
 # model call (~10.1k with filing passages), re-sent on every tool round.
+#
+# Re-baselined 2026-11 (tool profiles).  The 4.6k / 6.0k totals were set when
+# the prefix was ~1.2k tokens (9 tools, shorter system prompt).  Since then the
+# system prompt grew to ~0.9k and the catalogue to 38 tools (~5.5k of schemas),
+# so every call carried a ~6.4k prefix (totals 9.2k / 10.7k, these tests failed).
+# Requests now bind one fixed tool profile; a simple question gets ``core``
+# (11 tools, ~1.2k), so the prefix is ~2.1k and the totals ~5.0k / ~6.5k.
+# The totals are raised to 5.2k / 6.6k: the extra ~0.4-0.6k over the old budget
+# is the cached prefix (read at 0.1x, 0.05x on Sonnet 5.5).  The UNCACHED
+# budgets, which drive cost, are unchanged (3.4k / 4.8k).
 
-@pytest.mark.parametrize("with_filings,budget,uncached_budget", [(False, 4600, 3400), (True, 6000, 4800)])
+@pytest.mark.parametrize("with_filings,budget,uncached_budget", [(False, 5200, 3400), (True, 6600, 4800)])
 def test_representative_aapl_prompt_stays_under_budget(with_filings, budget, uncached_budget):
     prefix, hist, turn = _prompt_parts(with_filings)
     total = _est(prefix) + _est(hist) + _est(turn)
@@ -52,7 +66,7 @@ def test_prompt_budget_with_real_tokenizer():
     tiktoken = pytest.importorskip("tiktoken")
     enc = tiktoken.get_encoding("cl100k_base")
     prefix, hist, turn = _prompt_parts(True)
-    assert len(enc.encode(prefix + hist + turn)) <= 6000
+    assert len(enc.encode(prefix + hist + turn)) <= 6600      # see the re-baseline note above
 
 
 def test_compact_payload_keeps_grounding():
@@ -112,8 +126,13 @@ def test_cache_can_be_disabled(monkeypatch):
 
 def test_anthropic_request_payload_has_stable_prefix_breakpoint():
     """The real langchain-anthropic payload: breakpoint on the system block
-    (caches tools + system) and on the newest message; per-request data comes
-    after the stable prefix."""
+    (caches tools + system) and a second one covering the newest message;
+    per-request data comes after the stable prefix.
+
+    langchain-anthropic >= 1.4 sends the call-level ``cache_control`` as the
+    top-level (automatic) cache_control field instead of tagging the last
+    content block; the API places that breakpoint on the last cacheable block,
+    i.e. the same position.  Either form is accepted."""
     pytest.importorskip("langchain_anthropic")
     from langchain_anthropic import ChatAnthropic
     llm = ChatAnthropic(model="claude-sonnet-5", api_key="sk-test-not-used", max_tokens=64)
@@ -121,7 +140,9 @@ def test_anthropic_request_payload_has_stable_prefix_breakpoint():
     payload = llm._get_request_payload(msgs, tools=lc_tools(), **cache_call_kwargs("anthropic"))
     assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert "<context source=" not in json.dumps(payload["system"])
-    assert payload["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    last = payload["messages"][-1]["content"]
+    block_bp = isinstance(last, list) and last[-1].get("cache_control") == {"type": "ephemeral"}
+    assert block_bp or payload.get("cache_control") == {"type": "ephemeral"}
     assert [t["name"] for t in payload["tools"]] == [t["name"] for t in lc_tools()]
 
 
@@ -237,6 +258,50 @@ def test_cost_prices_cache_reads_and_writes():
     assert ai_guard.weighted_tokens(100, 400, 1200, 4000) == 100 + 400 + 120 + 5000
 
 
+@pytest.mark.parametrize("model,pin,pout,read,write", [
+    # Claude 5.5 family, per 1M tokens: input, output, cache read, cache write (5-min, 1.25x)
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.50),
+    ("us.anthropic.claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.50),
+    ("claude-opus-5-5", 4.0, 20.0, 0.20, 5.00),
+    ("global.anthropic.claude-opus-5-5", 4.0, 20.0, 0.20, 5.00),
+    ("claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125),
+    ("us.anthropic.claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125),
+    # unchanged rows next to them
+    ("us.anthropic.claude-sonnet-5", 2.0, 10.0, 0.20, 2.50),
+    ("us.anthropic.claude-sonnet-4-6", 3.0, 15.0, 0.30, 3.75),
+    ("us.anthropic.claude-haiku-4-5-20251001-v1:0", 1.0, 5.0, 0.10, 1.25),
+    ("claude-opus-5", 5.0, 25.0, 0.50, 6.25),
+])
+def test_claude_family_prices_and_cache_multipliers(model, pin, pout, read, write):
+    M = 1_000_000
+    assert ai_guard.estimate_cost(model, M) == pytest.approx(pin)
+    assert ai_guard.estimate_cost(model, 0, M) == pytest.approx(pout)
+    assert ai_guard.estimate_cost(model, cache_read_tokens=M) == pytest.approx(read)
+    assert ai_guard.estimate_cost(model, cache_write_tokens=M) == pytest.approx(write)
+
+
+def test_weighted_tokens_use_the_models_cache_read_rate():
+    # Sonnet 5.5 reads at 0.05x, so a user is charged half the cached-prefix tokens of Sonnet 5
+    assert ai_guard.weighted_tokens(0, 0, 10_000, 0, model="claude-sonnet-5-5") == 500
+    assert ai_guard.weighted_tokens(0, 0, 10_000, 0, model="claude-sonnet-5") == 1000
+    assert ai_guard.weighted_tokens(0, 0, 0, 1000, model="claude-opus-5-5") == 1250
+
+
+def test_every_configured_model_has_a_price(monkeypatch):
+    """Startup check: no configured chat / embedding model may fall through to
+    the conservative fallback price (that silently mis-bills the breakers)."""
+    from app.services.agentic import bedrock_client as bc
+    assert bc.unpriced_configured_models() == []
+    # the opt-in 5.5 upgrade ids are priced too
+    for mid in ("us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-opus-5-5", "claude-sonnet-5-5",
+                "claude-opus-5-5", "us.anthropic.claude-haiku-5-5", "global.anthropic.claude-sonnet-5-5"):
+        assert ai_guard.price_key(mid) is not None, mid
+    monkeypatch.setenv("COPILOT_MODEL_DEEP", "bedrock:us.anthropic.claude-opus-5-5")
+    assert "us.anthropic.claude-opus-5-5" in bc.configured_model_ids()
+    assert bc.unpriced_configured_models() == []
+    assert ai_guard.unpriced_models(["some-new-model-x"]) == ["some-new-model-x"]
+
+
 def test_commit_charges_user_cost_equivalent_tokens():
     events = []
     ai_guard.set_persist_sink(events.append)
@@ -272,13 +337,60 @@ def test_callback_reconciles_cache_reads():
     assert u["tokens_used"] == 100 + 140 + 300
 
 
+# ── tool profiles ───────────────────────────────────────────────────────────
+
+def test_tool_profiles_are_fixed_and_byte_stable():
+    core = lc_tools(profile="core")
+    assert [t["name"] for t in core] == [t["name"] for t in lc_tools() if t["name"] in CORE_TOOLS]
+    assert len(core) == len(CORE_TOOLS) <= 12
+    assert set(TOOL_PROFILES["core"]) < set(TOOL_PROFILES["portfolio"])
+    assert len(lc_tools(profile="full")) == len(lc_tools()) >= 38
+    for prof in TOOL_PROFILES:
+        a = json.dumps(lc_tools(profile=prof), separators=(",", ":"))
+        b = json.dumps(lc_tools(profile=prof), separators=(",", ":"))
+        assert a == b                               # same bytes on every request
+    # the core prefix is a fraction of the full catalogue
+    assert _est(json.dumps(core)) < 0.3 * _est(json.dumps(lc_tools()))
+
+
+@pytest.mark.parametrize("question,deep,profile", [
+    ("What is Apple's P/E and how did revenue grow last quarter?", False, "core"),
+    ("Compare NVDA and AMD margins", False, "core"),
+    ("What is TSLA's beta and max drawdown?", False, "core"),
+    ("How correlated is my portfolio of AAPL, MSFT and NVDA?", False, "portfolio"),
+    ("Backtest an RSI strategy on SPY", False, "portfolio"),
+    ("What is MSFT's DCF intrinsic value?", False, "full"),
+    ("What changed in NVDA's 10-K risk factors?", False, "full"),
+    ("anything", True, "full"),
+])
+def test_tool_profile_selection(question, deep, profile):
+    assert select_tool_profile(question, deep) == profile
+
+
+def test_engine_binds_the_selected_profile_without_forced_tool_choice():
+    llm = RecordingLLM([{"text": "Apple P/E is in data [fund:AAPL]."}])
+    bound = []
+    orig = llm.bind_tools
+
+    def spy(tools, **kw):
+        bound.append((tools, kw))
+        return orig(tools, **kw)
+    llm.bind_tools = spy
+    events, eng = _run("anthropic", llm)
+    assert not [d for n, d in events if n == "error"]
+    tools, kw = bound[0]
+    assert [t["name"] for t in tools] == [t["name"] for t in lc_tools(profile="core")]
+    assert "tool_choice" not in kw              # 5.5 models 400 on forced tool_choice
+    assert eng.last_trace["tool_profile"] == "core"
+
+
 # ── tier defaults fit the question allowance ────────────────────────────────
 
 def test_free_tier_tokens_fit_its_requests(monkeypatch):
     for k in ("LLM_FREE_TOKENS_PER_DAY", "LLM_FREE_REQ_PER_DAY"):
         monkeypatch.delenv(k, raising=False)
     lim = ai_guard.tier_limits("free")
-    prefix, hist, turn = _prompt_parts(True)
+    prefix, hist, turn = _prompt_parts(True)        # core tool profile (what a simple question binds)
     out = 600
     # round 0: prefix read from cache, history + pack written; round 1 (tool
     # call): everything so far read, ~800 tokens of tool result written.

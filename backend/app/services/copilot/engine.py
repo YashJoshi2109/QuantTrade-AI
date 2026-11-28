@@ -35,7 +35,7 @@ from app.services.copilot.registry import FactRegistry, numbers_in_text
 from app.services.copilot.resolver import Resolution, TickerResolver
 from app.services.copilot.telemetry import Trace
 from app.services.copilot import llm_stats
-from app.services.copilot.tools import ToolExecutor, context_block, lc_tools
+from app.services.copilot.tools import ToolExecutor, context_block, lc_tools, select_tool_profile
 
 import logging
 import os
@@ -79,12 +79,13 @@ class LLMHandle:
     make: Callable[[], Any]          # -> LangChain chat model (bind_tools + astream)
 
 
-def default_llm_chain(deep: bool = False) -> List[LLMHandle]:
+def default_llm_chain(deep: bool = False, tier: Optional[str] = None, is_eval: bool = False) -> List[LLMHandle]:
     """Configured provider chain.  Deep questions use copilot_deep_candidates()
-    (COPILOT_MODEL_DEEP first when set) and the larger LLM_MAX_TOKENS_DEEP cap."""
+    (COPILOT_MODEL_DEEP first when set and the tier may use it: pro / admin /
+    eval) and the larger LLM_MAX_TOKENS_DEEP cap."""
     from app.services.agentic.bedrock_client import (build_copilot_llm, copilot_deep_candidates,
                                                      copilot_llm_candidates)
-    cands = copilot_deep_candidates() if deep else copilot_llm_candidates()
+    cands = copilot_deep_candidates(tier=tier, is_eval=is_eval) if deep else copilot_llm_candidates()
     return [LLMHandle(c.provider, c.model, (lambda c=c: build_copilot_llm(c, deep=deep)))
             for c in cands]
 
@@ -94,6 +95,25 @@ def deep_token_cap(base_cap: int) -> int:
         return max(base_cap, int(os.getenv("LLM_MAX_TOKENS_DEEP", "6144")))
     except ValueError:
         return base_cap
+
+
+class ModelRefusal(RuntimeError):
+    """The model ended its turn with stop_reason "refusal" (5.5-family safety
+    classifiers); the engine retries the question on the next chain entry."""
+
+
+_REFUSAL_STOPS = ("refusal",)
+
+
+def refusal_stop(msg: Any) -> Optional[str]:
+    """stop_reason of a refused turn (Anthropic ``stop_reason`` / Bedrock
+    Converse ``stopReason``), else None."""
+    meta = getattr(msg, "response_metadata", None) or {}
+    for k in ("stop_reason", "stopReason"):
+        v = str(meta.get(k) or "").lower()
+        if v in _REFUSAL_STOPS:
+            return v
+    return None
 
 
 def chunk_text(chunk: Any) -> str:
@@ -284,7 +304,10 @@ class CopilotEngine:
             messages.append(HumanMessage(content) if role == "human" else _ai(content))
         messages.append(HumanMessage(user_turn(req.message, built, notes=notes, extra_blocks=extra_blocks)))
 
-        chain = list(self.llm_chain if self.llm_chain is not None else default_llm_chain(deep))
+        from app.services import ai_guard as _guard
+        _ctx = _guard.current_context()
+        chain = list(self.llm_chain if self.llm_chain is not None else default_llm_chain(
+            deep, tier=_ctx.tier if _ctx else None, is_eval=bool(req.eval or (_ctx and _ctx.is_eval))))
         if not chain:
             llm_stats.stats.record(provider=None, model=None, ok=False, error="no LLM provider configured")
             yield "error", {"message": "No LLM provider is configured."}
@@ -299,12 +322,17 @@ class CopilotEngine:
         from app.services import ai_guard
         base_cap = ai_guard.io_caps()["max_tokens_sonnet"]
         meter = ai_guard.StreamMeter(deep_token_cap(base_cap) if deep else base_cap)
-        tools = lc_tools(self.extra_tools)
+        # one of three fixed, byte-stable tool sets (cacheable prefix), see tools.TOOL_PROFILES
+        tool_profile = select_tool_profile(req.message, deep)
+        tools = lc_tools(self.extra_tools, profile=tool_profile)
+        trace.set(tool_profile=tool_profile, tools_bound=len(tools))
         max_rounds = planner.DEEP_MAX_TOOL_ROUNDS if deep else MAX_TOOL_ROUNDS
         bound_llm = None
         call_kw: Dict[str, Any] = {}
         t_gen = time.perf_counter()
         first_token_ms: Optional[float] = None
+        base_messages = len(messages)
+        refused: List[str] = []          # models that refused this question (answer re-run on the next)
 
         for idx, handle in enumerate(chain):
             cache_on = False
@@ -335,6 +363,8 @@ class CopilotEngine:
                                 if not meter.add(t):
                                     break
                             full = chunk if full is None else full + chunk
+                    if full is not None and refusal_stop(full):
+                        raise ModelRefusal(f"{handle.model} stop_reason=refusal")
                     calls = list(getattr(full, "tool_calls", None) or [])
                     if not calls:
                         break
@@ -384,6 +414,24 @@ class CopilotEngine:
                 yield "error", {"message": e.detail, "status": e.status_code}
                 trace.set(error="quota"); self.last_trace = trace.finish()
                 return
+            except ModelRefusal:
+                # Safety classifier declined: retry the whole question on the next
+                # model (deep Opus 5.5 -> Sonnet).  Drop this model's turns (its
+                # thinking blocks are bound to it) and any partial text; the
+                # replacement answer is sent as final_text in `done`.
+                refused.append(handle.model)
+                trace.data.setdefault("provider_errors", []).append(f"{handle.provider}:{handle.model}:refusal")
+                del messages[base_messages:]
+                parts.clear()
+                rounds = 0
+                if idx == len(chain) - 1:
+                    llm_stats.stats.record(provider=handle.provider, model=handle.model, ok=False,
+                                           latency_ms=(time.perf_counter() - t_gen) * 1000,
+                                           first_token_ms=first_token_ms, error="refusal")
+                    yield "error", {"message": "The model declined to answer this question."}
+                    trace.set(error="refusal", refused=refused); self.last_trace = trace.finish()
+                    return
+                continue
             except Exception as e:
                 trace.data.setdefault("provider_errors", []).append(f"{handle.provider}:{handle.model}:{type(e).__name__}")
                 if (cache_on and not emitted and rounds <= 1 and "cach" in str(e).lower()
@@ -443,8 +491,9 @@ class CopilotEngine:
             final += DISCLAIMER
             if not pc.changed and not repaired:
                 yield "token", {"text": DISCLAIMER}
-        # an empty model turn streamed nothing, so the fallback must be sent as final_text
-        changed = (final != streamed) and (pc.changed or repaired or not streamed)
+        # an empty model turn streamed nothing, so the fallback must be sent as final_text;
+        # after a refusal the client holds the refused model's partial tokens
+        changed = (final != streamed) and (pc.changed or repaired or not streamed) or (bool(refused) and emitted)
 
         citations = []
         for n, fid in enumerate(pc.cited_ids, 1):
@@ -462,7 +511,7 @@ class CopilotEngine:
             pass
 
         trace.set(model=used.model if used else None, provider=used.provider if used else None,
-                  rounds=rounds, llm_calls=llm_calls, output_tokens_est=meter.tokens,
+                  refused=refused or None, rounds=rounds, llm_calls=llm_calls, output_tokens_est=meter.tokens,
                   cited=pc.cited_ids, invalid_citations=pc.invalid_citations,
                   unverified_numbers=pc.unverified_numbers, policy_flags=pc.policy_flags)
         data = trace.finish()

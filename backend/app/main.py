@@ -339,6 +339,18 @@ async def lifespan(app: FastAPI):
         )
     )
 
+    # Every configured LLM / embedding model must have a price row, or ai_guard
+    # bills it at the conservative fallback and the $/day breakers drift.
+    try:
+        from app.services.agentic.bedrock_client import unpriced_configured_models
+        missing = unpriced_configured_models()
+        if missing:
+            logging.getLogger("ai_guard").error(
+                "ai_guard: no price for configured model(s) %s; billed at the fallback rate. "
+                "Add them to TOKEN_PRICES or AI_PRICES_JSON.", ", ".join(missing))
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ model price check skipped: {e}")
+
     # Initialize Redis connection for API caching
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     try:

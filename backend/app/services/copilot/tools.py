@@ -113,10 +113,62 @@ def all_tool_specs(extra: Optional[Dict[str, Dict[str, Any]]] = None) -> List[Di
     return list(out.values())
 
 
-def lc_tools(extra: Optional[Dict[str, Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """Anthropic-format tool dicts (accepted by bind_tools on Bedrock/Anthropic/OpenAI)."""
+# ── tool profiles ────────────────────────────────────────────────────────────
+# Tool schemas sit at the front of the prompt-cache prefix (tools -> system ->
+# messages), so the bound tool list must be byte-identical between requests
+# that share a cache entry.  Instead of a per-request subset, each request
+# binds one of three FIXED profiles (fixed names, fixed order = TOOL_SPECS
+# order), so there are at most three cached prefixes per model:
+#
+#   core       the tools a simple question needs beyond its ticker pack
+#              (another ticker, filing text, macro, movers, history, risk)
+#   portfolio  core + the portfolio / factor / backtest quant tools
+#   full       every tool (deep questions, or a capability core lacks)
+#
+# select_tool_profile() picks one from is_deep + the planner's capability
+# patterns; it never depends on anything else in the request.
+CORE_TOOLS = (
+    "get_quote", "get_fundamentals", "get_financials", "get_forecast", "get_news", "compare_tickers",
+    "get_macro", "get_market_movers", "get_financial_history", "get_risk_metrics", "sec_filing_passages",
+)
+PORTFOLIO_TOOLS = CORE_TOOLS + (
+    "analyze_portfolio_risk", "factor_regression", "analyze_price_behavior", "backtest_strategy",
+    "treasury_yield_curve",
+)
+TOOL_PROFILES: Dict[str, Optional[tuple]] = {"core": CORE_TOOLS, "portfolio": PORTFOLIO_TOOLS, "full": None}
+# Planner capabilities the core profile can answer (a matched capability outside
+# this set needs the full tool list).
+CORE_CAPABILITIES = frozenset({"statements", "growth_margins", "market_value", "multiples", "risk_metrics",
+                               "macro_factors"})
+PORTFOLIO_CAPABILITIES = CORE_CAPABILITIES | {"portfolio", "volatility_regime", "backtest"}
+
+
+def select_tool_profile(message: str, deep: bool) -> str:
+    """Profile for one request: deep -> full; otherwise the smallest fixed
+    profile that covers every capability the question names."""
+    if deep:
+        return "full"
+    import re
+    from app.services.copilot import planner
+    caps = {c.key for c in planner.CAPABILITIES if re.search(c.pattern, message or "", re.I)}
+    if caps <= CORE_CAPABILITIES:
+        return "core"
+    if caps <= PORTFOLIO_CAPABILITIES:
+        return "portfolio"
+    return "full"
+
+
+def lc_tools(extra: Optional[Dict[str, Dict[str, Any]]] = None, profile: str = "full") -> List[Dict[str, Any]]:
+    """Anthropic-format tool dicts (accepted by bind_tools on Bedrock/Anthropic/OpenAI).
+
+    ``profile`` limits the list to one fixed TOOL_PROFILES set (order preserved);
+    per-request ``extra`` tools are kept in every profile."""
+    names = TOOL_PROFILES.get(profile)
+    if profile not in TOOL_PROFILES:
+        raise ValueError(f"unknown tool profile {profile!r}")
+    keep = set(names) | set(extra or {}) if names is not None else None
     return [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
-            for t in all_tool_specs(extra)]
+            for t in all_tool_specs(extra) if keep is None or t["name"] in keep]
 
 
 def _escape(s: str) -> str:
