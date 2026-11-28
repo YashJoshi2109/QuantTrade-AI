@@ -13,6 +13,7 @@ import { AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, ArrowUpRight, ChevronLe
 import { Skeleton } from '@/components/Skeleton'
 import { useCountUp } from '@/lib/useCountUp'
 import PageHeading from '@/components/seo/PageHeading'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 // The app's mobile CSS forces .grid-cols-* to one column; arbitrary templates are exempt.
 export const GRID2 = 'grid-cols-[repeat(2,minmax(0,1fr))]'
@@ -143,7 +144,7 @@ export function StatCard({ label, icon, tone, value, format = fmtInt, reason, su
       </div>
       {bar !== undefined && (
         <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-200/70 dark:bg-white/[0.06]" aria-hidden>
-          <div className={`cal-bar-anim h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${loading || bar == null ? 0 : Math.round(bar * 100)}%` }} />
+          <div className={`cal-bar-anim h-full w-full rounded-full ${TONE_BAR[tone]}`} style={{ transform: `scaleX(${loading || bar == null ? 0 : Math.max(0, Math.min(1, bar))})` }} />
         </div>
       )}
       <div className={`mt-1 truncate text-fg-muted ${compact ? 'min-h-[14px] text-[10px]' : 'min-h-[16px] text-xs'}`}>
@@ -232,8 +233,8 @@ export function DayCards({ items, selected, onSelect, loading, unavailable = fal
             </span>
             <span className="mt-1.5 block h-1 overflow-hidden rounded-full bg-slate-200/70 dark:bg-white/[0.06]" aria-hidden>
               <span
-                className={`cal-bar-anim block h-full rounded-full ${on ? 'bg-indigo-500' : TONE_BAR[tone]} ${on ? '' : 'opacity-70'}`}
-                style={{ width: `${loading || unavailable ? 0 : Math.round(it.frac * 100)}%` }}
+                className={`cal-bar-anim block h-full w-full rounded-full ${on ? 'bg-indigo-500' : TONE_BAR[tone]} ${on ? '' : 'opacity-70'}`}
+                style={{ transform: `scaleX(${loading || unavailable ? 0 : Math.max(0, Math.min(1, it.frac))})` }}
               />
             </span>
           </button>
@@ -252,6 +253,7 @@ export function Segmented<T extends string>({ options, value, onChange, label, l
   scroll?: boolean
 }) {
   return (
+    <TabGroup>
     <div role="radiogroup" aria-label={label} className={`cal-inset flex gap-1 rounded-xl border border-line-subtle p-1 ${scroll ? 'cal-scroll overflow-x-auto' : ''}`}>
       {options.map((o) => {
         const on = o.id === value
@@ -264,13 +266,15 @@ export function Segmented<T extends string>({ options, value, onChange, label, l
             disabled={o.locked}
             title={o.locked ? lockedReason : undefined}
             onClick={() => onChange(o.id)}
-            className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${on ? 'cal-solid text-indigo-600 shadow-sm ring-1 ring-indigo-500/25 dark:text-indigo-300' : 'text-fg-muted hover:text-fg-primary'}`}
+            className={`relative shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${on ? 'text-indigo-600 dark:text-indigo-300' : 'text-fg-muted hover:text-fg-primary'}`}
           >
-            {o.label}
+            {on && <TabIndicator className="cal-solid rounded-lg shadow-sm ring-1 ring-indigo-500/25" />}
+            <span className="relative">{o.label}</span>
           </button>
         )
       })}
     </div>
+    </TabGroup>
   )
 }
 

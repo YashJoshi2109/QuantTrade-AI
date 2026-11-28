@@ -241,20 +241,7 @@ function ResearchContent() {
   // Realtime quote -> ticker profile price -> last daily bars. hasPrice=false means
   // no source has a real price yet (render a skeleton, never "$0.00").
   const priceInfo = researchStatus.priceInfo
-  const pricePrevRef = useRef<number | null>(null)
-  const [priceTick, setPriceTick] = useState<'up' | 'down' | null>(null)
-
-  useEffect(() => {
-    const p = priceInfo.price
-    if (!isNumber(p) || p <= 0) return
-    const prev = pricePrevRef.current
-    pricePrevRef.current = p
-    if (prev === null || !isNumber(prev) || prev <= 0) return
-    if (Math.abs(p - prev) < 1e-6) return
-    setPriceTick(p > prev ? 'up' : 'down')
-    const id = window.setTimeout(() => setPriceTick(null), 900)
-    return () => window.clearTimeout(id)
-  }, [priceInfo.price])
+  // Tick flash + digit roll live in <LivePrice> (components/motion/PriceFlash.tsx).
   const quoteActivityFingerprint = Math.round(
     ((priceInfo.price || 0) * 1000 + (priceInfo.percent || 0) * 10000) / 10
   ) / 100
@@ -298,7 +285,6 @@ function ResearchContent() {
               profileLoading={tickerInfoLoading}
               priceInfo={priceInfo}
               quoteLoading={quoteLoading}
-              priceTick={priceTick}
               inWatchlist={inWatchlist}
               watchlistBusy={watchlistBusy}
               onWatchlistToggle={handleWatchlistToggle}

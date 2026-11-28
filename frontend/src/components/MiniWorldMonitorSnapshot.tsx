@@ -5,19 +5,24 @@ import Link from 'next/link'
 import { Globe2, Activity, Zap, ShieldAlert, BarChart3, Wind } from 'lucide-react'
 import { CONTINENTS, filterGlobePointsForContinent, type Continent } from '@/lib/world-exchanges'
 import { GLOBE_BUMP_URL, GLOBE_TEXTURE_URL } from '@/lib/globeTextures'
-import { onIdle } from '@/lib/idle'
+import { onScrollIdle } from '@/lib/idle'
+import { prefersSaveData } from '@/lib/motion'
+import { prefersReducedMotion } from '@/lib/useCountUp'
 
 export default function MiniWorldMonitorSnapshot({ continent = 'global' }: { continent?: Continent }) {
   const globeRef = useRef<HTMLDivElement | null>(null)
   const [isMobile, setIsMobile] = useState(false)
   // globe.gl (three.js, ~600KB) + its textures load only once the card is near
-  // the viewport and the main thread is idle; a static sphere poster shows until then.
+  // the viewport, scrolling has stopped and the main thread is idle; a static
+  // sphere poster shows until then (and for good on Data Saver).
+  // Once mounted, the render loop pauses whenever the card is off screen.
   const [inView, setInView] = useState(false)
   const [globeReady, setGlobeReady] = useState(false)
 
   useEffect(() => {
     const el = globeRef.current
     if (!el || inView) return
+    if (prefersSaveData()) return
     if (typeof IntersectionObserver === 'undefined') {
       setInView(true)
       return
@@ -27,7 +32,7 @@ export default function MiniWorldMonitorSnapshot({ continent = 'global' }: { con
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
           io.disconnect()
-          cancelIdle = onIdle(() => setInView(true))
+          cancelIdle = onScrollIdle(() => setInView(true))
         }
       },
       { rootMargin: '200px' }
@@ -239,10 +244,11 @@ function initGlobe(
     .pointAltitude(0.01)
     .pointRadius(0.5)
     .pointResolution(16)
-    .pointsMerge(false)
+    // One merged mesh instead of a mesh per point: far less per-frame work.
+    .pointsMerge(true)
 
-  // Auto-rotate
-  globe.controls().autoRotate = true
+  // Auto-rotate (not under reduced motion)
+  globe.controls().autoRotate = !prefersReducedMotion()
   globe.controls().autoRotateSpeed = 0.5
   globe.controls().enableZoom = false
 
@@ -256,7 +262,35 @@ function initGlobe(
 
   window.addEventListener('resize', handleResize)
 
+  // Stop the WebGL render loop while the globe is scrolled out of view or the
+  // tab is hidden, so it never competes with scrolling elsewhere on the page.
+  let visible = true
+  const sync = () => {
+    if (visible && document.visibilityState === 'visible') globe.resumeAnimation?.()
+    else globe.pauseAnimation?.()
+  }
+  const io =
+    typeof IntersectionObserver === 'undefined'
+      ? null
+      : new IntersectionObserver((entries) => {
+          visible = entries.some((e) => e.isIntersecting)
+          sync()
+        })
+  // Start pausing only after the globe has drawn once: the first frames compile
+  // shaders and upload textures, and deferring that to the moment the card
+  // scrolls into view put a 300ms task in the middle of the scroll.
+  let warm = 0
+  const startObserving = () => {
+    warm = window.setTimeout(() => io?.observe(container), 1200)
+  }
+  if (typeof globe.onGlobeReady === 'function') globe.onGlobeReady(startObserving)
+  else startObserving()
+  document.addEventListener('visibilitychange', sync)
+
   return () => {
+    window.clearTimeout(warm)
+    io?.disconnect()
+    document.removeEventListener('visibilitychange', sync)
     window.removeEventListener('resize', handleResize)
     globe._destructor() // Clean up
     while (container.firstChild) {

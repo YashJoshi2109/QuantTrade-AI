@@ -165,7 +165,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
     return (
       <div className="col-span-12">
         <div className="relative overflow-hidden rounded-xl border border-blue-500/15 bg-surface-raised">
-          <div className="absolute inset-0 animate-research-flow bg-[length:400%_400%] bg-gradient-to-r from-blue-600/10 via-indigo-500/5 to-cyan-600/10 opacity-50" />
+          <div className="absolute -inset-[30%] animate-research-flow will-change-transform bg-gradient-to-r from-blue-600/10 via-indigo-500/5 to-cyan-600/10 opacity-50" />
           <div className="relative space-y-4 p-5">
             <div className="flex gap-3">
               <div className="h-10 w-10 animate-pulse rounded-lg bg-surface-active" />
@@ -376,7 +376,7 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
         <div className="pointer-events-none absolute inset-0 opacity-[0.45]" aria-hidden>
           <div
             className={cn(
-              'absolute -inset-[30%] animate-research-flow bg-[length:400%_400%]',
+              'absolute -inset-[30%] animate-research-flow will-change-transform',
               'bg-gradient-to-br from-blue-600/15 via-violet-600/10 to-cyan-600/12',
             )}
           />

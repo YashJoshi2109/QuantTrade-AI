@@ -70,7 +70,7 @@ function Row({
       // mousedown, not click: keeps focus in the input and beats the blur/close.
       onMouseDown={(e) => {
         e.preventDefault()
-        ctl.selectOption(option)
+        ctl.selectOption(option, e.currentTarget)
       }}
       onMouseMove={() => {
         if (!isActive) ctl.setActive(index)
@@ -90,11 +90,15 @@ function Row({
           <Clock className="h-4 w-4" />
         </div>
       ) : (
-        <TickerLogo symbol={option.symbol} companyName={option.name} size={size === 'lg' ? 36 : 32} className="border border-line-subtle" />
+        <span className="shrink-0" data-vt-logo>
+          <TickerLogo symbol={option.symbol} companyName={option.name} size={size === 'lg' ? 36 : 32} className="border border-line-subtle" />
+        </span>
       )}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <Highlight text={option.symbol} query={query} className="text-[13.5px] font-bold tracking-tight text-fg-primary" />
+          <span className="inline-block" data-vt-ticker>
+            <Highlight text={option.symbol} query={query} className="text-[13.5px] font-bold tracking-tight text-fg-primary" />
+          </span>
           {option.exchange && (
             <span className="shrink-0 rounded border border-line-subtle px-1.5 py-px text-[10px] font-medium uppercase tracking-wide text-fg-muted">
               {option.exchange}

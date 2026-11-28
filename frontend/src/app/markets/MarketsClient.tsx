@@ -51,6 +51,7 @@ import { useStockSnapshot } from '@/context/StockSnapshotContext'
 import { useExchangeHeatmap } from '@/hooks/useExchangeHeatmap'
 import { computeBreadth, FLAT_THRESHOLD_PCT } from '@/lib/marketBreadth'
 import { useMarketIndices, useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 // ─── Hooks ────────────────────────────────────────────────────────────────────
 function useWorldIndices(continent: Continent) {
@@ -130,23 +131,26 @@ interface GlobalMover {
 // ─── Continent Tab Bar ─────────────────────────────────────────────────────
 export function ContinentTabBar({ active, onChange }: { active: Continent; onChange: (c: Continent) => void }) {
   return (
+    <TabGroup>
     <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none py-3 mb-4 no-scrollbar">
       {CONTINENTS.map((c) => (
         <motion.button
           key={c.id}
           type="button"
           onClick={() => onChange(c.id)}
-          whileHover={{ scale: 1.04 }}
-          whileTap={{ scale: 0.95 }}
+          aria-pressed={active === c.id}
+          whileTap={{ scale: 0.97 }}
           className={`mac-btn mac-btn-pill shrink-0 flex items-center gap-1.5 text-[11px] font-bold ${
-            active === c.id ? 'mac-btn-active' : ''
+            active === c.id ? 'mac-btn-active qt-glide' : ''
           }`}
         >
-          <span>{c.emoji}</span>
-          <span>{c.label}</span>
+          {active === c.id && <TabIndicator className="rounded-full bg-[rgba(0,212,255,0.18)] ring-1 ring-inset ring-[rgba(0,212,255,0.45)]" />}
+          <span className="relative">{c.emoji}</span>
+          <span className="relative">{c.label}</span>
         </motion.button>
       ))}
     </div>
+    </TabGroup>
   )
 }
 

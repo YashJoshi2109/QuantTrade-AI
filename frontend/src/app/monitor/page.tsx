@@ -29,6 +29,7 @@ import { fetchACLEDConflicts, type ACLEDEvent } from '@/lib/monitor-extended-api
 import { eventFeedState, EVENT_FEED_MESSAGE } from '@/lib/monitorStatus'
 import SourceUnavailableNotice from '@/components/monitor/SourceUnavailableNotice'
 import PageHeading from '@/components/seo/PageHeading'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 // ── Country code lookup ──────────────────────────────────────────────
 const COUNTRY_CODE_MAP: Record<string, string> = {
@@ -790,16 +791,20 @@ function MonitorMobile() {
             )}
           </div>
           {/* Section tabs */}
+          <TabGroup>
           <nav aria-label="Monitor sections" className="flex gap-1 px-4 pb-3 overflow-x-auto no-scrollbar">
             {sections.map((sec, i) => (
               <a key={sec.id} href={`#mobile-${sec.id}`} onClick={() => setActiveSection(i)}
-                className={`flex items-center gap-1.5 min-h-[2.75rem] px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-all border ${activeSection === i ? 'bg-sky-500/15 text-sky-800 border-sky-600/40 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-500/40' : 'bg-surface-hover text-fg-secondary border-line-subtle active:scale-95'}`}
+                aria-current={activeSection === i ? 'true' : undefined}
+                className={`relative flex items-center gap-1.5 min-h-[2.75rem] px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-colors border ${activeSection === i ? 'text-sky-800 border-transparent dark:text-sky-300' : 'bg-surface-hover text-fg-secondary border-line-subtle active:scale-95'}`}
               >
-                <sec.Icon className="w-3 h-3" />
-                {sec.label}
+                {activeSection === i && <TabIndicator className="rounded-full border border-sky-600/40 bg-sky-500/15 dark:border-sky-500/40 dark:bg-sky-500/20" />}
+                <sec.Icon className="relative w-3 h-3" />
+                <span className="relative">{sec.label}</span>
               </a>
             ))}
           </nav>
+          </TabGroup>
         </CollapsingHeader>
 
         {/* Content sections */}

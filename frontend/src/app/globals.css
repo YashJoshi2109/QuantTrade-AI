@@ -20,6 +20,16 @@ button, a, input, textarea, select,
 }
 
 :root {
+  /* ── Motion tokens (mirrors src/lib/motion.ts; all zero under reduced motion) ── */
+  --motion-instant: 80ms;
+  --motion-fast: 140ms;
+  --motion-base: 220ms;
+  --motion-slow: 320ms;
+  --motion-chart: 600ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
+
   /* ── Surfaces (frosted glass panels over gradient bg) ── */
   --surface-base:         rgba(255, 255, 255, 0.78);
   /* Opaque chrome (sticky headers, sheets, bottom nav). RGB channels, used as
@@ -389,6 +399,9 @@ button, a, input, textarea, select,
     0 0 16px rgba(0,229,160,0.16),
     0 4px 12px rgba(0,0,0,0.3) !important;
 }
+/* Active chip whose fill is drawn by a sliding <TabIndicator>. */
+.mac-btn-active.qt-glide { background: transparent !important; box-shadow: none !important; border-color: transparent !important; }
+
 .mac-btn-red.mac-btn-active {
   background: rgba(239,68,68,0.14) !important;
   border-color: rgba(239,68,68,0.4) !important;
@@ -637,22 +650,62 @@ body > div > div,
   }
 }
 
-/* Research: brief green/red flash when live price ticks */
-/* No 100% keyframe: the animation returns to the element's own color, so the
-   flash works on light backgrounds too (it used to end on white text). */
-@keyframes qt-quote-up {
-  0% {
-    color: rgb(22 163 74);
-    text-shadow: 0 0 14px rgba(74, 222, 128, 0.45);
-  }
+/* ── Live price motion (components/motion/PriceFlash.tsx, NumberRoll.tsx) ──
+   Transform/opacity only. The tint sits behind the text; the text colour never
+   animates, so it reads on light and dark surfaces. */
+.pf-root { position: relative; display: inline-block; isolation: isolate; }
+.pf-tint {
+  position: absolute;
+  inset: -0.08em -0.22em;
+  z-index: -1;
+  border-radius: 0.3em;
+  pointer-events: none;
+  opacity: 0;
+  animation: pf-flash 900ms var(--ease-standard) 1 both;
+}
+.pf-up { background: rgb(22 163 74 / 0.16); }
+.pf-down { background: rgb(220 38 38 / 0.14); }
+.dark .pf-up { background: rgb(74 222 128 / 0.18); }
+.dark .pf-down { background: rgb(248 113 113 / 0.18); }
+@keyframes pf-flash { 0% { opacity: 0; } 12% { opacity: 1; } 100% { opacity: 0; } }
+
+.nr-root { display: inline-block; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* clip-path (not overflow) so the cell keeps the text baseline. */
+.nr-cell { position: relative; display: inline-block; clip-path: inset(-0.06em -0.04em); }
+.nr-roll > .nr-in { display: inline-block; animation: nr-in-up var(--motion-slow) var(--ease-emphasized) 1 both; }
+.nr-roll.nr-down > .nr-in { animation-name: nr-in-down; }
+.nr-roll[data-old]::after {
+  content: attr(data-old);
+  position: absolute;
+  inset: 0;
+  animation: nr-out-up var(--motion-slow) var(--ease-emphasized) 1 both;
+}
+.nr-roll.nr-down[data-old]::after { animation-name: nr-out-down; }
+@keyframes nr-in-up { from { transform: translateY(100%); } to { transform: none; } }
+@keyframes nr-in-down { from { transform: translateY(-100%); } to { transform: none; } }
+@keyframes nr-out-up { from { transform: none; opacity: 1; } to { transform: translateY(-100%); opacity: 0; } }
+@keyframes nr-out-down { from { transform: none; opacity: 1; } to { transform: translateY(100%); opacity: 0; } }
+
+/* RouteTransition (lib/routeTransition.ts): page crossfade + ticker/logo morph. */
+::view-transition-old(root) { animation: qt-vt-out var(--motion-fast) var(--ease-exit) both; }
+::view-transition-new(root) { animation: qt-vt-in var(--motion-base) var(--ease-standard) both; }
+::view-transition-group(qt-ticker),
+::view-transition-group(qt-logo) { animation-duration: var(--motion-slow); animation-timing-function: var(--ease-emphasized); }
+::view-transition-old(qt-ticker), ::view-transition-new(qt-ticker) { height: 100%; object-fit: none; object-position: left center; }
+@keyframes qt-vt-out { to { opacity: 0; } }
+@keyframes qt-vt-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
 }
 
-@keyframes qt-quote-down {
-  0% {
-    color: rgb(220 38 38);
-    text-shadow: 0 0 14px rgba(248, 113, 113, 0.4);
-  }
-}
+/* Below-the-fold sections: skip rendering work until near the viewport. Pair
+   with an inline contain-intrinsic-size: auto <estimate> per section. */
+.cv-auto { content-visibility: auto; }
+
+/* ChartReveal for server-rendered charts (no JS): left-to-right wipe on first paint. */
+.qt-chart-wipe { animation: qt-chart-wipe 600ms cubic-bezier(0.16, 1, 0.3, 1) 1 both; }
+@keyframes qt-chart-wipe { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+@keyframes qt-chart-fade { from { opacity: 0; } to { opacity: 1; } }
 
 /* ===== Ticker Tape Auto-Scroll ===== */
 @keyframes tickerTape {
@@ -666,25 +719,6 @@ body > div > div,
 }
 .animate-ticker-tape:hover {
   animation-play-state: paused;
-}
-
-.quote-price-flash-up {
-  animation: qt-quote-up 0.85s ease-out 1;
-}
-
-.quote-price-flash-down {
-  animation: qt-quote-down 0.85s ease-out 1;
-}
-
-/* ===== GSAP Animation Helpers ===== */
-.gsap-hidden {
-  opacity: 0;
-  visibility: hidden;
-}
-
-.gsap-reveal {
-  opacity: 1;
-  visibility: visible;
 }
 
 /* ===== Glass Morphism ===== */
@@ -2682,12 +2716,14 @@ html.light .brand-logo {
 .cal-accent::before {
   content: "";
   position: absolute;
-  inset: 0 0 auto 0;
+  top: 0;
+  left: -50%;
+  width: 200%;
   height: 2px;
-  background: linear-gradient(90deg, transparent, var(--cal-accent, #6366f1), transparent);
-  background-size: 200% 100%;
+  background: linear-gradient(90deg, transparent 25%, var(--cal-accent, #6366f1) 50%, transparent 75%);
   opacity: 0.75;
   animation: cal-sheen 7s ease-in-out infinite;
+  will-change: transform;
   pointer-events: none;
 }
 /* Soft gradient glow behind a hero card's contents. */
@@ -2710,10 +2746,12 @@ html.light .brand-logo {
 .cal-row-in { animation: cal-fade-up 0.38s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i, 0) * 16ms); }
 .cal-grow-x { transform-origin: left center; animation: cal-grow-x 0.7s cubic-bezier(0.16, 1, 0.3, 1) both; }
 .cal-grow-y { transform-origin: center bottom; animation: cal-grow-y 0.7s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i, 0) * 35ms); }
-.cal-bar-anim { transition: width 0.6s cubic-bezier(0.16, 1, 0.3, 1), height 0.6s cubic-bezier(0.16, 1, 0.3, 1); }
+/* Bars grow with transform only (scaleX from the left edge), never width. */
+.cal-bar-anim { transform-origin: left center; transition: transform var(--motion-chart) var(--ease-emphasized); }
 .cal-scroll { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
 .cal-scroll::-webkit-scrollbar { display: none; }
-@keyframes cal-sheen { 0%, 100% { background-position: 100% 0; } 50% { background-position: 0 0; } }
+/* Transform-only sheen: the 200%-wide line slides instead of repainting background-position. */
+@keyframes cal-sheen { 0%, 100% { transform: translate3d(25%, 0, 0); } 50% { transform: translate3d(-25%, 0, 0); } }
 @keyframes cal-drift { from { transform: translate(0, 0); } to { transform: translate(-18%, 12%); } }
 @keyframes cal-fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes cal-grow-x { from { transform: scaleX(0); } to { transform: scaleX(1); } }
@@ -2810,3 +2848,31 @@ html.light .auth-surface {
 }
 /* body > div wrappers are forced transparent globally; keep the auth canvas. */
 html .auth-surface { background-color: var(--auth-bg) !important; }
+
+/* ── Global reduced-motion guard ──────────────────────────────────────────────
+   Every CSS animation plays once, instantly, to its end state; no transitions.
+   This stops infinite loops everywhere (/monitor pulses, markets ticker tape,
+   status ping, skeleton shimmer, ambient gradients). framer-motion is handled
+   by components/motion/MotionProvider.tsx. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-instant: 0ms;
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+    --motion-slow: 0ms;
+    --motion-chart: 0ms;
+  }
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    transition-delay: 0ms !important;
+  }
+  /* Charts fade in instead of wiping (class beats the * guard above). */
+  .qt-chart-wipe { animation: qt-chart-fade 220ms ease-out 1 both !important; }
+  /* The tape cannot auto-scroll, so let people swipe it. */
+  .animate-ticker-tape { animation: none !important; }
+  *:has(> .animate-ticker-tape) { overflow-x: auto !important; }
+}

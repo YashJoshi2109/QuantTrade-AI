@@ -21,6 +21,7 @@ import SecEdgarPanel from './SecEdgarPanel'
 import { AiInsightsPanel, AiSummaryCard } from './AiInsightsPanel'
 import { CardTitle, ResearchCard } from './ResearchCard'
 import { TechnicalSummaryTiles } from './TechnicalCards'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 export function ResearchTabBar({
   value,
@@ -43,6 +44,7 @@ export function ResearchTabBar({
     refs.current[next]?.focus()
   }
   return (
+    <TabGroup>
     <div role="tablist" aria-label="Research sections" className={cn('flex overflow-x-auto border-b border-line-subtle [scrollbar-width:none]', className)}>
       {RESEARCH_TABS.map((t, i) => {
         const active = value === t
@@ -62,15 +64,17 @@ export function ResearchTabBar({
             onClick={() => onChange(t)}
             onKeyDown={(e) => onKey(e, i)}
             className={cn(
-              '-mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors',
-              active ? 'border-blue-600 text-fg-primary dark:border-blue-400' : 'border-transparent text-fg-muted hover:text-fg-secondary',
+              'relative -mb-px shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 py-2.5 text-[13px] font-medium transition-colors',
+              active ? 'text-fg-primary' : 'text-fg-muted hover:text-fg-secondary',
             )}
           >
+            {active && <TabIndicator className="inset-x-0 bottom-[-2px] top-auto h-0.5 bg-blue-600 dark:bg-blue-400" />}
             {RESEARCH_TAB_LABELS[t]}
           </button>
         )
       })}
     </div>
+    </TabGroup>
   )
 }
 

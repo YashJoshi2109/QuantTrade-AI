@@ -18,6 +18,10 @@ import {
 } from '@/lib/api'
 import { formatNumber, formatPercent, isNumber } from '@/lib/format'
 import { useMarketMovers } from '@/lib/marketQueries'
+import { LivePrice } from '@/components/motion/PriceFlash'
+import { TransitionLink } from '@/components/motion/RouteTransition'
+const fmtUsd2 = (v: number) => '$' + formatNumber(v, 2)
+
 
 const API = process.env.NEXT_PUBLIC_API_URL || ''
 
@@ -44,7 +48,7 @@ function StockRow({ stock, rank, tab }: { stock: StockPerformance; rank: number;
   const up = isNumber(pct) && pct >= 0
 
   return (
-    <Link prefetch={false}
+    <TransitionLink prefetch={false}
       href={`/research?symbol=${encodeURIComponent(stock.symbol)}`}
       className="flex items-center gap-3 px-4 py-3 active:bg-surface-hover transition-colors border-b border-line-subtle last:border-b-0"
     >
@@ -54,12 +58,14 @@ function StockRow({ stock, rank, tab }: { stock: StockPerformance; rank: number;
       </span>
 
       {/* Logo */}
-      <TickerLogo symbol={stock.symbol} companyName={stock.name} size={36} />
+      <span className="shrink-0" data-vt-logo>
+        <TickerLogo symbol={stock.symbol} companyName={stock.name} size={36} />
+      </span>
 
       {/* Info */}
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-1.5">
-          <p className="text-[13px] font-bold text-white">{stock.symbol}</p>
+          <p className="text-[13px] font-bold text-white" data-vt-ticker>{stock.symbol}</p>
           {stock.sector && (
             <span className="px-1.5 py-0.5 rounded text-[8px] font-medium bg-surface-hover text-fg-muted truncate max-w-[80px]">
               {stock.sector}
@@ -76,7 +82,7 @@ function StockRow({ stock, rank, tab }: { stock: StockPerformance; rank: number;
       {/* Price + Change */}
       <div className="text-right shrink-0">
         <p className="text-[13px] font-mono font-semibold text-white">
-          ${isNumber(stock.price) ? formatNumber(stock.price, 2) : '--'}
+          <LivePrice value={isNumber(stock.price) ? stock.price : null} format={fmtUsd2} fallback="$--" />
         </p>
         <div className={`flex items-center justify-end gap-0.5 mt-0.5 ${up ? 'text-emerald-400' : 'text-red-400'}`}>
           {up ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
@@ -88,7 +94,7 @@ function StockRow({ stock, rank, tab }: { stock: StockPerformance; rank: number;
           <p className="text-[9px] text-cyan-400/60 font-mono mt-0.5">{formatVolume(stock.volume)}</p>
         )}
       </div>
-    </Link>
+    </TransitionLink>
   )
 }
 

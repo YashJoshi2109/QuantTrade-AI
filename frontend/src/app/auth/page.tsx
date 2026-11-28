@@ -44,6 +44,7 @@ import { usePrefetchAuthPages } from '@/components/loading/PrefetchEngine'
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 declare global {
   interface Window { google: any }
@@ -458,6 +459,7 @@ export default function AuthPage() {
           color: var(--auth-accent);
           border-color: rgba(0,212,255,0.25);
         }
+        .tab-active-text { color: var(--auth-accent); }
         .tab-inactive {
           background: transparent;
           color: var(--auth-ink-3);
@@ -490,21 +492,25 @@ export default function AuthPage() {
           </div>
 
           {/* ── Mode tab switcher ── */}
+          <TabGroup>
           <div className="flex gap-2 p-1 bg-[var(--auth-panel)] border border-[var(--auth-line)] rounded-2xl mb-5 lg:mb-6">
             {(['signin', 'signup'] as const).map((m) => (
               <button
                 key={m}
                 type="button"
+                aria-pressed={mode === m}
                 onClick={() => switchMode(m)}
-                className={`flex-1 py-2.5 rounded-xl border text-sm font-semibold transition-all duration-200 ${
-                  mode === m ? 'tab-active' : 'tab-inactive'
+                className={`relative flex-1 py-2.5 rounded-xl border border-transparent text-sm font-semibold transition-colors ${
+                  mode === m ? 'tab-active-text' : 'tab-inactive'
                 }`}
                 style={{ fontFamily: 'DM Sans, system-ui, sans-serif' }}
               >
-                {m === 'signin' ? 'Sign In' : 'Sign Up'}
+                {mode === m && <TabIndicator className="tab-active rounded-xl border" />}
+                <span className="relative">{m === 'signin' ? 'Sign In' : 'Sign Up'}</span>
               </button>
             ))}
           </div>
+          </TabGroup>
 
           {/* ── Step Content ── */}
           <AnimatePresence mode="wait">

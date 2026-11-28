@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { motion } from 'framer-motion'
 import {
@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils'
 import MoreMenu from './MoreMenu'
 import { prefetchOnce } from '@/lib/intentPrefetch'
 import ThemeToggle from '@/components/ui/theme-toggle'
+import { tapFeedback } from '@/lib/motion'
 
 interface NavItem {
   label: string
@@ -91,6 +92,8 @@ export default function BottomNav() {
   const pathname = usePathname()
   const router = useRouter()
   const [isMoreOpen, setIsMoreOpen] = useState(false)
+  // A More item navigates; close the sheet once the route changes.
+  useEffect(() => setIsMoreOpen(false), [pathname])
 
   return (
     <>
@@ -110,6 +113,7 @@ export default function BottomNav() {
               const isActive = item.match(pathname)
 
               const handleClick = () => {
+                tapFeedback()
                 if (item.isMore) {
                   setIsMoreOpen(true)
                   return

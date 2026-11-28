@@ -25,6 +25,9 @@ import { fmtMoney, fmtPct, fmtQty } from '@/lib/portfolio'
 import { useMarketRefreshInterval } from '@/hooks/useMarketRefresh'
 import { Skeleton } from '@/components/Skeleton'
 import PageHeading from '@/components/seo/PageHeading'
+import { LivePrice } from '@/components/motion/PriceFlash'
+import { PressScale } from '@/components/motion/PressScale'
+import { FadeSwap } from '@/components/motion/FadeSwap'
 
 const SPARK_W = 56
 const SPARK_H = 22
@@ -253,7 +256,7 @@ export default function MobileWatchlist() {
                 const pending = c.quotesLoading && !q
                 return (
                   <li key={it.symbol} className="flex h-14 items-center border-b border-line-subtle last:border-b-0">
-                    <button
+                    <PressScale
                       type="button"
                       onClick={() => (editing ? undefined : setSheet(it.symbol))}
                       disabled={editing}
@@ -268,20 +271,22 @@ export default function MobileWatchlist() {
                       </div>
                       {!editing && <Spark values={sparks.data?.[it.symbol]} />}
                       {!editing && (
-                        <div className="w-[5.5rem] text-right tabular-nums">
-                          {pending ? (
-                            <div className="flex flex-col items-end gap-1"><Skeleton className="h-3.5 w-14" /><Skeleton className="h-3 w-10" /></div>
-                          ) : !q || q.unavailable ? (
+                        <FadeSwap
+                          loading={pending}
+                          className="min-h-[2.25rem] w-[5.5rem] content-center text-right tabular-nums"
+                          skeleton={<div className="flex flex-col items-end gap-1"><Skeleton className="h-3.5 w-14" /><Skeleton className="h-3 w-10" /></div>}
+                        >
+                          {!q || q.unavailable ? (
                             <span className="text-xs text-fg-muted">No quote</span>
                           ) : (
                             <>
-                              <div className={`text-sm font-semibold ${dirClass(q.change)}`}>{fmtLtp(q.price)}</div>
+                              <div className={`text-sm font-semibold ${dirClass(q.change)}`}><LivePrice value={q.price} format={fmtLtp} /></div>
                               <div className={`text-[11px] ${dirClass(q.change)}`}>{fmtSigned(q.change_percent)}%</div>
                             </>
                           )}
-                        </div>
+                        </FadeSwap>
                       )}
-                    </button>
+                    </PressScale>
                     {editing && (
                       <div className="flex shrink-0 items-center gap-1 pr-2">
                         <button type="button" aria-label={`Move ${it.symbol} up`} disabled={c.sort !== 'manual' || i === 0} onClick={() => c.move(i, i - 1)} className="flex h-9 w-9 items-center justify-center rounded-full border border-line-subtle text-fg-secondary disabled:opacity-30"><ArrowUp className="h-4 w-4" /></button>

@@ -13,6 +13,7 @@ import {
   type SearchKind,
 } from '@/lib/symbolSearch'
 import { useRecentSearches, useSearchQuotes, useSymbolSearch } from '@/lib/useSymbolSearch'
+import { navigateWithTransition } from '@/lib/routeTransition'
 
 export interface SearchOption {
   id: string
@@ -109,7 +110,7 @@ export function useSearchController({
   const quotes = useSearchQuotes(quoteSymbols, open)
 
   const go = useCallback(
-    (symbol: string, name?: string, kind?: SearchKind) => {
+    (symbol: string, name?: string, kind?: SearchKind, source?: Element | null) => {
       const sym = symbol.toUpperCase()
       addRecent({ symbol: sym, name: name || sym, kind: kind ?? 'stock' })
       setQuery('')
@@ -117,13 +118,13 @@ export function useSearchController({
       // Fire-and-forget: warm the backend for this ticker; never block navigation.
       syncSymbol(sym).catch(() => {})
       const href = `/research?symbol=${encodeURIComponent(sym)}`
-      if (navigate === 'replace') router.replace(href)
-      else router.push(href)
+      // The tapped row's logo + symbol morph into the Research header (View Transitions).
+      navigateWithTransition((h) => (navigate === 'replace' ? router.replace(h) : router.push(h)), href, source)
     },
     [addRecent, onDone, router, navigate],
   )
 
-  const selectOption = useCallback((o: SearchOption) => go(o.symbol, o.name, o.kind), [go])
+  const selectOption = useCallback((o: SearchOption, source?: Element | null) => go(o.symbol, o.name, o.kind, source), [go])
 
   /** Enter: open the active row, else treat the typed text as a ticker. */
   const submit = useCallback(() => {

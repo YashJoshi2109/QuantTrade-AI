@@ -1,6 +1,11 @@
 import type { PriceBar } from '@/lib/stockPage/types'
+import { SparklineScrubLayer, StockScrubCaption } from './StockScrub'
 
-/** Server-rendered 1-year close line (inline SVG, no client JS). */
+/**
+ * Server-rendered 1-year close line (inline SVG in the HTML). It wipes in
+ * with CSS on first paint (.qt-chart-wipe) and a small client layer adds a
+ * scrub crosshair that rolls the header price (StockScrub.tsx).
+ */
 export function sparklinePath(closes: number[], width: number, height: number, pad = 4): string {
   if (closes.length < 2) return ''
   const min = Math.min(...closes)
@@ -29,22 +34,34 @@ export default function PriceSparkline({ bars, symbol }: { bars: PriceBar[]; sym
   const max = Math.max(...closes)
   return (
     <figure className="m-0">
+      <div className="relative">
       <svg
         viewBox={`0 0 ${W} ${H}`}
         preserveAspectRatio="none"
-        className={`h-32 w-full md:h-40 ${up ? 'text-emerald-500' : 'text-rose-500'}`}
+        className={`qt-chart-wipe h-32 w-full md:h-40 ${up ? 'text-emerald-500' : 'text-rose-500'}`}
         role="img"
         aria-label={`${symbol} daily closing price from ${first} to ${last}, low ${min.toFixed(2)}, high ${max.toFixed(2)}`}
       >
         <path d={`${d} L${W - 4},${H - 4} L4,${H - 4} Z`} fill="currentColor" opacity="0.08" />
         <path d={d} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" />
       </svg>
-      <figcaption className="mt-1 flex justify-between text-[11px] text-fg-muted tabular-nums">
-        <span>{first}</span>
-        <span>
-          Low ${min.toFixed(2)} · High ${max.toFixed(2)} (daily closes)
-        </span>
-        <span>{last}</span>
+        <SparklineScrubLayer
+          closes={closes}
+          times={bars.map((b) => Date.parse(b.timestamp))}
+          width={W}
+          height={H}
+          pad={4}
+          up={up}
+        />
+      </div>
+      <figcaption className="mt-1 text-[11px] text-fg-muted tabular-nums">
+        <StockScrubCaption className="flex justify-between">
+          <span>{first}</span>
+          <span>
+            Low ${min.toFixed(2)} · High ${max.toFixed(2)} (daily closes)
+          </span>
+          <span>{last}</span>
+        </StockScrubCaption>
       </figcaption>
     </figure>
   )

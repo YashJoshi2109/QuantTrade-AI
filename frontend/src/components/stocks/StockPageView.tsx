@@ -10,6 +10,8 @@ import { researchHref, stockPath } from '@/lib/stockPage/symbol'
 import type { PriceBar } from '@/lib/stockPage/types'
 import type { UniverseEntry } from '@/lib/stockPage/universe'
 import { formatMarketCap } from '@/lib/valuation'
+import { StockScrubPrice, StockScrubScope } from './StockScrub'
+import { TransitionLink } from '@/components/motion/RouteTransition'
 
 interface Props {
   facts: StockFacts
@@ -71,10 +73,11 @@ export default function StockPageView({ facts: f, sections, faq, bars, peers, et
       </nav>
 
       {/* Header */}
+      <StockScrubScope>
       <header className={card}>
         <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
           <div className="min-w-0">
-            <h1 className="text-2xl font-bold leading-tight text-fg-primary md:text-3xl">
+            <h1 className="text-2xl font-bold leading-tight text-fg-primary md:text-3xl" data-vt-ticker>
               {f.name} ({T}){f.fund ? (/\b(ETF|Fund|Trust|Shares)\b/i.test(f.name) ? '' : ' ETF') : ' Stock'}
             </h1>
             <p className="mt-1 text-[13px] text-fg-muted">
@@ -82,13 +85,14 @@ export default function StockPageView({ facts: f, sections, faq, bars, peers, et
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Link
+            <TransitionLink
               prefetch={false}
               href={researchHref(T)}
+              vtFrom="header"
               className="inline-flex h-10 items-center gap-1.5 rounded-full bg-blue-600 px-4 text-[13px] font-semibold text-white transition hover:bg-blue-700"
             >
               Open interactive research <ArrowUpRight className="h-4 w-4" aria-hidden />
-            </Link>
+            </TransitionLink>
             <Link
               prefetch={false}
               href={`/compare?symbols=${encodeURIComponent(T)}`}
@@ -101,7 +105,7 @@ export default function StockPageView({ facts: f, sections, faq, bars, peers, et
 
         {f.price !== null && (
           <div className="mt-4 flex flex-wrap items-baseline gap-x-3 gap-y-1 tabular-nums">
-            <span className="text-4xl font-semibold tracking-tight text-fg-primary">{money(f.price)}</span>
+            <StockScrubPrice price={f.price} className="text-4xl font-semibold tracking-tight text-fg-primary" />
             {f.change !== null && f.changePct !== null && (
               <span className={`text-lg font-semibold ${changeClass(f.change)}`}>
                 {f.change >= 0 ? '+' : '-'}{money(Math.abs(f.change)).replace('$', '')} ({pct(f.changePct, 2, true)})
@@ -127,6 +131,7 @@ export default function StockPageView({ facts: f, sections, faq, bars, peers, et
           </div>
         )}
       </header>
+      </StockScrubScope>
 
       {/* Key stats */}
       <section aria-labelledby="stats" className={card}>

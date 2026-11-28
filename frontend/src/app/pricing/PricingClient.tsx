@@ -43,6 +43,7 @@ import {
 import { getSubscriptionStatus, type SubscriptionStatus } from '@/lib/api'
 import { FREE_INCLUDED, PRO_MONTHLY, PRO_YEARLY_TOTAL } from '@/lib/pricing'
 import PageHeading from '@/components/seo/PageHeading'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 const WELCOME_PROMO_AMOUNT_LABEL = '$15'
 
@@ -339,29 +340,35 @@ function MobilePricingView({ state }: { state: ReturnType<typeof usePricingLogic
         )}
 
         <div className="flex flex-col items-center gap-3">
+          <TabGroup>
           <div className="inline-flex bg-surface-raised border border-line-subtle rounded-full p-1">
             <button
               type="button"
+              aria-pressed={billingInterval === 'monthly'}
               onClick={() => setBillingInterval('monthly')}
-              className={`h-11 px-5 text-[12px] font-bold rounded-full transition-colors ${
-                billingInterval === 'monthly' ? 'bg-[#00D9FF] text-[#0A0E1A]' : 'text-fg-muted'
+              className={`relative h-11 px-5 text-[12px] font-bold rounded-full transition-colors ${
+                billingInterval === 'monthly' ? 'text-[#0A0E1A]' : 'text-fg-muted'
               }`}
             >
-              Monthly
+              {billingInterval === 'monthly' && <TabIndicator className="rounded-full bg-[#00D9FF]" />}
+              <span className="relative">Monthly</span>
             </button>
             <button
               type="button"
+              aria-pressed={billingInterval === 'yearly'}
               onClick={() => setBillingInterval('yearly')}
-              className={`h-11 px-4 text-[12px] font-bold rounded-full transition-colors flex items-center gap-1.5 ${
-                billingInterval === 'yearly' ? 'bg-[#00D9FF] text-[#0A0E1A]' : 'text-fg-muted'
+              className={`relative h-11 px-4 text-[12px] font-bold rounded-full transition-colors flex items-center gap-1.5 ${
+                billingInterval === 'yearly' ? 'text-[#0A0E1A]' : 'text-fg-muted'
               }`}
             >
-              Yearly
-              <span className="text-[11px] px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-800 dark:text-emerald-400">
+              {billingInterval === 'yearly' && <TabIndicator className="rounded-full bg-[#00D9FF]" />}
+              <span className="relative">Yearly</span>
+              <span className="relative text-[11px] px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-800 dark:text-emerald-400">
                 Save {SAVE_PERCENT_LABEL}%
               </span>
             </button>
           </div>
+          </TabGroup>
           {billingInterval === 'yearly' && (
             <p className="text-[11px] text-emerald-700 dark:text-emerald-400/90 text-center px-2">
               10-day free trial, then ${PRO_YEARLY_TOTAL}/year.
@@ -588,29 +595,35 @@ function DesktopPricingPage({ state }: { state: ReturnType<typeof usePricingLogi
             animate={{ opacity: 1 }}
             transition={{ delay: 0.1 }}
           >
+            <TabGroup>
             <div className="inline-flex items-center bg-surface-raised border border-line-default/60 rounded-full p-1 gap-0.5">
               <button
                 type="button"
+                aria-pressed={billingInterval === 'monthly'}
                 onClick={() => setBillingInterval('monthly')}
-                className={`px-5 py-1.5 text-xs font-bold rounded-full transition-all ${
-                  billingInterval === 'monthly' ? 'bg-line-default text-fg-primary' : 'text-fg-muted hover:text-fg-primary'
+                className={`relative px-5 py-1.5 text-xs font-bold rounded-full transition-colors ${
+                  billingInterval === 'monthly' ? 'text-fg-primary' : 'text-fg-muted hover:text-fg-primary'
                 }`}
               >
-                Monthly
+                {billingInterval === 'monthly' && <TabIndicator className="rounded-full bg-line-default" />}
+                <span className="relative">Monthly</span>
               </button>
               <button
                 type="button"
+                aria-pressed={billingInterval === 'yearly'}
                 onClick={() => setBillingInterval('yearly')}
-                className={`px-5 py-1.5 text-xs font-bold rounded-full transition-all flex items-center gap-2 ${
-                  billingInterval === 'yearly' ? 'bg-line-default text-fg-primary' : 'text-fg-muted hover:text-fg-primary'
+                className={`relative px-5 py-1.5 text-xs font-bold rounded-full transition-colors flex items-center gap-2 ${
+                  billingInterval === 'yearly' ? 'text-fg-primary' : 'text-fg-muted hover:text-fg-primary'
                 }`}
               >
-                Yearly
-                <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-black border border-emerald-500/30">
+                {billingInterval === 'yearly' && <TabIndicator className="rounded-full bg-line-default" />}
+                <span className="relative">Yearly</span>
+                <span className="relative px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-black border border-emerald-500/30">
                   Save {SAVE_PERCENT_LABEL}%
                 </span>
               </button>
             </div>
+            </TabGroup>
           </motion.div>
 
           <div className="mb-10 min-h-[1.5rem] flex items-center justify-center">

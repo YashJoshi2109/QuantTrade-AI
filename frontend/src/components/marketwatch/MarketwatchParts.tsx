@@ -18,6 +18,7 @@ import {
 import { fmtMoney, fmtPct, fmtQty } from '@/lib/portfolio'
 import { Skeleton } from '@/components/Skeleton'
 import { HOLDINGS_TAB } from './useMarketwatchController'
+import { LivePrice } from '@/components/motion/PriceFlash'
 
 export const researchHref = (s: string) => `/research?symbol=${encodeURIComponent(s)}`
 
@@ -462,7 +463,7 @@ export function WatchRow({
         ) : (
           <>
             <span className={`w-14 text-right text-xs ${dirClass(quote.change)}`}>{fmtSigned(quote.change_percent)}%</span>
-            <span className={`w-[4.5rem] text-right font-medium ${dirClass(quote.change)}`}>{fmtLtp(quote.price)}</span>
+            <LivePrice value={quote.price} format={fmtLtp} className={`w-[4.5rem] text-right font-medium ${dirClass(quote.change)}`} />
           </>
         )}
       </div>
