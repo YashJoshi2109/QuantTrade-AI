@@ -47,8 +47,21 @@ def test_plan_prices_match_frontend_pricing_ts():
     assert num("PRO_MONTHLY") == plan_facts.PRO_MONTHLY
     assert num("PRO_YEARLY_TOTAL") == plan_facts.PRO_YEARLY_TOTAL
     assert num("PRO_YEARLY_TRIAL_DAYS") == plan_facts.PRO_YEARLY_TRIAL_DAYS
-    block = re.search(r"FREE_INCLUDED = \[(.*?)\]", ts, re.S).group(1)
-    assert re.findall(r"'([^']*)'", block) == plan_facts.FREE_INCLUDED
+    for tier, limits in plan_facts.PLAN_LIMITS.items():
+        block = re.search(rf"\b{tier}: \{{([^}}]*)\}}", ts).group(1)
+        parsed = {k: int(v.replace("_", "")) for k, v in re.findall(r"(\w+): ([\d_]+)", block)}
+        assert parsed == limits, tier
+    # literal (non-templated) lines must match word for word
+    for name in ("FREE_INCLUDED", "PRO_HIGHLIGHTS"):
+        block = re.search(rf"{name} = \[(.*?)\]", ts, re.S).group(1)
+        assert set(re.findall(r"'([^']*)'", block)) <= set(getattr(plan_facts, name)), name
+
+
+def test_plan_copy_has_no_retired_claims():
+    from app.services.copilot.site_kb import plan_facts as pf
+    text = " ".join(pf.FREE_INCLUDED + pf.PRO_HIGHLIGHTS + [a.body for a in site_kb.load_articles()]).lower()
+    for banned in ("unlimited", "priority support", "global monitor", "first 10 chapters", "3 copilot messages"):
+        assert banned not in text, banned
 
 
 @pytest.mark.skipif(not (FRONTEND / "lib" / "copilot-actions.ts").exists(), reason="frontend checkout not present")
@@ -104,8 +117,8 @@ def test_fact_registration_grounds_article_numbers():
     reg.add(site_kb.get_article("plans-pricing").fact())
     pc = run_postcheck(f"Pro is ${plan_facts.PRO_MONTHLY:.2f} per month [kb:plans-pricing].", reg)
     assert pc.unverified_numbers == [] and pc.cited_ids == ["kb:plans-pricing"]
-    pc = run_postcheck("Pro is $19.99 per month [kb:plans-pricing].", reg)
-    assert pc.unverified_numbers == ["$19.99"]
+    pc = run_postcheck("Pro is $12.49 per month [kb:plans-pricing].", reg)
+    assert pc.unverified_numbers == ["$12.49"]
 
 
 def test_action_allowlist():

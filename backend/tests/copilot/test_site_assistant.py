@@ -68,9 +68,9 @@ def test_site_question_is_answered_not_refused(fixture_db, logged):
 
 def test_site_answer_numbers_are_grounded_by_kb(fixture_db):
     eng, _ = _engine(fixture_db, [{"text": "Pro is $29.99 per month or $299 per year [kb:plans-pricing]. "
-                                           "Or $19.99 if you ask nicely."}])
+                                           "Or $12.49 if you ask nicely."}])
     done = dict(_run(eng, "how much is pro"))["done"]
-    assert done["postcheck"]["unverified_numbers"] == ["$19.99"]
+    assert done["postcheck"]["unverified_numbers"] == ["$12.49"]
 
 
 def test_theme_action_needs_no_llm(fixture_db, logged):

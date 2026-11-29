@@ -11,5 +11,6 @@ QuantTrade has a Free plan and Pro, billed monthly or yearly.
 1. Pro monthly: ${{PRO_MONTHLY}} per month.
 2. Pro yearly: ${{PRO_YEARLY_TOTAL}} per year (about ${{PRO_YEARLY_PER_MONTH}} per month), with a {{PRO_YEARLY_TRIAL_DAYS}}-day free trial.
 3. Free includes: {{FREE_INCLUDED}}.
-4. Pro adds a larger Copilot allowance, the Global Monitor, SEC filing deep-dives, Monte Carlo simulations, email alerts, the full CoinRealm game and priority support.
-5. Compare plans and subscribe on /pricing ("Subscribe" for monthly, "Start trial" for yearly).
+4. Pro: {{PRO_HIGHLIGHTS}}.
+5. AI limits reset at 00:00 UTC. Everything else (research, backtester, watchlists, alerts, CoinRealm) is the same on both plans.
+6. Compare plans and subscribe on /pricing ("Subscribe" for monthly, "Start trial" for yearly).
