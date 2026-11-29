@@ -2940,3 +2940,10 @@ html.dark .qt-glass {
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .qt-glass { background: rgb(var(--surface-chrome)); }
 }
+
+/* Portaled overlays (StockSnapshotModal) sit at body > div > div, where the
+   transparent-wrapper rule above forces background: none !important. A class
+   selector outranks it, so these two keep the dim backdrop and opaque card. */
+.qt-modal-backdrop { background: rgba(2, 6, 23, 0.62) !important; }
+html.light .qt-modal-backdrop { background: rgba(15, 23, 42, 0.45) !important; }
+.qt-modal-surface { background: rgb(var(--surface-chrome)) !important; }
