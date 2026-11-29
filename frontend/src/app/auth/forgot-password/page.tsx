@@ -245,12 +245,19 @@ function ForgotPasswordContent() {
                   exit={{ opacity: 0, x: -20 }}
                   className="space-y-5"
                 >
-                  <p className="text-sm text-fg-muted text-center">
-                    Code sent to{' '}
-                    <span className="text-fg-primary font-medium" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
-                      {email}
-                    </span>
-                  </p>
+                  <div className="space-y-1.5 text-center">
+                    <p className="text-sm text-fg-muted">
+                      If an account uses{' '}
+                      <span className="text-fg-primary font-medium break-all" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
+                        {email}
+                      </span>
+                      , a 6-digit code is on its way.
+                    </p>
+                    <p className="text-[12px] leading-relaxed text-fg-muted">
+                      It can take a minute; check spam too. No account with this email? We&apos;ll email you to say so,
+                      so you can sign in with the address you registered with, or with Google.
+                    </p>
+                  </div>
 
                   {/* OTP digit boxes */}
                   <div className="flex justify-center gap-2.5" onPaste={handleOtpPaste}>

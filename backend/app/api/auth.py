@@ -25,6 +25,7 @@ from app.services.otp_service import (
     check_rate_limit,
     get_rate_limit_remaining_seconds,
     set_rate_limit,
+    send_no_account_notice,
     send_otp_email,
 )
 from app.services.turnstile_service import verify_turnstile
@@ -377,7 +378,9 @@ def send_otp_endpoint(
             detail="This email is already registered. Please sign in instead.",
         )
     if purpose == "reset" and not existing_user:
-        # Anti-enumeration: still return 200-like response
+        # Anti-enumeration: same response as for a real account; the inbox
+        # owner gets a "no account with this email" notice instead of a code.
+        send_no_account_notice(email)
         return {"message": "Verification code sent to your email"}
 
     if not check_rate_limit(email):
@@ -1159,6 +1162,8 @@ def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
         store_otp(email, otp)
         send_otp_email(user.email, otp)
         set_rate_limit(email)
+    else:
+        send_no_account_notice(email)
 
     return {"message": "If that email is registered, you'll receive a verification code shortly."}
 
