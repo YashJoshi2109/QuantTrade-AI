@@ -79,10 +79,13 @@ EXPOSE 8000
 # Keeping it here would wrongly mark celery containers (same image) as unhealthy
 # since they don't serve HTTP.
 
-# Run with gunicorn + uvicorn workers for production
-# Single worker on t3.micro (1GB RAM) — 2 workers OOM under heavy imports
+# Run with gunicorn + uvicorn workers for production.
+# Worker count comes from WEB_CONCURRENCY (gunicorn reads it when --workers is
+# not passed). Default 1: two workers OOM on a 2 GB host under heavy imports.
+# Raise it only with RAM to spare; background jobs stay exactly-once either way
+# (app/services/scheduler_guard.py leader lease + per-job locks).
+ENV WEB_CONCURRENCY=1
 CMD ["gunicorn", "app.main:app", \
-     "--workers", "1", \
      "--worker-class", "uvicorn.workers.UvicornWorker", \
      "--bind", "0.0.0.0:8000", \
      "--timeout", "300", \

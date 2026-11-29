@@ -97,6 +97,11 @@ services:
     environment:
       - DEBUG=false
       - LOG_LEVEL=INFO
+      # Background jobs: 1 = run them in this API container (default, "embedded").
+      # SCHEDULER_MODE=separate (deploy.yml) sets API_RUN_BACKGROUND_JOBS=0 and starts
+      # the `scheduler` service below instead. Jobs are exactly-once in every mode
+      # (app/services/scheduler_guard.py: Redis leader lease + per-job locks).
+      - RUN_BACKGROUND_JOBS=${API_RUN_BACKGROUND_JOBS:-1}
       # News pipeline runs in news-worker; the API must never load the models.
       - NEWS_INTEL_IN_API=0
       - NEWS_INTEL_MODELS=0
@@ -187,6 +192,28 @@ services:
       retries: 8
     networks:
       - quanttrade-network
+
+  # ── Scheduler (background jobs), off by default ────────────────────────────
+  # Same image and env as `backend`, but it runs the APScheduler jobs and the
+  # forecast warm-up so they can never slow down or crash the API. Not routed by
+  # nginx (no published port). Enabled by COMPOSE_PROFILES=scheduler, which
+  # deploy.yml writes when the repo variable SCHEDULER_MODE=separate.
+  # Memory: the 2 GB t3.small budget below is already 1920M, so enable this only
+  # on a larger instance (e.g. t4g.medium) or after measuring headroom.
+  scheduler:
+    extends:
+      service: backend
+    container_name: quanttrade-scheduler
+    profiles: ["scheduler"]
+    deploy:
+      resources:
+        limits:
+          memory: ${SCHEDULER_MEMORY_LIMIT:-640M}
+    environment:
+      - RUN_BACKGROUND_JOBS=1
+      - WEB_CONCURRENCY=1
+      # Keep the provider meter (paid-API quota counts), leave probing to the API.
+      - SYSTEM_STATUS_COLLECTOR=0
 
   # ── News intelligence worker ───────────────────────────────────────────────
   # Ingestion (RSS/Finnhub/SEC pollers + Alpaca news stream) + int8 ONNX
