@@ -422,6 +422,41 @@ def data_freshness(db: Session = Depends(get_db)):
     return {"datasets": svc.freshness(explorer_engine(db.get_bind()))}
 
 
+class JobRunBody(BaseModel):
+    job: str = Field(..., min_length=3, max_length=64)
+    session_date: Optional[str] = Field(None, description="YYYY-MM-DD; NYSE trading day, default: last session")
+    reason: str = Field(..., min_length=5, max_length=2000)
+
+
+@router.get("/jobs")
+def jobs_overview():
+    """Manual-run jobs (allowlist) with each one's last manual run."""
+    from app.services import admin_jobs
+    return admin_jobs.overview()
+
+
+@router.post("/jobs/run", status_code=status.HTTP_202_ACCEPTED)
+def jobs_run(body: JobRunBody, request: Request, admin: User = Depends(require_admin_console),
+             db: Session = Depends(get_db)):
+    """Run an allowlisted scheduled job now (same lock as the scheduler; audited)."""
+    from datetime import date as _date
+
+    from app.services import admin_jobs
+    session = None
+    if body.session_date:
+        try:
+            session = _date.fromisoformat(body.session_date)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="session_date must be YYYY-MM-DD")
+    try:
+        state = admin_jobs.start(body.job, session, by=admin.id)
+    except admin_jobs.JobError as e:
+        raise HTTPException(status_code=409 if "already running" in str(e) else 422, detail=str(e))
+    audit(db, admin, request, "job.run", "job", body.job, body.reason,
+          details={"session_date": state.get("session_date")})
+    return state
+
+
 @router.get("/data/verification")
 def data_verification(run_id: Optional[int] = Query(None, ge=1),
                       severity: Optional[Literal["critical", "warning", "info"]] = None,

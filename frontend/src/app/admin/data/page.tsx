@@ -6,6 +6,7 @@ import { Lock, Search } from 'lucide-react'
 import { Card, CardSkeleton, ErrorBox, Note, PageHeader, TableWrap, td, th, useAdminQuery } from '@/components/admin/AdminUI'
 import { fmtAgo, fmtBytes, fmtInt } from '@/lib/admin'
 import { cn } from '@/lib/utils'
+import { JobsCard, VerificationCard } from '@/components/admin/JobsPanel'
 
 function DataInner() {
   const params = useSearchParams()
@@ -44,6 +45,9 @@ function DataInner() {
         </Card>
         <div className="min-w-0 space-y-4">
           {table ? <TableBrowser table={table} /> : (
+            <>
+            <JobsCard />
+            <VerificationCard />
             <Card title="Dataset freshness" subtitle="Latest timestamp per dataset">
               {!fresh.data ? <CardSkeleton rows={6} className="border-0 p-0" /> : (
                 <TableWrap><thead><tr>{['Dataset', 'Column', 'Latest', 'Age'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
@@ -52,6 +56,7 @@ function DataInner() {
                   </tbody></TableWrap>
               )}
             </Card>
+            </>
           )}
         </div>
       </div>

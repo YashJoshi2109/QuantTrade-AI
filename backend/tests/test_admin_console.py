@@ -106,6 +106,7 @@ ROUTE_CASES = [
     ("GET", "/ai", None), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
     ("GET", "/activity", None), ("GET", "/data/tables", None), ("GET", "/data/tables/users", None),
     ("GET", "/data/freshness", None), ("GET", "/data/verification", None), ("GET", "/audit", None), ("GET", "/security", None),
+    ("GET", "/jobs", None), ("POST", "/jobs/run", {**REASON, "job": "not_a_job"}),
     ("POST", "/export-log", {"page": "overview", "format": "csv"}),
     ("GET", "/traffic/status", None), ("GET", "/traffic/ga4", None), ("GET", "/traffic/realtime", None),
     ("GET", "/traffic/gsc", None),
@@ -147,6 +148,9 @@ def test_admin_gets_200(client, method, path, body):
     r = _call(client, method, path, body, client.admin)
     if path.startswith("/traffic/") and path != "/traffic/status":
         assert r.status_code == 409  # not configured: explicit, no fake data
+        return
+    if path == "/jobs/run":
+        assert r.status_code == 422 and "not allowed" in r.text  # allowlist enforced for admins too
         return
     assert r.status_code == 200, (path, r.text)
     assert r.headers.get("cache-control") == "no-store"
