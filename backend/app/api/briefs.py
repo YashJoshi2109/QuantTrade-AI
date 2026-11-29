@@ -23,9 +23,10 @@ def get_brief(symbol: str, response: Response, db: Session = Depends(get_db)):
     sym = normalize_symbol(symbol)
     response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=900"
     if not sym:
-        return {"status": "none", "symbol": symbol[:12].upper()}
+        return {"status": "none", "symbol": symbol[:12].upper(), "pipeline": stock_briefs.pipeline_status()}
     try:
         brief = stock_briefs.latest_brief(db, sym)
     except Exception:  # noqa: BLE001  (table not created yet, DB hiccup): honest empty state
         brief = None
-    return brief or {"status": "none", "symbol": sym}
+    # "none" carries the pipeline state so the page can say when a summary can appear.
+    return brief or {"status": "none", "symbol": sym, "pipeline": stock_briefs.pipeline_status()}
