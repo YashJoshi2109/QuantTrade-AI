@@ -2952,6 +2952,12 @@ html.dark .qt-glass {
 html.light .qt-modal-backdrop { background: rgba(15, 23, 42, 0.45) !important; }
 .qt-modal-surface { background: rgb(var(--surface-chrome)) !important; }
 
+/* Scrolling card bodies (dashboard intelligence): thin, theme-aware scrollbar. */
+.qt-scroll-thin { scrollbar-width: thin; scrollbar-color: rgba(100, 116, 139, 0.35) transparent; }
+.qt-scroll-thin::-webkit-scrollbar { width: 6px; }
+.qt-scroll-thin::-webkit-scrollbar-track { background: transparent; }
+.qt-scroll-thin::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.35); border-radius: 9999px; }
+.qt-scroll-thin::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.55); }
 /* Info popovers (InfoTip) are portaled to body > div, where the global
    background reset would strip them: class + !important wins. Frosted glass,
    legible in both themes; coral hairline on top. */

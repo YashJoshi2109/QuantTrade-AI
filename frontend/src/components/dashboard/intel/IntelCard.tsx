@@ -6,7 +6,7 @@
  * age (ticking), the source, a calm loading skeleton and an honest error that
  * keeps showing the last good data instead of blanking the card.
  */
-import type { ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import { RefreshCw } from 'lucide-react'
 import { useNow } from '@/components/status/SystemStatusProvider'
@@ -53,6 +53,26 @@ function LiveStatus({ feed, pollMs }: { feed: FeedState; pollMs: number }) {
   )
 }
 
+/** True while a scroll container has more content below the fold. */
+function useMoreBelow() {
+  const ref = useRef<HTMLDivElement>(null)
+  const [more, setMore] = useState(false)
+  const check = useCallback(() => {
+    const el = ref.current
+    if (el) setMore(el.scrollHeight - el.clientHeight - el.scrollTop > 4)
+  }, [])
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    check()
+    const ro = new ResizeObserver(check)
+    ro.observe(el)
+    if (el.firstElementChild) ro.observe(el.firstElementChild)
+    return () => ro.disconnect()
+  }, [check])
+  return { ref, more, onScroll: check }
+}
+
 export default function IntelCard({
   title,
   icon: Icon,
@@ -80,6 +100,7 @@ export default function IntelCard({
   errorText: string
 }) {
   const headingId = `intel-${title.toLowerCase().replace(/[^a-z]+/g, '-')}`
+  const body = useMoreBelow()
   return (
     <section aria-labelledby={headingId} className={cn('qt-glass flex min-w-0 flex-col overflow-hidden rounded-2xl', className)}>
       <header className="flex items-center justify-between gap-3 px-4 pt-3.5 pb-2.5">
@@ -91,7 +112,11 @@ export default function IntelCard({
       </header>
       {toolbar && <div className="px-4 pb-2">{toolbar}</div>}
 
-      <div className="min-h-0 flex-1">
+      {/* Body scrolls inside the card when the card has a fixed height (desktop
+          grid rows); a fade hints at more content below. */}
+      <div className="relative min-h-0 flex-1">
+      <div ref={body.ref} onScroll={body.onScroll} tabIndex={-1}
+        className="qt-scroll-thin h-full overflow-y-auto overscroll-contain">
         {!feed.hasData && !feed.isError ? (
           <div className="space-y-2 px-4 pb-4 pt-1" aria-busy="true" aria-label={`Loading ${title}`}>
             {Array.from({ length: skeletonRows }).map((_, i) => (
@@ -108,6 +133,11 @@ export default function IntelCard({
         ) : (
           children
         )}
+      </div>
+      <div aria-hidden className={cn(
+        'pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[rgb(var(--surface-chrome))] to-transparent transition-opacity duration-200',
+        body.more ? 'opacity-80' : 'opacity-0',
+      )} />
       </div>
 
       <footer className="mt-auto flex items-center justify-between gap-2 border-t border-line-subtle px-4 py-2 text-[11px] text-fg-muted">

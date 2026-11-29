@@ -871,7 +871,7 @@ function DesktopMarketsPage() {
 
         {/* US Treasury par yield curve (free public data; same card on mobile) */}
         {activeContinent === 'global' && (
-          <div className="mb-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="mb-4">
             <YieldCurveCard />
           </div>
         )}

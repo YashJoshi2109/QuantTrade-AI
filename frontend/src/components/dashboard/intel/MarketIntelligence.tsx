@@ -6,6 +6,7 @@
  *
  * Layout: lg+ 12 columns (radar 7 + commodities 5; economy, predictions,
  * trade policy 4 each; security & infrastructure full width). md: 2 columns.
+ * Each row has a fixed height on wide screens; card bodies scroll.
  * Phones: one column, radar first. One staggered entrance; no other ambient motion.
  */
 import { motion, useReducedMotion } from 'framer-motion'
@@ -14,12 +15,16 @@ import {
   CommoditiesCard, EconomicIndicatorsCard, MarketRadarCard, PredictionsCard, SecurityInfraCard, TradePolicyCard,
 } from './IntelCards'
 
+// Cards in a row share one fixed height on wide screens; longer content
+// scrolls inside the card body (IntelCard), so rows never go ragged.
+const ROW1 = 'lg:h-[35rem]'
+const ROW2 = 'md:h-[30rem]'
 const CARDS = [
-  { C: MarketRadarCard, span: 'md:col-span-2 lg:col-span-7' },
-  { C: CommoditiesCard, span: 'md:col-span-2 lg:col-span-5' },
-  { C: EconomicIndicatorsCard, span: 'lg:col-span-4' },
-  { C: PredictionsCard, span: 'lg:col-span-4' },
-  { C: TradePolicyCard, span: 'md:col-span-2 lg:col-span-4' },
+  { C: MarketRadarCard, span: `md:col-span-2 lg:col-span-7 ${ROW1}` },
+  { C: CommoditiesCard, span: `md:col-span-2 lg:col-span-5 ${ROW1}` },
+  { C: EconomicIndicatorsCard, span: `lg:col-span-4 ${ROW2}` },
+  { C: PredictionsCard, span: `lg:col-span-4 ${ROW2}` },
+  { C: TradePolicyCard, span: `md:col-span-2 lg:col-span-4 ${ROW2}` },
   { C: SecurityInfraCard, span: 'md:col-span-2 lg:col-span-12' },
 ]
 
