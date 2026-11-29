@@ -13,10 +13,15 @@ import {
   Phone,
   Target,
   Users,
+  Scale,
+  TrendingUp,
+  Wallet,
 } from 'lucide-react'
+import { MetricGroupCard, type MetricRow } from './MetricGroupCard'
 import { useId, useState } from 'react'
 import type { CompanyOfficer, TickerInfo } from '@/app/api/quotes/ticker/route'
 import { sanitizeTickerInfo } from '@/lib/fundamentalSanity'
+import { PriceContextCards } from './PriceContextCards'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { TONE_TEXT, type Tone } from '@/lib/toneClasses'
@@ -249,36 +254,54 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
   const addressLine = [info.address, info.city, info.state, info.zip].filter(Boolean).join(', ')
 
   const balanceSheetRows = [
-    { label: 'Total Cash', value: fmtBig(info.total_cash) },
-    { label: 'Total Debt', value: fmtBig(info.total_debt) },
+    { label: 'Total Cash', value: fmtBig(info.total_cash), hint: 'Cash and short-term investments the company holds.' },
+    { label: 'Total Debt', value: fmtBig(info.total_debt), hint: 'Everything the company has borrowed and must repay.' },
     {
       label: 'Shares Out',
       value: info.shares_outstanding ? `${(info.shares_outstanding / 1e9).toFixed(2)}B` : '—',
+      hint: 'Number of shares that exist. Fewer shares (buybacks) means each owns more of the company.',
     },
-    { label: 'Insider %', value: fmtPct(info.held_percent_insiders) },
-    { label: 'Institutional %', value: fmtPct(info.held_percent_institutions) },
-    { label: 'Short % Float', value: fmtPct(info.short_percent_of_float) },
-  ].filter((m) => !isMissingStatDisplay(m.value))
+    { label: 'Insider %', value: fmtPct(info.held_percent_insiders), hint: 'Share of the company owned by executives and directors.' },
+    { label: 'Institutional %', value: fmtPct(info.held_percent_institutions), hint: 'Share owned by funds, pensions and other large investors.' },
+    { label: 'Short % Float', value: fmtPct(info.short_percent_of_float), hint: 'Share of tradable stock sold short, i.e. bets the price will fall.' },
+  ].filter((m) => !isMissingStatDisplay(m.value)) as MetricRow[]
   const showBalanceSheetCard = balanceSheetRows.length > 0
 
-  const financialStripMetrics = [
-    { label: 'Market Cap', value: fmtBig(info.market_cap) },
-    { label: 'Enterprise Val', value: fmtBig(info.enterprise_value) },
-    { label: 'Revenue', value: fmtBig(info.revenue) },
-    { label: 'Rev Growth', value: fmtPct(info.revenue_growth), highlight: info.revenue_growth > 0 },
-    { label: 'Net Income', value: fmtBig(info.net_income) },
-    { label: 'EBITDA', value: fmtBig(info.ebitda) },
-    { label: 'Free Cash Flow', value: fmtBig(info.free_cash_flow) },
-    { label: 'Op. Cash Flow', value: fmtBig(info.operating_cashflow) },
-    { label: 'P/E Ratio', value: fmtNum(info.pe_ratio) },
-    { label: 'Fwd P/E', value: fmtNum(info.forward_pe) },
-    { label: 'PEG Ratio', value: fmtNum(info.peg_ratio) },
-    { label: 'EPS', value: info.eps ? `$${fmtNum(info.eps)}` : '—' },
-    { label: 'P/B', value: fmtNum(info.price_to_book) },
-    { label: 'EV/EBITDA', value: fmtNum(info.enterprise_to_ebitda) },
-    { label: 'EV/Revenue', value: fmtNum(info.enterprise_to_revenue) },
-    { label: 'D/E Ratio', value: fmtNum(info.debt_to_equity) },
-  ].filter((m) => !isMissingStatDisplay(m.value))
+  const keep = (rows: MetricRow[]) => rows.filter((m) => !isMissingStatDisplay(m.value))
+  const growthTone = (v: number | null | undefined) => (typeof v === 'number' && isFinite(v) && v !== 0 ? (v > 0 ? 'up' : 'down') : null)
+  const metricGroups = [
+    {
+      key: 'size', title: 'Size & growth', icon: <TrendingUp className="h-3.5 w-3.5" aria-hidden />,
+      rows: keep([
+        { label: 'Market Cap', value: fmtBig(info.market_cap), hint: 'What the whole company is worth on the stock market: share price × shares.' },
+        { label: 'Enterprise Value', value: fmtBig(info.enterprise_value), hint: 'Market cap plus debt minus cash: roughly the price to buy the whole business.' },
+        { label: 'Revenue', value: fmtBig(info.revenue), hint: 'Total sales over the last 12 months.' },
+        { label: 'Revenue Growth', value: fmtPct(info.revenue_growth), tone: growthTone(info.revenue_growth), hint: 'How much sales grew versus a year earlier.' },
+      ]),
+    },
+    {
+      key: 'earnings', title: 'Earnings & cash flow', icon: <Wallet className="h-3.5 w-3.5" aria-hidden />,
+      rows: keep([
+        { label: 'Net Income', value: fmtBig(info.net_income), tone: growthTone(info.net_income) === 'down' ? 'down' : null, hint: 'Profit left after every cost, interest and tax (last 12 months).' },
+        { label: 'EBITDA', value: fmtBig(info.ebitda), hint: 'Profit before interest, taxes and accounting charges for wear on assets. A rough view of operating earnings.' },
+        { label: 'Free Cash Flow', value: fmtBig(info.free_cash_flow), tone: growthTone(info.free_cash_flow) === 'down' ? 'down' : null, hint: 'Cash left after running and investing in the business. It pays dividends, buybacks and debt.' },
+        { label: 'Operating Cash Flow', value: fmtBig(info.operating_cashflow), hint: 'Cash the day-to-day business brought in.' },
+      ]),
+    },
+    {
+      key: 'valuation', title: 'Valuation & leverage', icon: <Scale className="h-3.5 w-3.5" aria-hidden />,
+      rows: keep([
+        { label: 'P/E Ratio', value: fmtNum(info.pe_ratio), hint: 'Price ÷ last year\'s earnings per share. Dollars paid for $1 of profit.' },
+        { label: 'Forward P/E', value: fmtNum(info.forward_pe), hint: 'Price ÷ expected earnings for next year.' },
+        { label: 'PEG Ratio', value: fmtNum(info.peg_ratio), hint: 'P/E divided by expected growth. Around 1 is often seen as fair for the growth.' },
+        { label: 'EPS', value: info.eps ? `$${fmtNum(info.eps)}` : '—', hint: 'Profit per share over the last 12 months.' },
+        { label: 'P/B', value: fmtNum(info.price_to_book), hint: 'Price ÷ book value (assets minus debts) per share.' },
+        { label: 'EV/EBITDA', value: fmtNum(info.enterprise_to_ebitda), hint: 'Enterprise value ÷ EBITDA. Compares value across companies with different debt.' },
+        { label: 'EV/Revenue', value: fmtNum(info.enterprise_to_revenue), hint: 'Enterprise value ÷ yearly sales.' },
+        { label: 'Debt/Equity', value: fmtNum(info.debt_to_equity), hint: 'Debt compared with shareholders\' equity. Higher means more borrowed money.' },
+      ]),
+    },
+  ].filter((g) => g.rows.length > 0)
 
   const marginEntries = (
     [
@@ -343,23 +366,15 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
     !!(info.target_low && isFinite(info.target_low)) ||
     !!(info.target_price && isFinite(info.target_price))
 
-  const priceTargetStrip = [
-    { label: '52W High', value: info.week_52_high ? `$${fmtNum(info.week_52_high)}` : '—' },
-    { label: '52W Low', value: info.week_52_low ? `$${fmtNum(info.week_52_low)}` : '—' },
-    { label: 'Avg Volume', value: info.avg_volume ? `${(info.avg_volume / 1e6).toFixed(1)}M` : '—' },
-    { label: 'Div Yield', value: fmtPct(info.dividend_yield) },
-    { label: 'Div Rate', value: info.dividend_rate ? `$${fmtNum(info.dividend_rate)}` : '—' },
-    ...(hasAnalystPriceTargets
-      ? [
-          { label: 'Target High', value: info.target_high ? `$${fmtNum(info.target_high)}` : '—' },
-          { label: 'Target Low', value: info.target_low ? `$${fmtNum(info.target_low)}` : '—' },
-          {
-            label: 'Target Avg',
-            value: info.target_price ? `$${fmtNum(info.target_price)}` : '—',
-            highlight: true as const,
-          },
-        ]
-      : []),
+  // Price context (52W range, analyst targets) is drawn by PriceContextCards;
+  // these are the remaining plain values, shown as tiles when present.
+  const contextTiles = [
+    { label: 'Avg volume', value: info.avg_volume ? `${(info.avg_volume / 1e6).toFixed(1)}M` : '—',
+      hint: 'Shares traded on an average day. Higher means easier to buy or sell without moving the price.' },
+    { label: 'Dividend yield', value: fmtPct(info.dividend_yield),
+      hint: 'Yearly dividends as a % of the share price.' },
+    { label: 'Dividend rate', value: info.dividend_rate ? `$${fmtNum(info.dividend_rate)}` : '—',
+      hint: 'Dividends paid per share over a year.' },
   ].filter((m) => !isMissingStatDisplay(m.value))
 
   const bottomCardsCount =
@@ -560,21 +575,11 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
             </div>
           )}
 
-          {/* Financials strip — only cells with real values */}
-          {financialStripMetrics.length > 0 && (
-            <div className={compact ? 'grid grid-cols-2 divide-x divide-y divide-line-subtle' : 'grid grid-cols-2 divide-x divide-y divide-line-subtle sm:grid-cols-3 lg:grid-cols-[repeat(auto-fill,minmax(7.5rem,1fr))]'}>
-              {financialStripMetrics.map((m) => (
-                <div key={m.label} className="flex flex-col gap-0.5 p-3">
-                  <span className="text-[9px] uppercase tracking-wider text-fg-muted">{m.label}</span>
-                  <span
-                    className={cn(
-                      'font-mono text-xs font-bold',
-                      (m as { highlight?: boolean }).highlight ? 'text-emerald-700 dark:text-emerald-400' : 'text-fg-primary',
-                    )}
-                  >
-                    {m.value}
-                  </span>
-                </div>
+          {/* Key figures, grouped (glass cards) */}
+          {metricGroups.length > 0 && (
+            <div className={cn('grid gap-3 border-t border-line-subtle p-3', !compact && 'lg:grid-cols-3 lg:p-4')} data-testid="folio-metric-groups">
+              {metricGroups.map((grp) => (
+                <MetricGroupCard key={grp.key} icon={grp.icon} title={grp.title} rows={grp.rows} testId={`folio-${grp.key}`} />
               ))}
             </div>
           )}
@@ -604,54 +609,28 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
                 <ReturnsCard metrics={returnsMetrics} />
               )}
               {showBalanceSheetCard && (
-                <div className="rounded-lg border border-line-subtle bg-surface-raised p-4">
-                  <h5 className="mb-3 flex items-center gap-2 text-xs font-bold text-fg-primary">
-                    <DollarSign className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" /> Balance sheet &amp; ownership
-                  </h5>
-                  <div className="space-y-2">
-                    {balanceSheetRows.map((m) => (
-                      <div
-                        key={m.label}
-                        className="flex items-center justify-between border-b border-line-subtle py-1.5 last:border-0"
-                      >
-                        <span className="text-[11px] text-fg-muted">{m.label}</span>
-                        <span className="font-mono text-[11px] font-bold text-fg-primary">{m.value}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                <MetricGroupCard
+                  icon={<DollarSign className="h-3.5 w-3.5" aria-hidden />}
+                  title="Balance sheet & ownership"
+                  rows={balanceSheetRows}
+                  testId="folio-balance"
+                />
               )}
             </div>
           )}
 
-          {priceTargetStrip.length > 0 && (
-            <div
-              className={cn(
-                'grid divide-x divide-y divide-line-subtle border-t border-line-subtle',
-                compact
-                  ? 'grid-cols-2'
-                  : priceTargetStrip.length <= 4
-                  ? 'grid-cols-2 sm:grid-cols-4'
-                  : priceTargetStrip.length <= 6
-                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-                    : 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8',
-              )}
-            >
-              {priceTargetStrip.map((m) => (
-              <div key={m.label} className="flex flex-col gap-0.5 p-3">
-                <span className="text-[9px] uppercase tracking-wider text-fg-muted">{m.label}</span>
-                <span
-                  className={cn(
-                    'font-mono text-xs font-bold',
-                    (m as { highlight?: boolean }).highlight ? 'text-[#007AFF]' : 'text-fg-primary',
-                  )}
-                >
-                  {m.value}
-                </span>
-              </div>
-              ))}
-            </div>
-          )}
+          <div className="border-t border-line-subtle">
+            <PriceContextCards
+              price={info.price}
+              week52Low={info.week_52_low}
+              week52High={info.week_52_high}
+              targetLow={hasAnalystPriceTargets ? info.target_low : null}
+              targetHigh={hasAnalystPriceTargets ? info.target_high : null}
+              targetAvg={hasAnalystPriceTargets ? info.target_price : null}
+              recommendation={info.recommendation}
+              tiles={contextTiles}
+            />
+          </div>
           {hiddenFields.length > 0 && (
             <p
               data-testid="folio-hidden-fields"

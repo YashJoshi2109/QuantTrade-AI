@@ -1,5 +1,6 @@
 'use client'
 
+import { InfoTip } from '@/components/ui/info-tip'
 import { Info } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { cn } from '@/lib/utils'
@@ -33,31 +34,22 @@ export function ResearchCard({
   )
 }
 
-export function CardTitle({ children, right, rule }: { children: ReactNode; right?: ReactNode; rule?: string }) {
+export function CardTitle({ children, right, rule, meaning }: { children: ReactNode; right?: ReactNode; rule?: string; meaning?: string }) {
   return (
     <div className="mb-3 flex items-center justify-between gap-2">
       <h3 className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-fg-primary">
         <span className="truncate">{children}</span>
-        {rule && <RuleTip rule={rule} />}
+        {(rule || meaning) && <RuleTip rule={rule} meaning={meaning} title={typeof children === 'string' ? children : undefined} />}
       </h3>
       {right}
     </div>
   )
 }
 
-/** Small info icon that shows how a label is derived (title tooltip + accessible name). */
-export function RuleTip({ rule, className }: { rule: string; className?: string }) {
-  return (
-    <span
-      tabIndex={0}
-      role="img"
-      title={rule}
-      aria-label={`How this is calculated: ${rule}`}
-      className={cn('inline-flex shrink-0 cursor-help text-fg-muted hover:text-fg-secondary focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded', className)}
-    >
-      <Info className="h-3.5 w-3.5" aria-hidden />
-    </span>
-  )
+/** Info icon with a glass popover: what the value means, then how it is derived. */
+export function RuleTip({ rule, meaning, title, className }: { rule?: string; meaning?: string; title?: string; className?: string }) {
+  return <InfoTip title={title} meaning={meaning} rule={rule} className={className}
+    label={title ? `What ${title} means and how it is calculated` : 'How this is calculated'} />
 }
 
 /** Horizontal range bar with a marker (day range, 52-week range, Bollinger bands). */

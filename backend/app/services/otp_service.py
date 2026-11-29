@@ -344,3 +344,4 @@ def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
         logger.warning("[EMAIL_DEV_LOG_OTP] Delete-account OTP for %s: %s", email, otp)
         return True, ""
     return False, err
+

@@ -45,6 +45,21 @@ export interface TechnicalInputs {
   bollinger_bands?: { upper?: number | null; middle?: number | null; lower?: number | null } | null
 }
 
+// ── Plain-language meanings (shown in the ⓘ popovers) ────────────────
+
+export const TREND_MEANING =
+  'Which way the price has been heading. Bullish means it is above its usual averages (rising), Bearish below them (falling).'
+export const MOMENTUM_MEANING =
+  'How strong recent buying or selling has been. Very strong moves (Overbought / Oversold) often cool off.'
+export const RSI_MEANING =
+  'A 0-100 gauge of recent gains vs losses. Above 70: bought up fast. Below 30: sold off fast.'
+export const VOLATILITY_MEANING =
+  'How much the price swings day to day. High volatility means bigger moves both ways, so more risk.'
+export const BOLLINGER_MEANING =
+  'A band around the 20-day average that widens when prices swing more. Near the top or bottom edge is a stretched price.'
+export const MACD_MEANING =
+  'Compares a fast and a slow average to show if momentum is building (above signal) or fading (below signal).'
+
 // ── Trend ────────────────────────────────────────────────────────────────
 
 export const TREND_RULE =

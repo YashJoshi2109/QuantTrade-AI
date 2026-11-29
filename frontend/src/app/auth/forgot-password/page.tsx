@@ -198,6 +198,14 @@ function ForgotPasswordContent() {
             {error && (
               <div role="alert" className="text-xs text-[var(--auth-err)] bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-2.5 mb-4">
                 {error}
+                {/no account found/i.test(error) && (
+                  <span className="mt-1.5 block">
+                    <Link href="/auth?mode=signup" className="font-semibold text-[var(--auth-accent,#00D4FF)] underline-offset-2 hover:underline">
+                      Create an account
+                    </Link>
+                    <span className="text-fg-muted"> or sign in with Google from the sign-in page.</span>
+                  </span>
+                )}
               </div>
             )}
 
@@ -248,12 +256,15 @@ function ForgotPasswordContent() {
                   exit={{ opacity: 0, x: -20 }}
                   className="space-y-5"
                 >
-                  <p className="text-sm text-fg-muted text-center">
-                    Code sent to{' '}
-                    <span className="text-fg-primary font-medium" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
-                      {email}
-                    </span>
-                  </p>
+                  <div className="space-y-1.5 text-center">
+                    <p className="text-sm text-fg-muted">
+                      Code sent to{' '}
+                      <span className="text-fg-primary font-medium break-all" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
+                        {email}
+                      </span>
+                    </p>
+                    <p className="text-[12px] text-fg-muted">It can take a minute. Check your spam folder too.</p>
+                  </div>
 
                   {/* OTP digit boxes */}
                   <div className="flex justify-center gap-2.5" onPaste={handleOtpPaste}>
