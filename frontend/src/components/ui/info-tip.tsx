@@ -112,6 +112,8 @@ export function InfoTip({ title, meaning, rule, className, label }: InfoTipProps
         }}
         className={cn(
           'inline-flex shrink-0 cursor-help items-center justify-center rounded-full p-0.5 text-fg-muted transition-colors',
+          // keep the 44px mobile tap target (global rule) without growing the row
+          '-my-3.5 -mx-3.5 md:m-0',
           'hover:text-coral focus:outline-none focus-visible:text-coral focus-visible:ring-2 focus-visible:ring-coral/50',
           open && 'text-coral',
           className,
