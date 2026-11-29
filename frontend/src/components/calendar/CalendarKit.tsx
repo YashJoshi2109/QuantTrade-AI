@@ -420,3 +420,7 @@ export function MeterBar({ frac, className }: { frac: number; className: string 
     </div>
   )
 }
+
+/** Desktop calendar row (table + snapshot side panel): one height for both,
+ *  so they always end on the same line; each scrolls inside its card. */
+export const CAL_ROW_H = 'h-[clamp(640px,calc(100vh-13rem),880px)]'

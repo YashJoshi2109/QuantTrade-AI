@@ -15,6 +15,7 @@ import {
   WeekNav,
   ghostBtn,
   selectCls,
+  CAL_ROW_H,
 } from '@/components/calendar/CalendarKit'
 import {
   CAP_TIER_OPTIONS,
@@ -114,14 +115,14 @@ export default function EarningsDesktop() {
           </div>
         </GlassCard>
 
-        <div className="grid grid-cols-[minmax(0,1fr)_310px] items-start gap-5">
-          <GlassCard as="section" className="overflow-hidden p-0" aria-label="Earnings reports">
+        <div className={`grid grid-cols-[minmax(0,1fr)_310px] items-stretch gap-5 ${CAL_ROW_H}`}>
+          <GlassCard as="section" className="flex min-h-0 flex-col overflow-hidden p-0" aria-label="Earnings reports">
             {c.loading ? (
               <TableSkeleton rows={10} cols={9} />
             ) : showState(c) ? (
               <ErrorOrEmpty c={c} />
             ) : (
-              <div className="max-h-[760px] overflow-auto">
+              <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
                 <table className="w-full text-[13px]">
                   <thead className="text-[10px] text-fg-muted">
                     <tr>
