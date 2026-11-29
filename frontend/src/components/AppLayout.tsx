@@ -307,6 +307,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
 
       {/* Fixed Sidebar */}
       <aside 
+        data-sidebar=""
         className={`fixed left-0 top-14 md:top-[6.25rem] bottom-0 z-40 transition-all duration-300 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
         } ${!hideSidebar ? 'md:translate-x-0' : ''} w-[14rem] md:w-[5rem] ${sidebarCollapsed ? '' : 'lg:w-[14rem]'}`}
@@ -315,7 +316,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
           <div className="relative h-full flex flex-col overflow-hidden">
             {/* Navigation */}
             <nav className="flex-1 p-4 overflow-y-auto">
-              {!railOnly && <div className="hud-label mb-4 px-2">Navigation</div>}
+              {!railOnly && <div className="sidebar-label hud-label mb-4 px-2">Navigation</div>}
               <ul className="space-y-1">
                 {menuItems.map((item) => {
                   const Icon = item.icon
@@ -342,20 +343,20 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                         <Icon className={`w-5 h-5 ${isAmber ? (isActive ? 'text-amber-400' : 'group-hover:text-amber-400') : isActive ? 'text-blue-400' : 'group-hover:text-blue-400'} transition-colors`} />
                         {!railOnly && (
                           <>
-                            <span className="min-w-0 truncate whitespace-nowrap font-medium text-sm">{item.label}</span>
+                            <span className="sidebar-label min-w-0 truncate whitespace-nowrap font-medium text-sm">{item.label}</span>
                             {(item as { badge?: string }).badge && (
-                              <span className="ml-auto text-xs px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30 font-bold">
+                              <span className="sidebar-label ml-auto text-xs px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/30 font-bold">
                                 {(item as { badge?: string }).badge}
                               </span>
                             )}
                             {isActive && !isAmber && (
-                              <Zap className="w-3 h-3 text-cyan-400 ml-auto" />
+                              <Zap className="sidebar-label w-3 h-3 text-cyan-400 ml-auto" />
                             )}
                           </>
                         )}
                       </IntentLink>
                       {item.id === 'community' && pathname?.startsWith('/community') && !railOnly && (
-                        <div className="ml-8 mt-1 space-y-0.5">
+                        <div className="sidebar-label ml-8 mt-1 space-y-0.5">
                           {[
                             { label: 'Feed', href: '/community', icon: MessageCircle },
                             { label: 'Discover', href: '/community/discover', icon: Compass },
@@ -404,7 +405,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                     <div className="absolute -bottom-1 -right-1 w-4 h-4 bg-green-500 rounded-full border-2 border-[#0d1321]" />
                   </div>
                   {!railOnly && (
-                    <div className="flex-1 min-w-0">
+                    <div className="sidebar-label flex-1 min-w-0">
                       <div className="text-sm font-bold text-white truncate">{user.username || user.full_name}</div>
                       <button 
                         onClick={logout}
@@ -422,7 +423,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                     <LogIn className="w-5 h-5 text-blue-400" />
                   </div>
                   {!railOnly && (
-                    <div className="flex-1">
+                    <div className="sidebar-label flex-1">
                       <div className="text-sm font-bold text-white">Sign In</div>
                       <div className="text-xs text-fg-muted">Access all features</div>
                     </div>

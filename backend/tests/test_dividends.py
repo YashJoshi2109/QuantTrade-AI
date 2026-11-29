@@ -86,6 +86,13 @@ def test_regular_amount_follows_a_confirmed_raise_or_cut():
     assert dc.regular_amount([0.01, 0.01, 0.01, 0.01, 0.25]) == 0.01
     # A special between regulars does not count as confirmation.
     assert dc.regular_amount([0.5, 0.5, 0.5, 3.0, 0.5]) == 0.5
+    # A duplicated provider row (same week) is not a second payment at a new level.
+    from datetime import date as _d
+    dates = [_d(2025, 3, 1), _d(2025, 6, 1), _d(2025, 9, 1), _d(2025, 12, 1), _d(2026, 3, 1), _d(2026, 3, 3)]
+    assert dc.regular_amount([0.5, 0.5, 0.5, 0.5, 3.0, 3.0], dates) == 0.5
+    # Same amounts a full quarter apart are a real new level.
+    dates[-1] = _d(2026, 6, 1)
+    assert dc.regular_amount([0.5, 0.5, 0.5, 0.5, 3.0, 3.0], dates) == 3.0
 
 
 def test_project_holding_uses_raised_dividend():

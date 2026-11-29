@@ -455,7 +455,10 @@ async def probe_news_worker(ctx: ProbeContext) -> ProbeResult:
     # Stacks that ship no news-worker container (docker-compose.dev.yml) set
     # NEWS_WORKER_DEPLOYED=0: a missing heartbeat there is by design, not an
     # outage. A worker that is running anyway is still reported normally.
-    if os.environ.get("NEWS_WORKER_DEPLOYED", "1") == "0" and not h.get("worker_alive"):
+    # Honoured only in an explicit local/dev env, so a stray flag in production can
+    # never turn a dead worker from DOWN into NOT_CONFIGURED.
+    local = os.environ.get("APP_ENV", "").strip().lower() in {"development", "dev", "local"}
+    if local and os.environ.get("NEWS_WORKER_DEPLOYED", "1") == "0" and not h.get("worker_alive"):
         return ProbeResult(NOT_CONFIGURED,
                            "News worker is not part of this stack (NEWS_WORKER_DEPLOYED=0); "
                            "run `python -m app.services.news_intel.worker` to ingest news locally")
