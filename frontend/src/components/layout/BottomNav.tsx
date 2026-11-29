@@ -36,7 +36,6 @@ const MORE_PATHS = [
   '/ideas-lab',
   '/community',
   '/backtest',
-  '/monitor',
   '/mlops',
   '/notifications',
   '/alerts',

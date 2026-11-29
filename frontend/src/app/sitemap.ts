@@ -22,7 +22,6 @@ const ROUTE_LASTMOD: Record<string, string> = {
   '/earnings': '2026-11-26',
   '/dividends': '2026-11-26',
   '/outlook': '2026-11-27',
-  '/monitor': '2026-11-27',
   '/research': '2026-11-27',
   '/screener': '2026-11-26',
   '/backtest': '2026-11-26',

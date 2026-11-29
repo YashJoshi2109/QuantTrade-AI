@@ -40,7 +40,7 @@ import { formatLevelOrPrice, isIndexLevel } from '@/lib/quoteDisplay'
 import { normalizeMoverRows } from '@/lib/movers'
 import MarketNewsGrid from '@/components/MarketNewsGrid'
 import EconomicCalendarStrip from '@/components/EconomicCalendarStrip'
-import MiniWorldMonitorSnapshot from '@/components/MiniWorldMonitorSnapshot'
+import MarketIntelligence from '@/components/dashboard/intel/MarketIntelligence'
 import IpoRadarWidget from '@/components/IpoRadarWidget'
 import PredictionAlertCenter from '@/components/PredictionAlertCenter'
 import { useMarketIndices, useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
@@ -456,9 +456,9 @@ export default function MobileDashboard() {
         <IpoRadarWidget />
       </section>
 
-      {/* Global macro globe snapshot */}
-      <section className="cv-auto px-1" style={{ containIntrinsicSize: 'auto 340px' }}>
-        <MiniWorldMonitorSnapshot />
+      {/* Market intelligence (same cards as desktop, one column) */}
+      <section className="px-1">
+        <MarketIntelligence compact />
       </section>
 
       {/* Breaking news */}

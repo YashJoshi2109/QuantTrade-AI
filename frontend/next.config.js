@@ -57,7 +57,12 @@ const nextConfig = {
   },
   // Legacy /dashboard links (the dashboard lives at /) used to 404.
   async redirects() {
-    return [{ source: '/dashboard', destination: '/', permanent: true }]
+    return [
+      { source: '/dashboard', destination: '/', permanent: true },
+      // Global Monitor was retired; its panels live on the dashboard now.
+      { source: '/monitor', destination: '/#market-intelligence', permanent: true },
+      { source: '/monitor/:path*', destination: '/#market-intelligence', permanent: true },
+    ]
   },
   // Security headers
   async headers() {

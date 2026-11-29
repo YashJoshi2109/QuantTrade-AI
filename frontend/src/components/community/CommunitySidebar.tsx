@@ -34,7 +34,7 @@ const NAV_ITEMS = [
 
 const RESOURCE_LINKS = [
   { href: '/research', label: 'Research Hub', icon: Newspaper },
-  { href: '/monitor', label: 'World Monitor', icon: Star },
+  { href: '/#market-intelligence', label: 'Market intelligence', icon: Star },
 ]
 
 export default function CommunitySidebar() {

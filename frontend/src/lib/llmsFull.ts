@@ -20,7 +20,7 @@ export const LLMS_FAQ: FaqItem[] = [
   },
   {
     q: 'Is QuantTrade AI free?',
-    a: `There is a free plan (${FREE_INCLUDED.join('; ')}). QuantTrade Pro costs $${PRO_MONTHLY.toFixed(2)} per month or $${PRO_YEARLY_TOTAL} per year, with a ${PRO_YEARLY_TRIAL_DAYS}-day free trial on the yearly plan, and adds an unlimited AI copilot, the full backtester with Monte Carlo, the global monitor and SEC filing deep-dives.`,
+    a: `There is a free plan (${FREE_INCLUDED.join('; ')}). QuantTrade Pro costs $${PRO_MONTHLY.toFixed(2)} per month or $${PRO_YEARLY_TOTAL} per year, with a ${PRO_YEARLY_TRIAL_DAYS}-day free trial on the yearly plan, and adds an unlimited AI copilot, the full backtester with Monte Carlo and SEC filing deep-dives.`,
   },
   {
     q: 'Are QuantTrade AI prices real-time?',

@@ -53,7 +53,7 @@ import DashboardMagicNewsPanel from '@/components/dashboard/DashboardMagicNewsPa
 import { useExchangeHeatmap } from '@/hooks/useExchangeHeatmap'
 import type { ExchangeSector } from '@/app/api/exchange/heatmap/route'
 import MarketNewsGrid from '@/components/MarketNewsGrid'
-import MiniWorldMonitorSnapshot from '@/components/MiniWorldMonitorSnapshot'
+import MarketIntelligence from '@/components/dashboard/intel/MarketIntelligence'
 import TickerLogo from '@/components/TickerLogo'
 import { formatNumber, formatPercent, isNumber } from '@/lib/format'
 import { computeBreadth, classifyChange } from '@/lib/marketBreadth'
@@ -1341,7 +1341,7 @@ function DesktopHome() {
   const topRowTripleHeight =
     'h-full w-full flex flex-col min-h-[min(380px,62vh)] lg:h-[520px] lg:max-h-[min(520px,78vh)]'
 
-  /** Globe · Watchlist · Heatmap — same width (4+4+4) and height on large screens */
+  /** Watchlist · Heatmap: same width (6+6) and height on large screens */
   const midRowTripleHeight =
     'flex h-full w-full min-h-[280px] flex-col lg:h-[550px] lg:max-h-[min(550px,82vh)]'
 
@@ -1731,20 +1731,13 @@ function DesktopHome() {
 
             {/* ── Row 2 supplement (fills row next to live news) ── */}
 
-            {/* Mini World Monitor */}
-            <div className="col-span-12 sm:col-span-6 lg:col-span-4 flex min-h-0">
-              <motion.div
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3, delay: 0.1 }}
-                className={midRowTripleHeight}
-              >
-                <MiniWorldMonitorSnapshot continent={activeContinent} />
-              </motion.div>
+            {/* Market intelligence: the six live panels from the retired Global Monitor */}
+            <div className="col-span-12 min-w-0">
+              <MarketIntelligence />
             </div>
 
             {/* Watchlist Snapshot */}
-            <div className="col-span-12 sm:col-span-6 lg:col-span-4 flex min-h-0">
+            <div className="col-span-12 sm:col-span-6 flex min-h-0">
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1756,7 +1749,7 @@ function DesktopHome() {
             </div>
 
             {/* Sector heatmap (US) or regional 1D movers map */}
-            <div className="col-span-12 sm:col-span-6 lg:col-span-4 flex min-h-0">
+            <div className="col-span-12 sm:col-span-6 flex min-h-0">
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1994,7 +1987,7 @@ function DesktopHome() {
                       <div className="grid grid-cols-2 gap-1.5 mt-auto pt-1">
                         {[
                           { label: 'Ideas Lab', href: '/ideas-lab', icon: Sparkles, color: 'text-violet-400' },
-                          { label: 'Global Monitor', href: '/monitor', icon: Globe, color: 'text-sky-400' },
+                          { label: 'Outlook', href: '/outlook', icon: Globe, color: 'text-sky-400' },
                           { label: 'Backtesting', href: '/backtest', icon: ShieldAlert, color: 'text-amber-400' },
                           { label: 'Markets', href: '/markets', icon: Zap, color: 'text-yellow-400' },
                         ].map(({ label, href, icon: Icon, color }) => (

@@ -54,7 +54,7 @@ const SAVE_PERCENT_LABEL = Math.round((1 - PRO_YEARLY_TOTAL / (PRO_MONTHLY * 12)
 
 const FREE_LOCKED = [
   'Unlimited Copilot & full backtests',
-  'Global monitor & SEC filing depth',
+  'SEC filing deep-dives',
   'Full CoinRealm (all districts, voice mentor)',
 ]
 
