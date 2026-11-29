@@ -92,8 +92,8 @@ export default function MobileMarkets() {
     <div className="flex flex-col min-h-screen bg-surface-base">
       {/* ── Header: title row pinned, search + region tabs collapse on scroll-down ── */}
       <CollapsingHeader
-        titleClassName="-mx-4 pt-safe px-4 py-2.5"
-        secondaryClassName="-mx-4 px-4 pb-3"
+        titleClassName="pb-2.5"
+        secondaryClassName="pb-3"
         title={
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">

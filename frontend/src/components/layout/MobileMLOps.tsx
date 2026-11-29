@@ -1,5 +1,6 @@
 'use client'
 
+import MobileAppBar from './MobileAppBar'
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -209,7 +210,7 @@ export default function MobileMLOps() {
   return (
     <div className="flex flex-col min-h-screen bg-surface-base pb-[var(--bottom-nav-h)]">
       {/* Header */}
-      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe px-4 py-3 shrink-0">
+      <MobileAppBar bleed={false} className="shrink-0 pb-3">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-purple-500/20 to-cyan-500/20 border border-purple-500/20 flex items-center justify-center">
@@ -246,7 +247,7 @@ export default function MobileMLOps() {
             </button>
           ))}
         </div>
-      </header>
+      </MobileAppBar>
 
       {/* Content */}
       <main className="flex-1 overflow-y-auto px-4 pt-4 space-y-4">

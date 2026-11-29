@@ -76,6 +76,38 @@ def test_regular_amount_skips_special():
     assert dc.regular_amount([]) is None
 
 
+def test_regular_amount_follows_a_confirmed_raise_or_cut():
+    # NVDA 2026: $0.01/qtr raised to $0.25, paid twice -> a new regular level, not a special.
+    nvda = [0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.25, 0.25]
+    assert dc.regular_amount(nvda) == 0.25
+    # A cut that has been paid twice is the new level too.
+    assert dc.regular_amount([0.8, 0.8, 0.8, 0.8, 0.2, 0.2]) == 0.2
+    # Still a one-off: the payment before the outlier is at the old level.
+    assert dc.regular_amount([0.01, 0.01, 0.01, 0.01, 0.25]) == 0.01
+    # A special between regulars does not count as confirmation.
+    assert dc.regular_amount([0.5, 0.5, 0.5, 3.0, 0.5]) == 0.5
+    # A duplicated provider row (same week) is not a second payment at a new level.
+    from datetime import date as _d
+    dates = [_d(2025, 3, 1), _d(2025, 6, 1), _d(2025, 9, 1), _d(2025, 12, 1), _d(2026, 3, 1), _d(2026, 3, 3)]
+    assert dc.regular_amount([0.5, 0.5, 0.5, 0.5, 3.0, 3.0], dates) == 0.5
+    # Same amounts a full quarter apart are a real new level.
+    dates[-1] = _d(2026, 6, 1)
+    assert dc.regular_amount([0.5, 0.5, 0.5, 0.5, 3.0, 3.0], dates) == 3.0
+
+
+def test_project_holding_uses_raised_dividend():
+    from datetime import date, timedelta
+    today = date(2026, 11, 28)
+    hist = {"dividends": [(d, a) for d, a in [
+        ("2025-03-12", 0.01), ("2025-06-11", 0.01), ("2025-09-11", 0.01), ("2025-12-04", 0.01),
+        ("2026-03-11", 0.01), ("2026-06-04", 0.25), ("2026-09-10", 0.25)]],
+        "next_ex_date": "2026-12-02", "next_pay_date": "2026-12-23"}
+    months = [(date(2026, 11, 1) + timedelta(days=31 * i)).strftime("%Y-%m") for i in range(12)]
+    hp = dc.project_holding("NVDA", 10, hist, today, months)
+    assert hp.amount_per_share == 0.25
+    assert hp.projected_income == 10.0          # 10 sh x $0.25 x 4 payments
+
+
 # ── projection math ──────────────────────────────────────────────────────────
 
 def _quarterly(last: date, amount=0.53, n=8, gap=91):

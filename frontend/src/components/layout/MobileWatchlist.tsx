@@ -1,5 +1,6 @@
 'use client'
 
+import MobileAppBar from './MobileAppBar'
 /**
  * Mobile Marketwatch: the phone counterpart of components/marketwatch/MarketwatchDesktop.
  * Same controller (useMarketwatchController), same lists, prices and P&L; only the
@@ -67,10 +68,10 @@ export default function MobileWatchlist() {
   if (!c.authLoading && !c.isAuthenticated) {
     return (
       <div className="space-y-4">
-        <header className="sticky top-0 z-30 border-b border-line-subtle bg-chrome/95 px-1 pb-2 pt-safe backdrop-blur-xl">
+        <MobileAppBar className="px-5">
           <PageHeading mobile className="text-xl font-semibold text-fg-primary">Marketwatch</PageHeading>
           <p className="text-[11px] text-fg-secondary">Multiple watchlists, live prices, alerts and holdings.</p>
-        </header>
+        </MobileAppBar>
         <div className="rounded-2xl border border-line-subtle bg-surface-raised p-5 text-center">
           <LogIn className="mx-auto mb-3 h-10 w-10 text-fg-muted" aria-hidden />
           <h2 className="text-[15px] font-semibold text-fg-primary">Sign in to use Marketwatch</h2>
@@ -87,7 +88,7 @@ export default function MobileWatchlist() {
 
   return (
     <div className="space-y-3 pb-4">
-      <header className="sticky top-0 z-30 space-y-2 border-b border-line-subtle bg-chrome/95 px-1 pb-2 pt-safe backdrop-blur-xl">
+      <MobileAppBar className="space-y-2 px-5">
         <div className="flex items-center justify-between">
           <div className="min-w-0">
             <PageHeading mobile className="text-xl font-semibold text-fg-primary">Marketwatch</PageHeading>
@@ -195,7 +196,7 @@ export default function MobileWatchlist() {
         ) : !c.isHoldings && list ? (
           <SearchAdd compact listName={list.name} inList={(s) => list.items.some((i) => i.symbol === s)} onAdd={c.add} adding={c.adding} />
         ) : null}
-      </header>
+      </MobileAppBar>
 
       <section className="overflow-hidden rounded-2xl border border-line-subtle bg-surface-raised/40">
         {c.error ? (

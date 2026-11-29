@@ -3,6 +3,7 @@
 import { ReactNode, useLayoutEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { useScrollDirection } from '@/lib/useScrollDirection'
+import { AppBarStatus } from './MobileAppBar'
 
 interface CollapsingHeaderProps {
   /** Always-pinned title row. */
@@ -54,12 +55,16 @@ export default function CollapsingHeader({
       <div
         ref={titleRef}
         data-chrome=""
+        data-appbar=""
         className={cn(
-          'sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl',
+          // -mx-4 bleeds out of MobileLayout's px-4 so the chrome spans the screen;
+          // px-4 keeps the content aligned with the page below.
+          'sticky top-0 z-30 -mx-4 px-4 pt-safe bg-chrome/95 backdrop-blur-xl',
           !children && 'border-b border-line-subtle',
           titleClassName,
         )}
       >
+        <AppBarStatus />
         {title}
       </div>
       {children && (
@@ -76,7 +81,7 @@ export default function CollapsingHeader({
             transform: collapsed ? `translateY(calc(-100% - ${titleH}px))` : undefined,
           }}
           className={cn(
-            'sticky z-20 border-b border-line-subtle bg-chrome/95 backdrop-blur-xl',
+            'sticky z-20 -mx-4 px-4 border-b border-line-subtle bg-chrome/95 backdrop-blur-xl',
             'transition-transform duration-200 ease-out motion-reduce:transition-none',
             collapsed && 'pointer-events-none',
             secondaryClassName,

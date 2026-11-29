@@ -1,5 +1,6 @@
 'use client'
 
+import MobileAppBar from './MobileAppBar'
 import Link from 'next/link'
 import { FileText, ChevronRight, ShieldAlert, Shield } from 'lucide-react'
 import PageHeading from '@/components/seo/PageHeading'
@@ -34,10 +35,10 @@ const docs = [
 export default function MobileLegal() {
   return (
     <div className="space-y-4 pb-4">
-      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
+      <MobileAppBar className="px-5">
         <PageHeading mobile className="text-xl font-semibold text-fg-primary">Legal &amp; Privacy</PageHeading>
         <p className="text-[11px] text-fg-secondary">Important disclosures and policies.</p>
-      </header>
+      </MobileAppBar>
 
       <section className="px-1">
         <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-start gap-3">

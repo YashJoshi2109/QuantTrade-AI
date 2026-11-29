@@ -2876,3 +2876,17 @@ html .auth-surface { background-color: var(--auth-bg) !important; }
   .animate-ticker-tape { animation: none !important; }
   *:has(> .animate-ticker-tape) { overflow-x: auto !important; }
 }
+
+/* A page with its own pinned app bar (MobileAppBar / CollapsingHeader) pads the
+   top safe area and shows the status strip inside that bar, so the shell's
+   standalone status row would only add a second inset above it. */
+body:has([data-appbar]) .mobile-statusbar {
+  display: none;
+}
+
+/* Tablet (md..lg): the sidebar is always the icon rail. AppLayout also drops the
+   labels in JS, but that media query resolves after hydration; hiding them in CSS
+   avoids a first-paint flash of clipped labels at 768-1023px. */
+@media (min-width: 768px) and (max-width: 1023.98px) {
+  aside[data-sidebar] .sidebar-label { display: none !important; }
+}
