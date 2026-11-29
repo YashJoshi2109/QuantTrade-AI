@@ -25,7 +25,6 @@ from app.services.otp_service import (
     check_rate_limit,
     get_rate_limit_remaining_seconds,
     set_rate_limit,
-    send_no_account_notice,
     send_otp_email,
 )
 from app.services.turnstile_service import verify_turnstile
@@ -359,6 +358,19 @@ class SendOtpRequest(BaseModel):
     email: EmailStr
 
 
+NO_ACCOUNT_DETAIL = "No account found with this email. Check the address or create an account."
+
+
+def _reset_lookup_guard(email: str) -> None:
+    """Throttle reset lookups for unregistered emails like real sends (429)."""
+    if not check_rate_limit(email):
+        wait = get_rate_limit_remaining_seconds(email)
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=f"Please wait {wait} seconds before trying again" if wait > 0
+                            else "Please wait a moment before trying again")
+    set_rate_limit(email)
+
+
 @router.post("/send-otp")
 def send_otp_endpoint(
     req: SendOtpRequest,
@@ -378,10 +390,11 @@ def send_otp_endpoint(
             detail="This email is already registered. Please sign in instead.",
         )
     if purpose == "reset" and not existing_user:
-        # Anti-enumeration: same response as for a real account; the inbox
-        # owner gets a "no account with this email" notice instead of a code.
-        send_no_account_notice(email)
-        return {"message": "Verification code sent to your email"}
+        # Owner decision (2026-11-29): say plainly that no account exists
+        # (signup already reveals registration via 409). Rate-limited like a
+        # real send, so it can't be used to sweep addresses quickly.
+        _reset_lookup_guard(email)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_ACCOUNT_DETAIL)
 
     if not check_rate_limit(email):
         wait_seconds = get_rate_limit_remaining_seconds(email)
@@ -1147,25 +1160,29 @@ class ResetPasswordRequest(BaseModel):
 @router.post("/forgot-password")
 def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
     """
-    Send OTP to email for password reset.
-    Always returns 200 to prevent email enumeration (OWASP A07).
-    Uses the same OTP service as registration verification.
+    Send OTP to email for password reset (same OTP service as registration).
+    Unregistered email: 404 with a plain "no account" message (owner decision;
+    signup already reveals registration). Throttled per email either way.
     """
     email = normalize_email(req.email)
     user = find_user_by_email(db, email)
-    if user:
-        if not check_rate_limit(email):
-            # Still return 200 for anti-enumeration
-            return {"message": "If that email is registered, you'll receive a verification code shortly."}
-
-        otp = generate_otp()
-        store_otp(email, otp)
-        send_otp_email(user.email, otp)
-        set_rate_limit(email)
-    else:
-        send_no_account_notice(email)
-
-    return {"message": "If that email is registered, you'll receive a verification code shortly."}
+    if not user:
+        _reset_lookup_guard(email)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_ACCOUNT_DETAIL)
+    if not check_rate_limit(email):
+        wait = get_rate_limit_remaining_seconds(email)
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=f"Please wait {wait} seconds before requesting another code" if wait > 0
+                            else "Please wait a moment before requesting another code")
+    otp = generate_otp()
+    store_otp(email, otp)
+    sent, mail_error = send_otp_email(user.email, otp)
+    if not sent:
+        logger.error("forgot-password email delivery failed: %s", mail_error)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="We couldn't send the verification email right now. Please try again in a few minutes.")
+    set_rate_limit(email)
+    return {"message": "Verification code sent to your email"}
 
 
 @router.post("/reset-password")

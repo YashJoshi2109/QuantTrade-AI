@@ -193,8 +193,16 @@ function ForgotPasswordContent() {
             )}
 
             {error && (
-              <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-2.5 mb-4">
+              <div role="alert" className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-2.5 mb-4">
                 {error}
+                {/no account found/i.test(error) && (
+                  <span className="mt-1.5 block">
+                    <Link href="/auth?mode=signup" className="font-semibold text-[var(--auth-accent,#00D4FF)] underline-offset-2 hover:underline">
+                      Create an account
+                    </Link>
+                    <span className="text-fg-muted"> or sign in with Google from the sign-in page.</span>
+                  </span>
+                )}
               </div>
             )}
 
@@ -247,16 +255,12 @@ function ForgotPasswordContent() {
                 >
                   <div className="space-y-1.5 text-center">
                     <p className="text-sm text-fg-muted">
-                      If an account uses{' '}
+                      Code sent to{' '}
                       <span className="text-fg-primary font-medium break-all" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
                         {email}
                       </span>
-                      , a 6-digit code is on its way.
                     </p>
-                    <p className="text-[12px] leading-relaxed text-fg-muted">
-                      It can take a minute; check spam too. No account with this email? We&apos;ll email you to say so,
-                      so you can sign in with the address you registered with, or with Google.
-                    </p>
+                    <p className="text-[12px] text-fg-muted">It can take a minute. Check your spam folder too.</p>
                   </div>
 
                   {/* OTP digit boxes */}

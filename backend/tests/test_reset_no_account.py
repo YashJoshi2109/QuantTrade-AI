@@ -1,50 +1,38 @@
-"""Password reset for an email with no account: same response as a real one
-(no enumeration), but the inbox owner gets a 'no account' notice, at most once
-an hour, so the flow is never silently dead."""
+"""Password reset for an email with no account: a plain 404 "no account"
+message (owner decision 2026-11-29), throttled per email like a real send."""
 import pytest
+from fastapi import HTTPException
 
+from app.api import auth as a
 from app.services import otp_service as otp
 
 
 @pytest.fixture
-def sent(monkeypatch):
-    out = []
+def no_user(monkeypatch):
     monkeypatch.setattr(otp, "_get_redis", lambda: None)
-    otp._memory_no_account.clear()
-    monkeypatch.setattr("app.services.email_service.send_email_sync",
-                        lambda to, subject, html, text_plain=None, reply_to=None: out.append((to, subject, text_plain)) or (True, ""))
-    return out
-
-
-def test_notice_sent_once_per_hour(sent, monkeypatch):
-    assert otp.send_no_account_notice("nobody@example.com") is True
-    assert otp.send_no_account_notice("NOBODY@example.com") is False      # same inbox, throttled
-    assert len(sent) == 1
-    to, subject, text = sent[0]
-    assert to == "nobody@example.com" and "no account" in text.lower() and "/auth" in text
-    t = [10_000.0]
-    monkeypatch.setattr(otp.time, "time", lambda: t[0])
-    otp._memory_no_account.clear()
-    otp.send_no_account_notice("x@example.com"); t[0] += 3599
-    assert otp.send_no_account_notice("x@example.com") is False
-    t[0] += 2
-    assert otp.send_no_account_notice("x@example.com") is True
-
-
-def test_mail_failure_is_swallowed(monkeypatch):
-    monkeypatch.setattr(otp, "_get_redis", lambda: None)
-    otp._memory_no_account.clear()
-    monkeypatch.setattr("app.services.email_service.send_email_sync", lambda *a, **k: (False, "provider down"))
-    assert otp.send_no_account_notice("y@example.com") is False
-
-
-def test_endpoints_respond_identically(monkeypatch):
-    from app.api import auth as a
-    calls = []
+    otp._memory_rate_limit.clear()
     monkeypatch.setattr(a, "find_user_by_email", lambda db, e: None)
-    monkeypatch.setattr(a, "send_no_account_notice", lambda e: calls.append(e) or True)
-    r1 = a.send_otp_endpoint(a.SendOtpRequest(email="ghost@example.com"), purpose="reset", db=None)
-    r2 = a.forgot_password(a.ForgotPasswordRequest(email="ghost@example.com"), db=None)
-    assert r1 == {"message": "Verification code sent to your email"}
-    assert "If that email is registered" in r2["message"]
-    assert calls == ["ghost@example.com", "ghost@example.com"]
+
+
+@pytest.mark.parametrize("call", [
+    lambda: a.send_otp_endpoint(a.SendOtpRequest(email="ghost@example.com"), purpose="reset", db=None),
+    lambda: a.forgot_password(a.ForgotPasswordRequest(email="ghost@example.com"), db=None),
+])
+def test_unknown_email_says_no_account_then_throttles(no_user, call):
+    with pytest.raises(HTTPException) as e1:
+        call()
+    assert e1.value.status_code == 404 and "No account found" in e1.value.detail
+    with pytest.raises(HTTPException) as e2:                      # immediate retry: throttled
+        call()
+    assert e2.value.status_code == 429
+
+
+def test_forgot_password_reports_mail_failure(monkeypatch):
+    monkeypatch.setattr(otp, "_get_redis", lambda: None)
+    otp._memory_rate_limit.clear()
+    monkeypatch.setattr(a, "find_user_by_email", lambda db, e: type("U", (), {"email": e})())
+    monkeypatch.setattr(a, "store_otp", lambda e, o: True)
+    monkeypatch.setattr(a, "send_otp_email", lambda e, o: (False, "provider down"))
+    with pytest.raises(HTTPException) as e:
+        a.forgot_password(a.ForgotPasswordRequest(email="real@example.com"), db=None)
+    assert e.value.status_code == 503
