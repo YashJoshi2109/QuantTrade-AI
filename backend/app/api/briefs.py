@@ -15,6 +15,15 @@ from app.db.database import get_db
 router = APIRouter(prefix="/briefs", tags=["stock-briefs"])
 
 
+def _pipeline() -> dict:
+    """Pipeline state for the empty state; never lets a config/import error 500 the read."""
+    from app.services import stock_briefs
+    try:
+        return stock_briefs.pipeline_status()
+    except Exception:  # noqa: BLE001
+        return {"enabled": False, "next_run_at": None}
+
+
 @router.get("/{symbol}")
 def get_brief(symbol: str, response: Response, db: Session = Depends(get_db)):
     from app.services import stock_briefs
@@ -23,10 +32,10 @@ def get_brief(symbol: str, response: Response, db: Session = Depends(get_db)):
     sym = normalize_symbol(symbol)
     response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=900"
     if not sym:
-        return {"status": "none", "symbol": symbol[:12].upper(), "pipeline": stock_briefs.pipeline_status()}
+        return {"status": "none", "symbol": symbol[:12].upper(), "pipeline": _pipeline()}
     try:
         brief = stock_briefs.latest_brief(db, sym)
     except Exception:  # noqa: BLE001  (table not created yet, DB hiccup): honest empty state
         brief = None
     # "none" carries the pipeline state so the page can say when a summary can appear.
-    return brief or {"status": "none", "symbol": sym, "pipeline": stock_briefs.pipeline_status()}
+    return brief or {"status": "none", "symbol": sym, "pipeline": _pipeline()}

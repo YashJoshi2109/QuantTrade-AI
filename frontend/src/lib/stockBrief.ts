@@ -209,16 +209,15 @@ const BRIEF_GROUNDING = 'A summary is only published when every figure in it mat
  * is, or that summaries are paused. Older responses without it fall back to
  * BRIEF_EMPTY_TEXT.
  */
-export function briefEmptyText(body: unknown, now: Date = new Date()): string {
+export function briefEmptyText(body: unknown): string {
   const p = (body as { pipeline?: { enabled?: unknown; next_run_at?: unknown } } | null)?.pipeline
   if (!p || typeof p !== 'object') return BRIEF_EMPTY_TEXT
   if (p.enabled !== true) return `AI summaries are paused right now, so there is none for this stock yet. ${BRIEF_GROUNDING}`
   const at = typeof p.next_run_at === 'string' ? new Date(p.next_run_at) : null
   if (!at || Number.isNaN(at.getTime())) return BRIEF_EMPTY_TEXT
+  // An explicit date, never "today": /stocks pages are cached/ISR, so relative words go stale.
   const et = (o: Intl.DateTimeFormatOptions) => at.toLocaleString('en-US', { timeZone: 'America/New_York', ...o })
-  const sameDay = et({ year: 'numeric', month: 'numeric', day: 'numeric' }) ===
-    now.toLocaleString('en-US', { timeZone: 'America/New_York', year: 'numeric', month: 'numeric', day: 'numeric' })
-  const when = `${sameDay ? 'today' : et({ weekday: 'long' })} at ${et({ hour: 'numeric', minute: '2-digit' })} ET`
+  const when = `${et({ weekday: 'long', month: 'short', day: 'numeric' })} at ${et({ hour: 'numeric', minute: '2-digit' })} ET`
   return `No AI summary yet. The next nightly run is ${when}, after the US close; busy tickers are written first, so it can take a few nights to reach every stock. ${BRIEF_GROUNDING}`
 }
 

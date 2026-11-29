@@ -71,19 +71,15 @@ describe('formatting', () => {
 
 
 describe('briefEmptyText', () => {
-  const now = new Date('2026-11-28T04:00:00Z') // Fri 11 PM ET
-  it('names the next run in ET when the pipeline is on', () => {
-    const t = briefEmptyText({ status: 'none', pipeline: { enabled: true, next_run_at: '2026-11-30T22:30:00+00:00' } }, now)
-    expect(t).toContain('The next nightly run is Monday at 5:30 PM ET')
-  })
-  it('says today when the run is later the same ET day', () => {
-    const t = briefEmptyText({ pipeline: { enabled: true, next_run_at: '2026-11-30T22:30:00Z' } }, new Date('2026-11-30T15:00:00Z'))
-    expect(t).toContain('today at 5:30 PM ET')
+  it('names the next run with an explicit ET date when the pipeline is on', () => {
+    const t = briefEmptyText({ status: 'none', pipeline: { enabled: true, next_run_at: '2026-11-30T22:30:00+00:00' } })
+    expect(t).toContain('The next nightly run is Monday, Nov 30 at 5:30 PM ET')
+    expect(t).not.toContain('today')
   })
   it('says paused instead of promising a nightly summary when off', () => {
-    expect(briefEmptyText({ pipeline: { enabled: false, next_run_at: null } }, now)).toMatch(/^AI summaries are paused/)
+    expect(briefEmptyText({ pipeline: { enabled: false, next_run_at: null } })).toMatch(/^AI summaries are paused/)
   })
   it('falls back for older responses', () => {
-    expect(briefEmptyText({ status: 'none' }, now)).toBe(BRIEF_EMPTY_TEXT)
+    expect(briefEmptyText({ status: 'none' })).toBe(BRIEF_EMPTY_TEXT)
   })
 })
