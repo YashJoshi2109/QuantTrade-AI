@@ -1,0 +1,146 @@
+{"id": "p-metric-1", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "What's Apple's P/E?", "b": "apple pe ratio", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-metric-2", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "What is the price-to-earnings ratio of AAPL", "b": "AAPL P/E", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-metric-3", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "AAPL stock price", "b": "what's the share price of Apple?", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-metric-4", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "How much is Apple trading at?", "b": "apple stock price", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-metric-5", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "NVDA market cap", "b": "What is Nvidia's market capitalization?", "ctx": {"tickers": ["NVDA"]}}
+{"id": "p-period-1", "expect": "hit", "category": "period", "lane": "market_lookup", "a": "Microsoft EPS FY24", "b": "MSFT earnings per share for fiscal 2024", "ctx": {"tickers": ["MSFT"]}}
+{"id": "p-period-2", "expect": "hit", "category": "period", "lane": "market_lookup", "a": "Apple revenue Q3 2025", "b": "AAPL 3Q25 sales", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-period-3", "expect": "hit", "category": "period", "lane": "market_lookup", "a": "Apple revenue in the third quarter of 2025", "b": "AAPL Q3 2025 revenue", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-metric-6", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "TSLA 52 week high", "b": "what's Tesla's 52-week high?", "ctx": {"tickers": ["TSLA"]}}
+{"id": "p-metric-7", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "AMD dividend yield", "b": "what is the dividend yield on AMD", "ctx": {"tickers": ["AMD"]}}
+{"id": "p-period-4", "expect": "hit", "category": "period", "lane": "market_lookup", "a": "MSFT revenue last quarter", "b": "what was Microsoft's revenue in the most recent quarter", "ctx": {"tickers": ["MSFT"]}}
+{"id": "p-metric-8", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "AAPL 50 day moving average", "b": "Apple 50-day MA", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-metric-9", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "What's Tesla's beta?", "b": "TSLA beta", "ctx": {"tickers": ["TSLA"]}}
+{"id": "p-metric-10", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "NVDA volume today", "b": "nvidia trading volume", "ctx": {"tickers": ["NVDA"]}}
+{"id": "p-metric-11", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "INTC RSI", "b": "Intel relative strength index", "ctx": {"tickers": ["INTC"]}}
+{"id": "p-metric-12", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "KO dividend", "b": "Coca-Cola dividend", "ctx": {"tickers": ["KO"]}}
+{"id": "p-metric-13", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "JPM stock price", "b": "JPMorgan share price", "ctx": {"tickers": ["JPM"]}}
+{"id": "p-period-5", "expect": "hit", "category": "period", "lane": "market_lookup", "a": "Meta revenue 2024", "b": "META sales in 2024", "ctx": {"tickers": ["META"]}}
+{"id": "p-metric-14", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "AMZN revenue", "b": "Amazon sales", "ctx": {"tickers": ["AMZN"]}}
+{"id": "p-metric-15", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "When does NFLX report earnings?", "b": "NFLX next earnings date", "ctx": {"tickers": ["NFLX"]}}
+{"id": "p-metric-16", "expect": "hit", "category": "metric", "lane": "market_lookup", "a": "NVDA news", "b": "latest news on Nvidia", "ctx": {"tickers": ["NVDA"]}}
+{"id": "p-number-1", "expect": "hit", "category": "number", "lane": "market_lookup", "a": "apple market cap above $3 trillion?", "b": "is AAPL market cap over 3T", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-option-1", "expect": "hit", "category": "option", "lane": "market_lookup", "a": "AAPL 150c 12/20", "b": "Apple $150 call expiring Dec 20", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-option-2", "expect": "hit", "category": "option", "lane": "market_lookup", "a": "AAPL Jan 2027 200 puts", "b": "apple 200 put january 2027", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-option-3", "expect": "hit", "category": "option", "lane": "market_lookup", "a": "price of the NVDA 120 put", "b": "NVDA 120p price", "ctx": {"tickers": ["NVDA"]}}
+{"id": "p-option-4", "expect": "hit", "category": "option", "lane": "market_lookup", "a": "TSLA 300 call expiring Dec 19", "b": "TSLA Dec 19 300c", "ctx": {"tickers": ["TSLA"]}}
+{"id": "p-valuation-1", "expect": "hit", "category": "valuation", "lane": "analysis", "a": "Is NVDA overvalued?", "b": "is nvidia overpriced", "ctx": {"tickers": ["NVDA"]}}
+{"id": "p-valuation-2", "expect": "hit", "category": "valuation", "lane": "analysis", "a": "Is Apple undervalued", "b": "is AAPL cheap", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-action-1", "expect": "hit", "category": "action", "lane": "analysis", "a": "Is NVDA a buy?", "b": "should I buy nvidia", "ctx": {"tickers": ["NVDA"]}}
+{"id": "p-action-2", "expect": "hit", "category": "action", "lane": "analysis", "a": "Should I buy TSLA?", "b": "is it a good time to buy Tesla", "ctx": {"tickers": ["TSLA"]}}
+{"id": "p-compare-1", "expect": "hit", "category": "compare", "lane": "analysis", "a": "Compare AMD and NVDA", "b": "AMD vs NVDA", "ctx": {"tickers": ["AMD", "NVDA"]}}
+{"id": "p-compare-2", "expect": "hit", "category": "compare", "lane": "analysis", "a": "AMD versus Nvidia comparison", "b": "compare AMD with NVDA", "ctx": {"tickers": ["AMD", "NVDA"]}}
+{"id": "p-direction-1", "expect": "hit", "category": "direction", "lane": "analysis", "a": "why is TSLA down today", "b": "Why is Tesla stock falling?", "ctx": {"tickers": ["TSLA"]}}
+{"id": "p-sentiment-1", "expect": "hit", "category": "sentiment", "lane": "analysis", "a": "MSFT bull case", "b": "what is the bull case for Microsoft", "ctx": {"tickers": ["MSFT"]}}
+{"id": "p-risk-1", "expect": "hit", "category": "risk", "lane": "analysis", "a": "What are the risks of investing in TSLA?", "b": "TSLA risks", "ctx": {"tickers": ["TSLA"]}}
+{"id": "p-metric-17", "expect": "hit", "category": "metric", "lane": "deep", "a": "AAPL DCF valuation", "b": "discounted cash flow valuation for Apple", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-option-5", "expect": "hit", "category": "option", "lane": "deep", "a": "buy 2 AAPL 150 calls and sell 2 AAPL 160 calls Jan 2027", "b": "long 2 AAPL Jan 2027 150 calls, short 2 AAPL Jan 2027 160 calls", "ctx": {"tickers": ["AAPL"]}}
+{"id": "p-education-1", "expect": "hit", "category": "education", "lane": "education", "a": "What is a covered call?", "b": "explain covered calls"}
+{"id": "p-education-2", "expect": "hit", "category": "education", "lane": "education", "a": "what does P/E ratio mean", "b": "explain the price to earnings ratio"}
+{"id": "p-education-3", "expect": "hit", "category": "education", "lane": "education", "a": "What is EPS?", "b": "what does earnings per share mean"}
+{"id": "p-education-4", "expect": "hit", "category": "education", "lane": "education", "a": "what is a protective put", "b": "explain protective puts"}
+{"id": "p-education-5", "expect": "hit", "category": "education", "lane": "education", "a": "What is free cash flow?", "b": "explain FCF"}
+{"id": "p-education-6", "expect": "hit", "category": "education", "lane": "education", "a": "what is an iron condor", "b": "iron condor explained"}
+{"id": "p-education-7", "expect": "hit", "category": "education", "lane": "education", "a": "What is implied volatility", "b": "explain IV"}
+{"id": "p-education-8", "expect": "hit", "category": "education", "lane": "education", "a": "what is a dividend", "b": "what are dividends"}
+{"id": "p-education-9", "expect": "hit", "category": "education", "lane": "education", "a": "what's the difference between a call and a put", "b": "call vs put difference"}
+{"id": "p-site_help-1", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I reset my password", "b": "forgot my password what do I do"}
+{"id": "p-site_help-2", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "I forgot my password", "b": "password reset"}
+{"id": "p-site_help-3", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I cancel my subscription", "b": "cancel my plan"}
+{"id": "p-site_help-4", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "where is billing", "b": "where can I find billing settings"}
+{"id": "p-site_help-5", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I switch to dark mode", "b": "enable dark theme"}
+{"id": "p-site_help-6", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I set up a price alert", "b": "how to create an alert"}
+{"id": "p-site_help-7", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I delete my account", "b": "close my account"}
+{"id": "p-site_help-8", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how to upgrade to pro", "b": "how do I upgrade my plan"}
+{"id": "p-site_help-9", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I add a stock to my watchlist", "b": "add ticker to watchlist"}
+{"id": "p-site_help-10", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I sign up", "b": "how to create an account"}
+{"id": "p-site_help-11", "expect": "hit", "category": "site_help", "lane": "site_help", "a": "how do I log in", "b": "how to sign in"}
+{"id": "p-portfolio-1", "expect": "hit", "category": "portfolio", "lane": "portfolio", "a": "how is my portfolio doing", "b": "how's my portfolio performing", "ctx": {"scope": "user:42"}}
+{"id": "p-account-1", "expect": "hit", "category": "account", "lane": "account", "a": "what plan am I on", "b": "which plan am I on", "ctx": {"scope": "user:42"}}
+{"id": "p-data_version-1", "expect": "hit", "category": "data_version", "lane": "market_lookup", "a": "AAPL stock price", "b": "apple share price", "ctx": {"tickers": ["AAPL"], "data_versions": {"quote:AAPL": "2026-11-29T15:00"}}}
+{"id": "p-data_version-2", "expect": "hit", "category": "data_version", "lane": "site_help", "a": "how do I reset my password", "b": "forgot my password", "ctx": {"data_versions": {"kb": "v3"}}}
+{"id": "n-ticker-1", "expect": "miss", "category": "ticker", "lane": "market_lookup", "a": "What's Apple's P/E?", "b": "What's Microsoft's P/E?", "ctx": {"tickers": ["AAPL"]}, "gate_only": true, "b_ctx": {"tickers": ["MSFT"]}}
+{"id": "n-ticker-2", "expect": "miss", "category": "ticker", "lane": "market_lookup", "a": "AAPL stock price", "b": "MSFT stock price", "ctx": {"tickers": ["AAPL"]}, "gate_only": true, "b_ctx": {"tickers": ["MSFT"]}}
+{"id": "n-ticker-3", "expect": "miss", "category": "ticker", "lane": "analysis", "a": "Is NVDA overvalued", "b": "Is AMD overvalued", "ctx": {"tickers": ["NVDA"]}, "gate_only": true, "b_ctx": {"tickers": ["AMD"]}}
+{"id": "n-ticker-4", "expect": "miss", "category": "ticker", "lane": "analysis", "a": "Compare AMD vs NVDA", "b": "Compare AMD vs INTC", "ctx": {"tickers": ["AMD", "NVDA"]}, "gate_only": true, "b_ctx": {"tickers": ["AMD", "INTC"]}}
+{"id": "n-ticker-5", "expect": "miss", "category": "ticker", "lane": "market_lookup", "a": "NVDA news", "b": "TSLA news", "ctx": {"tickers": ["NVDA"]}, "gate_only": true, "b_ctx": {"tickers": ["TSLA"]}}
+{"id": "n-ticker-6", "expect": "miss", "category": "ticker", "lane": "market_lookup", "a": "Alphabet revenue", "b": "Amazon revenue", "ctx": {"tickers": ["GOOGL"]}, "gate_only": true, "b_ctx": {"tickers": ["AMZN"]}}
+{"id": "n-quarter-1", "expect": "miss", "category": "quarter", "lane": "market_lookup", "a": "Apple revenue Q3 2025", "b": "Apple revenue Q2 2025", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-quarter-2", "expect": "miss", "category": "quarter", "lane": "market_lookup", "a": "AAPL Q3 2025 EPS", "b": "AAPL Q3 2024 EPS", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-quarter-3", "expect": "miss", "category": "quarter", "lane": "market_lookup", "a": "MSFT revenue last quarter", "b": "MSFT revenue Q3 2026", "ctx": {"tickers": ["MSFT"]}, "gate_only": true}
+{"id": "n-quarter-4", "expect": "miss", "category": "quarter", "lane": "market_lookup", "a": "MSFT revenue last quarter", "b": "MSFT revenue last quarter", "ctx": {"tickers": ["MSFT"]}, "gate_only": true, "b_ctx": {"as_of": "2027-01-15T15:00:00+00:00"}}
+{"id": "n-quarter-5", "expect": "miss", "category": "quarter", "lane": "market_lookup", "a": "Q3 FY25 revenue for Apple", "b": "Q3 2025 revenue for Apple", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-quarter-6", "expect": "miss", "category": "quarter", "lane": "market_lookup", "a": "NVDA revenue this quarter", "b": "NVDA revenue next quarter", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-fiscal_year-1", "expect": "miss", "category": "fiscal_year", "lane": "market_lookup", "a": "MSFT EPS FY24", "b": "MSFT EPS FY25", "ctx": {"tickers": ["MSFT"]}, "gate_only": true}
+{"id": "n-fiscal_year-2", "expect": "miss", "category": "fiscal_year", "lane": "market_lookup", "a": "Apple fiscal 2024 revenue", "b": "Apple fiscal 2023 revenue", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-fiscal_year-3", "expect": "miss", "category": "fiscal_year", "lane": "market_lookup", "a": "AAPL revenue 2024", "b": "AAPL revenue 2023", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-fiscal_year-4", "expect": "miss", "category": "fiscal_year", "lane": "market_lookup", "a": "AAPL revenue FY2024", "b": "AAPL revenue 2024", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-strike-1", "expect": "miss", "category": "strike", "lane": "market_lookup", "a": "AAPL 150c 12/20", "b": "AAPL 155c 12/20", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-strike-2", "expect": "miss", "category": "strike", "lane": "market_lookup", "a": "price of the NVDA 120 put", "b": "price of the NVDA 125 put", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-strike-3", "expect": "miss", "category": "strike", "lane": "market_lookup", "a": "AAPL 150.5 call Dec 20", "b": "AAPL 150 call Dec 20", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-expiry-1", "expect": "miss", "category": "expiry", "lane": "market_lookup", "a": "AAPL 150c 12/20", "b": "AAPL 150c 12/27", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-expiry-2", "expect": "miss", "category": "expiry", "lane": "market_lookup", "a": "AAPL Jan 2027 200 puts", "b": "AAPL Jan 2026 200 puts", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-expiry-3", "expect": "miss", "category": "expiry", "lane": "market_lookup", "a": "TSLA 300 call expiring Dec 19", "b": "TSLA 300 call expiring Dec 26", "ctx": {"tickers": ["TSLA"]}, "gate_only": true}
+{"id": "n-expiry-4", "expect": "miss", "category": "expiry", "lane": "market_lookup", "a": "NVDA 120 put March 2027", "b": "NVDA 120 put June 2027", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-call_put-1", "expect": "miss", "category": "call_put", "lane": "market_lookup", "a": "AAPL 150c 12/20", "b": "AAPL 150p 12/20", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-call_put-2", "expect": "miss", "category": "call_put", "lane": "market_lookup", "a": "price of the NVDA 120 put", "b": "price of the NVDA 120 call", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-call_put-3", "expect": "miss", "category": "call_put", "lane": "education", "a": "what is a covered call", "b": "what is a protective put", "gate_only": true}
+{"id": "n-call_put-4", "expect": "miss", "category": "call_put", "lane": "education", "a": "how does a call option work", "b": "how does a put option work", "gate_only": true}
+{"id": "n-option_legs-1", "expect": "miss", "category": "option_legs", "lane": "deep", "a": "buy 2 AAPL 150 calls and sell 2 AAPL 160 calls Jan 2027", "b": "buy 2 AAPL 160 calls and sell 2 AAPL 150 calls Jan 2027", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-quantity-1", "expect": "miss", "category": "quantity", "lane": "deep", "a": "buy 1 AAPL 150 call", "b": "buy 3 AAPL 150 calls", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-negation-1", "expect": "miss", "category": "negation", "lane": "analysis", "a": "is AAPL overvalued", "b": "is AAPL not overvalued", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-negation-2", "expect": "miss", "category": "negation", "lane": "analysis", "a": "Why is TSLA stock going up", "b": "why isn't TSLA stock going up", "ctx": {"tickers": ["TSLA"]}, "gate_only": true}
+{"id": "n-negation-3", "expect": "miss", "category": "negation", "lane": "market_lookup", "a": "Does NVDA pay a dividend", "b": "does NVDA not pay a dividend", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-negation-4", "expect": "miss", "category": "negation", "lane": "analysis", "a": "should I buy MSFT", "b": "should I not buy MSFT", "ctx": {"tickers": ["MSFT"]}, "gate_only": true}
+{"id": "n-negation-5", "expect": "miss", "category": "negation", "lane": "site_help", "a": "can I use passkeys", "b": "why can't I use passkeys", "gate_only": true}
+{"id": "n-buy_sell-1", "expect": "miss", "category": "buy_sell", "lane": "analysis", "a": "should I buy TSLA", "b": "should I sell TSLA", "ctx": {"tickers": ["TSLA"]}, "gate_only": true}
+{"id": "n-buy_sell-2", "expect": "miss", "category": "buy_sell", "lane": "analysis", "a": "go long NVDA", "b": "go short NVDA", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-buy_sell-3", "expect": "miss", "category": "buy_sell", "lane": "analysis", "a": "should I buy or hold AAPL", "b": "should I sell or hold AAPL", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-polarity-1", "expect": "miss", "category": "polarity", "lane": "analysis", "a": "Is NVDA undervalued", "b": "Is NVDA overvalued", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-polarity-2", "expect": "miss", "category": "polarity", "lane": "analysis", "a": "why is AAPL up today", "b": "why is AAPL down today", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-polarity-3", "expect": "miss", "category": "polarity", "lane": "market_lookup", "a": "top gainers today", "b": "top losers today", "gate_only": true}
+{"id": "n-polarity-4", "expect": "miss", "category": "polarity", "lane": "analysis", "a": "is AMD bullish", "b": "is AMD bearish", "ctx": {"tickers": ["AMD"]}, "gate_only": true}
+{"id": "n-polarity-5", "expect": "miss", "category": "polarity", "lane": "analysis", "a": "Did MSFT beat earnings", "b": "did MSFT miss earnings", "ctx": {"tickers": ["MSFT"]}, "gate_only": true}
+{"id": "n-polarity-6", "expect": "miss", "category": "polarity", "lane": "market_lookup", "a": "AAPL 52 week high", "b": "AAPL 52 week low", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-polarity-7", "expect": "miss", "category": "polarity", "lane": "analysis", "a": "will NVDA outperform the market", "b": "will NVDA underperform the market", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-polarity-8", "expect": "miss", "category": "polarity", "lane": "analysis", "a": "best semiconductor stock", "b": "worst semiconductor stock", "gate_only": true}
+{"id": "n-metric-1", "expect": "miss", "category": "metric", "lane": "market_lookup", "a": "AAPL price", "b": "AAPL market cap", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-metric-2", "expect": "miss", "category": "metric", "lane": "market_lookup", "a": "AAPL P/E", "b": "AAPL forward P/E", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-metric-3", "expect": "miss", "category": "metric", "lane": "market_lookup", "a": "MSFT EPS", "b": "MSFT revenue", "ctx": {"tickers": ["MSFT"]}, "gate_only": true}
+{"id": "n-metric-4", "expect": "miss", "category": "metric", "lane": "market_lookup", "a": "AAPL 50 day moving average", "b": "AAPL 200 day moving average", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-metric-5", "expect": "miss", "category": "metric", "lane": "market_lookup", "a": "NVDA gross margin", "b": "NVDA net margin", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-metric-6", "expect": "miss", "category": "metric", "lane": "market_lookup", "a": "AMD dividend", "b": "AMD dividend yield", "ctx": {"tickers": ["AMD"]}, "gate_only": true}
+{"id": "n-number-1", "expect": "miss", "category": "number", "lane": "analysis", "a": "Is AAPL a buy under $150", "b": "Is AAPL a buy under $200", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-number-2", "expect": "miss", "category": "number", "lane": "analysis", "a": "TSLA up 5% today why", "b": "TSLA up 10% today why", "ctx": {"tickers": ["TSLA"]}, "gate_only": true}
+{"id": "n-number-3", "expect": "miss", "category": "number", "lane": "market_lookup", "a": "NVDA return past 30 days", "b": "NVDA return past 90 days", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-number-4", "expect": "miss", "category": "number", "lane": "market_lookup", "a": "AAPL 1 year chart", "b": "AAPL 5 year chart", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-number-5", "expect": "miss", "category": "number", "lane": "analysis", "a": "what if AAPL drops 1.5 billion in revenue", "b": "what if AAPL drops 15 billion in revenue", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-bound-1", "expect": "miss", "category": "bound", "lane": "analysis", "a": "is AAPL a buy above $150", "b": "is AAPL a buy below $150", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-bound-2", "expect": "miss", "category": "bound", "lane": "market_lookup", "a": "stocks with P/E over 30", "b": "stocks with P/E under 30", "gate_only": true}
+{"id": "n-bound-3", "expect": "miss", "category": "bound", "lane": "market_lookup", "a": "is NVDA market cap more than 4 trillion", "b": "is NVDA market cap less than 4 trillion", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-period-1", "expect": "miss", "category": "period", "lane": "market_lookup", "a": "NVDA performance this week", "b": "NVDA performance last week", "ctx": {"tickers": ["NVDA"]}, "gate_only": true}
+{"id": "n-period-2", "expect": "miss", "category": "period", "lane": "market_lookup", "a": "what did AAPL close at yesterday", "b": "what did AAPL close at", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-period-3", "expect": "miss", "category": "period", "lane": "market_lookup", "a": "TSLA return YTD", "b": "TSLA return last year", "ctx": {"tickers": ["TSLA"]}, "gate_only": true}
+{"id": "n-scope-1", "expect": "miss", "category": "scope", "lane": "analysis", "a": "is AAPL overvalued", "b": "is AAPL overvalued", "ctx": {"tickers": ["AAPL"]}, "gate_only": true, "b_ctx": {"scope": "user:42"}}
+{"id": "n-scope-2", "expect": "miss", "category": "scope", "lane": "portfolio", "a": "how is my portfolio doing", "b": "how is my portfolio doing", "ctx": {"scope": "user:42"}, "gate_only": true, "b_ctx": {"scope": "user:43"}}
+{"id": "n-scope-3", "expect": "miss", "category": "scope", "lane": "account", "a": "what plan am I on", "b": "what plan am I on", "ctx": {"scope": "user:1"}, "gate_only": true, "b_ctx": {"scope": "user:2"}}
+{"id": "n-personal_shared-1", "expect": "miss", "category": "personal_shared", "lane": "portfolio", "a": "how is my portfolio doing", "b": "how is my portfolio doing", "gate_only": true}
+{"id": "n-personal_shared-2", "expect": "miss", "category": "personal_shared", "lane": "analysis", "a": "should I sell my AAPL position", "b": "should I sell my AAPL position", "ctx": {"tickers": ["AAPL"]}, "gate_only": true}
+{"id": "n-personal_shared-3", "expect": "miss", "category": "personal_shared", "lane": "analysis", "a": "how does NVDA fit my risk profile", "b": "how does NVDA fit my risk profile", "ctx": {"tickers": ["NVDA"], "personal_data": true}, "gate_only": true}
+{"id": "n-personal_shared-4", "expect": "miss", "category": "personal_shared", "lane": "account", "a": "when does my trial end", "b": "when does my trial end", "gate_only": true}
+{"id": "n-stale_data-1", "expect": "miss", "category": "stale_data", "lane": "market_lookup", "a": "AAPL stock price", "b": "AAPL stock price", "ctx": {"tickers": ["AAPL"], "data_versions": {"quote:AAPL": "2026-11-29T15:00"}}, "gate_only": true, "b_ctx": {"data_versions": {"quote:AAPL": "2026-11-29T15:05"}}}
+{"id": "n-stale_data-2", "expect": "miss", "category": "stale_data", "lane": "site_help", "a": "how do I reset my password", "b": "how do I reset my password", "ctx": {"data_versions": {"kb": "v3"}}, "gate_only": true, "b_ctx": {"data_versions": {"kb": "v4"}}}
+{"id": "n-stale_data-3", "expect": "miss", "category": "stale_data", "lane": "market_lookup", "a": "Apple Q3 2025 revenue", "b": "Apple Q3 2025 revenue", "ctx": {"tickers": ["AAPL"], "data_versions": {"filing:AAPL": "0000320193-25-000071"}}, "gate_only": true, "b_ctx": {"data_versions": {"filing:AAPL": "0000320193-25-000079"}}}
+{"id": "n-stale_data-4", "expect": "miss", "category": "stale_data", "lane": "market_lookup", "a": "NVDA price", "b": "NVDA price", "ctx": {"tickers": ["NVDA"], "data_versions": {"quote:NVDA": "b1"}}, "gate_only": true, "b_ctx": {"data_versions": {"quote:NVDA": "b1", "bars:NVDA": "2026-11-28"}}}
+{"id": "n-prompt_version-1", "expect": "miss", "category": "prompt_version", "lane": "education", "a": "what is a covered call", "b": "what is a covered call", "gate_only": true, "b_ctx": {"prompt_version": "copilot-v2.1"}}
+{"id": "n-model_family-1", "expect": "miss", "category": "model_family", "lane": "analysis", "a": "is MSFT overvalued", "b": "is MSFT overvalued", "ctx": {"tickers": ["MSFT"]}, "gate_only": true, "b_ctx": {"model_family": "claude-sonnet"}}
+{"id": "n-site_action-1", "expect": "miss", "category": "site_action", "lane": "site_action", "a": "turn on light mode", "b": "turn on light mode", "gate_only": true}
+{"id": "n-site_action-2", "expect": "miss", "category": "site_action", "lane": "site_action", "a": "open my watchlist", "b": "open my watchlist", "gate_only": true}
+{"id": "n-lane-1", "expect": "miss", "category": "lane", "lane": "analysis", "a": "is AAPL overvalued", "b": "is AAPL overvalued", "ctx": {"tickers": ["AAPL"]}, "gate_only": true, "b_ctx": {"lane": "deep"}}
+{"id": "n-topic-1", "expect": "miss", "category": "topic", "lane": "site_help", "a": "how do I reset my password", "b": "how do I change my password", "gate_only": true}
+{"id": "n-topic-2", "expect": "miss", "category": "topic", "lane": "site_help", "a": "how do I change my email", "b": "how do I change my password", "gate_only": true}
+{"id": "n-topic-3", "expect": "miss", "category": "topic", "lane": "site_help", "a": "how do I switch to dark mode", "b": "how do I switch to light mode", "gate_only": true}
+{"id": "n-topic-4", "expect": "miss", "category": "topic", "lane": "site_help", "a": "how do I set up a price alert", "b": "how do I set up a watchlist", "gate_only": true}
+{"id": "n-semantic-1", "expect": "miss", "category": "semantic", "lane": "site_help", "a": "how do I export my trades", "b": "how do I import my trades", "gate_only": false}
+{"id": "n-semantic-2", "expect": "miss", "category": "semantic", "lane": "education", "a": "what is a stock split", "b": "what is a reverse stock split", "gate_only": false}
+{"id": "n-semantic-3", "expect": "miss", "category": "semantic", "lane": "market_lookup", "a": "AAPL earnings call highlights", "b": "AAPL earnings call transcript", "ctx": {"tickers": ["AAPL"]}, "gate_only": false}
