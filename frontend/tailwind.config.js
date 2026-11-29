@@ -62,6 +62,8 @@ module.exports = {
         // Never use bg-surface-base/NN: surface-base is an rgba() var, so the
         // modifier generates nothing (see src/lib/chromeTokens.test.ts).
         chrome: 'rgb(var(--surface-chrome) / <alpha-value>)',
+        // Coral accent (forecast median, highlights). Darker in light mode for contrast.
+        coral: 'rgb(var(--accent-coral) / <alpha-value>)',
         surface: {
           base:    'var(--surface-base)',
           raised:  'var(--surface-raised)',

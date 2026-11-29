@@ -6,11 +6,17 @@ import { CardSkeleton as Skeleton } from './ResearchCard'
 import { cn } from '@/lib/utils'
 import type { MACDPoint } from '@/lib/indicators'
 import {
+  BOLLINGER_MEANING,
   BOLLINGER_RULE,
+  MACD_MEANING,
   MACD_RULE,
+  MOMENTUM_MEANING,
   MOMENTUM_RULE,
+  RSI_MEANING,
   RSI_RULE,
+  TREND_MEANING,
   TREND_RULE,
+  VOLATILITY_MEANING,
   VOLATILITY_RULE,
   bollingerPosition,
   fmtNum,
@@ -81,7 +87,7 @@ export function TrendSummaryCard({ inputs, loading, className }: CardProps) {
   const trend = trendSignal(inputs)
   return (
     <ResearchCard className={className} testId="trend-summary-card" busy={loading}>
-      <CardTitle rule={TREND_RULE}>Trend summary</CardTitle>
+      <CardTitle rule={TREND_RULE} meaning={TREND_MEANING}>Trend summary</CardTitle>
       {loading ? (
         <div className="space-y-3">
           <Skeleton className="mx-auto h-[100px] w-[200px] rounded-t-full" />
@@ -115,7 +121,7 @@ export function RsiCard({ inputs, loading, className, compact }: CardProps) {
   const pos = zone ? Math.min(100, Math.max(0, rsi as number)) : null
   return (
     <ResearchCard className={className} testId="rsi-card" busy={loading}>
-      <CardTitle rule={RSI_RULE}>RSI (14)</CardTitle>
+      <CardTitle rule={RSI_RULE} meaning={RSI_MEANING}>RSI (14)</CardTitle>
       {loading ? (
         <div className="space-y-2">
           <Skeleton className="h-7 w-16" />
@@ -241,7 +247,7 @@ export function MacdCard({
   const m = macdSignal(inputs?.macd)
   return (
     <ResearchCard className={className} testId="macd-card" busy={loading}>
-      <CardTitle rule={`${MACD_RULE} Mini chart: last ${history.length || 60} sessions, computed from daily closes.`}>MACD</CardTitle>
+      <CardTitle meaning={MACD_MEANING} rule={`${MACD_RULE} Mini chart: last ${history.length || 60} sessions, computed from daily closes.`}>MACD</CardTitle>
       {loading ? (
         <div className="space-y-2">
           <Skeleton className="h-7 w-20" />
@@ -289,6 +295,7 @@ export function BollingerCard({ inputs, loading, className }: CardProps) {
     <ResearchCard className={className} testId="bollinger-card" busy={loading}>
       <CardTitle
         rule={BOLLINGER_RULE}
+        meaning={BOLLINGER_MEANING}
         right={!loading && <span className="text-[12px] font-medium text-fg-secondary">{pos?.label ?? '—'}</span>}
       >
         Bollinger Bands
@@ -322,9 +329,9 @@ export function TechnicalSummaryTiles({ inputs, loading, className }: CardProps)
   const mom = momentumFromRsi(inputs?.rsi)
   const vol = volatilityFromBollinger(inputs?.bollinger_bands)
   const tiles = [
-    { key: 'trend', label: 'Trend', value: trend?.label, tone: trend?.tone, sub: trend ? `Score ${fmtSigned(trend.score, 2)}` : undefined, rule: TREND_RULE },
-    { key: 'momentum', label: 'Momentum', value: mom?.label, tone: mom?.tone, sub: inputs?.rsi != null ? `RSI ${fmtNum(inputs.rsi, 1)}` : undefined, rule: MOMENTUM_RULE },
-    { key: 'volatility', label: 'Volatility', value: vol?.label, tone: vol?.tone, sub: vol ? `BB width ${fmtNum(vol.bandwidthPct, 1)}%` : undefined, rule: VOLATILITY_RULE },
+    { key: 'trend', label: 'Trend', value: trend?.label, tone: trend?.tone, sub: trend ? `Score ${fmtSigned(trend.score, 2)}` : undefined, rule: TREND_RULE, meaning: TREND_MEANING },
+    { key: 'momentum', label: 'Momentum', value: mom?.label, tone: mom?.tone, sub: inputs?.rsi != null ? `RSI ${fmtNum(inputs.rsi, 1)}` : undefined, rule: MOMENTUM_RULE, meaning: MOMENTUM_MEANING },
+    { key: 'volatility', label: 'Volatility', value: vol?.label, tone: vol?.tone, sub: vol ? `BB width ${fmtNum(vol.bandwidthPct, 1)}%` : undefined, rule: VOLATILITY_RULE, meaning: VOLATILITY_MEANING },
   ]
   return (
     <div className={cn('grid grid-cols-[repeat(3,minmax(0,1fr))] gap-2 sm:gap-3', className)} data-testid="technical-summary-tiles">
@@ -332,7 +339,7 @@ export function TechnicalSummaryTiles({ inputs, loading, className }: CardProps)
         <div key={t.key} className="rs-card min-w-0 px-3 py-2.5" aria-busy={loading || undefined}>
           <div className="flex items-center gap-1 text-[11px] text-fg-muted">
             <span className="truncate">{t.label}</span>
-            <RuleTip rule={t.rule} className="ml-auto" />
+            <RuleTip rule={t.rule} meaning={t.meaning} title={t.label} className="ml-auto" />
           </div>
           {loading ? (
             <>
