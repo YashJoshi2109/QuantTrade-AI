@@ -389,6 +389,61 @@ def copilot_block(db: Session, w: Window) -> Dict[str, Any]:
     return out
 
 
+def _pctf(vals: Sequence[Optional[float]], q: float, nd: int = 6) -> Optional[float]:
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    return round(float(vals[max(0, min(len(vals) - 1, int(round(q * (len(vals) - 1)))))]), nd)
+
+
+def copilot_telemetry_block(db: Session, w: Window) -> Dict[str, Any]:
+    """p50 / p95 per-request telemetry from copilot_request_telemetry (requests
+    that reached a model): TTFT, latency, tokens, cost, tools, retrieval path,
+    grounding failures."""
+    from app.models.admin import CopilotRequestTelemetry as T
+
+    def compute():
+        rows = (db.query(T.ok, T.deep, T.ttft_ms, T.total_ms, T.input_tokens, T.output_tokens, T.cache_read_tokens,
+                         T.cache_write_tokens, T.cost_usd, T.tool_calls, T.retrieval_calls, T.retrieval_path,
+                         T.retrieval_ms, T.grounding_failures, T.model)
+                .filter(T.ts >= w.start, T.ts < w.end).order_by(T.ts.desc()).limit(50_000).all())
+        first = db.query(func.min(T.ts)).scalar()
+        n = len(rows)
+        if not n:
+            return {"instrumented": first is not None, "collecting_since": first.isoformat() if first else None,
+                    "requests": 0}
+
+        def p(get, ints=True):
+            vals = [get(r) for r in rows]
+            return {"p50": (pct if ints else _pctf)(vals, 0.5), "p95": (pct if ints else _pctf)(vals, 0.95)}
+
+        tin = sum((r.input_tokens or 0) + (r.cache_read_tokens or 0) + (r.cache_write_tokens or 0) for r in rows)
+        costs = [r.cost_usd for r in rows if r.cost_usd is not None]
+        by_model: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            m = by_model.setdefault(r.model or "—", {"model": r.model or "—", "requests": 0, "cost_usd": 0.0})
+            m["requests"] += 1
+            m["cost_usd"] = round(m["cost_usd"] + (r.cost_usd or 0.0), 6)
+        return {
+            "instrumented": True, "collecting_since": first.isoformat() if first else None, "requests": n,
+            "deep_requests": sum(1 for r in rows if r.deep),
+            "ttft_ms": p(lambda r: r.ttft_ms), "total_ms": p(lambda r: r.total_ms),
+            "input_tokens": p(lambda r: (r.input_tokens or 0) + (r.cache_read_tokens or 0) + (r.cache_write_tokens or 0)),
+            "output_tokens": p(lambda r: r.output_tokens), "cost_usd": p(lambda r: r.cost_usd, ints=False),
+            "tool_calls": p(lambda r: r.tool_calls), "retrieval_ms": p(lambda r: r.retrieval_ms),
+            "cache_read_share": round(sum(r.cache_read_tokens or 0 for r in rows) / tin, 4) if tin else None,
+            "total_cost_usd": round(sum(costs), 4) if costs else None,
+            "mean_cost_usd": round(sum(costs) / len(costs), 6) if costs else None,
+            "grounding_failure_rate": round(sum(1 for r in rows if (r.grounding_failures or 0) > 0) / n, 4),
+            "retrieval_paths": [{"path": k, "requests": v} for k, v in
+                                Counter(r.retrieval_path or "none" for r in rows if r.retrieval_calls or r.retrieval_path)
+                                .most_common()],
+            "by_model": sorted(by_model.values(), key=lambda m: -m["requests"]),
+        }
+
+    return _safe(db, compute, {"instrumented": False, "requests": 0})
+
+
 # ── Revenue ──────────────────────────────────────────────────────────────────
 
 _price_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}

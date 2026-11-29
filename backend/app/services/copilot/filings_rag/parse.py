@@ -11,6 +11,12 @@ and page breaks (CSS page-break / ``<hr>``) as text offsets, for citations.
 Hidden content (``display:none``, the iXBRL ``ix:header``, scripts/styles) is
 dropped; inline iXBRL tags (ix:nonFraction ...) are kept, they wrap the numbers.
 
+Tables (v2): one table row is one line even when its cells wrap their text in
+block elements (Workiva puts a ``<div>`` in every ``<td>``); the cells of each
+row (``line_cells``) and each outermost table's line range (``tables``) are
+recorded so financial tables can be re-emitted as markdown rows
+(``index.table_chunks``).
+
 ``split_sections`` finds "PART I" / "Item 1A." heading lines and keeps, per
 item, the longest span; table-of-contents rows (a heading line directly
 followed by the next heading) are not sections.
@@ -22,7 +28,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-PARSER_VERSION = 1
+PARSER_VERSION = 2          # 2: one line per table row, line_cells + tables
+# a cell holding more text than this is page layout (prose in a table), not a data cell: its
+# block elements break lines as everywhere else
+LAYOUT_CELL_CHARS = 600
 
 _BLOCK = frozenset("""address article aside blockquote body center dd details dialog dir div dl dt fieldset
 figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup html li main menu nav ol p pre section
@@ -39,6 +48,8 @@ _WS = re.compile(r"[\s  -​  　﻿]+")
 _SHORT_HEAD = re.compile(r"^(?:part\s+(?:iv|i{1,3})|item\s*\d{1,2}[a-d]?)\.?$", re.I)
 _RUNNING_HEADER = re.compile(r"^(?:table of contents|index)$", re.I)
 _PAGE_LABEL = re.compile(r"^(?:page\s+)?(?:[A-Z]{1,2}-)?\d{1,3}$|^[ivxlc]{1,6}$", re.I)
+# "Apple Inc. | 2026 Form 10-K | 25": a running footer carrying the page number
+_FOOTER_LABEL = re.compile(r"^.{0,80}\bForm\s+10-[KQ]\b.{0,20}?[|\u2022\u00b7]\s*((?:[A-Z]{1,2}-)?\d{1,3})$", re.I)
 
 
 def normalize_line(raw: str) -> str:
@@ -60,6 +71,13 @@ class ParsedDoc:
     page_starts: List[int] = field(default_factory=lambda: [0])       # offsets where pages start
     page_labels: List[Optional[str]] = field(default_factory=lambda: [None])
     furniture: List[int] = field(default_factory=list)                # page-number / running-header lines
+    line_cells: Dict[int, List[str]] = field(default_factory=dict)    # table-row line -> its cell texts
+    tables: List[Tuple[int, int]] = field(default_factory=list)       # outermost tables: (first line, end line)
+
+    def in_table(self, i: int) -> bool:
+        """Line ``i`` lies inside an (outermost) HTML table."""
+        k = bisect.bisect_right(self.tables, (i, 1 << 60)) - 1
+        return k >= 0 and self.tables[k][0] <= i < self.tables[k][1]
 
     def is_furniture(self, i: int) -> bool:
         if not hasattr(self, "_furn"):
@@ -95,14 +113,17 @@ class ParsedDoc:
     def to_dict(self) -> Dict:
         return {"v": PARSER_VERSION, "text": self.text, "line_starts": self.line_starts,
                 "line_emph": [1 if e else 0 for e in self.line_emph], "anchors": self.anchors,
-                "page_starts": self.page_starts, "page_labels": self.page_labels, "furniture": self.furniture}
+                "page_starts": self.page_starts, "page_labels": self.page_labels, "furniture": self.furniture,
+                "line_cells": {str(k): v for k, v in self.line_cells.items()}, "tables": self.tables}
 
     @classmethod
     def from_dict(cls, d: Dict) -> "ParsedDoc":
         return cls(text=d["text"], line_starts=list(d["line_starts"]), line_emph=[bool(x) for x in d["line_emph"]],
                    anchors=[(int(a), str(b)) for a, b in d.get("anchors", [])],
                    page_starts=list(d.get("page_starts") or [0]), page_labels=list(d.get("page_labels") or [None]),
-                   furniture=list(d.get("furniture") or []))
+                   furniture=list(d.get("furniture") or []),
+                   line_cells={int(k): list(v) for k, v in (d.get("line_cells") or {}).items()},
+                   tables=[(int(a), int(b)) for a, b in d.get("tables") or []])
 
 
 class _Builder:
@@ -116,10 +137,43 @@ class _Builder:
         self.anchors: List[Tuple[int, str]] = []
         self.break_lines: List[int] = []           # line index where a new page starts
         self.pending_break = False
+        self.cell_depth = 0                        # >0: inside a <td>/<th>
+        self.cell_marks: List[int] = []            # self.cur index where each open cell began
+        self.row_cells: List[str] = []
+        self.line_cells: Dict[int, List[str]] = {}
+        self.table_depth = 0
+        self.table_start = 0
+        self.tables: List[Tuple[int, int]] = []
 
     def text(self, s: str, emph: bool) -> None:
         if s:
             self.cur.append((s, emph))
+
+    # tables -------------------------------------------------------------------
+    def cell_open(self) -> None:
+        self.cell_depth += 1
+        self.cell_marks.append(len(self.cur))
+
+    def cell_close(self) -> None:
+        mark = self.cell_marks.pop() if self.cell_marks else len(self.cur)
+        self.cell_depth = max(0, self.cell_depth - 1)
+        if self.cell_depth == 0:
+            cell = normalize_line("".join(s for s, _ in self.cur[mark:]))
+            if cell:
+                self.row_cells.append(cell)
+
+    def table_open(self) -> None:
+        if self.table_depth == 0:
+            self.newline()
+            self.table_start = len(self.lines)
+        self.table_depth += 1
+
+    def table_close(self) -> None:
+        self.table_depth = max(0, self.table_depth - 1)
+        if self.table_depth == 0:
+            self.newline()
+            if len(self.lines) > self.table_start:
+                self.tables.append((self.table_start, len(self.lines)))
 
     def anchor(self, name: str) -> None:
         self.pending_anchors.append(name)
@@ -129,7 +183,10 @@ class _Builder:
         self.pending_break = True
 
     def newline(self) -> None:
+        if self.cell_depth and sum(len(x) for x, _ in self.cur) < LAYOUT_CELL_CHARS:
+            return                                   # block element / <br> inside a table cell: same row
         if not self.cur:
+            self.row_cells = []
             return
         raw = "".join(s for s, _ in self.cur)
         line = normalize_line(raw)
@@ -147,8 +204,14 @@ class _Builder:
             if self.pending_break:
                 self.break_lines.append(len(self.lines) - 1)
                 self.pending_break = False
+            cells = merge_cells(self.row_cells)
+            if len(cells) >= 2 and self.table_depth:
+                self.line_cells[len(self.lines) - 1] = cells
             self.offset += len(line)
         self.cur = []
+        self.row_cells = []
+        # a layout table (prose inside a cell) broke the line mid-cell: open cells restart here
+        self.cell_marks = [0] * len(self.cell_marks)
 
     def finish(self) -> ParsedDoc:
         self.newline()
@@ -158,6 +221,9 @@ class _Builder:
         page_starts = [self.starts[i] if self.starts else 0 for i in page_first] if self.lines else [0]
         labels: List[Optional[str]] = []
         furniture = [i for i, ln in enumerate(self.lines) if _RUNNING_HEADER.match(ln)]
+        footers = [i for i, ln in enumerate(self.lines) if len(ln) <= 120 and _FOOTER_LABEL.match(ln)]
+        if len(footers) >= 3:                        # "<Company> | 2026 Form 10-K | 25" on every page
+            furniture += footers
         # running page headers such as "PART II" / "Item 8" repeated at the top of every page
         short = {}
         for i, ln in enumerate(self.lines):
@@ -172,10 +238,37 @@ class _Builder:
                     lab = self.lines[j]
                     furniture.append(j)
                     break
+                fm = _FOOTER_LABEL.match(self.lines[j]) if 0 <= j < len(self.lines) else None
+                if fm:
+                    lab = fm.group(1)
+                    furniture.append(j)
+                    break
             labels.append(lab)
         return ParsedDoc(text=text, line_starts=self.starts, line_emph=self.emph,
                          anchors=sorted(set(self.anchors)), page_starts=page_starts, page_labels=labels,
-                         furniture=sorted(set(furniture)))
+                         furniture=sorted(set(furniture)), line_cells=self.line_cells, tables=self.tables)
+
+
+_SUFFIX_CELL = re.compile(r"^(?:\)|%|\)%|%\)|pts?\.?|bps)$", re.I)
+
+
+def merge_cells(cells: List[str]) -> List[str]:
+    """Join the split currency / percent / parenthesis cells of financial tables
+    ("$" | "1,234" | ")" | "%") into one value per column."""
+    out: List[str] = []
+    prefix = ""
+    for c in cells:
+        if c in ("$", "(", "$(", "($", "€", "£", "¥"):
+            prefix += c
+            continue
+        if out and not prefix and _SUFFIX_CELL.match(c):
+            out[-1] += c
+            continue
+        out.append(prefix + c)
+        prefix = ""
+    if prefix:
+        out.append(prefix)
+    return out
 
 
 def render_html(html: bytes | str) -> ParsedDoc:
@@ -194,6 +287,9 @@ def render_html(html: bytes | str) -> ParsedDoc:
             name = node.name.lower()
             if name in _CELL:
                 b.text(" ", emph)
+                b.cell_close()
+            elif name == "table":
+                b.table_close()
             elif name in _BLOCK:
                 b.newline()
             if _BREAK_AFTER.search(node.get("style") or ""):
@@ -224,8 +320,12 @@ def render_html(html: bytes | str) -> ParsedDoc:
             b.page_break()
             continue
         e = emph or name in ("b", "strong", "i", "em") or bool(style and (_BOLD.search(style) or _ITALIC.search(style)))
-        if name in _BLOCK:
+        if name == "table":
+            b.table_open()
+        elif name in _BLOCK:
             b.newline()
+        elif name in _CELL:
+            b.cell_open()
         stack.append((node, e, "exit"))
         for child in reversed(node.contents):
             stack.append((child, e, "enter"))

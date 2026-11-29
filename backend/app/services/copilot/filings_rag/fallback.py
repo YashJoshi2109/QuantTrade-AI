@@ -51,10 +51,10 @@ def search(query: str, ticker: str, *, filing_types: Optional[Sequence[str]] = N
         logger.info("filings fallback: no filings for %s (%s)", ticker, "; ".join(sel.unavailable)[:200])
         return []
     key = _section_key(section)
-    hits = retrieve(svc, sel, query, sections=[key] if key else None, limit=limit)
+    per_chunk_words = max(120, int(token_budget / max(1, limit) / 1.3))
+    hits = retrieve(svc, sel, query, sections=[key] if key else None, limit=limit, expand_words=per_chunk_words)
     out: List[FilingChunkFact] = []
     used = 0
-    per_chunk_words = max(120, int(token_budget / max(1, len(hits)) / 1.3)) if hits else 0
     for h in hits:
         words = h.excerpt.split()
         text = " ".join(words[:per_chunk_words])
@@ -72,5 +72,6 @@ def search(query: str, ticker: str, *, filing_types: Optional[Sequence[str]] = N
             source=f"SEC {h.form} (EDGAR, accession {h.accession})",
             as_of=h.filing_date, ticker=ticker, filing_type=h.form, fiscal_year=fy,
             section=h.section, filed_date=h.filing_date, accession=h.accession, url=h.url,
-            text=text, score=float(h.score or 0.0), suspicious=h.suspicious or looks_injected(text)))
+            text=text, score=float(h.score or 0.0), suspicious=h.suspicious or looks_injected(text),
+            subheading=h.subheading, document=h.document, char_start=h.char_start, char_end=h.char_end))
     return out

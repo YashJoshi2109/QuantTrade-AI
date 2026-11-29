@@ -402,3 +402,30 @@ def test_engine_answer_cites_filing_excerpt(fake, fixture_db):
     final = next(d for e, d in events if e == "done")
     text = json.dumps(final)
     assert cid in text and "(unverified)" not in text
+
+
+def test_table_rows_cells_and_markdown_chunks():
+    from app.services.copilot.filings_rag.index import table_chunks
+
+    def td(t):
+        return f"<td><div><span>{t}</span></div></td>"
+
+    rows = "".join(f"<tr>{''.join(td(c) for c in r)}</tr>" for r in [
+        ["", "2026", "2025"], ["Net sales", "$", "478,834", "$", "416,161"],
+        ["Services", "123,301", "109,158"], ["Gross margin", "47.1", "%", "46.2", "%"]])
+    html = ("<html><body><p>PART II</p><p>Item 7. Management's Discussion and Analysis</p>"
+            "<p>The following table shows net sales (in millions):</p>"
+            f"<table>{rows}</table><p>Net sales increased.</p>"
+            f"<table><tr><td><p>{'Layout prose. ' * 60}</p><p>Second paragraph.</p></td></tr></table></body></html>")
+    doc = render_html(html)
+    lines = [doc.line(i) for i in range(doc.n_lines)]
+    assert "Net sales $478,834 $416,161" in lines                      # one line per row, verbatim
+    i = lines.index("Net sales $478,834 $416,161")
+    assert doc.line_cells[i] == ["Net sales", "$478,834", "$416,161"] and doc.in_table(i)
+    assert "Second paragraph." in lines                                 # a layout cell still breaks lines
+    sec = split_sections(doc, "10-K")[0]
+    [tc] = table_chunks(doc, sec, "10-K")
+    assert tc.kind == "table" and doc.text[tc.start:tc.end].startswith("Net sales $478,834")
+    assert tc.table_md.splitlines()[:3] == ["The following table shows net sales (in millions):",
+                                            "|  | 2026 | 2025 |", "|---|---|---|"]
+    assert "| Gross margin | 47.1% | 46.2% |" in tc.table_md

@@ -32,6 +32,7 @@ ALLOWED_BACKEND = {
     "app/services/fal_service.py": "_generate → ai_guard.reserve (images / og_images)",
     "app/services/tts_service.py": "synthesize → ai_guard.reserve (tts_chars)",
     "app/services/threat_classification.py": "Groq call gated by ai_guard.reserve_system",
+    "scripts/eval_faithfulness.py": "opt-in judge: ai_guard.reserve/commit per call inside eval_context (eval budget only)",
     "app/services/stock_briefs.py": "Message Batches submit reserved up front on the system bucket (ai_guard.reserve), "
                                     "reconciled on collect",
     "app/services/nl_screener.py": "call_model → ai_guard.reserve / commit; admit_feature per-user cap",

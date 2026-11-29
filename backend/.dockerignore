@@ -64,6 +64,8 @@ scripts/*
 !scripts/add_*.py
 !scripts/create_*.py
 !scripts/seed_community_bots.py
+# copilot SEC index rebuild (run inside the news-worker / backend container)
+!scripts/reindex_copilot_filings.py
 
 # Git
 .git/

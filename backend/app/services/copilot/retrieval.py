@@ -1,12 +1,18 @@
-"""Ticker-scoped hybrid retrieval over the SEC filing index.
+"""Ticker-scoped hybrid retrieval over the SEC filing index (sec_chunks_v3).
 
   1. ticker filter is ALWAYS applied — a search without tickers returns nothing
      (v1 ran cross-company searches whenever query analysis found no section)
   2. dense (pinned embedder, guarded) + sparse BM25 in parallel, fused with RRF
-  3. optional Cohere rerank (guarded) only when COHERE_API_KEY is configured
-  4. recency decay (half-life COPILOT_RECENCY_HALF_LIFE_DAYS, default 540)
-  5. parent expansion under a token budget
-  6. defence in depth: payload ticker / embed_model re-checked after search
+  3. recency decay (half-life COPILOT_RECENCY_HALF_LIFE_DAYS, default 540)
+  4. overlapping spans collapse to the best-ranked one (a table chunk and the
+     text chunk holding the same rows)
+  5. optional rerank of the top 30 behind COPILOT_RERANK=cohere|haiku|off
+     (default off: the offline eval, scripts/eval_retrieval.py, showed no
+     gain worth the latency / cost; see the PR for numbers)
+  6. neighbour expansion: a hit is extended with the previous / next chunk
+     of the same sub-heading block (``prev_id`` / ``next_id``) under a token
+     budget — never across a sub-heading or section boundary
+  7. defence in depth: payload ticker / embed_model re-checked after search
 
 No HyDE / multi-query: the ticker context pack answers most questions and each
 extra LLM hop added ~1s before the first token.
@@ -18,9 +24,11 @@ VectorIndexUnavailable at once instead of waiting on both legs; callers
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Dict, List, Optional, Sequence
@@ -35,6 +43,8 @@ RRF_K = 60
 HALF_LIFE_DAYS = float(os.getenv("COPILOT_RECENCY_HALF_LIFE_DAYS", "540"))
 CONTEXT_TOKEN_BUDGET = int(os.getenv("COPILOT_FILING_TOKEN_BUDGET", "3500"))
 CANDIDATES = 30
+RERANK_MODES = ("off", "cohere", "haiku")
+HAIKU_RERANK_MODEL = os.getenv("COPILOT_RERANK_HAIKU_MODEL", "claude-haiku-5-5")
 
 
 class VectorIndexUnavailable(RuntimeError):
@@ -77,6 +87,71 @@ def recency_weight(filed: Optional[str], today: Optional[date] = None) -> float:
     return 0.5 ** (age / HALF_LIFE_DAYS)
 
 
+def _span(p: dict):
+    a, b = p.get("char_start"), p.get("char_end")
+    if a is None or b is None:
+        return None
+    return (p.get("accession"), p.get("document")), int(a), int(b)
+
+
+def dedupe_overlaps(hits: List[Hit]) -> List[Hit]:
+    kept: List[Hit] = []
+    spans: list = []
+    for h in hits:
+        s = _span(h.payload)
+        if s is not None and any(s[0] == d and s[1] < b and a < s[2] for d, a, b in spans):
+            continue
+        kept.append(h)
+        if s is not None:
+            spans.append(s)
+    return kept
+
+
+# ── rerank (COPILOT_RERANK) ──────────────────────────────────────────────────
+
+def rerank_mode() -> str:
+    m = os.getenv("COPILOT_RERANK", "off").strip().lower()
+    return m if m in RERANK_MODES else "off"
+
+
+_HAIKU_PROMPT = ("Rank the numbered SEC filing passages by how well each answers the question. "
+                 "Reply with JSON only: {{\"order\": [passage numbers, most relevant first]}} listing the "
+                 "{n} most relevant.\n\nQuestion: {q}\n\n{docs}")
+
+
+def _haiku_order(query: str, docs: List[str], top_n: int) -> List[int]:
+    """Listwise rerank with Claude Haiku 5.5 (direct Anthropic API, guarded by ai_guard)."""
+    from app.services.agentic.bedrock_client import _anthropic_llm, anthropic_configured
+    if not anthropic_configured():
+        raise RuntimeError("COPILOT_RERANK=haiku needs ANTHROPIC_API_KEY")
+    listing = "\n\n".join(f"[{i + 1}] {d[:1200]}" for i, d in enumerate(docs))
+    llm = _anthropic_llm(HAIKU_RERANK_MODEL, 400, None, effort="low")
+    out = llm.invoke(_HAIKU_PROMPT.format(n=min(top_n, len(docs)), q=query[:1000], docs=listing))
+    text = out.content if isinstance(out.content, str) else "".join(
+        b.get("text", "") for b in out.content if isinstance(b, dict))
+    m = re.search(r"\{.*\}", text, re.S)
+    order = json.loads(m.group(0)).get("order", []) if m else []
+    seen: List[int] = []
+    for n in order:
+        if isinstance(n, int) and 1 <= n <= len(docs) and n - 1 not in seen:
+            seen.append(n - 1)
+    return seen + [i for i in range(len(docs)) if i not in seen]
+
+
+def rerank_order(mode: str, query: str, docs: List[str], top_n: int) -> List[int]:
+    """Indices of ``docs`` best first, by the configured reranker."""
+    if mode == "cohere":
+        from app.services.agentic.bedrock_client import rerank
+        ranked = rerank(query, docs, top_n)
+        order = [r["index"] for r in ranked]
+        return order + [i for i in range(len(docs)) if i not in order]
+    if mode == "haiku":
+        return _haiku_order(query, docs, top_n)
+    return list(range(len(docs)))
+
+
+# ── Qdrant legs ──────────────────────────────────────────────────────────────
+
 def _dense(vec, flt, limit) -> List[Hit]:
     from app.services.copilot.sec_index import CHUNKS_COLLECTION, DENSE, qdrant
     r = qdrant().query_points(CHUNKS_COLLECTION, query=vec, using=DENSE, query_filter=flt,
@@ -92,23 +167,43 @@ def _sparse(idx, val, flt, limit) -> List[Hit]:
     return [Hit(str(p.id), p.payload or {}, p.score) for p in r.points]
 
 
-def _parents(ids: List[str]) -> Dict[str, str]:
-    from app.services.copilot.sec_index import PARENTS_COLLECTION, qdrant
+def _fetch(ids: List[str]) -> Dict[str, dict]:
+    """Payloads of neighbour chunks, by id."""
+    from app.services.copilot.sec_index import CHUNKS_COLLECTION, qdrant
     if not ids:
         return {}
-    recs = qdrant().retrieve(PARENTS_COLLECTION, ids=ids, with_payload=True, with_vectors=False)
-    return {str(r.id): (r.payload or {}).get("text", "") for r in recs}
+    recs = qdrant().retrieve(CHUNKS_COLLECTION, ids=ids, with_payload=True, with_vectors=False)
+    return {str(r.id): (r.payload or {}) for r in recs}
 
 
-def _window(parent: str, child: str, max_words: int) -> str:
-    """Child-centred window of the parent section, capped at max_words."""
-    words = parent.split()
-    if len(words) <= max_words:
-        return parent
-    pos = parent.find(child[:80])
-    start_word = len(parent[:pos].split()) if pos >= 0 else 0
-    lo = max(0, start_word - max_words // 3)
-    return " ".join(words[lo:lo + max_words])
+def _words(t: str) -> int:
+    return len(t.split())
+
+
+def expand(p: dict, neighbours: Dict[str, dict], max_words: int):
+    """(text, char_start, char_end) of a hit grown by its next / previous chunk
+    (same sub-heading block, same ticker) while it stays under ``max_words``."""
+    text = p.get("text", "")
+    a, b = p.get("char_start"), p.get("char_end")
+    if p.get("kind", "text") != "text":
+        return text, a, b
+    for key, after in (("next_id", True), ("prev_id", False)):
+        n = neighbours.get(p.get(key) or "")
+        if not n or (n.get("ticker") or "").upper() != (p.get("ticker") or "").upper():
+            continue
+        t = n.get("text", "")
+        if _words(text) + _words(t) > max_words:
+            continue
+        if after:
+            text, b = f"{text}\n{t}", n.get("char_end", b)
+        else:
+            text, a = f"{t}\n{text}", n.get("char_start", a)
+    return text, a, b
+
+
+def _truncate(text: str, max_words: int) -> str:
+    words = text.split()
+    return text if len(words) <= max_words else " ".join(words[:max_words])
 
 
 async def search_filings(query: str, tickers: Sequence[str], *, filing_types: Optional[Sequence[str]] = None,
@@ -118,8 +213,7 @@ async def search_filings(query: str, tickers: Sequence[str], *, filing_types: Op
     if not tickers:
         logger.info("search_filings refused: no ticker scope")
         return []
-    from app.services.agentic.bedrock_client import (EmbeddingUnavailable, embed_query,
-                                                     embedding_spec, rerank, rerank_configured)
+    from app.services.agentic.bedrock_client import EmbeddingUnavailable, embed_query, embedding_spec
     from app.services.copilot import vector_health
     if not await asyncio.to_thread(vector_health.available):
         raise VectorIndexUnavailable(vector_health.state().get("detail") or "vector index unavailable")
@@ -164,40 +258,47 @@ async def search_filings(query: str, tickers: Sequence[str], *, filing_types: Op
             continue
         fused.append(Hit(h.id, p, h.score * recency_weight(p.get("filed_date"))))
     fused.sort(key=lambda h: -h.score)
-    fused = fused[:CANDIDATES]
+    fused = dedupe_overlaps(fused)[:CANDIDATES]
 
-    if rerank_configured() and len(fused) > limit:
+    mode = rerank_mode()
+    if mode != "off" and len(fused) > limit:
         try:
-            ranked = await asyncio.to_thread(rerank, query, [h.payload.get("text", "") for h in fused], limit * 2)
-            fused = [Hit(fused[r["index"]].id, fused[r["index"]].payload,
-                         r["score"] * recency_weight(fused[r["index"]].payload.get("filed_date")))
-                     for r in ranked]
-            fused.sort(key=lambda h: -h.score)
+            docs = [f"{h.payload.get('header', '')}\n{h.payload.get('text', '')}" for h in fused]
+            order = await asyncio.to_thread(rerank_order, mode, query, docs, limit * 2)
+            fused = [fused[i] for i in order]
         except Exception as e:
-            logger.warning("rerank skipped: %s", e)
+            logger.warning("rerank (%s) skipped: %s", mode, e)
 
     top = fused[:limit]
+    per_chunk = max(120, int(token_budget / max(1, len(top)) / 1.3))
     try:
-        parents = await asyncio.to_thread(_parents, list({h.payload.get("parent_id") for h in top if h.payload.get("parent_id")}))
+        want = list({i for h in top for i in (h.payload.get("prev_id"), h.payload.get("next_id")) if i})
+        neigh = await asyncio.to_thread(_fetch, want)
     except Exception as e:
-        logger.warning("parent fetch failed: %s", e)
-        parents = {}
+        logger.warning("neighbour fetch failed: %s", e)
+        neigh = {}
 
     out: List[FilingChunkFact] = []
     used = 0
-    per_chunk = max(120, int(token_budget / max(1, len(top)) / 1.3))
+    spans: list = []
     for h in top:
         p = h.payload
-        child = p.get("text", "")
-        text = _window(parents.get(p.get("parent_id"), "") or child, child, per_chunk)
-        cost = math.ceil(len(text.split()) * 1.3)
+        text, a, b = expand(p, neigh, per_chunk)
+        acc_doc = (p.get("accession"), p.get("document"))
+        if a is not None and any(acc_doc == d and a < y and x < b for d, x, y in spans):
+            text, a, b = p.get("text", ""), p.get("char_start"), p.get("char_end")   # expansion overlaps a better hit
+        text = _truncate(text, per_chunk)
+        cost = math.ceil(_words(text) * 1.3)
         if used + cost > token_budget and out:
             break
         used += cost
+        if a is not None:
+            spans.append((acc_doc, a, b))
         out.append(FilingChunkFact(
             id=f"filing:{h.id[:12]}", source=f"SEC {p.get('filing_type')} (EDGAR, accession {p.get('accession')})",
             as_of=p.get("filed_date"), ticker=p.get("ticker"), filing_type=p.get("filing_type") or "",
             fiscal_year=p.get("fiscal_year"), section=p.get("section"), filed_date=p.get("filed_date"),
             accession=p.get("accession"), url=p.get("url"), text=text, score=round(h.score, 5),
-            suspicious=looks_injected(text)))
+            suspicious=looks_injected(text), subheading=p.get("subheading"), document=p.get("document"),
+            char_start=a, char_end=b))
     return out

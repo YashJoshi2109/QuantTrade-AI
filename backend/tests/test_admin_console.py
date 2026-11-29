@@ -428,6 +428,44 @@ def test_status_transitions_and_copilot_row():
     assert row["citations"] == 2 and row["chain_index"] == 1 and row["ok"] is True and row["policy_flags"] == 1
 
 
+def _trace(**kw):
+    d = {"request_id": "r1", "user_id": 2, "provider": "anthropic", "model": "claude-sonnet-5-5", "llm_calls": 2,
+         "deep": False, "stages_ms": {"total": 4200, "first_token": 900},
+         "usage": {"input_tokens": 1000, "output_tokens": 500, "cache_read_tokens": 8000, "cache_write_tokens": 0},
+         "tools": [{"name": "search_filings", "ms": 300, "facts": 3}, {"name": "quote", "ms": 5, "facts": 1}],
+         "retrieval_paths": ["vector"], "cited": ["f1"], "invalid_citations": [], "unverified_numbers": ["12.3"]}
+    d.update(kw)
+    return d
+
+
+def test_copilot_telemetry_row():
+    from app.services import ai_guard
+    from app.services.admin_metrics import telemetry_row
+    r = telemetry_row(_trace())
+    assert r["ttft_ms"] == 900 and r["total_ms"] == 4200 and r["tool_calls"] == 2 and r["retrieval_calls"] == 1
+    assert r["retrieval_path"] == "vector" and r["grounding_failures"] == 1 and r["citations"] == 1
+    assert r["cost_usd"] == round(ai_guard.estimate_cost("claude-sonnet-5-5", input_tokens=1000, output_tokens=500,
+                                                         cache_read_tokens=8000), 6) and r["cost_usd"] > 0
+    assert telemetry_row(_trace(llm_calls=0)) is None          # canned answers never reached a model
+
+
+def test_copilot_telemetry_block_percentiles(SL):
+    from app.models.admin import CopilotRequestTelemetry
+    from app.services import admin_service as svc
+    from app.services.admin_metrics import telemetry_row
+    s = SL()
+    for i in range(1, 21):
+        s.add(CopilotRequestTelemetry(**telemetry_row(_trace(stages_ms={"total": 1000 * i, "first_token": 100 * i},
+                                                             retrieval_paths=["bm25_fallback"] if i % 2 else ["vector"]))))
+    s.commit()
+    out = svc.copilot_telemetry_block(s, svc.window("7d"))
+    assert out["requests"] == 20 and out["ttft_ms"]["p50"] in (1000, 1100) and out["ttft_ms"]["p95"] == 1900
+    assert out["total_ms"]["p95"] == 19000 and out["cost_usd"]["p50"] > 0
+    assert {p["path"] for p in out["retrieval_paths"]} == {"vector", "bm25_fallback"}
+    assert out["grounding_failure_rate"] == 1.0 and out["cache_read_share"] == round(8000 / 9000, 4)
+    s.close()
+
+
 # ── Traffic (GA4 / GSC) ──────────────────────────────────────────────────────
 
 def test_traffic_not_configured_shows_setup(client, monkeypatch):

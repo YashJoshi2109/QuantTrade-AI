@@ -17,7 +17,7 @@ from urllib.parse import quote
 from app.services.copilot.filings_rag import edgar
 from app.services.copilot.filings_rag.edgar import EdgarProvider, FilingRef, filing_refs, merged_submissions
 from app.services.copilot.filings_rag.facts import FilingExcerptFact, short_id
-from app.services.copilot.filings_rag.index import Chunk, chunk_section, chunk_tokens
+from app.services.copilot.filings_rag.index import Chunk, chunk_tokens, context_header, document_chunks
 from app.services.copilot.filings_rag.parse import (PARSER_VERSION, ParsedDoc, Section, form_family, render,
                                                     split_sections)
 
@@ -46,9 +46,18 @@ class LoadedDoc:
     def form(self) -> str:
         return self.exhibit or self.ref.form
 
+    @property
+    def fiscal_year(self) -> Optional[int]:
+        d = self.ref.report_date or self.ref.filing_date or ""
+        return int(d[:4]) if d[:4].isdigit() else None
+
+    def header(self, c: Chunk) -> str:
+        """Retrieval-only contextual header of a chunk (index.context_header)."""
+        return context_header(self.ref.company, self.form, self.fiscal_year, c.section.label, c.subheading)
+
     def tokens(self) -> List[List[str]]:
         if self._tokens is None:
-            self._tokens = [chunk_tokens(self.doc, c) for c in self.chunks]
+            self._tokens = [chunk_tokens(self.doc, c, self.header(c)) for c in self.chunks]
         return self._tokens
 
     def section(self, key: Optional[str]) -> Optional[Section]:
@@ -137,7 +146,7 @@ class FilingsService:
             doc = self._parsed(ref, name)
             sections = split_sections(doc, exhibit or ref.form,
                                       exhibit_title=f"Exhibit {exhibit[3:]}" if exhibit else None)
-            chunks = [c for s in sections for c in chunk_section(doc, s)]
+            chunks = document_chunks(doc, sections, exhibit or ref.form)
             ld = LoadedDoc(ref, name, exhibit, doc, sections, chunks)
             with self._lock:
                 self._mem[key] = ld

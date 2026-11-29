@@ -30,41 +30,96 @@ def _hit(i, ticker, model="openai:text-embedding-3-small:1536", filed="2026-01-2
                              "accession": "a", "fiscal_year": 2025}, 1.0)
 
 
-def test_off_ticker_and_model_drift_dropped(monkeypatch):
+def _search_env(monkeypatch, dense, sparse, fetch=None):
     monkeypatch.setenv("EMBED_MODEL", "openai:text-embedding-3-small:1536")
     from app.services.agentic import bedrock_client as bc
     monkeypatch.setattr(bc, "embed_query", lambda q: [0.1] * 1536)
-    monkeypatch.setattr(bc, "rerank_configured", lambda: False)
-    monkeypatch.setattr(retrieval, "_dense", lambda v, f, n: [_hit("a", "TSLA"), _hit("b", "AMZN"),
-                                                             _hit("c", "TSLA", model="bedrock:titan:1024")])
-    monkeypatch.setattr(retrieval, "_sparse", lambda i, v, f, n: [_hit("d", "TSLA")])
-    monkeypatch.setattr(retrieval, "_parents", lambda ids: {})
+    monkeypatch.setattr(retrieval, "_dense", lambda v, f, n: dense)
+    monkeypatch.setattr(retrieval, "_sparse", lambda i, v, f, n: sparse)
+    monkeypatch.setattr(retrieval, "_fetch", fetch or (lambda ids: {}))
     # Qdrant is mocked above: report the (cached) index health as up
     from app.services.copilot import vector_health
     monkeypatch.setattr(vector_health, "available", lambda: True)
+
+
+def test_off_ticker_and_model_drift_dropped(monkeypatch):
+    _search_env(monkeypatch, [_hit("a", "TSLA"), _hit("b", "AMZN"), _hit("c", "TSLA", model="bedrock:titan:1024")],
+                [_hit("d", "TSLA")])
     out = asyncio.run(retrieval.search_filings("risk", ["TSLA"], limit=5))
     assert {c.ticker for c in out} == {"TSLA"}
     assert {c.id for c in out} == {"filing:a", "filing:d"}
+
+
+def _v3(i, start, end, prev=None, nxt=None, kind="text", text=None):
+    h = _hit(i, "TSLA")
+    h.payload.update(char_start=start, char_end=end, document="t.htm", prev_id=prev, next_id=nxt, kind=kind,
+                     text=text or f"text {i}", subheading="Demand")
+    return h
+
+
+def test_overlapping_spans_collapse_and_neighbours_expand(monkeypatch):
+    # table chunk "t" covers the same rows as text chunk "a": only the better-ranked one survives
+    hits = [_v3("a", 0, 100, nxt="n1"), _v3("t", 50, 90, kind="table", text="| row | 1 |"), _v3("b", 500, 600)]
+    neigh = {"n1": {**_v3("n1", 101, 200).payload, "text": "next words"}}
+    _search_env(monkeypatch, hits, [], fetch=lambda ids: {i: neigh[i] for i in ids if i in neigh})
+    out = asyncio.run(retrieval.search_filings("demand", ["TSLA"], limit=5))
+    assert [c.id for c in out] == ["filing:a", "filing:b"]
+    assert out[0].text == "text a\nnext words" and (out[0].char_start, out[0].char_end) == (0, 200)
+    assert out[0].subheading == "Demand" and out[0].document == "t.htm"
+    assert "char_start" not in out[0].model_dump()           # offsets are not grounding numbers
+
+
+def test_rerank_is_off_by_default_and_env_gated(monkeypatch):
+    monkeypatch.delenv("COPILOT_RERANK", raising=False)
+    assert retrieval.rerank_mode() == "off"
+    monkeypatch.setenv("COPILOT_RERANK", "cohere")
+    assert retrieval.rerank_mode() == "cohere"
+    monkeypatch.setenv("COPILOT_RERANK", "bogus")
+    assert retrieval.rerank_mode() == "off"
+    calls = []
+    monkeypatch.setenv("COPILOT_RERANK", "haiku")
+    monkeypatch.setattr(retrieval, "rerank_order", lambda m, q, docs, n: calls.append(m) or list(reversed(range(len(docs)))))
+    _search_env(monkeypatch, [_v3(x, k * 1000, k * 1000 + 10) for k, x in enumerate("abcdef")], [])
+    out = asyncio.run(retrieval.search_filings("demand", ["TSLA"], limit=2))
+    assert calls == ["haiku"] and [c.id for c in out] == ["filing:f", "filing:e"]
+
+
+def test_haiku_rerank_parses_order(monkeypatch):
+    from types import SimpleNamespace as NS
+    from app.services.agentic import bedrock_client as bc
+    monkeypatch.setattr(bc, "anthropic_configured", lambda: True)
+    monkeypatch.setattr(bc, "_anthropic_llm", lambda *a, **k: NS(invoke=lambda p: NS(content='{"order": [3, 1, 9]}')))
+    assert retrieval.rerank_order("haiku", "q", ["a", "b", "c"], 2) == [2, 0, 1]
 
 
 def test_recency_decay_orders_newer_first():
     assert retrieval.recency_weight("2026-11-01") > retrieval.recency_weight("2022-11-01")
 
 
-def _meta():
-    return sec_index.FilingMeta(ticker="TSLA", cik="1", accession="0001-26-1", filing_type="10-K",
-                                filed_date="2026-01-29", fiscal_year=2025)
+@pytest.fixture
+def k25():
+    """The synthetic FY2025 10-K, loaded through filings_rag (no network)."""
+    from app.services.copilot.filings_rag.store import FilingsService
+    from . import filings_fixtures as F
+    svc = FilingsService(F.FakeEdgar())
+    ref = next(r for r in svc.filings(F.TICKER, ["10-K"], 3) if r.accession == F.ACC_K25)
+    return svc.load(ref)
 
 
-TEXT = ("Item 1A. Risk Factors. " + " ".join(f"Risk sentence number {i} about demand and costs." for i in range(120))
-        + " Item 7. Management's Discussion. " + " ".join(f"Revenue sentence {i} grew." for i in range(60)))
-
-
-def test_chunk_ids_are_content_hashes():
-    c1, p1 = sec_index.chunk_filing(TEXT, _meta())
-    c2, p2 = sec_index.chunk_filing(TEXT, _meta())
-    assert [c.id for c in c1] == [c.id for c in c2] and len(c1) > 2 and p1
-    assert {c.section for c in c1} >= {"Risk Factors", "MD&A"}
+def test_v3_chunks_carry_spans_headers_and_neighbours(k25):
+    chunks = sec_index.build_chunks(k25)
+    assert sec_index.CHUNKS_COLLECTION == "sec_chunks_v3" and chunks
+    ids = {c.id for c in chunks}
+    for c in chunks:
+        p = c.payload
+        if p["kind"] == "text":                                   # verbatim span of the parsed filing
+            assert k25.doc.text[p["char_start"]:p["char_end"]] == p["text"]
+        assert c.header.startswith("FIXTURE CORP 10-K FY") and p["section_label"] in c.header
+        assert c.embed_text.startswith(c.header) and c.header not in p["text"]
+        assert p["prev_id"] in ids | {None} and p["next_id"] in ids | {None}
+    assert {"Risk Factors", "MD&A"} <= {c.payload["section"] for c in chunks}
+    # ids are deterministic content hashes
+    assert [c.id for c in sec_index.build_chunks(k25)] == [c.id for c in chunks]
 
 
 class FakeQdrant:
@@ -80,32 +135,48 @@ class FakeQdrant:
         self.existing.update(p.id for p in points)
 
 
-def test_index_skips_existing_and_refuses_zero_vectors(monkeypatch):
+def test_index_skips_existing_and_refuses_zero_vectors(monkeypatch, k25):
     spec = SimpleNamespace(dim=4, key="openai:test:4")
     q = FakeQdrant()
     monkeypatch.setattr(sec_index, "qdrant", lambda: q)
-    embed_calls = []
+    embedded = []
 
     def embed(texts):
-        embed_calls.append(len(texts))
+        embedded.extend(texts)
         return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
 
-    n = sec_index.index_filing(TEXT, _meta(), embed, spec)
+    n = sec_index.index_document(k25, embed, spec)
     assert n > 0
     pts = [p for c, ps in q.upserts if c == sec_index.CHUNKS_COLLECTION for p in ps]
     assert all(p.payload["embed_model"] == "openai:test:4" and p.payload["embed_dim"] == 4 for p in pts)
     assert all(sec_index.SPARSE in p.vector for p in pts)
+    assert all(t.startswith("FIXTURE CORP 10-K") for t in embedded)      # contextual header is embedded
     # re-ingest: everything exists -> no embedding call, nothing written
-    before = len(embed_calls)
-    assert sec_index.index_filing(TEXT, _meta(), embed, spec) == 0 and len(embed_calls) == before
+    before = len(embedded)
+    assert sec_index.index_document(k25, embed, spec) == 0 and len(embedded) == before
 
     q2 = FakeQdrant()
     monkeypatch.setattr(sec_index, "qdrant", lambda: q2)
     with pytest.raises(RuntimeError, match="refusing"):
-        sec_index.index_filing(TEXT, _meta(), lambda ts: [[0.0] * 4 for _ in ts], spec)
+        sec_index.index_document(k25, lambda ts: [[0.0] * 4 for _ in ts], spec)
     with pytest.raises(RuntimeError, match="refusing"):
-        sec_index.index_filing(TEXT, _meta(), lambda ts: [[0.1] * 3 for _ in ts], spec)
+        sec_index.index_document(k25, lambda ts: [[0.1] * 3 for _ in ts], spec)
     assert not q2.upserts
+
+
+def test_sec_refresh_indexes_through_filings_rag(monkeypatch):
+    from app.services.copilot import sec_refresh
+    from app.services.copilot.filings_rag.store import FilingsService
+    from . import filings_fixtures as F
+    svc = FilingsService(F.FakeEdgar())
+    monkeypatch.setattr(sec_index, "accession_indexed", lambda t, a: False)
+    seen = []
+    monkeypatch.setattr(sec_index, "index_document", lambda ld, e, s: seen.append((ld.form, ld.ref.accession)) or 1)
+    n = asyncio.run(sec_refresh.refresh_ticker(F.TICKER, None, None, None, svc=svc))
+    forms = [f for f, _ in seen]
+    assert n == len(seen) and forms.count("10-K") == 1 and "10-Q" in forms
+    assert "EX-99.1" in forms                                   # earnings 8-K press release
+    assert sec_refresh._seen_key("AAPL") == f"copilot:sec:seen:{sec_index.CHUNKS_COLLECTION}:AAPL"
 
 
 def test_sec_refresh_selects_only_new_accessions():

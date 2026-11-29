@@ -106,7 +106,7 @@ def _vector_enabled() -> bool:
         return False
 
 
-async def _vector_hits(ticker: str, query: str, forms: List[str]) -> Optional[List[Tuple[str, str]]]:
+async def _vector_hits(ticker: str, query: str, forms: List[str]) -> Optional[List[Tuple]]:
     """(accession, text) hits from the shared Qdrant hybrid index, or None."""
     if not _vector_enabled():
         return None
@@ -114,7 +114,7 @@ async def _vector_hits(ticker: str, query: str, forms: List[str]) -> Optional[Li
         from app.services.copilot.retrieval import search_filings
         ft = [f for f in forms if f in ("10-K", "10-Q", "8-K")] or None
         hits = await asyncio.wait_for(search_filings(query, [ticker], filing_types=ft, limit=10), VECTOR_TIMEOUT_S)
-        return [(h.accession or "", h.text) for h in hits if h.accession]
+        return [(h.accession or "", h.text, h.char_start, h.document) for h in hits if h.accession]
     except Exception as e:
         logger.info("filings vector leg skipped: %s", e)
         return None
@@ -249,6 +249,8 @@ async def run_filings_tool(executor, name: str, a: Dict[str, Any]):
         return await asyncio.to_thread(list_filings, svc, t, a)
     if name == "sec_filing_passages":
         vh = await _vector_hits(t, a.get("query") or "", list(a.get("forms") or ["10-K"]))
+        from app.services.copilot.telemetry import note_retrieval
+        note_retrieval("bm25_live+vector" if vh else "bm25_live")
         return await asyncio.to_thread(passages, svc, t, a, vh)
     if name == "sec_filing_section_diff":
         return await asyncio.to_thread(section_diff, svc, t, a)

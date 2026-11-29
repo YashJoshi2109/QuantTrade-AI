@@ -336,7 +336,8 @@ def view_conversation(user_id: int, conversation_id: str, body: ReasonBody, requ
 @router.get("/ai")
 def ai_observability(range: RangeKey = "7d", db: Session = Depends(get_db)):
     w = svc.window(range)
-    return {"window": w.meta(), "usage": svc.ai_usage_block(db, w), "copilot": svc.copilot_block(db, w)}
+    return {"window": w.meta(), "usage": svc.ai_usage_block(db, w), "copilot": svc.copilot_block(db, w),
+            "telemetry": svc.copilot_telemetry_block(db, w)}
 
 
 @router.get("/ai/briefs")

@@ -363,6 +363,8 @@ class CopilotEngine:
                                 if not meter.add(t):
                                     break
                             full = chunk if full is None else full + chunk
+                    if full is not None:
+                        trace.usage(full)
                     if full is not None and refusal_stop(full):
                         raise ModelRefusal(f"{handle.model} stop_reason=refusal")
                     calls = list(getattr(full, "tool_calls", None) or [])
@@ -471,10 +473,14 @@ class CopilotEngine:
                 try:
                     llm_calls += 1
                     with trace.stage("llm_repair"):
+                        rfull = None
                         async for chunk in bound_llm.astream(rep_msgs, **call_kw):
+                            rfull = chunk if rfull is None else rfull + chunk
                             t = chunk_text(chunk)
                             if t:
                                 fixed.append(t)
+                        if rfull is not None:
+                            trace.usage(rfull)
                 except Exception as e:                  # keep the original; finalize still blocks
                     trace.data.setdefault("provider_errors", []).append(f"repair:{type(e).__name__}")
                 new = "".join(fixed).strip()

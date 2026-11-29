@@ -18,7 +18,7 @@ No FK from admin_audit_log to users: the audit trail must outlive the account.
 """
 from __future__ import annotations
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, event
+from sqlalchemy import JSON, Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text, event
 from sqlalchemy.sql import func
 
 from app.db.database import Base
@@ -180,3 +180,35 @@ class CopilotRequestMetric(Base):
     citations = Column(Integer, nullable=False, default=0)
     invalid_citations = Column(Integer, nullable=False, default=0)
     policy_flags = Column(Integer, nullable=False, default=0)
+
+
+class CopilotRequestTelemetry(Base):
+    """One row per Copilot request that reached a language model: time to
+    first token, total latency, token usage (uncached in / out / cache read /
+    cache write), estimated USD cost, tool and retrieval activity and
+    grounding failures.  From the request trace; no prompt or answer text."""
+    __tablename__ = "copilot_request_telemetry"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+    request_id = Column(String(64), nullable=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    provider = Column(String(32), nullable=True)
+    model = Column(String(120), nullable=True)
+    deep = Column(Boolean, nullable=False, default=False)
+    ok = Column(Boolean, nullable=False, default=True)
+    error = Column(String(64), nullable=True)
+    ttft_ms = Column(Integer, nullable=True)
+    total_ms = Column(Integer, nullable=True)
+    input_tokens = Column(Integer, nullable=False, default=0)        # uncached input
+    output_tokens = Column(Integer, nullable=False, default=0)
+    cache_read_tokens = Column(Integer, nullable=False, default=0)
+    cache_write_tokens = Column(Integer, nullable=False, default=0)
+    cost_usd = Column(Float, nullable=True)                         # ai_guard.estimate_cost, answer model
+    llm_calls = Column(Integer, nullable=False, default=0)
+    tool_calls = Column(Integer, nullable=False, default=0)
+    retrieval_calls = Column(Integer, nullable=False, default=0)
+    retrieval_path = Column(String(48), nullable=True)               # "vector", "bm25_fallback", "vector+bm25_live" ...
+    retrieval_ms = Column(Integer, nullable=True)
+    citations = Column(Integer, nullable=False, default=0)
+    grounding_failures = Column(Integer, nullable=False, default=0)  # invalid citations + unverified numbers

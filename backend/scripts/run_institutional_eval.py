@@ -165,6 +165,9 @@ async def main() -> int:
                "stages_ms": done.get("latency_ms")}
         if a.verbose:
             row["answer"] = h.answer_text(events)
+            row["question"] = q.get("question") or q.get("prompt") or q.get("text")
+            # cited excerpts as shown in the UI (input of scripts/eval_faithfulness.py)
+            row["citations"] = [d for n, d in events if n == "citation"]
         rows.append(row)
         print(f"{q['id']} {'PASS' if row['pass'] else 'FAIL'} {ms:>6}ms {', '.join(row['failed'])}")
 

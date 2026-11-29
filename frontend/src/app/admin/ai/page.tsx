@@ -14,6 +14,7 @@ export default function AiPage() {
   const { data, error, refetch } = useAdminQuery<any>(`/ai?range=${range}`)
   const u = data?.usage
   const c = data?.copilot
+  const tel = data?.telemetry
   const t = u?.totals || {}
   const p = u?.prior || {}
   const cReason = c && !c.requests ? (c.instrumented ? 'No Copilot requests in this range' : NOT_INSTR) : undefined
@@ -75,6 +76,34 @@ export default function AiPage() {
                   <p className="text-[11px] text-slate-500">Counter store: {u.budgets.store}{u.budgets.paused ? <> · <StatusPill status="down" label={`paused: ${u.budgets.paused}`} /></> : ''}</p>
                 </div>
               )}
+            </Card>
+          </div>
+
+          <div className="mt-4 grid gap-4 xl:grid-cols-3">
+            <Card className="xl:col-span-2" title="Copilot request telemetry" subtitle={tel?.collecting_since ? `From copilot_request_telemetry (requests that reached a model), collecting since ${fmtDate(tel.collecting_since)}` : 'Not instrumented yet: per-request telemetry starts with this release'}>
+              <TableWrap>
+                <thead><tr><th className={th}>Metric</th><th className={th}>p50</th><th className={th}>p95</th></tr></thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  <PRow k="Time to first token" m={tel?.ttft_ms} f={fmtMs} r={telReason(tel)} />
+                  <PRow k="Total latency" m={tel?.total_ms} f={fmtMs} r={telReason(tel)} />
+                  <PRow k="Input tokens (incl. cached)" m={tel?.input_tokens} f={fmtCompact} r={telReason(tel)} />
+                  <PRow k="Output tokens" m={tel?.output_tokens} f={fmtCompact} r={telReason(tel)} />
+                  <PRow k="Cost per request" m={tel?.cost_usd} f={(v) => fmtUsd(v, 4)} r={telReason(tel)} />
+                  <PRow k="Tool calls" m={tel?.tool_calls} f={fmtInt} r={telReason(tel)} />
+                  <PRow k="Filing retrieval latency" m={tel?.retrieval_ms} f={fmtMs} r={telReason(tel) || 'No retrieval calls'} />
+                </tbody>
+              </TableWrap>
+              <Note>
+                {tel?.requests ? <>{fmtInt(tel.requests)} requests ({fmtInt(tel.deep_requests)} deep) · spend {fmtUsd(tel.total_cost_usd, 2)} · prompt-cache read share {tel.cache_read_share == null ? '—' : fmtPct(tel.cache_read_share)} · grounding failures {fmtPct(tel.grounding_failure_rate)} of requests (invalid citation or unverified number)</> : telReason(tel)}
+              </Note>
+            </Card>
+            <Card title="Retrieval path" subtitle="Which filing retrieval served each request">
+              <TableWrap><thead><tr><th className={th}>Path</th><th className={th}>Requests</th></tr></thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {!(tel?.retrieval_paths?.length) && <tr><td className={td} colSpan={2}>{telReason(tel) || 'No filing retrieval in this range'}</td></tr>}
+                  {(tel?.retrieval_paths || []).map((p: any) => <tr key={p.path}><td className={td}>{p.path}</td><td className={td}>{fmtInt(p.requests)}</td></tr>)}
+                </tbody></TableWrap>
+              <Note>vector = Qdrant hybrid index · bm25_fallback = live EDGAR BM25 (index down or empty) · bm25_live = filing passage tools</Note>
             </Card>
           </div>
 
@@ -148,6 +177,16 @@ function BriefsCard() {
       </Card>
     </div>
   )
+}
+
+function telReason(tel: any): string | undefined {
+  if (!tel) return 'Not instrumented yet'
+  return tel.requests ? undefined : (tel.instrumented ? 'No Copilot model requests in this range' : 'Not instrumented yet: per-request telemetry starts with this release')
+}
+
+function PRow({ k, m, f, r }: { k: string; m?: { p50: number | null; p95: number | null }; f: (v: number) => string; r?: string }) {
+  const show = (v: number | null | undefined) => (v == null ? null : f(v))
+  return <tr><td className={td}>{k}</td><td className={`${td} font-semibold tabular-nums`}><Val v={show(m?.p50)} reason={r} /></td><td className={`${td} font-semibold tabular-nums`}><Val v={show(m?.p95)} reason={r} /></td></tr>
 }
 
 function Row({ k, v, r, d }: { k: string; v: string | null; r?: string; d: string }) {
