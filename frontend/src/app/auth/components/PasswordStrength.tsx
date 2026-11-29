@@ -2,88 +2,75 @@
 
 import { useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { CheckCircle2 } from 'lucide-react'
+import { CheckCircle2, Circle } from 'lucide-react'
+import { isPasswordValid, passwordRules } from '@/lib/authValidation'
 
-interface Rule { label: string; met: boolean }
-
-function getStrength(pw: string): { score: 0 | 1 | 2 | 3 | 4; label: string; color: string; rules: Rule[] } {
-  const rules: Rule[] = [
-    { label: 'At least 12 characters',       met: pw.length >= 12 },
-    { label: 'Uppercase letter (A–Z)',        met: /[A-Z]/.test(pw) },
-    { label: 'Lowercase letter (a–z)',        met: /[a-z]/.test(pw) },
-    { label: 'Number (0–9)',                  met: /[0-9]/.test(pw) },
-    { label: 'Special character (!@#$…)',    met: /[^A-Za-z0-9]/.test(pw) },
-  ]
+function getStrength(pw: string) {
+  const rules = passwordRules(pw)
   const met = rules.filter((r) => r.met).length
-
   if (!pw) return { score: 0, label: '', color: '', rules }
-  if (met <= 1) return { score: 1, label: 'Very Weak', color: '#FF4757', rules }
-  if (met === 2) return { score: 2, label: 'Weak',      color: '#FF8C42', rules }
-  if (met === 3) return { score: 3, label: 'Fair',      color: '#FFD166', rules }
-  if (met === 4) return { score: 4, label: 'Strong',    color: '#00E5A0', rules }
-  return { score: 4, label: 'Strong',    color: '#00E5A0', rules }
+  // "Strong" only when every required rule passes — the same test the server applies.
+  if (isPasswordValid(pw)) return { score: 4, label: 'Strong', color: '#00E5A0', rules }
+  if (met <= 2) return { score: 1, label: 'Too weak', color: '#FF4757', rules }
+  if (met === 3) return { score: 2, label: 'Weak', color: '#FF8C42', rules }
+  return { score: 3, label: 'Almost there', color: '#FFD166', rules }
 }
 
 interface PasswordStrengthProps {
   password: string
   className?: string
+  /** Lets the password input point at this checklist via aria-describedby. */
+  id?: string
 }
 
-export function PasswordStrength({ password, className = '' }: PasswordStrengthProps) {
+/**
+ * Live checklist of the shared password rules (lib/authValidation).
+ * Always rendered so people see the rules before they type.
+ */
+export function PasswordStrength({ password, className = '', id }: PasswordStrengthProps) {
   const { score, label, color, rules } = useMemo(() => getStrength(password), [password])
 
-  if (!password) return null
-
   return (
-    <AnimatePresence>
-      <motion.div
-        initial={{ opacity: 0, height: 0 }}
-        animate={{ opacity: 1, height: 'auto' }}
-        exit={{ opacity: 0, height: 0 }}
-        transition={{ duration: 0.25 }}
-        className={`space-y-2.5 overflow-hidden ${className}`}
-      >
-        {/* Strength bar */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <p className="text-[11px] text-[var(--auth-ink-3)]">Password strength</p>
-            <AnimatePresence mode="wait">
-              <motion.p
-                key={label}
-                initial={{ opacity: 0, x: 6 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -6 }}
-                className="text-[11px] font-semibold"
-                style={{ color }}
-              >
-                {label}
-              </motion.p>
-            </AnimatePresence>
-          </div>
-          <div className="flex gap-1">
-            {[1, 2, 3, 4].map((seg) => (
-              <div key={seg} className="flex-1 h-1 rounded-full bg-[#1E293B] overflow-hidden">
-                <motion.div
-                  className="h-full rounded-full"
-                  style={{ backgroundColor: color }}
-                  initial={{ width: '0%' }}
-                  animate={{ width: score >= seg ? '100%' : '0%' }}
-                  transition={{ duration: 0.35, delay: seg * 0.05 }}
-                />
-              </div>
-            ))}
-          </div>
-        </div>
+    <div id={id} className={`space-y-2.5 ${className}`}>
+      {/* Strength bar */}
+      <AnimatePresence>
+        {password && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.25 }}
+            className="space-y-1.5 overflow-hidden"
+          >
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] text-[var(--auth-ink-3)]">Password strength</p>
+              <p className="text-[11px] font-semibold" style={{ color }}>{label}</p>
+            </div>
+            <div className="flex gap-1" aria-hidden>
+              {[1, 2, 3, 4].map((seg) => (
+                <div key={seg} className="flex-1 h-1 rounded-full bg-[#1E293B] overflow-hidden">
+                  <motion.div
+                    className="h-full rounded-full"
+                    style={{ backgroundColor: color }}
+                    initial={{ width: '0%' }}
+                    animate={{ width: score >= seg ? '100%' : '0%' }}
+                    transition={{ duration: 0.35, delay: seg * 0.05 }}
+                  />
+                </div>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-        {/* Rules checklist */}
-        <div className="grid grid-cols-1 gap-1">
-          {rules.map((rule) => (
-            <motion.div
-              key={rule.label}
-              className="flex items-center gap-2"
-              animate={{ opacity: rule.met ? 1 : 0.45 }}
-            >
-              <CheckCircle2
+      {/* Rules checklist — every item is required */}
+      <ul className="grid grid-cols-1 gap-1" aria-label="Password requirements">
+        {rules.map((rule) => {
+          const Icon = rule.met ? CheckCircle2 : Circle
+          return (
+            <li key={rule.id} className="flex items-center gap-2" style={{ opacity: rule.met ? 1 : 0.7 }}>
+              <Icon
+                aria-hidden
                 className="w-3.5 h-3.5 shrink-0 transition-colors duration-300"
                 style={{ color: rule.met ? 'var(--auth-ok)' : 'var(--auth-ink-3)' }}
               />
@@ -92,15 +79,15 @@ export function PasswordStrength({ password, className = '' }: PasswordStrengthP
                 style={{ color: rule.met ? 'var(--auth-ink-2)' : 'var(--auth-ink-3)' }}
               >
                 {rule.label}
+                <span className="sr-only">{rule.met ? ' (done)' : ' (required)'}</span>
               </span>
-            </motion.div>
-          ))}
-        </div>
-      </motion.div>
-    </AnimatePresence>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
   )
 }
 
-export function isPasswordStrong(password: string): boolean {
-  return getStrength(password).score >= 3
-}
+/** @deprecated use isPasswordValid from '@/lib/authValidation'. */
+export const isPasswordStrong = isPasswordValid
