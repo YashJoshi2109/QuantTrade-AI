@@ -538,16 +538,20 @@ async def probability(symbol: str, target: float = Query(..., gt=0), expiration:
     }
 
 
+#: Look a full quarter ahead (plus slack) so quarterly reporters always have a next date.
+EARNINGS_HORIZON_DAYS = 100
+
+
 @router.get("/outlook/{symbol}/earnings")
 async def earnings_outlook(symbol: str):
     sym = _sym(symbol)
     today = _today_et()
-    key = f"outlook:earn:v1:{sym}:{today.isoformat()}"
+    key = f"outlook:earn:v2:{sym}:{today.isoformat()}"
     hit = await cache_service.get(key)
     if isinstance(hit, dict):
         return hit
     nxt, stamps, closes, exps = await asyncio.gather(
-        load_next_earnings(sym, 60), load_earnings_stamps(sym), load_closes(sym, period="4y"), load_expirations(sym))
+        load_next_earnings(sym, EARNINGS_HORIZON_DAYS), load_earnings_stamps(sym), load_closes(sym, period="4y"), load_expirations(sym))
     moves = earnings_moves.realized_moves(closes, stamps, today, limit=12)
     summary = earnings_moves.summarize(moves)
 
@@ -581,6 +585,7 @@ async def earnings_outlook(symbol: str):
         "symbol": sym,
         "today": today.isoformat(),
         "next_earnings": nxt,
+        "horizon_days": EARNINGS_HORIZON_DAYS,
         "implied": implied,
         "history": moves,
         "summary": summary,
@@ -590,7 +595,8 @@ async def earnings_outlook(symbol: str):
                   "the figure comparable with past one-day reactions."),
         "disclaimer": DISCLAIMER,
     }
-    await cache_service.set(key, body, 1800)
+    # A missing next report can be a transient provider failure: keep it briefly.
+    await cache_service.set(key, body, 1800 if nxt else 300)
     return body
 
 

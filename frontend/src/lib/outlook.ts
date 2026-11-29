@@ -90,6 +90,8 @@ export interface EarningsResponse {
   symbol: string
   today: string
   next_earnings: { date: string; hour?: string | null; fiscal_period?: string | null; eps_estimate?: number | null } | null
+  /** How far ahead the next report was searched (older servers: absent). */
+  horizon_days?: number
   implied: {
     expiration: string
     pre_event_expiration: string | null
