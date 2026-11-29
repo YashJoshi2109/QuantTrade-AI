@@ -562,6 +562,69 @@ async def probe_backtests(ctx: ProbeContext) -> ProbeResult:
                        meta={"running": s["running"], "queued": s["queued"]})
 
 
+# Data integrity (nightly EOD verification) ────────────────────────────────
+
+def data_integrity_status(run, critical: int, warning: int, now: float) -> ProbeResult:
+    """ok: last run clean and recent · degraded: warnings, failed run, no run or
+    a run older than 1 trading day + 3h · down: critical issues in the last run."""
+    if run is None:
+        return ProbeResult(DEGRADED, "No end-of-day verification run recorded yet (job: Mon-Fri 22:15 UTC)")
+    from app.services.eod_verify import stale_after
+    session = run.session_date
+    finished = _ts(run.finished_at) or _ts(run.started_at)
+    meta = {"run_id": run.id, "session_date": session.isoformat(), "run_status": run.status,
+            "critical": critical, "warning": warning}
+    head = f"Session {session.isoformat()} verified {fmt_age(now - finished) if finished else '?'} ago"
+    stale = now > stale_after(session).timestamp()
+    if run.status == "failed":
+        return ProbeResult(DEGRADED, f"Last verification run for {session.isoformat()} failed: "
+                           f"{(run.counts or {}).get('error', 'unknown error')}", meta=meta)
+    if critical:
+        return ProbeResult(DOWN, f"{head} · {critical} critical, {warning} warning issues", meta=meta)
+    notes = []
+    status = OK
+    if warning:
+        status = DEGRADED
+        notes.append(f"{warning} warning issues")
+    if stale:
+        status = DEGRADED
+        notes.append("no newer run: the nightly job may not be running")
+    detail = " · ".join([head] + (notes or ["no issues"]))
+    return ProbeResult(status, detail, last_ok_at=finished if status == OK else None, meta=meta)
+
+
+async def probe_data_integrity(ctx: ProbeContext) -> ProbeResult:
+    from app.db import database
+    if database.SessionLocal is None:
+        return ProbeResult(NOT_CONFIGURED, "DATABASE_URL is not set")
+
+    def _read():
+        from sqlalchemy import func
+        from app.models.eod_verification import EodVerificationIssue
+        from app.services.eod_verify import latest_finished_run
+        db = database.SessionLocal()
+        try:
+            run = latest_finished_run(db)
+            if run is None:
+                return None, 0, 0
+            rows = dict(db.query(EodVerificationIssue.severity, func.count(EodVerificationIssue.id))
+                        .filter(EodVerificationIssue.run_id == run.id)
+                        .group_by(EodVerificationIssue.severity).all())
+            counts = run.counts or {}
+            crit = int(counts.get("critical", rows.get("critical", 0)) or 0)
+            warn = int(counts.get("warning", rows.get("warning", 0)) or 0)
+            db.expunge(run)
+            return run, crit, warn
+        finally:
+            db.close()
+
+    try:
+        run, crit, warn = await asyncio.to_thread(_read)
+    except Exception as e:
+        return ProbeResult(DOWN, f"Verification results unreadable: {type(e).__name__}")
+    return data_integrity_status(run, crit, warn, ctx.now())
+
+
 # Copilot ─────────────────────────────────────────────────────────────────
 
 _LLM_CFG: Dict[str, Any] = {"at": 0.0, "chain": [], "helper": None, "down": []}
@@ -780,6 +843,8 @@ def default_probes() -> List[Probe]:
           method="Real traffic; HEAD of one submissions file when idle 2 min (free)", can_cost=False),
         P("market_snapshot", "Market snapshot job", "market_data", 5, probe_market_snapshot, timeout_s=2,
           method="Age of the in-memory S&P 500 snapshot", can_cost=False),
+        P("data_integrity", "End-of-day data verification", "market_data", 300, probe_data_integrity, timeout_s=10,
+          method="Latest nightly run: bars vs a second source, ledger vs stored P&L and snapshots", can_cost=False),
         P("copilot_llm", "AI Copilot (LLM)", "intelligence", 5, probe_copilot, timeout_s=10,
           method="Ring buffer of real Copilot answers + breaker state; synthetic completion every 5 min",
           can_cost=True),

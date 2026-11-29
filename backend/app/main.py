@@ -277,6 +277,29 @@ def _start_scheduler():
             max_instances=1,
             coalesce=True,
         )
+
+        # Nightly end-of-day verification of bars and portfolio P&L, after the
+        # snapshots. No-ops on NYSE holidays (app.services.eod_verify).
+        def _eod_verification():
+            db = SessionLocal()
+            try:
+                from app.services.eod_verify import run_verification_sync
+
+                res = run_verification_sync(db)
+                print(f"🔎 EOD verification: {res}")
+            except Exception as e:
+                print(f"⚠️ EOD verification job error: {e}")
+            finally:
+                db.close()
+
+        sched.add_job(
+            _eod_verification,
+            CronTrigger(day_of_week="mon-fri", hour=22, minute=15),
+            id="eod_verification",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         # ── Real-time Ideas Lab scheduler jobs ──
         from apscheduler.triggers.interval import IntervalTrigger
         from app.services.idea_scheduler import (

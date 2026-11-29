@@ -425,9 +425,40 @@ def invalidate_from(db, portfolio_id: int, when) -> None:
     q.delete(synchronize_session=False)
 
 
+def closes_on(db, symbols: Iterable[str], day: date) -> Dict[str, float]:
+    """{symbol: close} of the bars stored for exactly ``day`` (UTC bar date)."""
+    return {s: series[day] for s, series in load_closes(db, symbols, day, day).items() if series.get(day)}
+
+
+def mark_positions(db, portfolio_id: int, price_of) -> int:
+    """Write positions.current_price / market_value / unrealized_pnl(_percent)
+    at the snapshot's prices. An unpriced holding gets NULLs, never its cost."""
+    from app.models.portfolio import Position
+    from app.models.symbol import Symbol
+
+    n = 0
+    for pos, sym in (db.query(Position, Symbol.symbol).join(Symbol, Symbol.id == Position.symbol_id)
+                     .filter(Position.portfolio_id == portfolio_id).all()):
+        px = price_of(sym)
+        qty = float(pos.quantity or 0)
+        cost = qty * float(pos.avg_cost_basis or 0)
+        if px is None or px <= 0:
+            pos.current_price = pos.market_value = pos.unrealized_pnl = pos.unrealized_pnl_percent = None
+            continue
+        mv = qty * px
+        pos.current_price = round(px, 4)
+        pos.market_value = round(mv, 4)
+        pos.unrealized_pnl = round(mv - cost, 4)
+        pos.unrealized_pnl_percent = round((mv - cost) / cost * 100.0, 4) if cost > 0 else None
+        n += 1
+    return n
+
+
 def snapshot_today(db, p, quotes: Dict[str, dict], *, today: Optional[date] = None) -> Optional[object]:
-    """Write (or replace) today's snapshot at the given live quotes. Falls back
-    to the latest stored close, then cost basis, per symbol."""
+    """Write (or replace) today's snapshot. Per symbol: today's stored session
+    close, else the live quote, else the latest stored close, else cost basis
+    (listed in missing_symbols). Also marks the portfolio's positions to market
+    at the same prices (NULL when unpriced)."""
     from app.models.portfolio import PortfolioSnapshot
     from app.services.portfolio_ledger import replay
 
@@ -445,7 +476,14 @@ def snapshot_today(db, p, quotes: Dict[str, dict], *, today: Optional[date] = No
     syms = [lot.symbol for lot in state.open_lots()]
     closes = Closes(load_closes(db, syms, today - timedelta(days=10), today))
 
+    session_closes = closes_on(db, syms, today)
+
     def price_of(sym):
+        # The stored bar for today is the final session close (bars are only
+        # stored for completed sessions): it beats a live quote, which after
+        # the close can be an after-hours print.
+        if session_closes.get(sym):
+            return session_closes[sym]
         q = quotes.get(sym) or {}
         try:
             px = float(q.get("price"))
@@ -454,6 +492,7 @@ def snapshot_today(db, p, quotes: Dict[str, dict], *, today: Optional[date] = No
         return px if px and px > 0 else closes.on_or_before(sym, today)
 
     total, mv, cost, missing = mark(state, price_of, paper=paper)
+    mark_positions(db, p.id, price_of)
     flow = 0.0 if paper else sum(_external_flow(t) for t in txns if t.date.astimezone(timezone.utc).date() == today)
     prev_row = (
         db.query(PortfolioSnapshot)
@@ -509,11 +548,17 @@ def _has_snapshot_before(db, portfolio_id: int, today: date) -> bool:
     ).first() is not None
 
 
-def run_daily_snapshots_sync(db) -> Dict[str, int]:
-    """Scheduler entry point (runs in the APScheduler thread, not the event loop)."""
+def run_daily_snapshots_sync(db, now: Optional[datetime] = None) -> Dict[str, int]:
+    """Scheduler entry point (runs in the APScheduler thread, not the event loop).
+    Skips NYSE holidays: there is no session to mark (the cron is Mon-Fri)."""
     import asyncio
 
+    from app.services import market_calendar as mc
     from app.services.portfolio_pricing import fetch_quotes
+
+    et_day = mc._to_et(now or datetime.now(timezone.utc)).date()
+    if not mc.is_trading_day(et_day):
+        return {"skipped": f"{et_day.isoformat()} is not an NYSE trading day ({mc.holiday_name(et_day) or 'weekend'})"}
 
     def loader(symbols):
         try:
