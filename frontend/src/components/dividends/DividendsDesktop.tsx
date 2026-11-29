@@ -16,6 +16,7 @@ import {
   WeekNav,
   ghostBtn,
   selectCls,
+  CAL_ROW_H,
 } from '@/components/calendar/CalendarKit'
 import { weekRangeLabel } from '@/lib/calendarDates'
 import { FREQ_OPTIONS, dividendRowKey, fmtShortDate, type DividendRow, type FreqFilter } from '@/lib/dividends'
@@ -102,14 +103,14 @@ export default function DividendsDesktop() {
           </div>
         </GlassCard>
 
-        <div className="grid grid-cols-[minmax(0,1fr)_310px] items-start gap-5">
-          <GlassCard as="section" className="overflow-hidden p-0" aria-label="Ex-dividend dates">
+        <div className={`grid grid-cols-[minmax(0,1fr)_310px] items-stretch gap-5 ${CAL_ROW_H}`}>
+          <GlassCard as="section" className="flex min-h-0 flex-col overflow-hidden p-0" aria-label="Ex-dividend dates">
             {c.calLoading ? (
               <TableSkeleton rows={10} cols={8} />
             ) : showState(c) ? (
               <ErrorOrEmpty c={c} />
             ) : (
-              <div className="max-h-[720px] overflow-auto">
+              <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
                 <table className="w-full text-sm">
                   <thead className="text-[11px] text-fg-muted">
                     <tr>
@@ -137,7 +138,7 @@ export default function DividendsDesktop() {
             )}
           </GlassCard>
 
-          <GlassCard as="aside" tone="emerald" accent className="sticky top-4 p-5" aria-label="Dividend snapshot">
+          <GlassCard as="aside" tone="emerald" accent className="h-full min-h-0 overflow-y-auto overscroll-contain p-5" aria-label="Dividend snapshot">
             <p className="mb-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-muted">Dividend snapshot</p>
             {c.calLoading ? <TableSkeleton rows={4} cols={2} /> : <DividendSnapshot key={currentKey} r={current} today={c.today} />}
           </GlassCard>
