@@ -31,6 +31,9 @@ interface TurnstileWidgetProps {
   onError?: () => void
   theme?: 'light' | 'dark' | 'auto'
   size?: 'normal' | 'compact' | 'flexible'
+  /** Bump to get a fresh challenge. Tokens are single-use, so a form must
+   *  reset the widget after every submit the server has seen. */
+  resetKey?: number
 }
 
 const SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || ''
@@ -41,10 +44,19 @@ export default function TurnstileWidget({
   onError,
   theme = 'dark',
   size = 'flexible',
+  resetKey = 0,
 }: TurnstileWidgetProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const widgetIdRef = useRef<string | null>(null)
   const scriptLoadedRef = useRef(false)
+  // Callbacks live in refs: callers pass inline arrows, and having them in the
+  // render deps tore down and re-rendered the widget on every parent render.
+  const onVerifyRef = useRef(onVerify)
+  const onExpireRef = useRef(onExpire)
+  const onErrorRef = useRef(onError)
+  onVerifyRef.current = onVerify
+  onExpireRef.current = onExpire
+  onErrorRef.current = onError
 
   const renderWidget = useCallback(() => {
     if (!containerRef.current || !window.turnstile || !SITE_KEY) return
@@ -52,14 +64,19 @@ export default function TurnstileWidget({
 
     widgetIdRef.current = window.turnstile.render(containerRef.current, {
       sitekey: SITE_KEY,
-      callback: (token: string) => onVerify(token),
-      'expired-callback': () => onExpire?.(),
-      'error-callback': () => onError?.(),
+      callback: (token: string) => onVerifyRef.current(token),
+      'expired-callback': () => onExpireRef.current?.(),
+      'error-callback': () => onErrorRef.current?.(),
       theme,
       size,
       appearance: 'always',
     })
-  }, [onVerify, onExpire, onError, theme, size])
+  }, [theme, size])
+
+  useEffect(() => {
+    if (resetKey === 0 || !widgetIdRef.current || !window.turnstile) return
+    try { window.turnstile.reset(widgetIdRef.current) } catch {}
+  }, [resetKey])
 
   useEffect(() => {
     if (!SITE_KEY) return

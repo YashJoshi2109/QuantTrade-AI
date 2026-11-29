@@ -4,9 +4,10 @@ import { useState, useRef, useEffect, Suspense } from 'react'
 import Link from 'next/link'
 import { motion, AnimatePresence } from 'framer-motion'
 import { ArrowLeft, Mail, Lock, Eye, EyeOff, CheckCircle, Loader2, KeyRound } from 'lucide-react'
-import { sendOtp } from '@/lib/auth'
-
-const API = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/$/, '')
+import { sendOtp, resetPassword } from '@/lib/auth'
+import { validateNewPassword, validatePasswordConfirm } from '@/lib/authValidation'
+import { authErrorField, authErrorMessage } from '@/lib/authErrors'
+import { PasswordStrength } from '../components/PasswordStrength'
 
 type Step = 'email' | 'otp' | 'new-password' | 'done'
 
@@ -18,6 +19,10 @@ function ForgotPasswordContent() {
   const [confirmPassword, setConfirmPassword] = useState('')
   const [showPwd, setShowPwd] = useState(false)
   const [error, setError] = useState('')
+  const [pwError, setPwError] = useState('')
+  const [confirmError, setConfirmError] = useState('')
+  const newPwRef = useRef<HTMLInputElement>(null)
+  const confirmRef = useRef<HTMLInputElement>(null)
   const [loading, setLoading] = useState(false)
   const [resendCooldown, setResendCooldown] = useState(0)
 
@@ -97,33 +102,31 @@ function ForgotPasswordContent() {
   async function handleResetPassword(e: React.FormEvent) {
     e.preventDefault()
     setError('')
-    if (newPassword !== confirmPassword) {
-      setError('Passwords do not match.')
-      return
-    }
-    if (newPassword.length < 8) {
-      setError('Password must be at least 8 characters.')
-      return
-    }
+    // Same rules as sign-up (lib/authValidation), which the server also enforces.
+    const pwErr = validateNewPassword(newPassword)
+    const confirmErr = pwErr ? null : validatePasswordConfirm(newPassword, confirmPassword)
+    setPwError(pwErr ?? '')
+    setConfirmError(confirmErr ?? '')
+    if (pwErr) { newPwRef.current?.focus(); return }
+    if (confirmErr) { confirmRef.current?.focus(); return }
     setLoading(true)
     try {
-      const res = await fetch(`${API}/api/v1/auth/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email,
-          otp: otp.join(''),
-          new_password: newPassword,
-        }),
-      })
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}))
-        setError(d.detail || 'Reset failed. Please try again.')
+      await resetPassword(email.trim(), otp.join(''), newPassword)
+      setStep('done')
+    } catch (err) {
+      const msg = authErrorMessage(err, "We couldn't update your password. Please try again.")
+      const field = authErrorField(err)
+      if (field === 'otp') {
+        // Wrong or expired code: back to the code step with a clean slate.
+        setOtp(['', '', '', '', '', ''])
+        setStep('otp')
+        setError(msg)
+      } else if (field === 'password') {
+        setPwError(msg)
+        newPwRef.current?.focus()
       } else {
-        setStep('done')
+        setError(msg)
       }
-    } catch {
-      setError('Unable to reach the server. Please try again.')
     } finally {
       setLoading(false)
     }
@@ -132,7 +135,7 @@ function ForgotPasswordContent() {
   const otpFull = otp.every((d) => d !== '')
 
   return (
-    <div className="min-h-screen bg-[#060B12] flex items-center justify-center px-4 py-10">
+    <div className="auth-surface min-h-screen bg-[var(--auth-bg)] flex items-center justify-center px-4 py-10">
       <style>{`@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');`}</style>
 
       <motion.div
@@ -193,7 +196,7 @@ function ForgotPasswordContent() {
             )}
 
             {error && (
-              <div role="alert" className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-2.5 mb-4">
+              <div role="alert" className="text-xs text-[var(--auth-err)] bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-2.5 mb-4">
                 {error}
                 {/no account found/i.test(error) && (
                   <span className="mt-1.5 block">
@@ -324,53 +327,70 @@ function ForgotPasswordContent() {
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: -20 }}
                   onSubmit={handleResetPassword}
+                  noValidate
                   className="space-y-4"
                 >
                   <div>
-                    <label className="block text-[11px] font-bold text-fg-muted uppercase tracking-wider mb-1.5">
+                    <label htmlFor="reset-new-password" className="block text-[11px] font-bold text-fg-muted uppercase tracking-wider mb-1.5">
                       New Password
                     </label>
                     <div className="relative">
                       <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-fg-muted" />
                       <input
+                        ref={newPwRef}
+                        id="reset-new-password"
                         type={showPwd ? 'text' : 'password'}
                         value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
+                        onChange={(e) => { setNewPassword(e.target.value); setPwError('') }}
                         required
-                        minLength={8}
+                        aria-invalid={pwError ? true : undefined}
+                        aria-describedby={pwError ? 'reset-new-password-error reset-password-rules' : 'reset-password-rules'}
                         placeholder="At least 8 characters"
-                        className="w-full pl-10 pr-10 py-2.5 bg-surface-hover border border-line-subtle rounded-xl text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30 transition-all"
+                        className={`w-full pl-10 pr-10 py-2.5 bg-surface-hover border ${pwError ? 'border-red-500/60' : 'border-line-subtle'} rounded-xl text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30 transition-all`}
                         autoComplete="new-password"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPwd(!showPwd)}
+                        aria-label={showPwd ? 'Hide password' : 'Show password'}
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-fg-muted hover:text-fg-primary"
                       >
                         {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
                     </div>
+                    {pwError && (
+                      <p id="reset-new-password-error" role="alert" className="mt-1.5 text-xs text-[var(--auth-err)]">{pwError}</p>
+                    )}
+                    <PasswordStrength id="reset-password-rules" password={newPassword} className="mt-2" />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-fg-muted uppercase tracking-wider mb-1.5">
+                    <label htmlFor="reset-confirm-password" className="block text-[11px] font-bold text-fg-muted uppercase tracking-wider mb-1.5">
                       Confirm Password
                     </label>
                     <div className="relative">
                       <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-fg-muted" />
                       <input
+                        ref={confirmRef}
+                        id="reset-confirm-password"
                         type={showPwd ? 'text' : 'password'}
                         value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        onChange={(e) => { setConfirmPassword(e.target.value); setConfirmError('') }}
                         required
+                        aria-invalid={confirmError ? true : undefined}
+                        aria-describedby={confirmError ? 'reset-confirm-password-error' : undefined}
                         placeholder="Re-enter your password"
-                        className="w-full pl-10 pr-4 py-2.5 bg-surface-hover border border-line-subtle rounded-xl text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30 transition-all"
+                        className={`w-full pl-10 pr-4 py-2.5 bg-surface-hover border ${confirmError ? 'border-red-500/60' : 'border-line-subtle'} rounded-xl text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30 transition-all`}
                         autoComplete="new-password"
                       />
                     </div>
+                    {confirmError && (
+                      <p id="reset-confirm-password-error" role="alert" className="mt-1.5 text-xs text-[var(--auth-err)]">{confirmError}</p>
+                    )}
                   </div>
                   <button
                     type="submit"
-                    disabled={loading || !newPassword || !confirmPassword}
+                    // Clickable while invalid so a click explains what's missing.
+                    disabled={loading}
                     className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 text-white font-bold text-sm hover:from-cyan-400 hover:to-sky-400 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                   >
                     {loading ? <><Loader2 className="w-4 h-4 animate-spin" /> Updating...</> : 'Update Password'}

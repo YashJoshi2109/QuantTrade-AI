@@ -106,7 +106,7 @@ def test_register_normalizes_email_and_rejects_case_variant_duplicate(client, se
     assert r.json()["user"]["email"] == ADMIN
 
     r2 = _register(client, "ADMIN@example.com", "second")
-    assert r2.status_code == 400
+    assert r2.status_code == 409
     assert "already registered" in r2.json()["detail"]
 
     db = session_factory()
@@ -203,7 +203,7 @@ def test_turnstile_token_required_when_secret_configured(client, env):
     r = client.post("/api/v1/auth/login", json={"email": "a@example.com", "password": "x"})
     assert r.status_code == 400
     assert "CAPTCHA" in r.json()["detail"]
-    r2 = _register(client, "b@example.com", "b")
+    r2 = _register(client, "b@example.com", "bobby")
     assert r2.status_code == 400
     assert "CAPTCHA" in r2.json()["detail"]
 

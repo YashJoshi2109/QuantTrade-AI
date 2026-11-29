@@ -8,7 +8,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from typing import List, Optional
 from datetime import datetime, timedelta, date
 import jwt
@@ -28,6 +28,15 @@ from app.services.otp_service import (
     send_otp_email,
 )
 from app.services.turnstile_service import verify_turnstile
+from app.services.auth_validation import (
+    PASSWORD_MAX_BYTES,
+    full_name_error,
+    normalize_full_name,
+    normalize_username,
+    otp_error,
+    password_error,
+    username_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,11 +82,64 @@ class UserRegister(BaseModel):
     gender: Optional[str] = None  # male | female | non-binary | prefer_not_to_say
     turnstile_token: Optional[str] = None  # Cloudflare Turnstile CAPTCHA token
 
+    # Validated here (422) so bad input is rejected before Turnstile or the
+    # one-time code is spent. Rules live in app/services/auth_validation.py and
+    # mirror frontend/src/lib/authValidation.ts.
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, value: str) -> str:
+        err = username_error(value)
+        if err:
+            raise ValueError(err)
+        return normalize_username(value)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        err = password_error(value)
+        if err:
+            raise ValueError(err)
+        return value
+
+    @field_validator("full_name")
+    @classmethod
+    def _check_full_name(cls, value: Optional[str]) -> Optional[str]:
+        err = full_name_error(value)
+        if err:
+            raise ValueError(err)
+        return normalize_full_name(value)
+
+    @field_validator("otp")
+    @classmethod
+    def _check_otp(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            return None
+        err = otp_error(value)
+        if err:
+            raise ValueError(err)
+        return value.strip() if value else value
+
 
 class UserLogin(BaseModel):
     email: str
     password: str
     turnstile_token: Optional[str] = None  # Cloudflare Turnstile CAPTCHA token
+
+    # Sign-in only checks presence: password rules apply to new passwords, and
+    # existing accounts may predate them.
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, value: str) -> str:
+        if not (value or "").strip():
+            raise ValueError("Enter your email address.")
+        return value.strip()
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Enter your password.")
+        return value
 
 
 
@@ -106,7 +168,13 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+    # bcrypt only ever used the first 72 bytes (bcrypt<5 truncated silently,
+    # bcrypt>=5 raises). Truncating keeps old long-password hashes working and
+    # turns an over-long guess into a normal mismatch instead of a 500.
+    try:
+        return bcrypt.checkpw(password.encode('utf-8')[:PASSWORD_MAX_BYTES], hashed.encode('utf-8'))
+    except ValueError:
+        return False
 
 
 def create_access_token(user_id: int, session_version: int = 0) -> str:
@@ -429,6 +497,14 @@ class VerifyOtpRequest(BaseModel):
     email: EmailStr
     otp: str
 
+    @field_validator("otp")
+    @classmethod
+    def _check_otp(cls, value: str) -> str:
+        err = otp_error(value)
+        if err:
+            raise ValueError(err)
+        return value.strip()
+
 
 @router.post("/verify-otp")
 async def verify_otp_endpoint(req: VerifyOtpRequest):
@@ -492,21 +568,16 @@ def _register_sync(user_data: UserRegister, response: Response, db: Session, req
     # Check if email exists (case-insensitive)
     if find_user_by_email(db, email):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered"
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email already registered. Sign in instead, or reset your password."
         )
 
-    # "*_bot" usernames are reserved for labelled community bot accounts.
-    if (user_data.username or "").strip().lower().endswith("_bot"):
+    # Username shape (incl. the reserved "*_bot" suffix) is enforced by
+    # UserRegister; the model hands us a trimmed, lowercased value.
+    # Case-insensitive so "Trader" can't sit beside an existing "trader".
+    if db.query(User).filter(func.lower(User.username) == user_data.username.lower()).first():
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Usernames ending in _bot are reserved for automated accounts"
-        )
-
-    # Check if username exists
-    if db.query(User).filter(User.username == user_data.username).first():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_409_CONFLICT,
             detail="Username already taken"
         )
 
@@ -1156,6 +1227,24 @@ class ResetPasswordRequest(BaseModel):
     email: Optional[EmailStr] = None  # OTP-based reset
     otp: Optional[str] = None  # OTP code for verification
 
+    # Same rules as sign-up, checked before the endpoint runs so a rejected
+    # password never consumes the emailed one-time code.
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, value: str) -> str:
+        err = password_error(value)
+        if err:
+            raise ValueError(err)
+        return value
+
+    @field_validator("otp")
+    @classmethod
+    def _check_otp(cls, value: Optional[str]) -> Optional[str]:
+        err = otp_error(value)
+        if err:
+            raise ValueError(err)
+        return value.strip() if value else value
+
 
 @router.post("/forgot-password")
 def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
@@ -1211,9 +1300,6 @@ def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db)):
 
     if not user:
         raise HTTPException(status_code=400, detail="Account not found.")
-
-    if len(req.new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
 
     user.hashed_password = hash_password(req.new_password)
     if otp_reset and not user.is_verified:

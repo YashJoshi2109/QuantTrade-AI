@@ -10,8 +10,9 @@
  *   4. Passkey/WebAuthn  (platform biometrics)
  *
  * Security (OWASP):
- *   - Input sanitization on all fields
- *   - Password minimum 12 chars with strength meter
+ *   - Shared field rules (lib/authValidation, mirrored server-side) checked
+ *     before any request; specific inline errors, focus on the first one
+ *   - Password: 8+ chars and 3 of upper / lower / number / special — live checklist
  *   - Rate-limit UX on OTP resend
  *   - No sensitive data logged to console
  *   - CSRF-safe (JWT in localStorage, SameSite headers on API)
@@ -38,7 +39,13 @@ import { registerPasskey, isPasskeySupported } from '@/lib/passkey'
 import { AuthBrandPanel } from './components/AuthBrandPanel'
 import { OtpInput } from './components/OtpInput'
 import { PasskeyButton } from './components/PasskeyButton'
-import { PasswordStrength, isPasswordStrong } from './components/PasswordStrength'
+import { PasswordStrength } from './components/PasswordStrength'
+import {
+  isCompleteOtp, normalizeEmail, normalizeFullName, normalizeUsername,
+  validateEmail, validateFullName, validateLoginPassword, validateNewPassword, validateUsername,
+  FULL_NAME_MAX_LENGTH, USERNAME_MAX_LENGTH,
+} from '@/lib/authValidation'
+import { authErrorField, authErrorMessage } from '@/lib/authErrors'
 import TurnstileWidget from '@/components/TurnstileWidget'
 import { usePrefetchAuthPages } from '@/components/loading/PrefetchEngine'
 import {
@@ -53,6 +60,10 @@ declare global {
 // ─── Step Machine ──────────────────────────────────────────────────────────────
 type Step = 'METHOD' | 'EMAIL_FORM' | 'OTP_VERIFY' | 'PASSKEY_SETUP' | 'SUCCESS'
 type Mode  = 'signin' | 'signup'
+type FieldKey = 'fullName' | 'username' | 'email' | 'password' | 'otp' | 'terms'
+/** Focus order for "move to the first invalid field". */
+const FIELD_ORDER: FieldKey[] = ['fullName', 'username', 'email', 'password', 'otp', 'terms']
+const TURNSTILE_ENABLED = Boolean(process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY)
 
 const GENDER_OPTIONS = [
   { value: '', label: 'Prefer not to say', emoji: '🤐' },
@@ -77,9 +88,15 @@ function fieldTransition(i: number) {
 function fieldInitial() { return { opacity: 0, y: 10 } }
 function fieldAnimate() { return { opacity: 1, y: 0 } }
 
-// ─── Utilities ─────────────────────────────────────────────────────────────────
-function sanitize(val: string): string {
-  return val.replace(/[<>"'`;]/g, '')
+// ─── Field error line (linked to its input via aria-describedby) ────────────
+function FieldError({ id, message }: { id: string; message?: string }) {
+  if (!message) return null
+  return (
+    <p id={id} role="alert" className="flex items-start gap-1.5 mt-1.5 text-[12px] text-[var(--auth-err)]">
+      <AlertCircle aria-hidden className="w-3.5 h-3.5 mt-[1px] shrink-0" />
+      <span>{message}</span>
+    </p>
+  )
 }
 
 // ─── Google One-Tap / Button ───────────────────────────────────────────────────
@@ -111,7 +128,7 @@ export default function AuthPage() {
 
   // ── Prefetch auth-required pages when email looks valid ─────────────────
   useEffect(() => {
-    if (email.includes('@') && email.includes('.')) {
+    if (!validateEmail(email)) {
       prefetchAuth()
     }
   }, [email, prefetchAuth])
@@ -121,10 +138,13 @@ export default function AuthPage() {
   const [otpVerified, setOtpVerified] = useState(false)
   const [otpError, setOtpError]   = useState('')
   const [capturedOtp, setCapturedOtp] = useState('')
+  const [otpDraft, setOtpDraft]   = useState('')
+  const [sendingOtp, setSendingOtp] = useState(false)
 
   // ── Loading / Errors ───────────────────────────────────────────────────────
   const [isSubmitting, setIsSubmitting]   = useState(false)
   const [error, setError]           = useState('')
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<FieldKey, string>>>({})
   const [googleLoading, setGoogleLoading] = useState(false)
 
   // ── Terms ──────────────────────────────────────────────────────────────────
@@ -132,6 +152,48 @@ export default function AuthPage() {
 
   // ── Turnstile CAPTCHA ─────────────────────────────────────────────────────
   const [turnstileToken, setTurnstileToken] = useState('')
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0)
+
+  // ── Field refs (focus the first invalid field on submit) ──────────────────
+  const fullNameRef = useRef<HTMLInputElement>(null)
+  const usernameRef = useRef<HTMLInputElement>(null)
+  const emailRef    = useRef<HTMLInputElement>(null)
+  const passwordRef = useRef<HTMLInputElement>(null)
+  const otpRef      = useRef<HTMLButtonElement>(null)
+  const termsRef    = useRef<HTMLInputElement>(null)
+  const fieldRefs: Record<FieldKey, React.RefObject<HTMLInputElement | HTMLButtonElement | null>> = {
+    fullName: fullNameRef, username: usernameRef, email: emailRef,
+    password: passwordRef, otp: otpRef, terms: termsRef,
+  }
+
+  const clearFieldError = (key: FieldKey) =>
+    setFieldErrors((prev) => {
+      if (!prev[key]) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+
+  const showFieldErrors = (errs: Partial<Record<FieldKey, string>>) => {
+    setFieldErrors(errs)
+    const first = FIELD_ORDER.find((k) => errs[k])
+    if (first) requestAnimationFrame(() => fieldRefs[first].current?.focus())
+  }
+
+  /** id / aria-invalid / aria-describedby for a field. */
+  const a11y = (key: FieldKey, extraDescribedBy?: string) => ({
+    id: `auth-${key}`,
+    'aria-invalid': fieldErrors[key] ? true : undefined,
+    'aria-describedby': [fieldErrors[key] ? `auth-${key}-error` : null, extraDescribedBy ?? null]
+      .filter(Boolean).join(' ') || undefined,
+  })
+
+  const resetTurnstile = () => {
+    if (!TURNSTILE_ENABLED) return
+    // Tokens are single-use: after the server has seen one, get a fresh challenge.
+    setTurnstileToken('')
+    setTurnstileResetKey((k) => k + 1)
+  }
 
   // ── Google Button Ref ──────────────────────────────────────────────────────
   const googleBtnRef = useRef<HTMLDivElement>(null)
@@ -141,6 +203,8 @@ export default function AuthPage() {
     setMode(m)
     setStep('METHOD')
     setError('')
+    setFieldErrors({})
+    setOtpDraft('')
     setEmail('')
     setPassword('')
     setFullName('')
@@ -154,33 +218,37 @@ export default function AuthPage() {
     setTermsAccepted(false)
   }
 
-  // ── Send OTP ───────────────────────────────────────────────────────────────
-  const handleSendOtp = async () => {
-    if (!email) return
-    setError('')
-    try {
-      await sendOtp(email)
-      setOtpSent(true)
-    } catch (err: any) {
-      setError(err.message || 'Failed to send verification code')
+  // ── Email edits invalidate a code entered for the previous address ────────
+  const handleEmailChange = (value: string) => {
+    setEmail(value)
+    clearFieldError('email')
+    if (otpVerified || capturedOtp) {
+      setOtpVerified(false)
+      setCapturedOtp('')
+      setOtpDraft('')
     }
-  }
-
-  // ── OTP verified callback ──────────────────────────────────────────────────
-  const handleOtpComplete = (otp: string) => {
-    setCapturedOtp(otp)
   }
 
   // ── Advance to OTP step ────────────────────────────────────────────────────
   const handleContinueToOtp = async () => {
-    if (!email) { setError('Please enter your email'); return }
+    const emailErr = validateEmail(email)
+    if (emailErr) { showFieldErrors({ email: emailErr }); return }
     setError('')
+    clearFieldError('otp')
+    setSendingOtp(true)
     try {
-      await sendOtp(email)
+      await sendOtp(normalizeEmail(email))
       setOtpSent(true)
+      setOtpError('')
+      setOtpDraft('')
       setStep('OTP_VERIFY')
-    } catch (err: any) {
-      setError(err.message || 'Failed to send verification code')
+    } catch (err) {
+      const msg = authErrorMessage(err, "We couldn't send the verification code. Please try again.")
+      // e.g. 409 "This email is already registered…" belongs to the email field.
+      if (authErrorField(err) === 'email') showFieldErrors({ email: msg })
+      else showFieldErrors({ otp: msg })
+    } finally {
+      setSendingOtp(false)
     }
   }
 
@@ -188,10 +256,21 @@ export default function AuthPage() {
   const handleResendOtp = async () => {
     setOtpError('')
     try {
-      await sendOtp(email)
-    } catch (err: any) {
-      setOtpError(err.message || 'Failed to resend code. Please try again.')
+      await sendOtp(normalizeEmail(email))
+    } catch (err) {
+      setOtpError(authErrorMessage(err, "We couldn't resend the code. Please try again."))
     }
+  }
+
+  // ── Accept a full code (the server checks it when the account is created;
+  //    checking it earlier would consume the one-time code) ─────────────────
+  const acceptOtp = (otp: string) => {
+    if (!isCompleteOtp(otp)) { setOtpError('Enter all 6 digits of the code.'); return }
+    setCapturedOtp(otp)
+    setOtpVerified(true)
+    setOtpError('')
+    clearFieldError('otp')
+    setTimeout(() => setStep('EMAIL_FORM'), 800)
   }
 
   // ── Final submit ───────────────────────────────────────────────────────────
@@ -199,23 +278,38 @@ export default function AuthPage() {
     e.preventDefault()
     setError('')
 
-    // Front-end validation
+    // Front-end validation: same rules the server enforces (lib/authValidation).
+    const errs: Partial<Record<FieldKey, string>> = {}
     if (mode === 'signup') {
-      if (!fullName.trim()) { setError('Full name is required'); return }
-      if (!username.trim()) { setError('Username is required'); return }
-      if (!isPasswordStrong(password)) { setError('Please choose a stronger password'); return }
-      if (!otpVerified) { setError('Email verification is required — please verify your email with the OTP code'); return }
-      if (!termsAccepted) { setError('You must accept the Terms of Service'); return }
+      const nameErr = validateFullName(fullName)
+      if (nameErr) errs.fullName = nameErr
+      const userErr = validateUsername(username)
+      if (userErr) errs.username = userErr
+    }
+    const emailErr = validateEmail(email)
+    if (emailErr) errs.email = emailErr
+    const pwErr = mode === 'signup' ? validateNewPassword(password) : validateLoginPassword(password)
+    if (pwErr) errs.password = pwErr
+    if (mode === 'signup') {
+      if (!otpVerified && !emailErr) errs.otp = 'Verify your email first: send a code and enter it here.'
+      if (!termsAccepted) errs.terms = 'Accept the Terms of Service and Privacy Policy to create an account.'
+    }
+    if (Object.keys(errs).length) { showFieldErrors(errs); return }
+    setFieldErrors({})
+
+    if (TURNSTILE_ENABLED && !turnstileToken) {
+      setError('Please complete the security check below, then try again.')
+      return
     }
 
     setIsSubmitting(true)
     try {
       if (mode === 'signin') {
-        await login(email, password, turnstileToken || undefined)
+        await login(normalizeEmail(email), password, turnstileToken || undefined)
         setStep('SUCCESS')
         setTimeout(() => router.push(redirectFromLocation()), 1200)
       } else {
-        await register(email, sanitize(username), password, sanitize(fullName), {
+        await register(normalizeEmail(email), normalizeUsername(username), password, normalizeFullName(fullName), {
           otp: capturedOtp || undefined,
           dateOfBirth: dateOfBirth || undefined,
           gender: gender || undefined,
@@ -224,8 +318,24 @@ export default function AuthPage() {
         // Step 2: offer passkey setup for the new account
         setStep('PASSKEY_SETUP')
       }
-    } catch (err: any) {
-      setError(err.message || 'Authentication failed')
+    } catch (err) {
+      resetTurnstile()
+      const msg = authErrorMessage(
+        err,
+        mode === 'signin' ? "We couldn't sign you in. Please try again." : "We couldn't create your account. Please try again.",
+      )
+      const field = authErrorField(err)
+      if (mode === 'signup' && field === 'otp') {
+        // Wrong/expired code: let them request a new one.
+        setOtpVerified(false)
+        setCapturedOtp('')
+        setOtpDraft('')
+        showFieldErrors({ otp: msg })
+      } else if (mode === 'signup' && field && field in fieldRefs) {
+        showFieldErrors({ [field]: msg })
+      } else {
+        setError(msg)
+      }
     } finally {
       setIsSubmitting(false)
     }
@@ -267,8 +377,7 @@ export default function AuthPage() {
       setStep('SUCCESS')
       setTimeout(() => router.push(redirectFromLocation()), 1200)
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Google login failed'
-      setError(msg)
+      setError(authErrorMessage(err, 'Google sign-in failed. Please try again.'))
     } finally {
       setGoogleLoading(false)
     }
@@ -534,6 +643,7 @@ export default function AuthPage() {
                 <AnimatePresence>
                   {error && (
                     <motion.div
+                      role="alert"
                       initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}
                       className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[var(--auth-err)] text-sm"
                     >
@@ -608,7 +718,7 @@ export default function AuthPage() {
                 <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(0)} className="mb-5">
                   <button
                     type="button"
-                    onClick={() => { setStep('METHOD'); setError('') }}
+                    onClick={() => { setStep('METHOD'); setError(''); setFieldErrors({}) }}
                     className="flex items-center gap-1.5 text-[var(--auth-ink-3)] text-sm mb-3 hover:text-[var(--auth-ink-2)] transition-colors"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
@@ -623,6 +733,7 @@ export default function AuthPage() {
                 <AnimatePresence>
                   {error && (
                     <motion.div
+                      role="alert"
                       initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}
                       className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[var(--auth-err)] text-sm"
                     >
@@ -632,47 +743,58 @@ export default function AuthPage() {
                   )}
                 </AnimatePresence>
 
-                <form onSubmit={handleSubmit} className="space-y-3.5 lg:space-y-4">
+                <form onSubmit={handleSubmit} noValidate className="space-y-3.5 lg:space-y-4">
 
                   {/* Sign-up extra fields */}
                   {mode === 'signup' && (
                     <>
                       <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(1)}>
-                        <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
+                        <label htmlFor="auth-fullName" className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                           Full Name
                         </label>
                         <div className="relative">
                           <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--auth-ink-3)] pointer-events-none" />
                           <input
+                            ref={fullNameRef}
+                            {...a11y('fullName')}
                             type="text"
                             value={fullName}
-                            onChange={(e) => setFullName(sanitize(e.target.value))}
+                            onChange={(e) => { setFullName(e.target.value); clearFieldError('fullName') }}
                             placeholder="John Doe"
-                            maxLength={80}
+                            maxLength={FULL_NAME_MAX_LENGTH}
                             required
-                            className="qt-input"
+                            className={`qt-input${fieldErrors.fullName ? ' error' : ''}`}
                             autoComplete="name"
                           />
                         </div>
+                        <FieldError id="auth-fullName-error" message={fieldErrors.fullName} />
                       </motion.div>
 
                       <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(2)}>
-                        <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
+                        <label htmlFor="auth-username" className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                           Username
                         </label>
                         <div className="relative">
                           <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--auth-ink-3)] text-sm pointer-events-none">@</span>
                           <input
+                            ref={usernameRef}
+                            {...a11y('username', 'auth-username-hint')}
                             type="text"
                             value={username}
-                            onChange={(e) => setUsername(sanitize(e.target.value.toLowerCase().replace(/\s/g, '')))}
+                            onChange={(e) => { setUsername(e.target.value.toLowerCase().replace(/\s/g, '')); clearFieldError('username') }}
                             placeholder="johndoe"
-                            maxLength={30}
+                            maxLength={USERNAME_MAX_LENGTH}
                             required
-                            className="qt-input"
+                            className={`qt-input${fieldErrors.username ? ' error' : ''}`}
                             autoComplete="username"
+                            autoCapitalize="none"
+                            spellCheck={false}
                           />
                         </div>
+                        <FieldError id="auth-username-error" message={fieldErrors.username} />
+                        <p id="auth-username-hint" className="mt-1 text-[11px] text-[var(--auth-ink-3)]">
+                          3–30 characters: letters, numbers, _ . -
+                        </p>
                       </motion.div>
 
                       {/* DOB — used for automatic life-stage assignment in QLife game */}
@@ -741,39 +863,50 @@ export default function AuthPage() {
 
                   {/* Email */}
                   <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(mode === 'signup' ? 3 : 1)}>
-                    <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
+                    <label htmlFor="auth-email" className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                       Email address
                     </label>
                     <div className="relative">
                       <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--auth-ink-3)] pointer-events-none" />
                       <input
+                        ref={emailRef}
+                        {...a11y('email')}
                         type="email"
                         value={email}
-                        onChange={(e) => setEmail(e.target.value)}
+                        onChange={(e) => handleEmailChange(e.target.value)}
+                        onBlur={() => {
+                          const err = email.trim() ? validateEmail(email) : null
+                          if (err) setFieldErrors((p) => ({ ...p, email: err }))
+                        }}
                         placeholder="you@example.com"
                         required
-                        className="qt-input"
+                        maxLength={254}
+                        className={`qt-input${fieldErrors.email ? ' error' : ''}`}
                         autoComplete="email"
                         inputMode="email"
+                        autoCapitalize="none"
+                        spellCheck={false}
                       />
                     </div>
+                    <FieldError id="auth-email-error" message={fieldErrors.email} />
                   </motion.div>
 
                   {/* Password */}
                   <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(mode === 'signup' ? 4 : 2)}>
-                    <label className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
+                    <label htmlFor="auth-password" className="block text-xs font-semibold text-[var(--auth-ink-3)] uppercase tracking-widest mb-1.5">
                       Password
                     </label>
                     <div className="relative">
                       <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--auth-ink-3)] pointer-events-none" />
                       <input
+                        ref={passwordRef}
+                        {...a11y('password', mode === 'signup' ? 'auth-password-rules' : undefined)}
                         type={showPw ? 'text' : 'password'}
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder={mode === 'signup' ? 'Min. 12 characters' : '••••••••••••'}
+                        onChange={(e) => { setPassword(e.target.value); clearFieldError('password') }}
+                        placeholder={mode === 'signup' ? 'Min. 8 characters' : '••••••••'}
                         required
-                        minLength={mode === 'signup' ? 12 : 6}
-                        className="qt-input pr-12"
+                        className={`qt-input pr-12${fieldErrors.password ? ' error' : ''}`}
                         autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                       />
                       <button
@@ -785,10 +918,11 @@ export default function AuthPage() {
                         {showPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
                     </div>
-                    {/* Password strength (sign-up only) */}
+                    <FieldError id="auth-password-error" message={fieldErrors.password} />
+                    {/* Password rules checklist (sign-up only) */}
                     {mode === 'signup' && (
                       <div className="mt-2">
-                        <PasswordStrength password={password} />
+                        <PasswordStrength id="auth-password-rules" password={password} />
                       </div>
                     )}
                     {/* Forgot password (sign-in only) */}
@@ -816,7 +950,9 @@ export default function AuthPage() {
                             <span className="text-[var(--auth-err)] text-[10px] normal-case font-bold tracking-normal">required</span>
                           </p>
                           <p className="text-[11px] text-[var(--auth-ink-3)] mt-0.5">
-                            {otpVerified ? 'Email verified successfully' : 'Step 1 of 2 — verify your email to continue'}
+                            {otpVerified
+                              ? "Code entered. We'll confirm it when you create your account."
+                              : 'Step 1 of 2 — verify your email to continue'}
                           </p>
                         </div>
                         {otpVerified
@@ -826,15 +962,20 @@ export default function AuthPage() {
                       </div>
                       {!otpVerified && (
                         <button
+                          ref={otpRef}
                           type="button"
                           onClick={handleContinueToOtp}
-                          disabled={!email}
+                          disabled={sendingOtp}
+                          aria-invalid={fieldErrors.otp ? true : undefined}
+                          aria-describedby={fieldErrors.otp ? 'auth-otp-error' : undefined}
                           className="qt-btn-secondary text-sm py-2"
                         >
-                          <Mail className="w-3.5 h-3.5" />
-                          Send verification code
+                          {sendingOtp
+                            ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Sending code…</>
+                            : <><Mail className="w-3.5 h-3.5" /> {otpSent ? 'Send a new code' : 'Send verification code'}</>}
                         </button>
                       )}
+                      <FieldError id="auth-otp-error" message={fieldErrors.otp} />
                     </motion.div>
                   )}
 
@@ -845,18 +986,22 @@ export default function AuthPage() {
                       <label htmlFor="terms-checkbox" className="flex items-start gap-2.5 cursor-pointer group py-1.5 -my-1.5 select-none [-webkit-tap-highlight-color:transparent]">
                         <div className="relative mt-0.5 shrink-0 p-1 -m-1">
                           <input
+                            ref={termsRef}
                             type="checkbox"
                             checked={termsAccepted}
-                            onChange={(e) => setTermsAccepted(e.target.checked)}
+                            onChange={(e) => { setTermsAccepted(e.target.checked); clearFieldError('terms') }}
                             className="peer sr-only"
                             id="terms-checkbox"
-                            aria-describedby="terms-checkbox-text"
+                            aria-invalid={fieldErrors.terms ? true : undefined}
+                            aria-describedby={fieldErrors.terms ? 'terms-checkbox-text auth-terms-error' : 'terms-checkbox-text'}
                           />
                           <div
                             aria-hidden
                             className={`w-4.5 h-4.5 rounded-md border transition-all duration-200 flex items-center justify-center peer-focus-visible:ring-2 peer-focus-visible:ring-[#00D4FF]/60 peer-focus-visible:ring-offset-1 ${
                               termsAccepted
                                 ? 'bg-[#00D4FF] border-[#00D4FF]'
+                                : fieldErrors.terms
+                                ? 'border-[var(--auth-err)] bg-[var(--auth-panel)]'
                                 : 'border-[var(--auth-line)] bg-[var(--auth-panel)] group-hover:border-[var(--auth-line-strong)]'
                             }`}
                             style={{ width: 18, height: 18 }}
@@ -884,6 +1029,7 @@ export default function AuthPage() {
                           . I understand this is a financial information platform, not investment advice.
                         </span>
                       </label>
+                      <FieldError id="auth-terms-error" message={fieldErrors.terms} />
                     </motion.div>
                   )}
 
@@ -894,6 +1040,7 @@ export default function AuthPage() {
                       onExpire={() => setTurnstileToken('')}
                       onError={() => setTurnstileToken('')}
                       theme="auto"
+                      resetKey={turnstileResetKey}
                     />
                   </motion.div>
 
@@ -901,7 +1048,8 @@ export default function AuthPage() {
                   <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(mode === 'signup' ? 8 : 4)}>
                     <button
                       type="submit"
-                      disabled={isSubmitting || (mode === 'signup' && (!termsAccepted || !otpVerified))}
+                      // Stays clickable so a click explains what's missing instead of doing nothing.
+                      disabled={isSubmitting}
                       className="qt-btn-primary"
                     >
                       {isSubmitting ? (
@@ -947,17 +1095,24 @@ export default function AuthPage() {
                 </div>
 
                 <OtpInput
-                  onComplete={(otp) => {
-                    setCapturedOtp(otp)
-                    setOtpVerified(true)
-                    setOtpError('')
-                    setTimeout(() => setStep('EMAIL_FORM'), 1000)
-                  }}
+                  onComplete={acceptOtp}
+                  onChange={(code) => { setOtpDraft(code); if (otpError) setOtpError('') }}
                   onResend={handleResendOtp}
                   resendCooldown={OTP_RESEND_COOLDOWN_SECONDS}
                   isVerified={otpVerified}
                   error={otpError}
+                  verifiedLabel="Code entered"
                 />
+                {!otpVerified && (
+                  <button
+                    type="button"
+                    onClick={() => acceptOtp(otpDraft)}
+                    disabled={!isCompleteOtp(otpDraft)}
+                    className="qt-btn-primary mt-5"
+                  >
+                    Continue <ArrowRight className="w-4 h-4" />
+                  </button>
+                )}
               </motion.div>
             )}
 
@@ -984,6 +1139,7 @@ export default function AuthPage() {
 
                 {error && (
                   <motion.div
+                    role="alert"
                     initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }}
                     className="flex items-center gap-2.5 p-3 mb-4 rounded-xl bg-[#FF4757]/10 border border-[#FF4757]/25 text-[var(--auth-err)] text-sm"
                   >

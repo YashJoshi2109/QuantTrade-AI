@@ -2,14 +2,9 @@
  * Authentication utilities
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
+import { authErrorFromResponse, authFetch } from './authErrors'
 
-/** Parse JSON only if the response has a JSON content-type. Avoids "Unexpected token '<'" errors when the backend returns HTML error pages. */
-async function parseErrorJson(response: Response): Promise<{ detail?: string }> {
-  const ct = response.headers.get('content-type') ?? ''
-  if (!ct.includes('application/json')) return {}
-  try { return await response.json() } catch { return {} }
-}
+const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
 
 export interface User {
   id: number
@@ -90,7 +85,7 @@ export async function register(
     if (options.gender) body.gender = options.gender
     if (options.turnstileToken) body.turnstile_token = options.turnstileToken
   }
-  const response = await fetch(`${API_URL}/api/v1/auth/register`, {
+  const response = await authFetch(`${API_URL}/api/v1/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
@@ -98,8 +93,8 @@ export async function register(
   })
   
   if (!response.ok) {
-    const error = await parseErrorJson(response)
-    throw new Error(error.detail || 'Registration failed')
+    // Server detail (409 "Username already taken", 422 field rules, 429 wait) in plain words.
+    throw await authErrorFromResponse(response, "We couldn't create your account. Please try again.")
   }
   
   const data: AuthResponse = await response.json()
@@ -111,7 +106,7 @@ export async function register(
 export async function login(email: string, password: string, turnstileToken?: string): Promise<AuthResponse> {
   const body: Record<string, unknown> = { email, password }
   if (turnstileToken) body.turnstile_token = turnstileToken
-  const response = await fetch(`${API_URL}/api/v1/auth/login`, {
+  const response = await authFetch(`${API_URL}/api/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
@@ -119,8 +114,7 @@ export async function login(email: string, password: string, turnstileToken?: st
   })
   
   if (!response.ok) {
-    const error = await parseErrorJson(response)
-    throw new Error(error.detail || 'Login failed')
+    throw await authErrorFromResponse(response, "We couldn't sign you in. Please try again.")
   }
   
   const data: AuthResponse = await response.json()
@@ -130,7 +124,7 @@ export async function login(email: string, password: string, turnstileToken?: st
 }
 
 export async function googleVerify(credential: string): Promise<AuthResponse> {
-  const response = await fetch(`${API_URL}/api/v1/auth/google/verify`, {
+  const response = await authFetch(`${API_URL}/api/v1/auth/google/verify`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
@@ -138,8 +132,7 @@ export async function googleVerify(credential: string): Promise<AuthResponse> {
   })
   
   if (!response.ok) {
-    const error = await parseErrorJson(response)
-    throw new Error(error.detail || 'Google verification failed')
+    throw await authErrorFromResponse(response, 'Google sign-in failed. Please try again.')
   }
   
   const data: AuthResponse = await response.json()
@@ -181,15 +174,26 @@ export async function validateEmail(email: string): Promise<{ valid: boolean; me
 }
 
 export async function sendOtp(email: string, purpose: 'register' | 'reset' = 'register'): Promise<void> {
-  const response = await fetch(`${API_URL}/api/v1/auth/send-otp?purpose=${purpose}`, {
+  const response = await authFetch(`${API_URL}/api/v1/auth/send-otp?purpose=${purpose}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
     body: JSON.stringify({ email })
   })
   if (!response.ok) {
-    const err = await parseErrorJson(response)
-    throw new Error(err.detail || 'Failed to send verification code')
+    throw await authErrorFromResponse(response, "We couldn't send the verification code. Please try again.")
+  }
+}
+
+/** Reset a password with the emailed code. Throws AuthApiError with the server's message. */
+export async function resetPassword(email: string, otp: string, newPassword: string): Promise<void> {
+  const response = await authFetch(`${API_URL}/api/v1/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, otp, new_password: newPassword }),
+  })
+  if (!response.ok) {
+    throw await authErrorFromResponse(response, "We couldn't update your password. Please try again.")
   }
 }
 
