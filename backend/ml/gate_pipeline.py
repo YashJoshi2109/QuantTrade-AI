@@ -13,6 +13,10 @@
     # or from the local Postgres price_bars table (needs >= ~4y of history)
     python -m ml.gate_pipeline --source postgres --database-url postgresql://... --out ...
 
+    # point-in-time SEC panel (ml.pit_panel): liquidity universe + FSDS / Form 4 / 13F features
+    python -m ml.gate_pipeline --source pit --pit-panel <panels/<id>> --variants pit \
+        --robustness pit5x3 --train-every 5 --out ...
+
 What the run does, in order
 ---------------------------
 1. Loads daily OHLCV for a fixed universe and computes **backward-looking**
@@ -59,6 +63,7 @@ logger = logging.getLogger(__name__)
 HORIZON = p9.HORIZON
 TARGET_COL = p9.TARGET_COL
 PHASE = "phase10_gate_v2"
+PIT_PHASE = "phase11_pit"
 STATUS_FILE = Path(__file__).resolve().parents[1] / "app" / "services" / "ml_promotion_status.json"
 
 # ── Features ─────────────────────────────────────────────────────────────────
@@ -192,6 +197,17 @@ def build_dataset(source: str, sector_map: dict[str, str], *, panel_path: Option
                   database_url: Optional[str] = None) -> tuple[pd.DataFrame, Optional[pd.DataFrame], dict]:
     """Return (feature panel, raw research panel or None, provenance)."""
     raw_panel = None
+    if source == "pit":       # a versioned ml.pit_panel panel: features + target already built
+        pdir = Path(panel_path)
+        ppath = pdir / "panel.parquet" if pdir.is_dir() else pdir
+        meta = json.loads((ppath.parent / "meta.json").read_text()) if (ppath.parent / "meta.json").exists() else {}
+        feats, dropped = p9.clean_panel(pd.read_parquet(ppath))
+        prov = {"source": source, "n_symbols": int(feats["symbol"].nunique()), "n_rows": int(len(feats)),
+                "dropped_rows": dropped, "date_min": str(feats["date"].min().date()),
+                "date_max": str(feats["date"].max().date()),
+                "ohlcv_sha256_16": (meta.get("sha256") or "")[:16], "panel_sha256": meta.get("sha256"),
+                "panel_id": meta.get("panel_id"), "has_sec": True}
+        return feats, None, prov
     if source == "panel":
         raw_panel, _ = p9.clean_panel(pd.read_parquet(panel_path))
         ohlcv = pd.read_parquet(ohlcv_path)
@@ -228,6 +244,8 @@ class V2Spec:
     sec_lag_days: int = 1
     description: str = ""
     legacy_phase9: bool = False         # re-run ml.phase9_ic's sec_pit unchanged
+    model: str = "lgbm"                 # lgbm | composite | ensemble (0.5 lgbm rank + 0.5 composite)
+    composite: tuple[tuple[str, int], ...] = ()   # (feature, sign) for the fixed-weight factor composite
 
     @property
     def eligible(self) -> bool:
@@ -259,6 +277,43 @@ def default_v2_variants() -> list[V2Spec]:
     ]
 
 
+# PIT panel variants (ml.pit_panel). Pre-registered 2026-11-28 before any result on
+# the PIT panel was seen: names, feature sets, signs and the composite are fixed here.
+FUNDAMENTAL_PIT = ("sue", "days_since_earn", "sue_x_recency", "accruals", "cfo_to_assets", "gross_prof",
+                   "asset_growth", "ep_sr", "bp_sr", "fcf_ev_sr")
+ALT_PIT = ("ins_net_90d", "ins_cluster_buy", "ins_buyers_90d", "breadth_chg", "breadth",
+           "lazy_sim_10k", "lazy_sim_10q")
+# Signs from the literature (not fitted): SUE/PEAD +, accruals -, cash-flow profitability +,
+# gross profitability +, asset growth -, value +, insider buying +, breadth increase +,
+# disclosure unchanged (high similarity) +, 12-1 momentum +, short-term reversal (20d) -.
+COMPOSITE_SIGNS = (("sue_x_recency", 1), ("accruals", -1), ("cfo_to_assets", 1), ("gross_prof", 1),
+                   ("asset_growth", -1), ("ep_sr", 1), ("bp_sr", 1), ("fcf_ev_sr", 1),
+                   ("ins_net_90d", 1), ("ins_cluster_buy", 1), ("breadth_chg", 1),
+                   ("lazy_sim_10k", 1), ("lazy_sim_10q", 1), ("mom_12_1", 1), ("momentum_20d", -1))
+
+
+def pit_variants() -> list[V2Spec]:
+    ext = tuple(BASE_FEATURES + EXTENDED_FEATURES)
+    fund = ext + FUNDAMENTAL_PIT
+    full = fund + ALT_PIT
+    one = (42,)
+    return [
+        V2Spec("pit_ohlcv", ext, bag_seeds=one, sec_lag_days=0,
+               description="PIT universe, extended OHLCV features only (baseline on the new universe)"),
+        V2Spec("pit_fund", fund, bag_seeds=one, sec_lag_days=0,
+               description="+ FSDS fundamentals: SUE x recency, accruals, CFO/A, GP/A, asset growth, value (sector-ranked)"),
+        V2Spec("pit_full", full, bag_seeds=one, sec_lag_days=0,
+               description="+ Form 4 insider flows, 13F breadth change, Lazy Prices similarity"),
+        V2Spec("pit_full_mn", full, bag_seeds=one, sec_lag_days=0, target="market_neutral",
+               description="pit_full trained on the market-neutral target"),
+        V2Spec("pit_composite", tuple(f for f, _ in COMPOSITE_SIGNS), model="composite", composite=COMPOSITE_SIGNS,
+               bag_seeds=one, sec_lag_days=0,
+               description="fixed-sign equal-weight factor composite (no fitting; literature signs)"),
+        V2Spec("pit_ensemble", full, model="ensemble", composite=COMPOSITE_SIGNS, bag_seeds=one, sec_lag_days=0,
+               description="0.5 x rank(pit_full LightGBM) + 0.5 x rank(composite)"),
+    ]
+
+
 def default_v2_variants_for(has_sec: bool) -> list[V2Spec]:
     vs = default_v2_variants()
     if has_sec:
@@ -277,6 +332,7 @@ class WFConfig:
     fold_offset: int = 0
     n_jobs: int = 4
     n_estimators: Optional[int] = None     # override for smoke tests
+    train_every: int = 1                   # fit on every k-th training date (test windows stay daily)
 
 
 def _fit_predict_bag(Xtr, ytr, Xte, seeds: Sequence[int], cfg: WFConfig) -> np.ndarray:
@@ -296,10 +352,27 @@ def _fit_predict_bag(Xtr, ytr, Xte, seeds: Sequence[int], cfg: WFConfig) -> np.n
     return out / max(len(seeds), 1)
 
 
+def composite_score(df: pd.DataFrame, signs: Sequence[tuple[str, int]]) -> np.ndarray:
+    """Equal-weight average of per-date percentile ranks of signed features; a
+    missing feature counts as neutral (0.5). Uses only same-date values."""
+    cols = [(c, s) for c, s in signs if c in df.columns]
+    if not cols:
+        return np.zeros(len(df))
+    g = df.groupby("date", sort=False)
+    tot = np.zeros(len(df))
+    for c, s in cols:
+        r = g[c].rank(pct=True).to_numpy()
+        r = np.where(np.isfinite(r), r, 0.5)
+        tot += r if s > 0 else 1.0 - r
+    return tot / len(cols)
+
+
 def run_v2_variant(panel: pd.DataFrame, spec: V2Spec, sector_map: dict[str, str],
                    cfg: WFConfig) -> p9.VariantRun:
     feats = [c for c in spec.features if c in panel.columns]
-    df = panel[["symbol", "date", TARGET_COL] + feats + (["vol_60d"] if "vol_60d" not in feats and "vol_60d" in panel.columns else [])].copy()
+    extra = [c for c, _ in spec.composite if c in panel.columns and c not in feats]
+    df = panel[["symbol", "date", TARGET_COL] + feats + extra
+               + (["vol_60d"] if "vol_60d" not in feats + extra and "vol_60d" in panel.columns else [])].copy()
     df = p9.lag_by_symbol(df, [c for c in feats if c.startswith("sec_")], spec.sec_lag_days)
     df["_y"] = p9.make_target(df, spec.target, sector_map)
     dates = np.array(sorted(df["date"].unique()))
@@ -310,11 +383,18 @@ def run_v2_variant(panel: pd.DataFrame, spec: V2Spec, sector_map: dict[str, str]
     out, meta = [], []
     for k, f in enumerate(folds):
         tr = df[df["_di"] <= f["train_end"]].dropna(subset=["_y"])
+        if cfg.train_every > 1:
+            tr = tr[tr["_di"] % cfg.train_every == 0]
         te = df[(df["_di"] >= f["test_start"]) & (df["_di"] <= f["test_end"])]
         if tr.empty or te.empty:
             continue
-        p = _fit_predict_bag(tr[feats].to_numpy(), tr["_y"].to_numpy(), te[feats].to_numpy(),
-                             spec.bag_seeds, cfg)
+        if spec.model == "composite":
+            p = composite_score(te, spec.composite)
+        else:
+            p = _fit_predict_bag(tr[feats].to_numpy(), tr["_y"].to_numpy(), te[feats].to_numpy(),
+                                 spec.bag_seeds, cfg)
+            if spec.model == "ensemble":
+                p = 0.5 * p9._per_date_rank(te["date"], p) + 0.5 * composite_score(te, spec.composite)
         fd = pd.DataFrame({"date": te["date"].to_numpy(), "symbol": te["symbol"].to_numpy(),
                            "pred": p, "actual": te[TARGET_COL].to_numpy(),
                            "vol": te["vol_60d"].to_numpy() if "vol_60d" in te else np.nan})
@@ -426,6 +506,11 @@ ROBUSTNESS = {   # (bag seeds or legacy seed, fold offset in trading days)
     "seed_sets": [(42, 43, 44), (1, 2, 3), (7, 8, 9)],
     "fold_offsets": [0, 21, 42],
 }
+ROBUSTNESS_PLANS = {
+    "v2": ROBUSTNESS,
+    # PIT panel: 5 single-model seeds x 3 fold offsets = 15 runs (stricter than v2's 9)
+    "pit5x3": {"seed_sets": [(42,), (1,), (7,), (13,), (99,)], "fold_offsets": [0, 21, 42]},
+}
 
 
 # Conditions that must hold on EVERY robustness run, on top of 8/10. A model
@@ -438,7 +523,9 @@ MANDATORY_CHECKS = ("mean_wf_ic_gt_threshold",)
 def _model_key(spec: V2Spec, cfg: WFConfig) -> tuple:
     """Variants that differ only in portfolio weighting share predictions."""
     return (spec.legacy_phase9, spec.features, spec.target, spec.bag_seeds, spec.sec_lag_days,
-            cfg.train_min, cfg.test_days, cfg.step, cfg.embargo, cfg.fold_offset, cfg.n_estimators)
+            spec.model, spec.composite,
+            cfg.train_min, cfg.test_days, cfg.step, cfg.embargo, cfg.fold_offset, cfg.n_estimators,
+            cfg.train_every)
 
 
 def _run_one(spec: V2Spec, panel, raw_panel, sectors, spy, cfg: WFConfig, portfolio_rule: str,
@@ -464,19 +551,25 @@ def mandatory_ok(s: dict) -> bool:
 
 def robustness(spec: V2Spec, panel, raw_panel, sectors, spy, cfg: WFConfig, portfolio_rule: str,
                primary: dict, plan: dict = ROBUSTNESS,
-               progress: Optional[Callable[[str], None]] = None, top_k: int = p9.TOP_K) -> dict:
+               progress: Optional[Callable[[str], None]] = None, top_k: int = p9.TOP_K,
+               force: bool = False, resid: Optional[pd.DataFrame] = None) -> dict:
     """Re-run *spec* over seed sets x fold offsets. If the primary run already
     fails a mandatory check (or 8/10) the variant cannot be robust, so the
-    re-runs are skipped and the record says so."""
+    re-runs are skipped and the record says so -- unless ``force``, which runs
+    them anyway to *measure* stability (the verdict rule is unchanged: every
+    run must reach 8/10 with the IC gate passing)."""
     req = p9.GATE_THRESHOLDS["promote_threshold"]
     planned = len(plan["seed_sets"]) * len(plan["fold_offsets"])
     runs = []
     skipped = None
+    primary_note = None
     if not mandatory_ok(primary):
         skipped = "primary run fails " + ", ".join(
             p9.GATE_LABELS[k] for k in MANDATORY_CHECKS if not primary["gate"]["checks"].get(k))
     elif primary["gate"]["n_passed"] < req:
         skipped = f"primary run below {req}/10"
+    if force and skipped:
+        primary_note, skipped = skipped, None
     if skipped:
         combos = [(plan["seed_sets"][0], 0)]
     else:
@@ -486,21 +579,32 @@ def robustness(spec: V2Spec, panel, raw_panel, sectors, spy, cfg: WFConfig, port
             s = primary
         else:
             sp = replace(spec, bag_seeds=tuple(seeds))
-            s, _ = _run_one(sp, panel, raw_panel, sectors, spy, replace(cfg, fold_offset=off),
-                            portfolio_rule, top_k)
+            s, run_ = _run_one(sp, panel, raw_panel, sectors, spy, replace(cfg, fold_offset=off),
+                               portfolio_rule, top_k)
+            s["placebo_ic"] = placebo_ic(run_.preds)
+            if resid is not None:
+                from ml import gate_stats
+                s["ff5_residual"] = gate_stats.residual_ic(run_.preds, resid)
         b = s["backtest"]
         row = {"seeds": list(seeds), "fold_offset": off, "gates_passed": s["gate"]["n_passed"],
                "mandatory_ok": mandatory_ok(s),
                "mean_ic": s["mean_ic"], "ic_tstat": s["ic_tstat_nonoverlap"],
                "cum_return": b.get("cumulative_return"), "sharpe": b.get("sharpe"),
                "max_drawdown": b.get("max_drawdown"), "spy_max_drawdown": b.get("spy_max_drawdown"),
+               "placebo_ic": s.get("placebo_ic"),
+               "ff5_residual_ic": (s.get("ff5_residual") or {}).get("mean_ic"),
+               "gate_vector": [bool(s["gate"].get("checks", {}).get(k)) for k in p9.GATE_LABELS],
                "failed": [p9.GATE_LABELS[k] for k, v in s["gate"].get("checks", {}).items() if not v]}
         runs.append(row)
         if progress:
             progress(f"  robustness seeds={seeds} offset={off}: {row['gates_passed']}/10 IC={row['mean_ic']:+.4f}")
     passed = [r["gates_passed"] for r in runs]
     ok = [r["gates_passed"] >= req and r["mandatory_ok"] for r in runs]
+    ics = [r["mean_ic"] for r in runs]
     return {"runs": runs, "n_runs": len(runs), "n_planned": planned, "skipped_reason": skipped,
+            "forced": bool(force), "primary_note": primary_note,
+            "ic_min": float(min(ics)), "ic_median": float(np.median(ics)), "ic_max": float(max(ics)),
+            "runs_ic_gt_threshold": int(sum(x > p9.GATE_THRESHOLDS["promo_min_ic"] for x in ics)),
             "mandatory_checks": [p9.GATE_LABELS[k] for k in MANDATORY_CHECKS],
             "min_gates": min(passed), "max_gates": max(passed),
             "median_gates": float(np.median(passed)), "runs_passing": sum(ok),
@@ -512,16 +616,24 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
                  cache_dir: Optional[str] = None, database_url: Optional[str] = None,
                  variants: Optional[list[V2Spec]] = None, cfg: Optional[WFConfig] = None,
                  portfolio_rule: str = "phase5", robustness_plan: Optional[dict] = None,
-                 top_k: int = p9.TOP_K,
+                 top_k: int = p9.TOP_K, force_robustness: bool = False,
+                 n_trials_cumulative: int = 0,
                  progress: Optional[Callable[[str], None]] = None) -> dict:
     t0 = time.time()
     cfg = cfg or WFConfig()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if source == "pit":       # sectors / SPY / FF5 travel with the versioned panel
+        pdir = Path(panel_path) if Path(panel_path).is_dir() else Path(panel_path).parent
+        sectors_path = sectors_path or str(pdir / "sectors.json")
+        spy_path = spy_path or str(pdir / "spy.parquet")
     sectors = p9.load_sector_map(sectors_path)
     spy = p9.load_spy_close(spy_path)
     panel, raw_panel, prov = build_dataset(source, sectors, panel_path=panel_path, ohlcv_path=ohlcv_path,
                                            cache_dir=cache_dir, database_url=database_url)
+    resid = None
+    if "target_ff5" in panel.columns:
+        resid = panel[["date", "symbol", "target_ff5"]].dropna()
     n_dates = panel["date"].nunique()
     if n_dates < cfg.train_min + cfg.test_days + HORIZON + cfg.embargo:
         raise ValueError(f"only {n_dates} trading days of history; the walk-forward needs at least "
@@ -533,6 +645,9 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
     for spec in variants:
         s, run = _run_one(spec, panel, raw_panel, sectors, spy, cfg, portfolio_rule, top_k, cache)
         s["placebo_ic"] = placebo_ic(run.preds)
+        if resid is not None:
+            from ml import gate_stats
+            s["ff5_residual"] = gate_stats.residual_ic(run.preds, resid)
         summaries.append(s)
         (out / f"{spec.name}_summary.json").write_text(json.dumps(p9._jsonable(s), indent=2))
         if progress:
@@ -546,19 +661,76 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
     if progress:
         progress(f"best by Phase 7 rule (cum return): {best['variant']} -> robustness")
     rob = robustness(best_spec, panel, raw_panel, sectors, spy, cfg, portfolio_rule, best,
-                     robustness_plan or ROBUSTNESS, progress, top_k)
-    meta = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "phase": PHASE, **prov,
+                     robustness_plan or ROBUSTNESS, progress, top_k, force=force_robustness, resid=resid)
+    reported = reported_stats(summaries, n_trials_cumulative)
+    meta = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "phase": PIT_PHASE if source == "pit" else PHASE, **prov,
             "walk_forward": {**asdict(cfg), "horizon": HORIZON, "purged": True},
             "portfolio_rule": portfolio_rule, "top_k": top_k, "thresholds": p9.GATE_THRESHOLDS,
             "n_variants_tested": len(variants), "runtime_s": None}
     record = registry_record(best, rob, before, summaries, meta)
+    record["reported_stats"] = {v: {"ic_p_holm": r["ic_p_holm"],
+                                    "ff5_residual_ic": (r.get("ff5_residual") or {}).get("mean_ic"),
+                                    "dsr_run": (r.get("dsr_run") or {}).get("dsr"),
+                                    "dsr_cumulative": (r.get("dsr_cumulative") or {}).get("dsr")}
+                                for v, r in reported["by_variant"].items()}
     meta["runtime_s"] = round(time.time() - t0, 1)
-    (out / "gate_report.md").write_text(render_report(summaries, best, before, rob, meta, record))
+    (out / "gate_report.md").write_text(render_report(summaries, best, before, rob, meta, record)
+                                        + render_reported(reported))
     (out / "gate_run.json").write_text(json.dumps(p9._jsonable(
-        {"meta": meta, "best": best["variant"], "robustness": rob, "variants": summaries}), indent=2))
+        {"meta": meta, "best": best["variant"], "robustness": rob, "variants": summaries,
+         "reported_stats": reported}), indent=2))
     (out / "registry_record.json").write_text(json.dumps(p9._jsonable(record), indent=2))
     return {"meta": meta, "summaries": summaries, "best": best, "before": before,
-            "robustness": rob, "record": record}
+            "robustness": rob, "record": record, "reported_stats": reported}
+
+
+def reported_stats(summaries: list[dict], n_trials_cumulative: int = 0) -> dict:
+    """Reported next to the gate, never gated on: Holm-adjusted IC p-values,
+    deflated Sharpe (trials = this run's variants, and the cumulative research
+    count when given), FF5-residual IC."""
+    from ml import gate_stats as gs
+    ok = [s for s in summaries if "error" not in s["backtest"]]
+    n_reb = {s["variant"]: len(s["backtest"].get("period_returns") or []) for s in ok}
+    pv = {s["variant"]: gs.one_sided_p(s["ic_tstat_nonoverlap"], n_reb[s["variant"]]) for s in ok}
+    adj = gs.holm(pv) if pv else {}
+    srs = []
+    for s in ok:
+        r = np.asarray(s["backtest"].get("period_returns") or [], dtype=float)
+        if len(r) > 2 and r.std(ddof=1) > 0:
+            srs.append(r.mean() / r.std(ddof=1))
+    v = float(np.var(srs, ddof=1)) if len(srs) > 1 else None
+    out = {}
+    for s in ok:
+        r = s["backtest"].get("period_returns") or []
+        row = {"ic_p_one_sided": pv[s["variant"]], "ic_p_holm": adj.get(s["variant"]),
+               "dsr_run": gs.deflated_sharpe(r, len(ok), v),
+               "ff5_residual": s.get("ff5_residual"), "placebo_ic": s.get("placebo_ic")}
+        if n_trials_cumulative:
+            row["dsr_cumulative"] = gs.deflated_sharpe(r, n_trials_cumulative, v)
+        out[s["variant"]] = row
+    return {"by_variant": out, "n_trials_run": len(ok), "n_trials_cumulative": n_trials_cumulative or None,
+            "note": "Reported, not gated. Holm over this run's variants; DSR trials = variants in this run "
+                    "(and the cumulative research count when given)."}
+
+
+def render_reported(rep: dict) -> str:
+    def f(x, fmt):
+        return "—" if x is None else format(x, fmt)
+    L = ["", "## Reported statistics (not gated)", "",
+         "| Variant | IC p (1-sided) | Holm p | FF5-resid IC | FF5-resid t | Placebo IC | SR/period | DSR (run) | DSR (cumulative) |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for v, r in rep["by_variant"].items():
+        ff = r.get("ff5_residual") or {}
+        d1 = r.get("dsr_run") or {}
+        d2 = r.get("dsr_cumulative") or {}
+        L.append(f"| {v} | {f(r['ic_p_one_sided'], '.3f')} | {f(r['ic_p_holm'], '.3f')} | "
+                 f"{f(ff.get('mean_ic'), '+.4f')} | {f(ff.get('ic_tstat_nonoverlap'), '+.2f')} | "
+                 f"{f(r.get('placebo_ic'), '+.4f')} | {f(d1.get('sr'), '.3f')} | {f(d1.get('dsr'), '.3f')} | "
+                 f"{f(d2.get('dsr'), '.3f')} |")
+    L += ["", f"Trials: {rep['n_trials_run']} in this run"
+          + (f", {rep['n_trials_cumulative']} cumulative across research phases" if rep.get("n_trials_cumulative") else "")
+          + ". " + rep["note"], ""]
+    return "\n".join(L)
 
 
 def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: list[dict], meta: dict) -> dict:
@@ -566,7 +738,7 @@ def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: li
     req = p9.GATE_THRESHOLDS["promote_threshold"]
     robust = bool(rob["all_pass"]) and best["gate"]["n_passed"] >= req and mandatory_ok(best)
     return {
-        "phase": PHASE,
+        "phase": meta.get("phase", PHASE),
         "evaluated_at": meta["generated_at"][:10],
         "model_family": "h20_lightgbm_cross_sectional_ranker",
         "variant": best["variant"],
@@ -577,7 +749,8 @@ def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: li
         "robust": robust,
         "robustness": {k: rob.get(k) for k in ("n_runs", "n_planned", "skipped_reason", "mandatory_checks",
                                                "min_gates", "max_gates", "median_gates",
-                                               "runs_passing", "all_pass")},
+                                               "runs_passing", "all_pass", "forced", "primary_note",
+                                               "ic_min", "ic_median", "ic_max", "runs_ic_gt_threshold")},
         "verdict": "READY" if robust else "NOT_READY",
         "deployed": False,
         "mean_ic": round(best["mean_ic"], 4),
@@ -589,7 +762,9 @@ def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: li
                     "mean_ic": round(before["mean_ic"], 4), "scorecard": before["scorecard"]}
                    if before else None),
         "variants": {s["variant"]: s["gate"]["n_passed"] for s in summaries},
-        "data": {k: meta[k] for k in ("source", "n_symbols", "date_min", "date_max", "ohlcv_sha256_16")},
+        "data": {k: meta.get(k) for k in ("source", "n_symbols", "date_min", "date_max", "ohlcv_sha256_16",
+                                          "panel_id", "panel_sha256")},
+        "gate_vector": [bool(best["gate"].get("checks", {}).get(k)) for k in p9.GATE_LABELS],
         "oos_period": best["backtest"].get("period"),
         "n_variants_tested": meta["n_variants_tested"],
     }
@@ -614,7 +789,7 @@ def _fmt(v, unit):
 
 def render_report(summaries, best, before, rob, meta, record) -> str:
     pct = p9._pct
-    L = [f"# ML gate v2 report ({PHASE})", "",
+    L = [f"# ML gate report ({meta.get('phase', PHASE)})", "",
          f"Generated {meta['generated_at']} · source `{meta['source']}` · {meta['n_symbols']} symbols · "
          f"{meta['date_min']} → {meta['date_max']} · {meta['n_rows']} rows · OHLCV sha256 {meta['ohlcv_sha256_16']}",
          "",
@@ -665,13 +840,22 @@ def render_report(summaries, best, before, rob, meta, record) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="ML gate pipeline v2: data -> WF -> gate -> registry")
-    ap.add_argument("--source", choices=["panel", "cache", "postgres"], default="panel")
+    ap.add_argument("--source", choices=["panel", "cache", "postgres", "pit"], default="panel")
+    ap.add_argument("--pit-panel", help="versioned PIT panel dir or panel.parquet (source=pit)")
+    ap.add_argument("--variants", choices=["v2", "pit"], default=None)
+    ap.add_argument("--robustness", choices=sorted(ROBUSTNESS_PLANS), default=None)
+    ap.add_argument("--force-robustness", action="store_true",
+                    help="run every re-run even if the primary fails (measures stability; verdict rule unchanged)")
+    ap.add_argument("--train-every", type=int, default=1)
+    ap.add_argument("--n-estimators", type=int, default=None, help="override tree count (smoke runs only)")
+    ap.add_argument("--n-trials-cumulative", type=int, default=0)
+    ap.add_argument("--track", action="store_true", help="record the run in ml_experiments (+ S3 JSON)")
     ap.add_argument("--panel", help="research panel parquet (source=panel)")
     ap.add_argument("--ohlcv", help="raw OHLCV parquet matching the panel (source=panel)")
     ap.add_argument("--cache-dir", help="directory of <SYM>_5y.parquet files (source=cache)")
     ap.add_argument("--database-url", help="Postgres URL with price_bars (source=postgres)")
-    ap.add_argument("--spy", required=True)
-    ap.add_argument("--sectors", required=True)
+    ap.add_argument("--spy")
+    ap.add_argument("--sectors")
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--n-jobs", type=int, default=4)
@@ -681,13 +865,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a = ap.parse_args(argv)
     warnings.filterwarnings("ignore", message="X does not have valid feature names")
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
-    vs = None
+    if a.source != "pit" and not (a.spy and a.sectors):
+        ap.error("--spy and --sectors are required unless --source pit")
+    use_pit = a.variants == "pit" or (a.variants is None and a.source == "pit")
+    pool = pit_variants() if use_pit else default_v2_variants()
+    vs = pool if use_pit else None
     if a.only:
-        vs = [v for v in default_v2_variants() if v.name in set(a.only)]
+        vs = [v for v in pool if v.name in set(a.only)]
+    plan = ROBUSTNESS_PLANS[a.robustness] if a.robustness else None
     res = run_pipeline(source=a.source, sectors_path=a.sectors, spy_path=a.spy, out_dir=a.out,
-                       panel_path=a.panel, ohlcv_path=a.ohlcv, cache_dir=a.cache_dir,
-                       database_url=a.database_url, variants=vs, cfg=WFConfig(n_jobs=a.n_jobs),
-                       portfolio_rule=a.portfolio_rule, progress=print)
+                       panel_path=a.pit_panel if a.source == "pit" else a.panel, ohlcv_path=a.ohlcv,
+                       cache_dir=a.cache_dir, database_url=a.database_url, variants=vs,
+                       cfg=WFConfig(n_jobs=a.n_jobs, train_every=a.train_every, n_estimators=a.n_estimators),
+                       portfolio_rule=a.portfolio_rule, robustness_plan=plan,
+                       force_robustness=a.force_robustness, n_trials_cumulative=a.n_trials_cumulative,
+                       progress=print)
+    if a.track:
+        from ml import experiments
+        rec_id = experiments.record_gate_run(res, out_dir=a.out, cli_args=vars(a))
+        print(f"tracked experiment {rec_id}")
     rec = res["record"]
     print(f"BEST {rec['variant']}: {rec['gates_passed']}/10 primary, robust min "
           f"{rec['robustness']['min_gates']}/10 -> {rec['verdict']}")

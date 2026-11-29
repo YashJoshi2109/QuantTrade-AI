@@ -17,6 +17,14 @@ OHLCV="$ROOT/checkpoints/artifacts/free_data/tier2/processed/ohlcv_raw.parquet"
 CACHE="$ROOT/data_cache"
 OUT="${ML_GATE_OUT:-$PWD/ml/checkpoints/artifacts/phase10}"
 
+# Point-in-time SEC panel (docs/ML_PIT_FEATURES.md):
+#   ML_PIT_PANEL=<pit_store>/panels/<id> scripts/run_ml_gate.sh --track
+if [[ -n "${ML_PIT_PANEL:-}" ]]; then
+  exec python -m ml.gate_pipeline --source pit --pit-panel "$ML_PIT_PANEL" \
+    --robustness pit5x3 --force-robustness --train-every 5 --n-trials-cumulative 40 \
+    --out "${ML_GATE_OUT:-$PWD/ml/checkpoints/artifacts/phase11}" --n-jobs "${ML_GATE_JOBS:-6}" "$@"
+fi
+
 if [[ -f "$PANEL" && -f "$OHLCV" ]]; then
   SRC=(--source panel --panel "$PANEL" --ohlcv "$OHLCV")
 else

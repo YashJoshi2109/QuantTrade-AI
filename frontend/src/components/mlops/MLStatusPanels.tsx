@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, Database, Info, ListChecks, Package, RefreshCw, Shield, Target } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
+import GateExperimentsPanels from '@/components/mlops/GateExperimentsPanels'
 import {
   fetchFailureMessage, fetchMlopsStatus, formatAge, formatGateValue, freshnessTone, gateHeadline,
   robustnessLine, type FreshnessTable, type MlopsStatus, type ResearchCandidate,
@@ -208,6 +209,8 @@ export default function MLStatusPanels({ compact = false }: { compact?: boolean 
       {gate.research_candidate?.scorecard && gate.research_candidate.scorecard.length > 0 && (
         <GateScorecard rc={gate.research_candidate} compact={compact} />
       )}
+
+      <GateExperimentsPanels experiments={status.experiments} shadow={status.shadow} compact={compact} />
 
       <div className={grid}>
         {/* Served model vs ARIMA(0,1,0) */}

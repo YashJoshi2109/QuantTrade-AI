@@ -165,13 +165,100 @@ export interface ForecastBenchmarks {
   error?: string
 }
 
+/** One gate-pipeline run (ml_experiments row, or the committed research candidate). */
+export interface GateExperiment {
+  id: string
+  source?: string | null           // ci_small | manual_full | local | committed
+  phase?: string | null
+  created_at?: string | null
+  panel_id?: string | null
+  panel_sha256?: string | null
+  n_symbols?: number | null
+  date_min?: string | null
+  date_max?: string | null
+  best_variant?: string | null
+  gates_passed?: number | null
+  verdict?: 'READY' | 'NOT_READY' | null
+  robust?: boolean
+  mean_ic?: number | null
+  ic_tstat?: number | null
+  placebo_ic?: number | null
+  ff5_residual_ic?: number | null
+  gate_vector: boolean[]
+  variants?: Record<string, { mean_ic?: number | null; gates_passed?: number | null; gate_vector?: boolean[] }>
+  robustness?: { n_runs?: number; min_gates?: number; max_gates?: number; ic_min?: number; ic_median?: number; ic_max?: number } | null
+}
+
+export interface ExperimentsStatus {
+  status: string
+  source?: 'postgres' | 'committed' | null
+  gate_keys?: string[]
+  experiments: GateExperiment[]
+  empty_reason?: string | null
+  error?: string
+}
+
+export interface ShadowPoint { date: string; ic: number | null; n?: number | null; horizon?: number }
+
+export interface ShadowStatus {
+  status: string
+  model_id?: string | null
+  last_score_date?: string | null
+  score_days?: number
+  series: ShadowPoint[]
+  mean_ic?: number | null
+  ic_days?: number
+  empty_reason?: string | null
+  error?: string
+}
+
 export interface MlopsStatus {
   generated_at: string
   gate: GateStatus
   registry: RegistryStatus
   data_freshness: DataFreshness
   forecast_benchmarks: ForecastBenchmarks
+  experiments?: ExperimentsStatus
+  shadow?: ShadowStatus
   file_stores?: { status: string; stores: string[]; empty_reason: string }
+}
+
+/** Short labels for the 10 gate conditions, in gate order (ml.phase9_ic.GATE_LABELS). */
+export const GATE_SHORT = ['IC', 'Hit', 'Cum', 'Sharpe', 'DD', 'Freq', 'Sym', 'Sector', 'Corr', 'Regime'] as const
+
+/** "7/10" plus the names of failed checks, for a gate vector. */
+export function gateVectorSummary(v?: boolean[] | null): { passed: number; total: number; failed: string[] } {
+  const vec = v ?? []
+  return {
+    passed: vec.filter(Boolean).length,
+    total: vec.length || 10,
+    failed: vec.map((ok, i): string | null => (ok ? null : GATE_SHORT[i] ?? `#${i + 1}`))
+      .filter((x): x is string => !!x),
+  }
+}
+
+export function formatIc(x?: number | null, digits = 4): string {
+  if (x === null || x === undefined || !Number.isFinite(x)) return '--'
+  return (x >= 0 ? '+' : '') + x.toFixed(digits)
+}
+
+/** Bars for a live-IC chart: x/width per point and a y/height around a zero line.
+ *  Pure geometry so desktop and mobile render the same chart. */
+export function icBars(series: ShadowPoint[], width: number, height: number, maxAbs = 0.3) {
+  const pts = series.filter((p) => p.ic !== null && p.ic !== undefined && Number.isFinite(p.ic))
+  const n = pts.length
+  if (!n) return { bars: [], zeroY: height / 2, scale: maxAbs }
+  const scale = Math.max(0.05, Math.min(maxAbs, Math.max(...pts.map((p) => Math.abs(p.ic as number)))))
+  const zeroY = height / 2
+  const bw = width / n
+  return {
+    zeroY,
+    scale,
+    bars: pts.map((p, i) => {
+      const h = (Math.abs(p.ic as number) / scale) * (height / 2)
+      return { x: i * bw, w: Math.max(1, bw - 1), y: (p.ic as number) >= 0 ? zeroY - h : zeroY, h, positive: (p.ic as number) >= 0, date: p.date, ic: p.ic as number }
+    }),
+  }
 }
 
 export type FetchOutcome<T> =
