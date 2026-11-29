@@ -505,7 +505,7 @@ export function showState(c: EarningsController): boolean {
 
 export function SnapshotCard({ c, current }: { c: EarningsController; current: EarningsRow | null }) {
   return (
-    <GlassCard as="aside" tone="amber" accent className="sticky top-4 p-5" aria-label="Earnings snapshot">
+    <GlassCard as="aside" tone="amber" accent className="h-full min-h-0 overflow-y-auto overscroll-contain p-5" aria-label="Earnings snapshot">
       <p className="mb-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-muted">Earnings snapshot</p>
       {c.loading ? <Skeleton className="h-64 w-full rounded-xl" /> : <EarningsSnapshot key={current ? earningsRowKey(current) : ''} r={current} today={c.today} />}
     </GlassCard>
