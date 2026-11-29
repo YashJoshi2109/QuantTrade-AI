@@ -122,7 +122,7 @@ export function MarketRadarCard({ className }: { className?: string }) {
       feed={feedOf(q, !!d && (d.signals?.length ?? 0) > 0)} pollMs={INTEL_POLL_MS.radar} className={className}
       errorText="The radar could not reach its data sources. It retries automatically.">
       {d && head && (
-        <div className="px-4 pb-4">
+        <div className="flex min-h-full flex-col px-4 pb-4">
           <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-center">
             {d.fear_greed_index != null && <FearGreedDial value={d.fear_greed_index} />}
             <div className="min-w-0 flex-1 text-center sm:text-left">
@@ -132,7 +132,8 @@ export function MarketRadarCard({ className }: { className?: string }) {
               </p>
             </div>
           </div>
-          <ul className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {/* tiles stretch to fill the card height on desktop */}
+          <ul className="mt-4 grid flex-1 auto-rows-fr grid-cols-1 gap-2 sm:grid-cols-2">
             {signals.map((s) => {
               const tone = radarTone(s.status_color)
               return (
