@@ -9,8 +9,9 @@ import { useState, useRef, useEffect, useCallback } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
+import AppearanceSettings from '@/components/settings/AppearanceSettings'
 import { motion, AnimatePresence } from 'framer-motion'
-import {
+import { Palette,
   Brain, Bell, CheckCircle, LogIn, Camera, CreditCard, Shield, User,
   Trash2, AlertTriangle, Zap, Lock,
   Settings, Fingerprint, Crown, Sparkles, X,
@@ -201,6 +202,13 @@ function SettingsPageContent() {
           description="Profile, passkeys, notification preferences and billing are tied to your account."
           returnTo="/settings"
         />
+        {/* Theme needs no account: signed-out visitors can switch it here too
+            (stored on this device; saved to the account once they sign in). */}
+        <div className="mt-6">
+          <SettingsCard icon={Palette} title="Appearance" subtitle="Light or dark theme on this device" accent="cyan">
+            <AppearanceSettings />
+          </SettingsCard>
+        </div>
       </div>
     )
   }
@@ -247,6 +255,11 @@ function SettingsPageContent() {
           </motion.div>
 
           <div className="space-y-5">
+
+            {/* Appearance */}
+            <SettingsCard icon={Palette} title="Appearance" subtitle="Light or dark theme, saved to your account" accent="cyan">
+              <AppearanceSettings />
+            </SettingsCard>
 
             {/* Profile */}
             <SettingsCard icon={User} title="Profile" subtitle="Your account identity and avatar" accent="cyan">
