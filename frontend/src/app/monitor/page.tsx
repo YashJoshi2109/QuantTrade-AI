@@ -14,6 +14,7 @@ import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
 import MobileLayout from '@/components/layout/MobileLayout'
 import CollapsingHeader from '@/components/layout/CollapsingHeader'
+import PreviewBanner, { MONITOR_PREVIEW_ITEMS, MONITOR_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
 import {
   Globe, Activity, AlertTriangle, TrendingDown, TrendingUp, Zap, Filter,
   RefreshCw, Maximize2, Minimize2, Radio, Crosshair, Landmark, CloudLightning,
@@ -284,6 +285,7 @@ function MonitorDesktop() {
   return (
     <AppLayout>
       <div className="min-h-screen bg-surface-base text-fg-primary flex flex-col -mx-4 md:-mx-6 -my-4 md:-my-6">
+        <PreviewBanner feature="Global Monitor" detail={MONITOR_PREVIEW_TEXT} items={MONITOR_PREVIEW_ITEMS} className="mx-4 mt-3 md:mx-6" />
 
         {/* ── TOP STATUS BAR ─────────────────────────────────────── */}
         <div className="border-b border-line-subtle bg-chrome/95 backdrop-blur-xl sticky top-0 z-30 shrink-0">
@@ -529,13 +531,13 @@ function MonitorDesktop() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, ease: 'easeOut' }}
             >
+              {/* lg+: Events | Globe | Impact. Tablet (md..lg, ~740px beside the rail):
+                  the globe spans the row first, events and impact share the row below;
+                  the fixed 3-column template squeezed the globe to ~80px there. */}
               <div
-                className="grid gap-4"
-                style={{
-                  gridTemplateColumns: globeExpanded
-                    ? '1fr'
-                    : 'minmax(260px, 0.85fr) minmax(0, 1.5fr) minmax(300px, 1fr)',
-                }}
+                className={globeExpanded
+                  ? 'grid gap-4 grid-cols-1'
+                  : 'grid gap-4 grid-cols-2 lg:grid-cols-[minmax(260px,0.85fr)_minmax(0,1.5fr)_minmax(300px,1fr)]'}
               >
                 {/* LEFT: Live events feed */}
                 {!globeExpanded && (
@@ -554,7 +556,7 @@ function MonitorDesktop() {
                 )}
 
                 {/* CENTER: Globe / Flat Map */}
-                <div className="relative bg-surface-base border border-line-subtle rounded-2xl overflow-hidden" style={{ height: globeExpanded ? '620px' : '540px' }}>
+                <div className={`relative bg-surface-base border border-line-subtle rounded-2xl overflow-hidden ${globeExpanded ? '' : 'col-span-2 order-first lg:col-span-1 lg:order-none'}`} style={{ height: globeExpanded ? '620px' : '540px' }}>
                   {/* Expand button */}
                   <div className="absolute top-3 right-3 z-20">
                     <button onClick={() => setGlobeExpanded(e => !e)} className="mac-btn mac-btn-icon" aria-label={globeExpanded ? 'Shrink' : 'Expand'}>
@@ -809,6 +811,7 @@ function MonitorMobile() {
 
         {/* Content sections */}
         <div className="flex-1 px-4 py-4 space-y-4">
+          <PreviewBanner feature="Global Monitor" detail={MONITOR_PREVIEW_TEXT} items={MONITOR_PREVIEW_ITEMS} />
           {/* Globe Preview */}
           <section id="mobile-globe">
             <div className="bg-surface-raised/80 rounded-2xl border border-line-subtle overflow-hidden h-64 relative">
@@ -920,8 +923,8 @@ function MonitorMobile() {
 export default function MonitorPage() {
   return (
     <>
-      <div className="hidden lg:block"><MonitorDesktop /></div>
-      <div className="lg:hidden"><MonitorMobile /></div>
+      <div className="hidden md:block"><MonitorDesktop /></div>
+      <div className="md:hidden"><MonitorMobile /></div>
     </>
   )
 }

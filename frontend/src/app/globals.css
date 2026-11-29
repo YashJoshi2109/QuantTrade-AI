@@ -2897,6 +2897,18 @@ html .auth-surface { background-color: var(--auth-bg) !important; }
   *:has(> .animate-ticker-tape) { overflow-x: auto !important; }
 }
 
+/* PreviewBanner icon tile: amber caution stripes drifting slowly (static under reduced motion). */
+.qt-construction-stripes {
+  background: repeating-linear-gradient(135deg, rgba(245,158,11,0.55) 0 6px, rgba(245,158,11,0.12) 6px 12px);
+  background-size: 34px 34px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .qt-construction-stripes { animation: qt-stripes 2.4s linear infinite; }
+}
+@keyframes qt-stripes {
+  to { background-position: 34px 0; }
+}
+
 /* A page with its own pinned app bar (MobileAppBar / CollapsingHeader) pads the
    top safe area and shows the status strip inside that bar, so the shell's
    standalone status row would only add a second inset above it. */

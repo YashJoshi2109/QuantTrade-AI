@@ -53,6 +53,9 @@ interface MenuItemProps {
   onClick?: () => void
 }
 
+/** Sections that are live but still under construction (see PreviewBanner). */
+const PREVIEW_BADGE = 'text-amber-700 bg-amber-500/10 border-amber-500/40 dark:text-amber-300'
+
 /** Mobile home of the quiet status dot: the page-top strip only appears on trouble. */
 function StatusMenuItem() {
   const { data, failed } = useSystemStatus()
@@ -267,12 +270,16 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               title="Global Monitor"
               description="World market intelligence dashboard."
               href="/monitor"
+              badge="Preview"
+              badgeColor={PREVIEW_BADGE}
             />
             <MenuItem
               icon={<BrainIcon className="w-4 h-4 text-violet-400" />}
               title="MLOps"
               description="ML model registry, training and monitoring."
               href="/mlops"
+              badge="Preview"
+              badgeColor={PREVIEW_BADGE}
             />
             <MenuItem
               icon={<DollarSign className="w-4 h-4 text-amber-500" />}

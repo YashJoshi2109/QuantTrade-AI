@@ -175,7 +175,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
     () => [
       { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: '/' },
       { id: 'copilot', label: 'AI Copilot', icon: Sparkles, href: '/copilot' },
-      { id: 'monitor', label: 'Global Monitor', icon: Globe, href: '/monitor' },
+      { id: 'monitor', label: 'Global Monitor', icon: Globe, href: '/monitor', badge: 'Preview' },
       { id: 'markets', label: 'Markets', icon: TrendingUp, href: '/markets' },
       { id: 'watchlist', label: 'Watchlist', icon: Bookmark, href: '/watchlist' },
       { id: 'portfolio', label: 'Portfolio', icon: Briefcase, href: '/portfolio' },
@@ -186,7 +186,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
       { id: 'screener', label: 'Screener', icon: Filter, href: '/screener' },
       { id: 'backtest', label: 'Backtest', icon: Activity, href: '/backtest' },
       { id: 'ideas', label: 'Ideas Lab', icon: Lightbulb, href: '/ideas-lab' },
-      { id: 'mlops', label: 'MLOps', icon: Brain, href: '/mlops' },
+      { id: 'mlops', label: 'MLOps', icon: Brain, href: '/mlops', badge: 'Preview' },
       { id: 'community', label: 'Community', icon: MessageCircle, href: '/community' },
       { id: 'notifications', label: 'Notifications', icon: Bell, href: '/notifications' },
       { id: 'alerts', label: 'Price Alerts', icon: BellRing, href: '/alerts' },

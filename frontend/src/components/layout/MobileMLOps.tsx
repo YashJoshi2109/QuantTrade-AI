@@ -1,5 +1,6 @@
 'use client'
 
+import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
 import MobileAppBar from './MobileAppBar'
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
@@ -184,6 +185,7 @@ export default function MobileMLOps() {
   if (!isAuthenticated) {
     return (
       <div className="min-h-screen bg-surface-base px-4 pt-10">
+        <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} className="mb-6" />
         <h1 className="mb-6 text-3xl font-bold text-fg-primary">MLOps</h1>
         <SignInPrompt
           compact
@@ -251,6 +253,7 @@ export default function MobileMLOps() {
 
       {/* Content */}
       <main className="flex-1 overflow-y-auto px-4 pt-4 space-y-4">
+        <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} />
         {loading ? (
           <div className="flex justify-center py-12"><Loader2 className="w-6 h-6 text-fg-muted animate-spin" /></div>
         ) : (
