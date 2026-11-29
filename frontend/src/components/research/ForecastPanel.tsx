@@ -10,11 +10,13 @@
  * Honesty rules live in lib/forecastHonesty: experimental label, and without a
  * tested edge over ARIMA(0,1,0) only the range is shown (no midpoint, no P(up)).
  */
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, ChevronDown, FlaskConical, Info, LineChart } from 'lucide-react'
 import { Skeleton } from '@/components/Skeleton'
 import { ForecastRangeBar } from '@/components/forecast/ForecastBadge'
+import { fetchPrices } from '@/lib/api'
+import ForecastChart, { type HistoryPoint } from './ForecastChart'
 import { hitRateText, summarizeFullForecast, type ForecastHorizonSummary } from '@/lib/forecastSummary'
 import {
   bandCalibration, BENCHMARK_NAME, CALIBRATION_TEXT, EDGE_TEXT, EXPERIMENTAL_LABEL, fmtP, horizonLabel,
@@ -93,29 +95,6 @@ async function fetchForecast(symbol: string): Promise<ForecastResponse> {
 const money = (v: number) => `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const pct = (v: number | null | undefined, d = 0) => (v == null ? '—' : `${(v * 100).toFixed(d)}%`)
 
-/* ── Fan chart (inline SVG, no chart lib) ─────────────────────────────── */
-
-export function buildFanGeometry(data: ForecastResponse, width: number, height: number, pad = 28, padRight = pad) {
-  const pts = data.path
-  const all = pts.flatMap((p) => [p.bands['95'][0], p.bands['95'][1]]).concat(data.last_close)
-  const lo = Math.min(...all), hi = Math.max(...all)
-  const span = hi - lo || 1
-  const x = (i: number) => pad + (i / pts.length) * (width - pad - padRight) // i=0 → today
-  const y = (v: number) => height - pad - ((v - lo) / span) * (height - pad * 2)
-  const area = (lvl: '50' | '80' | '95') => {
-    const top = [`${x(0)},${y(data.last_close)}`, ...pts.map((p, i) => `${x(i + 1)},${y(p.bands[lvl][1])}`)]
-    const bot = pts.map((p, i) => `${x(i + 1)},${y(p.bands[lvl][0])}`).reverse()
-    return [...top, ...bot].join(' ')
-  }
-  const line = [`${x(0)},${y(data.last_close)}`, ...pts.map((p, i) => `${x(i + 1)},${y(p.point)}`)].join(' ')
-  return { area, line, x, y, lo, hi, naiveY: y(data.last_close) }
-}
-
-export function fanTicks(n: number): number[] {
-  const t = n > 20 ? [0, 5, 20, 40, 60] : [0, 5, 10, 15, 20]
-  return t.filter((i) => i <= n)
-}
-
 /** Width of an element, tracked with ResizeObserver (SVG is drawn at real size, so text never stretches). */
 function useWidth<T extends HTMLElement>(fallback: number) {
   const [el, setEl] = useState<T | null>(null)
@@ -129,54 +108,15 @@ function useWidth<T extends HTMLElement>(fallback: number) {
   return [setEl, w] as const
 }
 
-function FanChart({ data }: { data: ForecastResponse }) {
-  const [ref, W] = useWidth<HTMLDivElement>(960)
-  const H = W < 560 ? 200 : 270
-  const uid = useId().replace(/:/g, '')
-  const narrow = W < 560
-  // right gutter keeps the price labels off the bands
-  const g = useMemo(() => buildFanGeometry(data, W, H, 28, narrow ? 66 : 84), [data, W, H, narrow])
-  const grid = [0, 1, 2, 3].map((k) => g.lo + ((g.hi - g.lo) * k) / 3)
-  const marks = data.horizons.map((r) => r.h).filter((h) => h <= data.path.length)
-  return (
-    <div ref={ref} className="w-full">
-      <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} className="block" role="img"
-        aria-label={`${data.ticker} ${data.path.length}-day forecast fan chart: median with 80 and 95 percent ranges`}>
-        <defs>
-          <linearGradient id={`${uid}-95`} x1="0" x2="1" y1="0" y2="0">
-            <stop offset="0%" stopColor="rgb(96 165 250)" stopOpacity="0.05" />
-            <stop offset="100%" stopColor="rgb(96 165 250)" stopOpacity="0.16" />
-          </linearGradient>
-          <linearGradient id={`${uid}-80`} x1="0" x2="1" y1="0" y2="0">
-            <stop offset="0%" stopColor="rgb(129 140 248)" stopOpacity="0.12" />
-            <stop offset="100%" stopColor="rgb(129 140 248)" stopOpacity="0.32" />
-          </linearGradient>
-        </defs>
-        {grid.map((v, i) => (
-          <g key={i}>
-            <line x1={g.x(0)} x2={g.x(data.path.length)} y1={g.y(v)} y2={g.y(v)} className="stroke-line-subtle" strokeWidth={1} />
-            <text x={W - 6} y={g.y(v) + 4} textAnchor="end" className="fill-fg-muted font-mono" fontSize={11}>{money(v)}</text>
-          </g>
-        ))}
-        <polygon points={g.area('95')} fill={`url(#${uid}-95)`} />
-        <polygon points={g.area('80')} fill={`url(#${uid}-80)`} />
-        {/* ARIMA(0,1,0) benchmark: price stays where it is */}
-        <line x1={g.x(0)} x2={g.x(data.path.length)} y1={g.naiveY} y2={g.naiveY}
-          className="stroke-fg-muted" strokeDasharray="4 5" strokeWidth={1} />
-        {marks.map((h) => (
-          <line key={h} x1={g.x(h)} x2={g.x(h)} y1={20} y2={H - 30} className="stroke-coral/25" strokeDasharray="2 4" strokeWidth={1} />
-        ))}
-        <polyline points={g.line} fill="none" className="stroke-coral" strokeWidth={2.25} strokeLinejoin="round" />
-        <circle cx={g.x(0)} cy={g.naiveY} r={7} className="fill-coral/20" />
-        <circle cx={g.x(0)} cy={g.naiveY} r={3.5} className="fill-coral" />
-        {fanTicks(data.path.length).filter((i) => !(narrow && i > 0 && i < 10)).map((i) => (
-          <text key={i} x={g.x(i)} y={H - 10} textAnchor={i === 0 ? 'start' : 'middle'} className="fill-fg-muted" fontSize={11}>
-            {i === 0 ? 'Today' : `+${i}d`}
-          </text>
-        ))}
-      </svg>
-    </div>
-  )
+/** Daily closes up to the forecast's as-of date, oldest first (last `n`). */
+export function recentCloses(bars: { timestamp: string; close: number }[] | undefined, asOf: string | undefined, n = 60): HistoryPoint[] {
+  if (!bars?.length || !asOf) return []
+  return bars
+    .map((b) => ({ date: String(b.timestamp).slice(0, 10), close: Number(b.close) }))
+    .filter((b) => b.date <= asOf && Number.isFinite(b.close) && b.close > 0)
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    .filter((b, i, arr) => i === arr.length - 1 || b.date !== arr[i + 1].date)
+    .slice(-n)
 }
 
 /* ── Panel ────────────────────────────────────────────────────────────── */
@@ -296,6 +236,15 @@ export default function ForecastPanel({ symbol }: { symbol: string }) {
   })
   const bench = data?.benchmark?.name ?? BENCHMARK_NAME
   const summary = useMemo(() => summarizeFullForecast(data), [data])
+  // Last ~60 closes for context left of "Today" (chart still renders without them).
+  const { data: bars } = useQuery({
+    queryKey: ['forecast-history', symbol],
+    queryFn: () => fetchPrices(symbol),
+    enabled: !!symbol,
+    staleTime: 30 * 60 * 1000,
+    retry: 0,
+  })
+  const history = useMemo(() => recentCloses(bars, data?.as_of), [bars, data?.as_of])
   // Columns follow the panel's own width (it sits in a narrow column on some
   // layouts): 4 in a row when each card gets ~220px, else 2, else 1.
   const [setGridEl, gridW] = useWidth<HTMLDivElement>(960)
@@ -332,13 +281,17 @@ export default function ForecastPanel({ symbol }: { symbol: string }) {
       ) : (
         <>
           <div className="rounded-2xl border border-line-subtle bg-surface-raised/30 p-3 sm:p-4">
-            <FanChart data={data} />
-            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 px-1 text-[11px] text-fg-muted">
-              <span className="flex items-center gap-1.5"><span className="w-4 border-t-2 border-coral" />Median path</span>
-              <span className="flex items-center gap-1.5"><span className="h-2.5 w-4 rounded-sm bg-indigo-400/30" />80% range</span>
-              <span className="flex items-center gap-1.5"><span className="h-2.5 w-4 rounded-sm bg-blue-400/15" />95% range</span>
+            <ForecastChart data={data} history={history} />
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11px] text-fg-muted">
+              <span className="flex items-center gap-1.5"><span className="w-4 border-t-2 border-fg-secondary" />Close</span>
+              <span className="flex items-center gap-1.5"><span className="w-4 border-t-2 border-coral" />Centre of range</span>
+              <span className="flex items-center gap-1.5">
+                <span className="flex h-2.5 w-6 overflow-hidden rounded-sm">
+                  <span className="flex-1 bg-indigo-400/35" /><span className="flex-1 bg-indigo-400/25" /><span className="flex-1 bg-indigo-400/15" />
+                </span>50 / 80 / 95% range
+              </span>
               <span className="flex items-center gap-1.5"><span className="w-4 border-t border-dashed border-fg-muted" />{bench} (no change)</span>
-              <span className="flex items-center gap-1.5"><span className="h-3 border-l border-dashed border-coral/60" />Horizons below</span>
+              <span className="ml-auto hidden text-fg-muted sm:inline">Hover, drag or use ← → to read values</span>
             </div>
           </div>
 

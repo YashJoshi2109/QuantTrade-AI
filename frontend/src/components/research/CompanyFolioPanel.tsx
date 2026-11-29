@@ -17,6 +17,7 @@ import {
 import { useId, useState } from 'react'
 import type { CompanyOfficer, TickerInfo } from '@/app/api/quotes/ticker/route'
 import { sanitizeTickerInfo } from '@/lib/fundamentalSanity'
+import { PriceContextCards } from './PriceContextCards'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { TONE_TEXT, type Tone } from '@/lib/toneClasses'
@@ -343,23 +344,15 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
     !!(info.target_low && isFinite(info.target_low)) ||
     !!(info.target_price && isFinite(info.target_price))
 
-  const priceTargetStrip = [
-    { label: '52W High', value: info.week_52_high ? `$${fmtNum(info.week_52_high)}` : '—' },
-    { label: '52W Low', value: info.week_52_low ? `$${fmtNum(info.week_52_low)}` : '—' },
-    { label: 'Avg Volume', value: info.avg_volume ? `${(info.avg_volume / 1e6).toFixed(1)}M` : '—' },
-    { label: 'Div Yield', value: fmtPct(info.dividend_yield) },
-    { label: 'Div Rate', value: info.dividend_rate ? `$${fmtNum(info.dividend_rate)}` : '—' },
-    ...(hasAnalystPriceTargets
-      ? [
-          { label: 'Target High', value: info.target_high ? `$${fmtNum(info.target_high)}` : '—' },
-          { label: 'Target Low', value: info.target_low ? `$${fmtNum(info.target_low)}` : '—' },
-          {
-            label: 'Target Avg',
-            value: info.target_price ? `$${fmtNum(info.target_price)}` : '—',
-            highlight: true as const,
-          },
-        ]
-      : []),
+  // Price context (52W range, analyst targets) is drawn by PriceContextCards;
+  // these are the remaining plain values, shown as tiles when present.
+  const contextTiles = [
+    { label: 'Avg volume', value: info.avg_volume ? `${(info.avg_volume / 1e6).toFixed(1)}M` : '—',
+      hint: 'Shares traded on an average day. Higher means easier to buy or sell without moving the price.' },
+    { label: 'Dividend yield', value: fmtPct(info.dividend_yield),
+      hint: 'Yearly dividends as a % of the share price.' },
+    { label: 'Dividend rate', value: info.dividend_rate ? `$${fmtNum(info.dividend_rate)}` : '—',
+      hint: 'Dividends paid per share over a year.' },
   ].filter((m) => !isMissingStatDisplay(m.value))
 
   const bottomCardsCount =
@@ -624,34 +617,18 @@ export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = 
             </div>
           )}
 
-          {priceTargetStrip.length > 0 && (
-            <div
-              className={cn(
-                'grid divide-x divide-y divide-line-subtle border-t border-line-subtle',
-                compact
-                  ? 'grid-cols-2'
-                  : priceTargetStrip.length <= 4
-                  ? 'grid-cols-2 sm:grid-cols-4'
-                  : priceTargetStrip.length <= 6
-                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-                    : 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8',
-              )}
-            >
-              {priceTargetStrip.map((m) => (
-              <div key={m.label} className="flex flex-col gap-0.5 p-3">
-                <span className="text-[9px] uppercase tracking-wider text-fg-muted">{m.label}</span>
-                <span
-                  className={cn(
-                    'font-mono text-xs font-bold',
-                    (m as { highlight?: boolean }).highlight ? 'text-[#007AFF]' : 'text-fg-primary',
-                  )}
-                >
-                  {m.value}
-                </span>
-              </div>
-              ))}
-            </div>
-          )}
+          <div className="border-t border-line-subtle">
+            <PriceContextCards
+              price={info.price}
+              week52Low={info.week_52_low}
+              week52High={info.week_52_high}
+              targetLow={hasAnalystPriceTargets ? info.target_low : null}
+              targetHigh={hasAnalystPriceTargets ? info.target_high : null}
+              targetAvg={hasAnalystPriceTargets ? info.target_price : null}
+              recommendation={info.recommendation}
+              tiles={contextTiles}
+            />
+          </div>
           {hiddenFields.length > 0 && (
             <p
               data-testid="folio-hidden-fields"
