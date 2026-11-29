@@ -26,6 +26,7 @@ import {
   dividendRowKey,
   dividendsCsv,
   filterDividendRows,
+  fmtBarMoney,
   fmtMoney,
   fmtPerShare,
   fmtShortDate,
@@ -277,7 +278,7 @@ export function IncomeChart({ data, compact = false }: { data: IncomeResponse; c
           return (
             <div key={m.month} className="group flex h-full min-w-0 flex-col items-center justify-end" title={title}>
               <span className={`mb-1 truncate tabular-nums text-fg-secondary ${compact ? 'text-[8px]' : 'text-[10px]'}`}>
-                {m.total > 0 ? (compact ? `$${Math.round(m.total)}` : fmtMoney(m.total, 0)) : '—'}
+                {m.total > 0 ? fmtBarMoney(m.total) : '—'}
               </span>
               <div
                 className={`cal-grow-y w-full rounded-t-md bg-gradient-to-t from-sky-600/80 to-sky-400/80 transition-opacity group-hover:opacity-100 dark:from-sky-500/70 dark:to-cyan-300/70 ${m.month === thisMonth ? 'opacity-100' : 'opacity-85'}`}

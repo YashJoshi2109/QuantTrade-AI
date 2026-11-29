@@ -435,7 +435,12 @@ def month_keys(today: date, count: int = 12) -> List[str]:
 
 def regular_amount(amounts: List[float]) -> Optional[float]:
     """Latest regular payment; a one-off special (>1.5x or <0.5x the median of the
-    previous up to 4 payments) falls back to that median."""
+    previous up to 4 payments) falls back to that median.
+
+    A raise or cut is not a special once it has been paid twice: when the payment
+    before the latest matches it (within 5%), the latest is the new regular level.
+    Without this a large raise (NVDA $0.01 -> $0.25 in 2026) kept projecting the
+    old amount until four payments at the new level outvoted the median."""
     if not amounts:
         return None
     last = amounts[-1]
@@ -444,6 +449,8 @@ def regular_amount(amounts: List[float]) -> Optional[float]:
         return last
     med = statistics.median(prev)
     if med > 0 and (last > 1.5 * med or last < 0.5 * med):
+        if last > 0 and abs(amounts[-2] - last) <= 0.05 * last:
+            return last
         return med
     return last
 

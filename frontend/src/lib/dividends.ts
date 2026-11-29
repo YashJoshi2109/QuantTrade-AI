@@ -95,6 +95,18 @@ export function fmtMoney(v: number | null | undefined, digits = 2): string {
   return `$${v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
 }
 
+/**
+ * Short label for a monthly income bar. Never rounds a real amount down to "$0":
+ * cents under $100 ($0.10, $12.50), whole dollars to $1k ($245), then $1.2k.
+ */
+export function fmtBarMoney(v: number | null | undefined): string {
+  if (!finite(v)) return DASH
+  const a = Math.abs(v)
+  if (a >= 1000) return `$${(v / 1000).toLocaleString('en-US', { maximumFractionDigits: a >= 10000 ? 0 : 1 })}k`
+  if (a >= 100) return `$${Math.round(v).toLocaleString('en-US')}`
+  return fmtMoney(v, 2)
+}
+
 /** Per-share dividend amounts can be tiny (0.0675): show up to 4 decimals. */
 export function fmtPerShare(v: number | null | undefined): string {
   if (!finite(v)) return DASH
