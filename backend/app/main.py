@@ -669,12 +669,14 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
             return response
 
         path = request.url.path
-        for cache_path, max_age in self.CACHE_PATHS.items():
-            if path.startswith(cache_path):
-                response.headers["Cache-Control"] = (
-                    f"public, max-age={max_age}, stale-while-revalidate={max_age * 2}"
-                )
-                break
+        # Paths the Redis cache serves use its TTL policy (per feed, market-hours
+        # aware), so browser and server caches agree; this map covers the rest.
+        from app.middleware.redis_cache import _get_ttl
+        max_age = _get_ttl(path) if path.startswith("/api/v1/monitor/") else None
+        if max_age is None:
+            max_age = next((a for p, a in self.CACHE_PATHS.items() if path.startswith(p)), None)
+        if max_age is not None:
+            response.headers["Cache-Control"] = f"public, max-age={max_age}, stale-while-revalidate={max_age * 2}"
 
         return response
 
