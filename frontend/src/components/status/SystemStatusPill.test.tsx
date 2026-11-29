@@ -106,4 +106,26 @@ describe('SystemStatusPill', () => {
     await waitFor(() => expect(pill.getAttribute('data-escalated')).toBe('true'))
     expect(pill.textContent).toContain('Degraded: 2')
   })
+  it('banner variant takes no space while quiet (no empty row above mobile pages)', async () => {
+    mockPath = '/glossary'
+    const { container } = wrap(<SystemStatusPill variant="banner" />)
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    await act(async () => {})
+    expect(screen.queryByTestId('system-status-banner')).toBeNull()
+    expect(screen.queryByTestId('system-status-pill')).toBeNull()
+    expect((container.firstChild as HTMLElement).children.length).toBe(0)
+  })
+
+  it('banner variant is a full-width labelled strip when the page is affected', async () => {
+    fetchMock.mockImplementation(async () => new Response('bad gateway', { status: 502 }))
+    wrap(<SystemStatusPill variant="banner" />)
+    const banner = await screen.findByTestId('system-status-banner')
+    await waitFor(() => expect(banner.getAttribute('data-state')).toBe('down'))
+    expect(banner.className).toContain('w-full')
+    expect(banner.textContent).toContain('Outage: status API unreachable')
+    await act(async () => {
+      fireEvent.click(banner)
+    })
+    expect(screen.getByRole('dialog', { name: 'System status' })).toBeTruthy()
+  })
 })

@@ -1,5 +1,6 @@
 'use client'
 
+import MobileAppBar from './MobileAppBar'
 import { useState } from 'react'
 import Link from 'next/link'
 import {
@@ -61,10 +62,10 @@ export default function MobileHelp() {
 
   return (
     <div className="space-y-4 pb-4">
-      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
+      <MobileAppBar className="px-5">
         <PageHeading mobile className="text-xl font-semibold text-fg-primary">Help Center</PageHeading>
         <p className="text-[11px] text-fg-secondary">Find answers fast.</p>
-      </header>
+      </MobileAppBar>
 
       <section className="px-1">
         <div className="relative">

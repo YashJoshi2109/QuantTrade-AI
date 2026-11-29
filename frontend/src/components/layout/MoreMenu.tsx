@@ -34,6 +34,8 @@ import { getSubscriptionStatus, SubscriptionStatus } from '@/lib/api'
 import { useIntentPrefetch } from '@/lib/intentPrefetch'
 import { tapFeedback } from '@/lib/motion'
 import { BottomSheet } from '@/components/motion/BottomSheet'
+import { useSystemStatus } from '@/components/status/SystemStatusProvider'
+import { STATE_DOT, pillView } from '@/lib/systemStatus'
 
 interface MoreMenuProps {
   open: boolean
@@ -49,6 +51,24 @@ interface MenuItemProps {
   badgeColor?: string
   danger?: boolean
   onClick?: () => void
+}
+
+/** Mobile home of the quiet status dot: the page-top strip only appears on trouble. */
+function StatusMenuItem() {
+  const { data, failed } = useSystemStatus()
+  const view = pillView(data, failed)
+  return (
+    <MenuItem
+      icon={
+        <span className="flex h-4 w-4 items-center justify-center" aria-hidden>
+          <span className={cn('h-2.5 w-2.5 rounded-full', view.tone === 'unknown' ? 'bg-slate-400' : STATE_DOT[view.tone])} />
+        </span>
+      }
+      title="System status"
+      description={view.label}
+      href="/status"
+    />
+  )
 }
 
 function MenuItem({
@@ -333,6 +353,7 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               description="Product scope, data sources, and contact."
               href="/about"
             />
+            <StatusMenuItem />
             <MenuItem
               icon={<HelpCircle className="w-4 h-4 text-cyan-400" />}
               title="Help Center"

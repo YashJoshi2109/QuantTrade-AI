@@ -2876,3 +2876,10 @@ html .auth-surface { background-color: var(--auth-bg) !important; }
   .animate-ticker-tape { animation: none !important; }
   *:has(> .animate-ticker-tape) { overflow-x: auto !important; }
 }
+
+/* A page with its own pinned app bar (MobileAppBar / CollapsingHeader) pads the
+   top safe area and shows the status strip inside that bar, so the shell's
+   standalone status row would only add a second inset above it. */
+body:has([data-appbar]) .mobile-statusbar {
+  display: none;
+}

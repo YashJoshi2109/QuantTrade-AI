@@ -19,13 +19,17 @@ interface MobileLayoutProps {
   embedded?: boolean
 }
 
-/** Status control row shown above every mobile page. */
+/**
+ * Top of mobile pages without their own app bar: the safe-area inset plus,
+ * only while a service the page depends on is degraded or down, a full-width
+ * status strip. When all is well it is just the inset (the quiet status lives
+ * in the More menu). Pages with a MobileAppBar/CollapsingHeader hide this row
+ * entirely: the bar pads the inset itself and carries the strip.
+ */
 export function MobileStatusBar() {
   return (
-    <div className="pt-safe">
-      <div className="flex items-center justify-end px-2">
-        <SystemStatusPill />
-      </div>
+    <div className="mobile-statusbar pt-safe">
+      <SystemStatusPill variant="banner" className="px-4 empty:hidden" />
     </div>
   )
 }

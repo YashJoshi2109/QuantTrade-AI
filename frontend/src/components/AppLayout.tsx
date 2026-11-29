@@ -41,6 +41,7 @@ import MarketTicker from './MarketTicker'
 import SiteFooter from './SiteFooter'
 import BottomNav from './layout/BottomNav'
 import { MobileStatusBar } from './layout/MobileLayout'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import HelpDialog from './HelpDialog'
 import { getSubscriptionStatus } from '@/lib/api'
 import GlobalSearch from '@/components/search/GlobalSearch'
@@ -151,8 +152,12 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
     setMobileMenuOpen(false)
   }, [pathname])
 
-  // Dynamic widths for responsive layout
-  const sidebarWidth = sidebarCollapsed ? '5rem' : '14rem'
+  // Tablet (md..lg): the sidebar is always the 5rem icon rail, so 768-1023px
+  // keeps a persistent nav (the BottomNav is phone-only). The saved preference
+  // applies from lg up. Width comes from CSS classes so there is no layout
+  // shift before this query resolves; JS only decides whether labels render.
+  const isTablet = useMediaQuery('(min-width: 768px) and (max-width: 1023.98px)')
+  const railOnly = sidebarCollapsed || isTablet
 
   const isGameActive = pathname?.startsWith('/game')
 
@@ -215,7 +220,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
           {/* Menu Button */}
           <button
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className={`${!hideSidebar ? 'lg:hidden' : ''} p-2 rounded-lg hover:bg-surface-raised/50 text-fg-muted hover:text-fg-primary transition-colors`}
+            className={`${!hideSidebar ? 'md:hidden' : ''} p-2 rounded-lg hover:bg-surface-raised/50 text-fg-muted hover:text-fg-primary transition-colors`}
             aria-label="Toggle menu"
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -295,7 +300,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
       {/* Mobile Menu Overlay */}
       {mobileMenuOpen && (
         <div 
-          className={`fixed inset-0 bg-black/50 z-40 ${!hideSidebar ? 'lg:hidden' : ''}`} 
+          className={`fixed inset-0 bg-black/50 z-40 ${!hideSidebar ? 'md:hidden' : ''}`} 
           onClick={() => setMobileMenuOpen(false)}
         />
       )}
@@ -304,14 +309,13 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
       <aside 
         className={`fixed left-0 top-14 md:top-[6.25rem] bottom-0 z-40 transition-all duration-300 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        } ${!hideSidebar ? 'lg:translate-x-0' : ''}`}
-          style={{ width: sidebarWidth }}
+        } ${!hideSidebar ? 'md:translate-x-0' : ''} w-[14rem] md:w-[5rem] ${sidebarCollapsed ? '' : 'lg:w-[14rem]'}`}
         >
           <div className="absolute inset-0 bg-chrome/95 backdrop-blur-xl border-r border-line-subtle" />
           <div className="relative h-full flex flex-col overflow-hidden">
             {/* Navigation */}
             <nav className="flex-1 p-4 overflow-y-auto">
-              {!sidebarCollapsed && <div className="hud-label mb-4 px-2">Navigation</div>}
+              {!railOnly && <div className="hud-label mb-4 px-2">Navigation</div>}
               <ul className="space-y-1">
                 {menuItems.map((item) => {
                   const Icon = item.icon
@@ -321,7 +325,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                     <li key={item.id}>
                       <IntentLink
                         href={item.href}
-                        className={`relative w-full flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-3'} px-4 py-3 rounded-xl transition-all group ${
+                        className={`relative w-full flex items-center ${railOnly ? 'justify-center' : 'gap-3'} px-4 py-3 rounded-xl transition-all group ${
                           isAmber
                             ? isActive
                               ? 'bg-amber-500/15 border border-amber-500/30 text-amber-300'
@@ -330,13 +334,13 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                             ? 'bg-gradient-to-r from-blue-500/20 to-cyan-500/10 text-white'
                             : 'text-fg-muted hover:text-fg-primary hover:bg-surface-raised/50'
                         }`}
-                        title={sidebarCollapsed ? item.label : undefined}
+                        title={railOnly ? item.label : undefined}
                       >
-                        {isActive && !sidebarCollapsed && !isAmber && (
+                        {isActive && !railOnly && !isAmber && (
                           <div className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-8 bg-gradient-to-b from-blue-400 to-cyan-400 rounded-r-full" />
                         )}
                         <Icon className={`w-5 h-5 ${isAmber ? (isActive ? 'text-amber-400' : 'group-hover:text-amber-400') : isActive ? 'text-blue-400' : 'group-hover:text-blue-400'} transition-colors`} />
-                        {!sidebarCollapsed && (
+                        {!railOnly && (
                           <>
                             <span className="min-w-0 truncate whitespace-nowrap font-medium text-sm">{item.label}</span>
                             {(item as { badge?: string }).badge && (
@@ -350,7 +354,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                           </>
                         )}
                       </IntentLink>
-                      {item.id === 'community' && pathname?.startsWith('/community') && !sidebarCollapsed && (
+                      {item.id === 'community' && pathname?.startsWith('/community') && !railOnly && (
                         <div className="ml-8 mt-1 space-y-0.5">
                           {[
                             { label: 'Feed', href: '/community', icon: MessageCircle },
@@ -384,10 +388,10 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
             </nav>
 
             {/* User Profile */}
-            <div className={`p-4 border-t border-line-subtle/50 ${sidebarCollapsed ? 'flex justify-center' : ''}`}>
+            <div className={`p-4 border-t border-line-subtle/50 ${railOnly ? 'flex justify-center' : ''}`}>
               {isAuthenticated && user ? (
-                <div className={`hud-card p-3 flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-3'}`}>
-                  <div className="relative" title={sidebarCollapsed ? (user.username || user.full_name || undefined) : undefined}>
+                <div className={`hud-card p-3 flex items-center ${railOnly ? 'justify-center' : 'gap-3'}`}>
+                  <div className="relative" title={railOnly ? (user.username || user.full_name || undefined) : undefined}>
                     {user.avatar_url ? (
                       <img src={user.avatar_url} alt={user.username} className="w-10 h-10 rounded-xl object-cover" />
                     ) : (
@@ -399,7 +403,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                     )}
                     <div className="absolute -bottom-1 -right-1 w-4 h-4 bg-green-500 rounded-full border-2 border-[#0d1321]" />
                   </div>
-                  {!sidebarCollapsed && (
+                  {!railOnly && (
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-bold text-white truncate">{user.username || user.full_name}</div>
                       <button 
@@ -413,11 +417,11 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                   )}
                 </div>
               ) : (
-                <IntentLink href="/auth" className={`hud-card p-3 flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-3'} hover:border-blue-500/30 transition-all`} title={sidebarCollapsed ? 'Sign In' : undefined}>
+                <IntentLink href="/auth" className={`hud-card p-3 flex items-center ${railOnly ? 'justify-center' : 'gap-3'} hover:border-blue-500/30 transition-all`} title={railOnly ? 'Sign In' : undefined}>
                   <div className="w-10 h-10 rounded-xl bg-surface-raised flex items-center justify-center">
                     <LogIn className="w-5 h-5 text-blue-400" />
                   </div>
-                  {!sidebarCollapsed && (
+                  {!railOnly && (
                     <div className="flex-1">
                       <div className="text-sm font-bold text-white">Sign In</div>
                       <div className="text-xs text-fg-muted">Access all features</div>
@@ -438,7 +442,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
       <main 
         data-main-content=""
         tabIndex={-1}
-        className={`pb-[var(--bottom-nav-h)] md:pb-0 md:pt-[6.25rem] min-h-screen focus:outline-none transition-all duration-300 ${hideSidebar ? 'lg:ml-0' : sidebarCollapsed ? 'lg:ml-[5rem]' : 'lg:ml-[14rem]'}`}
+        className={`pb-[var(--bottom-nav-h)] md:pb-0 md:pt-[6.25rem] min-h-screen focus:outline-none transition-all duration-300 ${hideSidebar ? '' : sidebarCollapsed ? 'md:ml-[5rem]' : 'md:ml-[5rem] lg:ml-[14rem]'}`}
       >
         <div className="h-full overflow-y-auto px-4 md:px-6 py-4 md:py-6">
           {children}
