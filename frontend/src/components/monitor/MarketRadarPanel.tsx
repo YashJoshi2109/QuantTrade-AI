@@ -143,7 +143,7 @@ export default function MarketRadarPanel() {
                     </span>
                   </div>
                 </div>
-                <span className="text-[10px] text-emerald-500/60 font-mono">alternative.me</span>
+                <span className="text-[10px] text-emerald-700 dark:text-emerald-500/60 font-mono">alternative.me</span>
               </div>
             </div>
           )}

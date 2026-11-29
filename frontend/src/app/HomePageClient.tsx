@@ -360,7 +360,7 @@ function ContinentTabBar({
         onClick={() => onChange(c.id)}
         aria-pressed={active === c.id}
         className={`relative shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors ${
-          active === c.id ? 'text-white' : 'text-fg-muted hover:text-fg-primary hover:bg-surface-hover'
+          active === c.id ? 'text-[#fff]' : 'text-fg-muted hover:text-fg-primary hover:bg-surface-hover'
         }`}
       >
         {active === c.id && <TabIndicator className="rounded-md bg-[#007AFF] shadow-lg shadow-[rgba(0,122,255,0.25)]" />}
