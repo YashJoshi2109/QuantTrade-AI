@@ -54,7 +54,7 @@ export default function OutlookDesktop() {
                 <ProbabilityPanel symbol={sym} />
                 <PerceptionPanel symbol={sym} />
               </div>
-              <EarningsPanel symbol={sym} />
+              <EarningsPanel symbol={sym} onPickSymbol={c.setSymbol} />
               <Disclaimer />
             </div>
           )}

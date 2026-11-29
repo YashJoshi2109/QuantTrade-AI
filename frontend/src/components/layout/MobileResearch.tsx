@@ -278,8 +278,8 @@ export default function MobileResearch() {
           refresh) is part of the header and slides away on scroll-down, so
           nothing floats over the chart axis. */}
       <CollapsingHeader
-        titleClassName="-mx-4 px-4 pb-2.5 pt-safe"
-        secondaryClassName="-mx-4 !mt-0 px-4 py-2"
+        titleClassName="pb-2.5"
+        secondaryClassName="!mt-0 py-2"
         secondaryProps={{ 'data-testid': 'mobile-action-bar' }}
         title={
           <>

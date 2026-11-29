@@ -531,13 +531,13 @@ function MonitorDesktop() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, ease: 'easeOut' }}
             >
+              {/* lg+: Events | Globe | Impact. Tablet (md..lg, ~740px beside the rail):
+                  the globe spans the row first, events and impact share the row below;
+                  the fixed 3-column template squeezed the globe to ~80px there. */}
               <div
-                className="grid gap-4"
-                style={{
-                  gridTemplateColumns: globeExpanded
-                    ? '1fr'
-                    : 'minmax(260px, 0.85fr) minmax(0, 1.5fr) minmax(300px, 1fr)',
-                }}
+                className={globeExpanded
+                  ? 'grid gap-4 grid-cols-1'
+                  : 'grid gap-4 grid-cols-2 lg:grid-cols-[minmax(260px,0.85fr)_minmax(0,1.5fr)_minmax(300px,1fr)]'}
               >
                 {/* LEFT: Live events feed */}
                 {!globeExpanded && (
@@ -556,7 +556,7 @@ function MonitorDesktop() {
                 )}
 
                 {/* CENTER: Globe / Flat Map */}
-                <div className="relative bg-surface-base border border-line-subtle rounded-2xl overflow-hidden" style={{ height: globeExpanded ? '620px' : '540px' }}>
+                <div className={`relative bg-surface-base border border-line-subtle rounded-2xl overflow-hidden ${globeExpanded ? '' : 'col-span-2 order-first lg:col-span-1 lg:order-none'}`} style={{ height: globeExpanded ? '620px' : '540px' }}>
                   {/* Expand button */}
                   <div className="absolute top-3 right-3 z-20">
                     <button onClick={() => setGlobeExpanded(e => !e)} className="mac-btn mac-btn-icon" aria-label={globeExpanded ? 'Shrink' : 'Expand'}>
@@ -745,7 +745,7 @@ function MonitorMobile() {
       <div className="flex flex-col min-h-screen bg-surface-base">
         {/* Header: title row pinned; stats + section tabs collapse on scroll-down */}
         <CollapsingHeader
-          titleClassName="px-4 pt-3 pb-2"
+          titleClassName="px-8 pb-2"
           title={
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
@@ -923,8 +923,8 @@ function MonitorMobile() {
 export default function MonitorPage() {
   return (
     <>
-      <div className="hidden lg:block"><MonitorDesktop /></div>
-      <div className="lg:hidden"><MonitorMobile /></div>
+      <div className="hidden md:block"><MonitorDesktop /></div>
+      <div className="md:hidden"><MonitorMobile /></div>
     </>
   )
 }

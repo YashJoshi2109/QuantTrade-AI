@@ -401,7 +401,9 @@ def test_read_api_empty_and_published(db):
     app.include_router(briefs.router, prefix="/api/v1")
     app.dependency_overrides[get_db] = lambda: db
     c = TestClient(app)
-    assert c.get("/api/v1/briefs/AAPL").json() == {"status": "none", "symbol": "AAPL"}
+    empty = c.get("/api/v1/briefs/AAPL").json()
+    assert empty["status"] == "none" and empty["symbol"] == "AAPL"
+    assert set(empty["pipeline"]) >= {"enabled", "next_run_at"}
     db.add(StockBrief(symbol="AAPL", status="published", as_of=datetime.now(timezone.utc), model="claude-haiku-5-5",
                       input_hash="x", bullets_json=[{"topic": "happening", "text": "Up 1.25%.", "citations": ["quote:AAPL"]}],
                       changed_json={"text": "First summary for this stock.", "citations": []},
@@ -412,3 +414,24 @@ def test_read_api_empty_and_published(db):
     body = r.json()
     assert body["status"] == "ok" and body["bullets"][0]["citations"][0]["kind"] == "quote"
     assert "public" in r.headers["cache-control"]
+
+
+def test_pipeline_status_says_when_the_next_run_is(monkeypatch):
+    """The empty state must not promise a nightly summary when the job is off,
+    and must say when the next run is when it is on (Mon-Fri 22:30 UTC)."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.delenv("STOCK_BRIEFS_ENABLED", raising=False)
+    off = sb.pipeline_status(now=datetime(2026, 11, 28, 4, 0, tzinfo=timezone.utc))
+    assert off == {"enabled": False, "next_run_at": None}
+
+    monkeypatch.setenv("STOCK_BRIEFS_ENABLED", "1")
+    monkeypatch.setenv("STOCK_BRIEF_NIGHTLY_BUDGET_USD", "0")          # no budget = still off
+    assert sb.pipeline_status(now=datetime(2026, 11, 28, 4, 0, tzinfo=timezone.utc))["enabled"] is False
+
+    monkeypatch.setenv("STOCK_BRIEF_NIGHTLY_BUDGET_USD", "0.5")
+    sat = sb.pipeline_status(now=datetime(2026, 11, 28, 4, 0, tzinfo=timezone.utc))      # Saturday
+    assert sat == {"enabled": True, "next_run_at": "2026-11-30T22:30:00+00:00"}       # -> Monday
+    mon_before = sb.pipeline_status(now=datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc))
+    assert mon_before["next_run_at"] == "2026-11-30T22:30:00+00:00"
+    fri_after = sb.pipeline_status(now=datetime(2026, 12, 4, 23, 0, tzinfo=timezone.utc))
+    assert fri_after["next_run_at"] == "2026-12-07T22:30:00+00:00"

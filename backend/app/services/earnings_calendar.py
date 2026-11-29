@@ -440,6 +440,44 @@ def _finnhub_symbol_sync(symbol: str, start: str, end: str) -> Optional[List[dic
     return parse_finnhub_earnings(data)
 
 
+def yf_upcoming_rows(symbol: str, df: Any, start: str, end: str) -> List[dict]:
+    """Future report dates (no reported EPS yet) from a yfinance earnings_dates frame,
+    within [start, end]. The timestamp's hour gives bmo (< 12:00 ET) / amc (>= 16:00)."""
+    out: List[dict] = []
+    if df is None or not hasattr(df, "iterrows"):
+        return out
+    for ts, row in df.iterrows():
+        if _finite(row.get("Reported EPS")) is not None or not hasattr(ts, "date"):
+            continue
+        # Read date and hour in ET: a UTC-indexed frame would put a 9:30 ET open
+        # report at 13-14h (no bmo/amc) and can roll the date near midnight.
+        if getattr(ts, "tzinfo", None) is not None and hasattr(ts, "tz_convert"):
+            ts = ts.tz_convert("America/New_York")
+        d = ts.date().isoformat()
+        if not (start <= d <= end):
+            continue
+        h = getattr(ts, "hour", None)
+        hour = "bmo" if h is not None and 0 < h < 12 else "amc" if h is not None and h >= 16 else None
+        out.append({"symbol": symbol, "date": d, "hour": hour, "eps_estimate": _finite(row.get("EPS Estimate"))})
+    return sorted(out, key=lambda r: r["date"])
+
+
+def _yf_next_sync(symbol: str, start: str, end: str) -> Optional[List[dict]]:
+    import yfinance as yf
+
+    try:
+        df = yf.Ticker(symbol).get_earnings_dates(limit=8)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("yfinance next earnings %s failed: %s", symbol, exc)
+        return None
+    return yf_upcoming_rows(symbol, df, start, end)
+
+
+#: Per-symbol lookups (Finnhub, yfinance) are cheap and may look a full quarter ahead;
+#: only the market-wide window fetch is limited to MAX_WINDOW_DAYS.
+MAX_NEXT_HORIZON_DAYS = 120
+
+
 async def next_earnings(
     symbol: str,
     *,
@@ -447,24 +485,35 @@ async def next_earnings(
     horizon_days: int = 30,
     symbol_fn: Optional[Callable[[str, str, str], Optional[List[dict]]]] = None,
     window_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+    yf_fn: Optional[Callable[[str, str, str], Optional[List[dict]]]] = None,
 ) -> Optional[dict]:
     """
     Next scheduled earnings for one symbol within ``horizon_days`` (None if unknown).
     Finnhub's per-symbol query first (precise, includes the hour), then the shared
-    market-wide window (which the /earnings page and the alerts job also warm).
+    market-wide window (which the /earnings page and the alerts job also warm), then
+    yfinance's per-symbol upcoming date when the horizon reaches past that window.
+
+    The window used to clamp every lookup to 30 days, so a quarterly reporter more
+    than a month out (AAPL ~62 days on 2026-11-28) came back as "none scheduled".
     """
     from app.services.redis_cache_service import cache_service
 
     symbol = _norm_symbol(symbol)
     today = today or today_et()
-    end = today + timedelta(days=min(horizon_days, MAX_WINDOW_DAYS - 1))
+    horizon = max(1, min(horizon_days, MAX_NEXT_HORIZON_DAYS))
+    end = today + timedelta(days=horizon)
+    win_end = today + timedelta(days=min(horizon, MAX_WINDOW_DAYS - 1))
     symbol_fn = symbol_fn or _finnhub_symbol_sync
     window_fn = window_fn or fetch_window
+    yf_fn = yf_fn or _yf_next_sync
 
-    key = f"qt:earn:next:{symbol}:{today.isoformat()}"
+    key = f"qt:earn:next:v2:{symbol}:{horizon}:{today.isoformat()}"
     cached = await cache_service.get(key)
     if isinstance(cached, dict):
         return cached.get("event")
+
+    def within(ev: Optional[dict]) -> Optional[dict]:
+        return ev if ev and ev["date"] <= end.isoformat() else None
 
     event: Optional[dict] = None
     try:
@@ -473,12 +522,22 @@ async def next_earnings(
         logger.exception("Finnhub next earnings failed for %s", symbol)
         rows = None
     if rows:
-        event = next_event_map(merge_earnings(rows, []), today).get(symbol)
+        event = within(next_event_map(merge_earnings(rows, []), today).get(symbol))
     if event is None:
-        window = await window_fn(today, end, today=today)
-        event = next_event_map(window["rows"], today).get(symbol)
+        window = await window_fn(today, win_end, today=today)
+        event = within(next_event_map(window["rows"], today).get(symbol))
+    if event is None and horizon > MAX_WINDOW_DAYS - 1:
+        try:
+            yrows = await asyncio.to_thread(yf_fn, symbol, today.isoformat(), end.isoformat())
+        except Exception:  # noqa: BLE001
+            yrows = None
+        if yrows:
+            event = within(next_event_map(yrows, today).get(symbol))
     # Cache the answer (including "none known") for an hour.
-    await cache_service.set(key, {"event": event}, TTL_FUTURE)
+    # A long-horizon "none" (funds, or no date published yet) is kept 6h so the
+    # yfinance fallback is not re-scraped on every Outlook view.
+    ttl = TTL_FUTURE if event is not None or horizon <= MAX_WINDOW_DAYS - 1 else max(TTL_FUTURE, 6 * 3600)
+    await cache_service.set(key, {"event": event}, ttl)
     return event
 
 

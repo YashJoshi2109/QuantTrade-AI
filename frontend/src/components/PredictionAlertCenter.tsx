@@ -72,7 +72,13 @@ export default function PredictionAlertCenter({ className }: { className?: strin
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full z-50 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line-default bg-chrome shadow-theme-lg">
+        // Phones: the bell sits mid-header, so a right-anchored 20rem panel ran off the
+        // left edge. Below md it is pinned to the 16px screen gutters instead (top stays
+        // auto, i.e. right under the bell); from md up it is the anchored popover.
+        // The header's backdrop-filter makes it the containing block for `fixed`, so
+        // inset-x-4 is measured from the header: it lines up with the screen gutters
+        // only because the home app bar is full-bleed (MobileAppBar bleed, the default).
+        <div className="fixed inset-x-4 z-50 mt-2 rounded-xl border border-line-default bg-chrome shadow-theme-lg md:absolute md:inset-x-auto md:right-0 md:top-full md:w-80">
           <div className="flex items-center justify-between border-b border-line-subtle px-3 py-2">
             <span className="text-xs font-semibold text-fg-primary">Signal alerts</span>
             <span className="text-[11px] text-fg-muted">Updates every 90s</span>

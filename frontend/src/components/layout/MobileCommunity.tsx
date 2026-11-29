@@ -259,9 +259,10 @@ export default function MobileCommunity() {
     <div className="space-y-0 pb-4">
       {/* Header: title row pinned; sort tabs and filters collapse on scroll-down */}
       <CollapsingHeader
-        titleClassName="pt-safe"
+        titleClassName="pb-1"
+        secondaryClassName="px-0"
         title={
-        <div className="flex items-center justify-between px-4 py-1.5">
+        <div className="flex items-center justify-between py-1.5">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500/20 to-purple-500/20 border border-blue-500/20 flex items-center justify-center">
               <MessageCircle className="w-4 h-4 text-blue-600 dark:text-blue-400" />

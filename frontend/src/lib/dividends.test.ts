@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   barFractions,
+  fmtBarMoney,
   fmtMoney,
   fmtPerShare,
   fmtShortDate,
@@ -48,6 +49,16 @@ describe('income chart math', () => {
     expect(barFractions([53.7, 0, 26.85])).toEqual([1, 0, 0.5])
     expect(barFractions([0, 0])).toEqual([0, 0])
     expect(barFractions([NaN, 10])).toEqual([0, 1])
+  })
+
+  it('labels small monthly income with cents, never "$0"', () => {
+    expect(fmtBarMoney(0.1)).toBe('$0.10')
+    expect(fmtBarMoney(2.5)).toBe('$2.50')
+    expect(fmtBarMoney(99.99)).toBe('$99.99')
+    expect(fmtBarMoney(245.4)).toBe('$245')
+    expect(fmtBarMoney(1234)).toBe('$1.2k')
+    expect(fmtBarMoney(25300)).toBe('$25k')
+    expect(fmtBarMoney(null)).toBe('—')
     expect(sumMonths([{ total: 53.7 }, { total: 32.54 }, { total: 29.9 }])).toBe(116.14)
     expect(sumMonths([{ total: 0.1 }, { total: 0.2 }])).toBe(0.3)
   })

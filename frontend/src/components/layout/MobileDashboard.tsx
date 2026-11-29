@@ -1,5 +1,7 @@
 'use client'
 
+import MobileAppBar from './MobileAppBar'
+import { TONE_TEXT } from '@/lib/toneClasses'
 import { useMemo, useState, useRef, useEffect, useCallback } from 'react'
 import MobileSearchSheet from '@/components/search/MobileSearchSheet'
 import Link from 'next/link'
@@ -189,9 +191,9 @@ export default function MobileDashboard() {
   const topSectors = sectors?.slice(0, 6) ?? []
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header */}
-      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
+      <MobileAppBar className="px-5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div className="h-9 w-9 rounded-2xl bg-gradient-to-br from-[#00D9FF] via-[#4c6fff] to-[#00D9FF] p-[1px]">
@@ -229,7 +231,7 @@ export default function MobileDashboard() {
             </Link>
           </div>
         </div>
-      </header>
+      </MobileAppBar>
 
       <MobileSearchSheet open={showSearch} onClose={() => setShowSearch(false)} />
 
@@ -240,7 +242,7 @@ export default function MobileDashboard() {
           <div className="relative space-y-1">
             {/* Page-level heading for the mobile tree. Not an <h1>: the desktop
                 tree (also in the server HTML) owns the page's single <h1>. */}
-            <p role="heading" aria-level={1} className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#00D9FF]">
+            <p role="heading" aria-level={1} className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${TONE_TEXT.info}`}>
               {HOME_HEADING}
             </p>
             <p className="text-[11px] text-fg-secondary">{dateString}</p>

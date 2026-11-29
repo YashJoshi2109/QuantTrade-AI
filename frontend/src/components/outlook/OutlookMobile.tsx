@@ -50,7 +50,7 @@ export default function OutlookMobile({ soleTree = false }: { soleTree?: boolean
             <ImpliedPanel symbol={sym} compact />
             <ProbabilityPanel symbol={sym} compact />
             <PerceptionPanel symbol={sym} compact />
-            <EarningsPanel symbol={sym} compact />
+            <EarningsPanel symbol={sym} compact onPickSymbol={c.setSymbol} />
             <Disclaimer compact />
           </>
         )}

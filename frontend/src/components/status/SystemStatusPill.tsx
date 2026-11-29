@@ -7,6 +7,11 @@
  * unrelated quota warning does not alarm someone reading /glossary.
  * Desktop: click opens a popover. Mobile (< md): a bottom sheet. Same list
  * component in both.
+ *
+ * `variant="banner"` is the mobile page-top form: it renders nothing while the
+ * state is quiet (so it never reserves an empty row above the page), and a
+ * full-width labelled strip when the page's dependencies are degraded or down.
+ * The quiet dot is reachable from the More menu (System status) instead.
  */
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -80,8 +85,10 @@ function PanelBody({ onNavigate }: { onNavigate?: () => void }) {
 
 export default function SystemStatusPill({
   className,
+  variant = "pill",
 }: {
   className?: string;
+  variant?: "pill" | "banner";
 }) {
   const { data, failed } = useSystemStatus();
   const [open, setOpen] = useState(false);
@@ -109,7 +116,30 @@ export default function SystemStatusPill({
 
   return (
     <div ref={ref} className={cn("relative", className)}>
-      {escalate ? (
+      {variant === "banner" ? (
+        escalate && (
+          <button
+            type="button"
+            onClick={() => setOpen((o) => !o)}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-label={`System status: ${view.label}. Open details`}
+            className={cn(
+              "flex min-h-[2.25rem] w-full items-center gap-2 rounded-xl border px-3 py-1.5 text-left text-xs font-semibold",
+              "transition-colors hover:brightness-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-500",
+              PILL_TONE[view.tone],
+            )}
+            data-testid="system-status-banner"
+            data-state={view.tone}
+          >
+            <StatusDot state={view.tone === "unknown" ? "pending" : view.tone} />
+            <span className="min-w-0 flex-1 truncate">{view.label}</span>
+            <span className="flex shrink-0 items-center gap-0.5 text-[11px] font-medium opacity-80">
+              Details <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+            </span>
+          </button>
+        )
+      ) : escalate ? (
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
