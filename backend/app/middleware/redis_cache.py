@@ -113,6 +113,15 @@ def _get_ttl(path: str) -> Optional[int]:
         return min(base_ttl * 5, 1800)
 
 
+def _with_cache_control(headers: dict, ttl: int) -> dict:
+    """Copy of `headers` with exactly one Cache-Control (ours). Header names are
+    case-insensitive: copying the inner response's lowercase `cache-control` and
+    adding `Cache-Control` used to send two conflicting headers."""
+    out = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
+    out["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate={ttl * 2}"
+    return out
+
+
 def _cache_key(path: str, query: str) -> str:
     """Generate a deterministic cache key."""
     if query:
@@ -196,11 +205,7 @@ class RedisCacheMiddleware(BaseHTTPMiddleware):
                     return Response(
                         content=body,
                         status_code=200,
-                        headers={
-                            **dict(response.headers),
-                            "X-Cache": "MISS",
-                            "Cache-Control": f"public, max-age={ttl}, stale-while-revalidate={ttl * 2}",
-                        },
+                        headers={**_with_cache_control(dict(response.headers), ttl), "X-Cache": "MISS"},
                         media_type="application/json",
                     )
                 except Exception as e:
