@@ -7,8 +7,11 @@
   4. overlapping spans collapse to the best-ranked one (a table chunk and the
      text chunk holding the same rows)
   5. optional rerank of the top 30 behind COPILOT_RERANK=cohere|haiku|off
-     (default off: the offline eval, scripts/eval_retrieval.py, showed no
-     gain worth the latency / cost; see the PR for numbers)
+     (default off), only for the plans in COPILOT_RERANK_TIERS (default
+     "pro,admin"; free users keep plain hybrid order). Offline eval
+     (scripts/eval_retrieval.py, #178): a local cross-encoder proxy gained
+     +0.095 MRR@10 on v3; measure the production reranker with
+     ``--rerank haiku|cohere`` before switching it on
   6. neighbour expansion: a hit is extended with the previous / next chunk
      of the same sub-heading block (``prev_id`` / ``next_id``) under a token
      budget — never across a sub-heading or section boundary
@@ -112,6 +115,27 @@ def dedupe_overlaps(hits: List[Hit]) -> List[Hit]:
 def rerank_mode() -> str:
     m = os.getenv("COPILOT_RERANK", "off").strip().lower()
     return m if m in RERANK_MODES else "off"
+
+
+def rerank_tiers() -> set:
+    raw = os.getenv("COPILOT_RERANK_TIERS", "pro,admin")
+    return {t.strip().lower() for t in raw.split(",") if t.strip()}
+
+
+def effective_rerank_mode() -> str:
+    """Rerank mode for THIS request: the configured mode when the caller's plan
+    (ai_guard context) is in COPILOT_RERANK_TIERS, or an eval run; else off.
+    No user context (background jobs) -> off."""
+    mode = rerank_mode()
+    if mode == "off":
+        return mode
+    from app.services.ai_guard import current_context
+    ctx = current_context()
+    if ctx is None:
+        return "off"
+    if ctx.is_eval or (ctx.tier or "free").lower() in rerank_tiers():
+        return mode
+    return "off"
 
 
 _HAIKU_PROMPT = ("Rank the numbered SEC filing passages by how well each answers the question. "
@@ -263,7 +287,7 @@ async def search_filings(query: str, tickers: Sequence[str], *, filing_types: Op
     fused.sort(key=lambda h: -h.score)
     fused = dedupe_overlaps(fused)[:CANDIDATES]
 
-    mode = rerank_mode()
+    mode = effective_rerank_mode()
     if mode != "off" and len(fused) > limit:
         try:
             docs = [f"{h.payload.get('header', '')}\n{h.payload.get('text', '')}" for h in fused]
