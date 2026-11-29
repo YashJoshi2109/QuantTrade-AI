@@ -27,18 +27,15 @@ from __future__ import annotations
 
 import argparse
 import csv
-import io
 import json
 import logging
 import re
 import sys
 import time
 import zipfile
-from datetime import date, timedelta
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Optional, Sequence
 
-import numpy as np
 import pandas as pd
 
 from ml.pit_store import PitStore

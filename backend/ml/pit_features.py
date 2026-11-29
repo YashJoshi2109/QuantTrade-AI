@@ -37,9 +37,7 @@ FINRA data (short interest, short volume) is not used: its licence does not allo
 """
 from __future__ import annotations
 
-import math
 import re
-from collections import defaultdict
 from typing import Dict, Iterable, Optional, Sequence
 
 import numpy as np

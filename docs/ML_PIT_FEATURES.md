@@ -39,7 +39,7 @@ Measured 2026-11-28 on a 10-core laptop with a home connection:
 | Form 13F data sets 2013q2–2026 | 54 windows | 3.1 GB | 21 MB | 1.0 M CUSIP x period rows | 7 min |
 | Prices (yfinance) | 7,184 tickers | n/a | 560 MB | 17.5 M bars | 13 min |
 | Lazy Prices, top 300 names | ~70 filings per name | ~1 MB per document, not kept | <1 MB | 1 row per filing | ~1 to 3 min per name with 4 workers |
-| PIT panel, top 1,000 monthly | 2011-01 to 2026-10 | n/a | ~600 MB | 4.0 M rows, 2,075 names | 2.7 min, 3.9 GB RAM |
+| PIT panel, top 1,000 monthly | 2011-01 to 2026-10 | n/a | 540 MB | 4.0 M rows, 2,075 names | 2 to 3 min, 3.9 GB RAM |
 
 FSDS has XBRL facts from 2009q2 for large filers and from 2011 for all filers.
 2009q1 has no facts, so in practice the fundamental features start in 2010 or 2011.
@@ -97,9 +97,83 @@ returns and probably the IC too. A licensed survivorship-free price source (CRSP
 delisted history of a paid vendor) is required before any result can be trusted for
 deployment. Sector (SIC) and ticker-to-CIK mappings are also taken as of today.
 
-## 4. Gate results
+## 4. Gate results (2026-11-28, full panel, CPU)
 
-See section 6 (filled from `ml/checkpoints/artifacts/phase11/*/gate_report.md`).
+The panel is `20261128-4374641387bf` (sha256 `4374641387bf06f5…`):
+
+- 2,075 names in the monthly top 1,000
+- 3.98 M rows, 2011-01 to 2026-10
+- out of sample 2014-01-06 to 2026-09-28: 51 folds and 160 non-overlapping 20-day rebalances.
+
+The walk-forward is expanding, purged (20 days) plus a 5-day embargo, with train ≥ 756 days and 63-day test windows. Each model is fitted on every 5th training date; the test windows stay daily. The portfolio is the Phase 5 rule: top-20 long-only, 15 bps per side. The gate thresholds are unchanged and 8/10 is required. IC is always measured against the raw forward 20-day log return.
+
+Six variants were pre-registered before any result on this panel (`gate_pipeline.pit_variants`). Primary run, seed 42, offset 0:
+
+| Variant | Mean IC | IC t | Placebo | IC hit | Cum (SPY 419%) | Sharpe (SPY 0.89) | MaxDD (SPY −29.1%) | Gate | FF5-resid IC | Holm p |
+|---|---|---|---|---|---|---|---|---|---|---|
+| pit_ohlcv | +0.0288 | 2.80 | −0.0010 | 57.4% | 1129% | 0.72 | −52.3% | 7/10 | +0.0149 | 0.006 |
+| pit_fund | +0.0347 | 3.40 | −0.0010 | 59.4% | 822% | 0.67 | −60.6% | 8/10 | +0.0202 | 0.003 |
+| pit_full | +0.0310 | 2.92 | −0.0008 | 59.7% | 366% | 0.51 | −58.8% | 7/10 | +0.0184 | 0.006 |
+| pit_full_mn | +0.0368 | 3.11 | −0.0008 | 61.3% | 383% | 0.51 | −60.2% | 7/10 | +0.0149 | 0.005 |
+| pit_composite | +0.0180 | 2.80 | +0.0007 | 57.4% | 498% | 0.69 | −36.3% | 7/10 | +0.0136 | 0.006 |
+| pit_ensemble | +0.0324 | 3.15 | −0.0005 | 59.8% | 908% | 0.80 | −27.3% | 9/10 | +0.0199 | 0.005 |
+
+The deflated Sharpe ratio is 0.83 to 0.99 with 40 cumulative trials. It is the probability that Sharpe > 0, not that it beats SPY. The full report is `docs/ML_PHASE11_GATE_REPORT.md`. All cumulative returns are inflated by survivorship (section 3).
+
+**Selection.** The pre-registered Phase 7 rule picks the highest cumulative return, so `pit_ohlcv` is selected (7/10). It fails the IC gate (0.0288 against the 0.03 threshold), Sharpe and max drawdown. The 15 forced re-runs (5 seeds x offsets of 0, 21 and 42 days) give IC from +0.023 to +0.032 (median +0.026) and gates from 6/10 to 8/10. Only 3 of 15 runs reach 8/10 with IC > 0.03. **Not robust.**
+
+**Stability of the best-IC variants.** These were run with `--force-robustness`, 5 seeds x 3 fold offsets. They are not selected by the rule, so they are reported but cannot be promoted:
+
+- `pit_ensemble`, on the panel without Lazy Prices: IC is +0.026 to +0.034 in all 15 runs, with t from 2.7 to 3.6. Gate runs score 6/10 to 9/10, and only 5 of 15 runs reach 8/10 with IC > 0.03. Sharpe is below SPY in every run.
+- ROBUST_FUND
+
+**Verdict: NOT READY.** No variant is robust. `/predictions` stays `not_ready`.
+
+### What moved IC and what did not
+
+Comparison with Phase 9 / 10, which used 220 survivor names from 2018 to 2024:
+
+- `p9_sec_pit` scored IC +0.036 (t 1.95) on the primary run, but IC was above 0.03 in only 2 of 6 re-runs.
+- The v2 variants scored IC between −0.002 and +0.008.
+
+| Change | IC effect |
+|---|---|
+| Universe: 220 fixed names to the PIT top-1,000 monthly (same OHLCV features) | **−0.002 to +0.029** (t 2.8). This is the largest effect. It is cross-sectional breadth (illiquidity, idiosyncratic volatility, short-term reversal) on a wider and longer sample. Survivorship bias probably flatters it. |
+| + FSDS fundamentals (SUE x recency, accruals, CFO/A, GP/A, asset growth, sector-ranked value) | **+0.006** (0.0288 to 0.0347, t 3.4). FF5-residual IC rises from +0.015 to +0.020. |
+| + Form 4, 13F breadth change, Lazy Prices | **−0.004** (0.0347 to 0.0310). Noise: their univariate ICs are not significant. |
+| Market-neutral target | +0.002 IC, but a worse portfolio (Sharpe 0.51) |
+| Fixed-sign factor composite (no fitting) | 0.018 (t 2.8). Stable but weaker. |
+| Ensemble (LightGBM + composite) | 0.032. Best portfolio: drawdown below SPY, 9/10, Sharpe below SPY |
+
+Univariate rank ICs from 2014, on 162 non-overlapping dates (`gate_stats.univariate_ic`):
+
+| Feature | Univariate rank IC | t |
+|---|---|---|
+| `cfo_to_assets` | +0.018 | 2.24 |
+| `ep_sr` | +0.019 | 1.97 |
+| `fcf_ev_sr` | +0.017 | 1.82 |
+| `gross_prof` | +0.015 | 1.74 |
+| `sue` | +0.010 | 1.53 |
+| `breadth` level | +0.014 | 2.14 |
+| `amihud_20d` | −0.021 | −2.28 |
+| `idio_vol_60d` | −0.026 | −1.89 |
+
+These features had no measurable effect:
+
+- `accruals` (−0.001)
+- `asset_growth` (+0.001)
+- `ins_net_90d` (−0.001)
+- insider cluster buys
+- `breadth_chg` (−0.006)
+- Lazy Prices, 26% coverage: 10-Q +0.008 (t 1.05), 10-K +0.005.
+
+Against the FF5 residual return, the value and profitability ICs roughly halve, so part of their IC is the known factor premium. Short-term reversal (`momentum_5d`, `rsi_14`) is the strongest residual effect.
+
+**Reported, not gated.**
+
+- Every variant's one-sided IC p-value survives Holm across the 6 variants (p ≤ 0.006).
+- The deflated Sharpe ratio is computed with 6 trials and with about 40 cumulative trials across research phases. It tests whether Sharpe > 0, not whether it beats SPY.
+- No variant beats SPY's Sharpe on the primary run.
 
 ## 5. MLOps
 
