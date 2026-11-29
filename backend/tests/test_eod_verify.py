@@ -464,13 +464,46 @@ def test_unpriced_position_gets_nulls_not_cost(SL):
         assert pos.current_price is None and pos.market_value is None and pos.unrealized_pnl is None
 
 
-# ── post-close pipeline: held-bar ingest before the snapshot ─────────────────
-
-from app.services.eod_verify import post_close as pc  # noqa: E402
-
+# ── session-bar finality (data_fetcher.last_completed_session_date) ──────────
 
 def _utc(*a):
     return datetime(*a, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("at,expected", [
+    # normal winter day (EST): close 16:00 ET = 21:00 UTC, final at 21:10 UTC
+    (_utc(2026, 11, 24, 21, 9), date(2026, 11, 23)),
+    (_utc(2026, 11, 24, 21, 10), date(2026, 11, 24)),
+    # summer (EDT): close 20:00 UTC, final at 20:10 UTC
+    (_utc(2026, 7, 15, 20, 9), date(2026, 7, 14)),
+    (_utc(2026, 7, 15, 20, 10), date(2026, 7, 15)),
+    # early close 13:00 ET on the day after Thanksgiving: final at 13:10 ET = 18:10 UTC
+    (_utc(2026, 11, 27, 18, 9), date(2026, 11, 25)),
+    (_utc(2026, 11, 27, 18, 10), date(2026, 11, 27)),
+    # holiday (Thanksgiving) evening -> the day before
+    (_utc(2026, 11, 26, 23, 0), date(2026, 11, 25)),
+    # weekend -> Friday
+    (_utc(2026, 11, 22, 18, 0), date(2026, 11, 20)),
+    # still trading
+    (_utc(2026, 11, 24, 15, 0), date(2026, 11, 23)),
+])
+def test_last_completed_session_date_uses_market_calendar(at, expected):
+    from app.services.data_fetcher import last_completed_session_date
+
+    assert last_completed_session_date(at) == expected
+
+
+def test_settle_buffer_is_configurable(monkeypatch):
+    from app.services.data_fetcher import last_completed_session_date
+
+    monkeypatch.setenv("EOD_BAR_SETTLE_MIN", "30")
+    assert last_completed_session_date(_utc(2026, 11, 24, 21, 20)) == date(2026, 11, 23)
+    assert last_completed_session_date(_utc(2026, 11, 24, 21, 30)) == date(2026, 11, 24)
+
+
+# ── post-close pipeline: held-bar ingest before the snapshot ─────────────────
+
+from app.services.eod_verify import post_close as pc  # noqa: E402
 
 
 def test_close_times_follow_dst_and_early_close():
@@ -480,20 +513,18 @@ def test_close_times_follow_dst_and_early_close():
     assert pc.close_utc(date(2026, 12, 24)) == _utc(2026, 12, 24, 18, 0)
 
 
-def test_ingest_due_at_close_plus_5_minutes():
-    due = pc.due_session
-    # winter
-    assert due(_utc(2026, 1, 15, 21, 4), pc.INGEST_DELAY) is None
-    assert due(_utc(2026, 1, 15, 21, 5), pc.INGEST_DELAY) == date(2026, 1, 15)
-    # summer: due an hour earlier
-    assert due(_utc(2026, 7, 15, 20, 4), pc.INGEST_DELAY) is None
-    assert due(_utc(2026, 7, 15, 20, 5), pc.INGEST_DELAY) == date(2026, 7, 15)
-    # day after Thanksgiving closes 13:00 ET
-    assert due(_utc(2026, 11, 27, 18, 4), pc.INGEST_DELAY) is None
-    assert due(_utc(2026, 11, 27, 18, 5), pc.INGEST_DELAY) == date(2026, 11, 27)
-    # snapshot fallback deadline is close + 30 min
-    assert due(_utc(2026, 1, 15, 21, 29), pc.SNAPSHOT_DEADLINE) is None
-    assert due(_utc(2026, 1, 15, 21, 30), pc.SNAPSHOT_DEADLINE) == date(2026, 1, 15)
+def test_ingest_due_at_close_plus_settle():
+    due, settle = pc.due_session, pc.settle_delay()
+    assert settle == timedelta(minutes=10)
+    assert due(_utc(2026, 1, 15, 21, 9), settle) is None
+    assert due(_utc(2026, 1, 15, 21, 10), settle) == date(2026, 1, 15)
+    assert due(_utc(2026, 7, 15, 20, 9), settle) is None
+    assert due(_utc(2026, 7, 15, 20, 10), settle) == date(2026, 7, 15)
+    assert due(_utc(2026, 11, 27, 18, 9), settle) is None
+    assert due(_utc(2026, 11, 27, 18, 10), settle) == date(2026, 11, 27)
+    assert due(_utc(2026, 1, 15, 21, 59), pc.SNAPSHOT_DEADLINE) is None
+    assert due(_utc(2026, 1, 15, 22, 0), pc.SNAPSHOT_DEADLINE) == date(2026, 1, 15)
+    assert due(_utc(2026, 11, 26, 22, 0), settle) is None                  # Thanksgiving
 
 
 def test_post_close_ticks_noop_on_holiday(SL):
@@ -503,53 +534,146 @@ def test_post_close_ticks_noop_on_holiday(SL):
     with SL() as db:
         assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 26, 21, 10), state=state, fetcher=f,
                                            snapshot_runner=lambda db: calls.append(1))
-        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 26, 21, 40), state=state,
+        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 26, 22, 5), state=state,
                                              snapshot_runner=lambda db: calls.append(1))
-    assert f.calls == [] and calls == [] and not state.ingested
+    assert f.calls == [] and calls == [] and not state.snapshotted
 
 
-def _after_hours_snapshot(db):
-    # the live quote is an after-hours print far from the close
-    return ph.run_daily_snapshots(db, lambda syms: {s: {"price": 999.0} for s in syms}, today=S)
+def _daily_df(rows):
+    import pandas as pd
+    return pd.DataFrame([{"timestamp": pd.Timestamp(d, tz="America/New_York"), "open": c, "high": c,
+                          "low": c, "close": c, "volume": 1000} for d, c in rows])
 
 
-def test_ingest_runs_before_snapshot_and_only_once(SL):
+@pytest.fixture
+def real_fetcher(monkeypatch):
+    """The production DataFetcher path (sync_price_data_to_db with its
+    session-final gate) with yfinance replaced by a fixed upstream frame and
+    the clock pinned to ``clock["now"]``."""
+    from app.services import data_fetcher as df_mod
+    from app.services.eod_verify.bars import default_fetcher
+
+    orig = df_mod.last_completed_session_date
+    clock = {"now": None, "rows": []}
+    monkeypatch.setattr(df_mod, "last_completed_session_date", lambda now_utc=None: orig(now_utc or clock["now"]))
+    monkeypatch.setattr(df_mod.DataFetcher, "fetch_historical_data",
+                        staticmethod(lambda *a, **k: _daily_df(clock["rows"])))
+    return default_fetcher, clock
+
+
+def _stored_close(SL, sid, d):
+    lo = datetime(d.year, d.month, d.day)
+    with SL() as db:
+        row = db.query(PriceBar).filter(PriceBar.symbol_id == sid, PriceBar.timestamp >= lo,
+                                        PriceBar.timestamp < lo + timedelta(days=1)).first()
+        return None if row is None else row.close
+
+
+def test_early_close_day_stores_bar_at_1310_et(SL, real_fetcher):
+    fetcher, clock = real_fetcher
+    D = date(2026, 11, 27)
+    clock["rows"] = [(D.isoformat(), 123.0)]
+    snaps = []
+    state = pc.PostCloseState()
+    with SL() as db:
+        clock["now"] = _utc(2026, 11, 27, 18, 9)            # 13:09 ET
+        assert "skipped" in pc.tick_ingest(db, clock["now"], state=state, fetcher=fetcher,
+                                           snapshot_runner=lambda db: snaps.append(1) or {}, fetch_delay_s=0)
+        fetcher(db, "AAPL", D - timedelta(days=7), D)       # the gate itself refuses the bar before 13:10
+    assert _stored_close(SL, AAPL, D) is None
+    with SL() as db:
+        clock["now"] = _utc(2026, 11, 27, 18, 10)           # 13:10 ET
+        res = pc.tick_ingest(db, clock["now"], state=state, fetcher=fetcher,
+                             snapshot_runner=lambda db: snaps.append(1) or {}, fetch_delay_s=0)
+    assert res["ingest"]["still_missing"] == [] and res["ingest"]["stored"] == 1
+    assert _stored_close(SL, AAPL, D) == 123.0 and snaps == [1] and D in state.snapshotted
+
+
+def test_normal_day_stores_bar_at_1610_et(SL, real_fetcher):
+    fetcher, clock = real_fetcher
+    _drop_bar(SL, AAPL, S)
+    clock["rows"] = [(S.isoformat(), aapl_close(9))]
+    snaps = []
+    state = pc.PostCloseState()
+    with SL() as db:
+        clock["now"] = _utc(2026, 11, 24, 21, 5)            # 16:05 ET: not final yet
+        fetcher(db, "AAPL", S - timedelta(days=7), S)
+    assert _stored_close(SL, AAPL, S) is None
+    with SL() as db:
+        clock["now"] = _utc(2026, 11, 24, 21, 10)           # 16:10 ET
+        res = pc.tick_ingest(db, clock["now"], state=state, fetcher=fetcher,
+                             snapshot_runner=lambda db: snaps.append(1) or {}, fetch_delay_s=0)
+    assert res["ingest"]["stored"] == 1 and snaps == [1]
+    assert _stored_close(SL, AAPL, S) == aapl_close(9)
+
+
+class LateFetcher(Fetcher):
+    """Provider has no bar for the first ``late`` calls, then returns it."""
+
+    def __init__(self, late, close):
+        super().__init__()
+        self.late, self.close = late, close
+
+    def __call__(self, db, symbol, start, end):
+        if len(self.calls) >= self.late:
+            self.insert = {symbol: self.close}
+        return super().__call__(db, symbol, start, end)
+
+
+def test_bar_missing_on_first_tick_is_retried_then_snapshot(SL):
     _drop_bar(SL, AAPL, S)
     order = []
     state = pc.PostCloseState()
-
-    class OrderedFetcher(Fetcher):
-        def __call__(self, db, symbol, start, end):
-            order.append(("ingest", symbol))
-            return super().__call__(db, symbol, start, end)
+    f = LateFetcher(late=1, close=aapl_close(9))
 
     def snap(db):
-        order.append(("snapshot",))
-        return _after_hours_snapshot(db)
+        order.append("snapshot")
+        return {}
 
-    f = OrderedFetcher(insert={"AAPL": aapl_close(9)})
     with SL() as db:
-        # S is in EST: close 21:00 UTC, ingest due 21:05
-        assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 24, 21, 0), state=state, fetcher=f,
-                                           snapshot_runner=snap, fetch_delay_s=0)
-        res = pc.tick_ingest(db, _utc(2026, 11, 24, 21, 5), state=state, fetcher=f, snapshot_runner=snap,
-                             fetch_delay_s=0)
-        assert res["ingest"]["fetched"] == 1 and res["ingest"]["still_missing"] == 0
-        assert order == [("ingest", "AAPL"), ("snapshot",)]
+        r1 = pc.tick_ingest(db, _utc(2026, 11, 24, 21, 10), state=state, fetcher=f, snapshot_runner=snap,
+                            fetch_delay_s=0)
+        assert r1["waiting"] == ["AAPL"] and order == []
+        r2 = pc.tick_ingest(db, _utc(2026, 11, 24, 21, 15), state=state, fetcher=f, snapshot_runner=snap,
+                            fetch_delay_s=0)
+        assert r2["ingest"]["stored"] == 1 and r2["fallback_live_quotes"] == [] and order == ["snapshot"]
         # later ticks and the fallback do nothing more for this session
-        assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 24, 21, 10), state=state, fetcher=f,
+        assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 24, 21, 20), state=state, fetcher=f,
                                            snapshot_runner=snap)
-        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 35), state=state, snapshot_runner=snap)
-    assert order == [("ingest", "AAPL"), ("snapshot",)]
+        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 24, 22, 0), state=state, snapshot_runner=snap)
+    assert f.calls == ["AAPL", "AAPL"] and order == ["snapshot"]
+    assert _stored_close(SL, AAPL, S) == aapl_close(9)
+
+
+def test_provider_never_returns_bar_snapshot_at_close_plus_60(SL, caplog):
+    _drop_bar(SL, AAPL, S)
+    state = pc.PostCloseState()
+    f = Fetcher()
+    snaps = []
+    with SL() as db:
+        for minute in range(10, 60, 5):                     # 21:10 .. 21:55 UTC: keep retrying
+            r = pc.tick_ingest(db, _utc(2026, 11, 24, 21, minute), state=state, fetcher=f,
+                               snapshot_runner=lambda db: snaps.append(1) or {}, fetch_delay_s=0)
+            assert r["waiting"] == ["AAPL"]
+        assert snaps == []
+        with caplog.at_level("WARNING", logger="app.services.eod_verify.post_close"):
+            r = pc.tick_ingest(db, _utc(2026, 11, 24, 22, 0), state=state, fetcher=f,
+                               snapshot_runner=lambda db: snaps.append(1) or {}, fetch_delay_s=0)
+    assert snaps == [1] and r["fallback_live_quotes"] == ["AAPL"]
+    assert any("live quotes" in m and "AAPL" in m for m in caplog.messages)
+    assert len(f.calls) == 11
+    # ... and the 22:15 verification makes it visible
+    _, issues = run(SL)
+    assert ("critical", "missing_bar", "AAPL") in {i[:3] for i in issues}
 
 
 def test_snapshot_fallback_runs_when_ingest_did_not(SL):
     state = pc.PostCloseState()
     calls = []
     with SL() as db:
-        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 20), state=state,
+        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 59), state=state,
                                              snapshot_runner=lambda db: calls.append(1) or {})
-        res = pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 30), state=state,
+        res = pc.tick_snapshot(db, _utc(2026, 11, 24, 22, 0), state=state,
                                snapshot_runner=lambda db: calls.append(1) or {})
     assert "snapshot" in res and calls == [1] and S in state.snapshotted
 
@@ -565,18 +689,27 @@ def test_ingest_skips_retired_and_already_stored(SL):
     assert f.calls == [] and res["missing"] == 0     # AAPL already stored, FB retired
 
 
-def test_clean_night_end_to_end_has_zero_snapshot_mismatch(SL):
+def _after_hours_snapshot(db):
+    # the live quote is an after-hours print far from the close
+    return ph.run_daily_snapshots(db, lambda syms: {s: {"price": 999.0} for s in syms}, today=S)
+
+
+def test_clean_night_end_to_end_has_zero_snapshot_mismatch(SL, real_fetcher):
     """No bar stored at the close and an after-hours quote of 999: the chain
-    stores the bar first, the snapshot marks at it, verification finds nothing."""
+    stores the bar through the real DataFetcher gate at 16:10 ET, the snapshot
+    marks at it, and the 22:15 verification finds nothing."""
+    fetcher, clock = real_fetcher
     _drop_bar(SL, AAPL, S)
     with SL() as db:
         db.query(PortfolioSnapshot).filter(PortfolioSnapshot.snapshot_date >= datetime(2026, 11, 24)).delete()
         db.commit()
+    clock["rows"] = [(S.isoformat(), aapl_close(9))]
+    clock["now"] = _utc(2026, 11, 24, 21, 10)
     state = pc.PostCloseState()
-    f = Fetcher(insert={"AAPL": aapl_close(9)})
     with SL() as db:
-        pc.tick_ingest(db, _utc(2026, 11, 24, 21, 5), state=state, fetcher=f,
-                       snapshot_runner=_after_hours_snapshot, fetch_delay_s=0)
+        res = pc.tick_ingest(db, clock["now"], state=state, fetcher=fetcher,
+                             snapshot_runner=_after_hours_snapshot, fetch_delay_s=0)
+        assert res["fallback_live_quotes"] == []
         snap = db.query(PortfolioSnapshot).filter(PortfolioSnapshot.portfolio_id == 1,
                                                   PortfolioSnapshot.snapshot_date >= datetime(2026, 11, 24)).one()
         assert snap.total_value == pytest.approx(6 * aapl_close(9)) and not snap.missing_symbols
@@ -585,3 +718,4 @@ def test_clean_night_end_to_end_has_zero_snapshot_mismatch(SL):
     assert verify_fetcher.calls == []                       # nothing left to fetch at 22:15
     assert "snapshot_mismatch" not in kinds(issues)
     assert res["status"] == "ok", issues
+

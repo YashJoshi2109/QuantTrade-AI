@@ -43,9 +43,9 @@ _last_sync_attempt: dict = {}
 def _last_trading_day(now_utc: Optional[datetime] = None):
     """Most recent US trading session date whose daily bar should exist.
 
-    Before ~16:30 ET the current session's bar is not final, so the previous
-    weekday is used. Exchange holidays are not modelled; on a holiday this
-    asks for one extra refresh, which the retry throttle keeps cheap.
+    Before the close + settle buffer (EOD_BAR_SETTLE_MIN) the current session's
+    bar is not final, so the previous NYSE trading day is used (holiday and
+    early-close aware via data_fetcher.last_completed_session_date).
     """
     from app.services.data_fetcher import last_completed_session_date
 

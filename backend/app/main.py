@@ -257,10 +257,12 @@ def _start_scheduler():
         )
         # Post-close pipeline (app.services.eod_verify.post_close). Both jobs tick
         # every 5 min 17:00-23:55 UTC Mon-Fri and act once per NYSE session:
-        #   eod_bar_ingest             close + 5 min (DST / early-close aware):
-        #                              store held tickers' session bars, then
-        #                              snapshot every portfolio at those closes.
-        #   portfolio_daily_snapshots  fallback at close + 30 min if the chain
+        #   eod_bar_ingest             from close + EOD_BAR_SETTLE_MIN (10; DST /
+        #                              early-close aware): store held tickers'
+        #                              session bars (retried each tick), then
+        #                              snapshot every portfolio at those closes
+        #                              once all are stored, or at close + 60 min.
+        #   portfolio_daily_snapshots  fallback at close + 60 min if the chain
         #                              has not snapshotted. Holidays are no-ops.
         def _eod_bar_ingest():
             db = SessionLocal()
