@@ -1,7 +1,7 @@
 """Run, persist and read back the nightly verification.
 
 Scheduler (app.main): ``eod_verification`` Mon-Fri 22:15 UTC, after
-``portfolio_daily_snapshots`` (21:30 UTC). ``run_verification_sync`` no-ops on
+the post-close ingest + snapshot chain (post_close.py). ``run_verification_sync`` no-ops on
 NYSE holidays and weekends (market_calendar), so nothing is written then.
 """
 from __future__ import annotations

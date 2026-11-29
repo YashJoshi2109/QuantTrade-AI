@@ -462,3 +462,126 @@ def test_unpriced_position_gets_nulls_not_cost(SL):
         db.commit()
         pos = db.query(Position).filter_by(portfolio_id=1).one()
         assert pos.current_price is None and pos.market_value is None and pos.unrealized_pnl is None
+
+
+# ── post-close pipeline: held-bar ingest before the snapshot ─────────────────
+
+from app.services.eod_verify import post_close as pc  # noqa: E402
+
+
+def _utc(*a):
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_close_times_follow_dst_and_early_close():
+    assert pc.close_utc(date(2026, 1, 15)) == _utc(2026, 1, 15, 21, 0)     # EST: 16:00 ET = 21:00 UTC
+    assert pc.close_utc(date(2026, 7, 15)) == _utc(2026, 7, 15, 20, 0)     # EDT: 16:00 ET = 20:00 UTC
+    assert pc.close_utc(date(2026, 11, 27)) == _utc(2026, 11, 27, 18, 0)   # early close 13:00 ET
+    assert pc.close_utc(date(2026, 12, 24)) == _utc(2026, 12, 24, 18, 0)
+
+
+def test_ingest_due_at_close_plus_5_minutes():
+    due = pc.due_session
+    # winter
+    assert due(_utc(2026, 1, 15, 21, 4), pc.INGEST_DELAY) is None
+    assert due(_utc(2026, 1, 15, 21, 5), pc.INGEST_DELAY) == date(2026, 1, 15)
+    # summer: due an hour earlier
+    assert due(_utc(2026, 7, 15, 20, 4), pc.INGEST_DELAY) is None
+    assert due(_utc(2026, 7, 15, 20, 5), pc.INGEST_DELAY) == date(2026, 7, 15)
+    # day after Thanksgiving closes 13:00 ET
+    assert due(_utc(2026, 11, 27, 18, 4), pc.INGEST_DELAY) is None
+    assert due(_utc(2026, 11, 27, 18, 5), pc.INGEST_DELAY) == date(2026, 11, 27)
+    # snapshot fallback deadline is close + 30 min
+    assert due(_utc(2026, 1, 15, 21, 29), pc.SNAPSHOT_DEADLINE) is None
+    assert due(_utc(2026, 1, 15, 21, 30), pc.SNAPSHOT_DEADLINE) == date(2026, 1, 15)
+
+
+def test_post_close_ticks_noop_on_holiday(SL):
+    state = pc.PostCloseState()
+    f = Fetcher()
+    calls = []
+    with SL() as db:
+        assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 26, 21, 10), state=state, fetcher=f,
+                                           snapshot_runner=lambda db: calls.append(1))
+        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 26, 21, 40), state=state,
+                                             snapshot_runner=lambda db: calls.append(1))
+    assert f.calls == [] and calls == [] and not state.ingested
+
+
+def _after_hours_snapshot(db):
+    # the live quote is an after-hours print far from the close
+    return ph.run_daily_snapshots(db, lambda syms: {s: {"price": 999.0} for s in syms}, today=S)
+
+
+def test_ingest_runs_before_snapshot_and_only_once(SL):
+    _drop_bar(SL, AAPL, S)
+    order = []
+    state = pc.PostCloseState()
+
+    class OrderedFetcher(Fetcher):
+        def __call__(self, db, symbol, start, end):
+            order.append(("ingest", symbol))
+            return super().__call__(db, symbol, start, end)
+
+    def snap(db):
+        order.append(("snapshot",))
+        return _after_hours_snapshot(db)
+
+    f = OrderedFetcher(insert={"AAPL": aapl_close(9)})
+    with SL() as db:
+        # S is in EST: close 21:00 UTC, ingest due 21:05
+        assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 24, 21, 0), state=state, fetcher=f,
+                                           snapshot_runner=snap, fetch_delay_s=0)
+        res = pc.tick_ingest(db, _utc(2026, 11, 24, 21, 5), state=state, fetcher=f, snapshot_runner=snap,
+                             fetch_delay_s=0)
+        assert res["ingest"]["fetched"] == 1 and res["ingest"]["still_missing"] == 0
+        assert order == [("ingest", "AAPL"), ("snapshot",)]
+        # later ticks and the fallback do nothing more for this session
+        assert "skipped" in pc.tick_ingest(db, _utc(2026, 11, 24, 21, 10), state=state, fetcher=f,
+                                           snapshot_runner=snap)
+        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 35), state=state, snapshot_runner=snap)
+    assert order == [("ingest", "AAPL"), ("snapshot",)]
+
+
+def test_snapshot_fallback_runs_when_ingest_did_not(SL):
+    state = pc.PostCloseState()
+    calls = []
+    with SL() as db:
+        assert "skipped" in pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 20), state=state,
+                                             snapshot_runner=lambda db: calls.append(1) or {})
+        res = pc.tick_snapshot(db, _utc(2026, 11, 24, 21, 30), state=state,
+                               snapshot_runner=lambda db: calls.append(1) or {})
+    assert "snapshot" in res and calls == [1] and S in state.snapshotted
+
+
+def test_ingest_skips_retired_and_already_stored(SL):
+    with SL() as db:
+        db.add(Portfolio(id=2, user_id=1, name="old", is_paper_trading=0, cash_balance=0.0, initial_cash=0.0))
+        db.add(Transaction(id=10, portfolio_id=2, symbol_id=FB, transaction_type=TransactionType.BUY, quantity=1,
+                           price=200, total_amount=200, fees=0, transaction_date=_txn_ts(SESSIONS[0])))
+        db.commit()
+        f = Fetcher()
+        res = pc.ingest_held_bars(db, S, fetcher=f, fetch_delay_s=0)
+    assert f.calls == [] and res["missing"] == 0     # AAPL already stored, FB retired
+
+
+def test_clean_night_end_to_end_has_zero_snapshot_mismatch(SL):
+    """No bar stored at the close and an after-hours quote of 999: the chain
+    stores the bar first, the snapshot marks at it, verification finds nothing."""
+    _drop_bar(SL, AAPL, S)
+    with SL() as db:
+        db.query(PortfolioSnapshot).filter(PortfolioSnapshot.snapshot_date >= datetime(2026, 11, 24)).delete()
+        db.commit()
+    state = pc.PostCloseState()
+    f = Fetcher(insert={"AAPL": aapl_close(9)})
+    with SL() as db:
+        pc.tick_ingest(db, _utc(2026, 11, 24, 21, 5), state=state, fetcher=f,
+                       snapshot_runner=_after_hours_snapshot, fetch_delay_s=0)
+        snap = db.query(PortfolioSnapshot).filter(PortfolioSnapshot.portfolio_id == 1,
+                                                  PortfolioSnapshot.snapshot_date >= datetime(2026, 11, 24)).one()
+        assert snap.total_value == pytest.approx(6 * aapl_close(9)) and not snap.missing_symbols
+    verify_fetcher = Fetcher()
+    res, issues = run(SL, fetcher=verify_fetcher)
+    assert verify_fetcher.calls == []                       # nothing left to fetch at 22:15
+    assert "snapshot_mismatch" not in kinds(issues)
+    assert res["status"] == "ok", issues
