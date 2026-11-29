@@ -2,7 +2,7 @@
 
 /**
  * "Under construction" notice for sections that are live but not finished
- * (Global Monitor, MLOps). Shared by the desktop and mobile trees.
+ * (MLOps). Shared by the desktop and mobile trees.
  *
  * - Never dismissible: it collapses to one line, so nobody reads partial data
  *   as final. The expanded/collapsed choice is remembered per feature.
@@ -198,15 +198,6 @@ export default function PreviewBanner({
     </motion.div>
   )
 }
-
-export const MONITOR_PREVIEW_TEXT =
-  'Some panels show partial, delayed or sample-limited data and the layout may change. Do not rely on it for trading decisions.'
-export const MONITOR_PREVIEW_ITEMS: PreviewItem[] = [
-  { status: 'live', label: '3D globe and the live event feed' },
-  { status: 'live', label: 'Market radar and cross-asset panels' },
-  { status: 'building', label: 'Source coverage: some feeds are rate-limited or sampled' },
-  { status: 'next', label: 'Panels and layout will change as sources are added' },
-]
 
 export const MLOPS_PREVIEW_TEXT =
   'Models here are research builds that have not passed the production gate; runs, metrics and drift checks are still being wired up.'

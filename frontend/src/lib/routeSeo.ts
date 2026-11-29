@@ -22,7 +22,7 @@ export const ROUTE_SEO = {
   '/about': {
     title: 'About QuantTrade AI: Team, Data & Method',
     description:
-      'Who builds QuantTrade AI, which data providers feed it (Finnhub, Polygon, SEC EDGAR, FRED, ACLED, GDELT) and how the AI analysis is produced.',
+      'Who builds QuantTrade AI, which data providers feed it (Finnhub, Polygon, SEC EDGAR, FRED, GDELT) and how the AI analysis is produced.',
   },
   '/markets': {
     title: 'Stock Market Today: Indices & Sector Heatmap',
@@ -83,11 +83,6 @@ export const ROUTE_SEO = {
     title: 'AI Stock Research Copilot with Cited Sources',
     description:
       'Ask about any US stock. Answers cite their sources: SEC filings, financial statements, quotes and news, each dated. Forecasts are experimental.',
-  },
-  '/monitor': {
-    title: 'Geopolitical Risk Map for Markets',
-    description:
-      'Live map of conflicts (ACLED), shipping (AIS), flights (ADS-B), cyber threats, sanctions and natural disasters, alongside the markets they affect.',
   },
   '/community': {
     title: 'Trader Community: Stock Discussion & Ideas',

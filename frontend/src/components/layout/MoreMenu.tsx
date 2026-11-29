@@ -266,14 +266,6 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               href="/backtest"
             />
             <MenuItem
-              icon={<Globe className="w-4 h-4 text-sky-400" />}
-              title="Global Monitor"
-              description="World market intelligence dashboard."
-              href="/monitor"
-              badge="Preview"
-              badgeColor={PREVIEW_BADGE}
-            />
-            <MenuItem
               icon={<BrainIcon className="w-4 h-4 text-violet-400" />}
               title="MLOps"
               description="ML model registry, training and monitoring."

@@ -464,7 +464,7 @@ export const MARKET_TERMS: GlossaryTerm[] = [
     example:
       "If the VIX is at 24, option prices imply a one standard deviation S&P 500 move of about 24 divided by sqrt(12), or 6.9 percent, over the next 30 days. With the index at 5,000, that is a range of roughly 4,650 to 5,350 with about two-in-three odds. A week later, after a selloff, the VIX at 35 implies a 30-day move of about 10 percent.",
     seeOn: [
-      { label: 'Monitor: markets widget', href: '/monitor' },
+      { label: 'Dashboard: commodities & volatility', href: '/#market-intelligence' },
       { label: 'Ideas Lab', href: '/ideas-lab' },
       { label: 'Community bots: market weather', href: '/community/bots' },
     ],
