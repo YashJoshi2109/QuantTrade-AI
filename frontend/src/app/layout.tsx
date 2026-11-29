@@ -10,6 +10,7 @@ import DeferredGlobalWidgets from '@/components/DeferredGlobalWidgets'
 import BrandIntroPoster from '@/components/BrandIntroPoster'
 import { StockSnapshotProvider } from '@/context/StockSnapshotContext'
 import { ThemeProvider } from '@/components/ThemeProvider'
+import { MOBILE_DARK_DEFAULT_SCRIPT } from '@/lib/themeChoice'
 import { ThemeSyncProvider } from '@/components/ThemeSyncProvider'
 import { MotionProvider } from '@/components/motion/MotionProvider'
 import VisitorHeartbeat from '@/components/VisitorHeartbeat'
@@ -100,6 +101,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en" suppressHydrationWarning className={`${manrope.variable} ${inter.variable}`}>
       <head>
+        {/* Phones start in dark until the user picks a theme. Runs before next-themes
+            reads localStorage, so there is no light first paint. */}
+        <script dangerouslySetInnerHTML={{ __html: MOBILE_DARK_DEFAULT_SCRIPT }} />
         {/* Structured data */}
         <JsonLd data={organizationSchema} />
         <JsonLd data={websiteSchema} />
