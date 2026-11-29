@@ -229,6 +229,8 @@ export interface StockPageData {
   bars: PriceBar[]
   /** nightly AI summary (lib/stockBrief); null = none published yet */
   brief?: StockBrief | null
+  /** Empty-state copy for the brief card (next nightly run / paused). */
+  briefEmptyText?: string
   /** when this page's data was assembled (UTC ISO) */
   fetchedAt: string
 }

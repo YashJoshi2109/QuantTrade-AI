@@ -16,6 +16,8 @@ interface Props {
   /** tighter spacing for the mobile Research layout */
   compact?: boolean
   className?: string
+  /** Empty-state copy from the API (next run / paused); defaults to BRIEF_EMPTY_TEXT. */
+  emptyText?: string
 }
 
 function Chip({ c, symbol, context }: { c: BriefCitation; symbol: string; context: BriefLinkContext }) {
@@ -47,7 +49,7 @@ function Chips({ items, symbol, context }: { items: BriefCitation[]; symbol: str
   )
 }
 
-export default function StockBrief({ symbol, brief, context, compact = false, className = '' }: Props) {
+export default function StockBrief({ symbol, brief, context, compact = false, className = '', emptyText = BRIEF_EMPTY_TEXT }: Props) {
   const pad = compact ? 'p-3.5' : 'p-4 md:p-6'
   const head = (
     <h2 id="ai-brief" className={`flex items-center gap-2 font-semibold text-fg-primary ${compact ? 'text-[15px]' : 'text-lg md:text-xl'}`}>
@@ -60,7 +62,7 @@ export default function StockBrief({ symbol, brief, context, compact = false, cl
     return (
       <section aria-labelledby="ai-brief" className={`rs-card ${pad} ${className}`} data-testid="stock-brief-empty">
         {head}
-        <p className="mt-2 text-[13px] leading-relaxed text-fg-muted">{BRIEF_EMPTY_TEXT}</p>
+        <p className="mt-2 text-[13px] leading-relaxed text-fg-muted">{emptyText}</p>
       </section>
     )
   }

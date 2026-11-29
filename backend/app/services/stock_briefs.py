@@ -916,7 +916,8 @@ def schedule(sched) -> None:
     """Register on the app's BackgroundScheduler. The kill switch is read at
     run time, so the jobs are always registered."""
     from apscheduler.triggers.cron import CronTrigger
-    sched.add_job(job_submit, CronTrigger(day_of_week="mon-fri", hour=22, minute=30), id="stock_briefs_submit",
+    sched.add_job(job_submit, CronTrigger(day_of_week="mon-fri", hour=SUBMIT_HOUR_UTC, minute=SUBMIT_MINUTE_UTC),
+                  id="stock_briefs_submit",
                   replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=3600)
     sched.add_job(job_collect, CronTrigger(minute="*/15"), id="stock_briefs_collect",
                   replace_existing=True, max_instances=1, coalesce=True)
@@ -942,6 +943,26 @@ def brief_payload(row) -> Dict[str, Any]:
         "sources": list(cites.values()),
         "disclaimer": "Built only from the data on this page. Not investment advice.",
     }
+
+
+SUBMIT_HOUR_UTC, SUBMIT_MINUTE_UTC = 22, 30   # keep in sync with schedule()
+
+
+def pipeline_status(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Whether nightly briefs can run, and when the next submit is (UTC ISO).
+    Lets the empty state say "next run Mon 5:30 PM ET" or "paused" instead of
+    promising a nightly summary that is switched off."""
+    from app.services.agentic.bedrock_client import anthropic_configured
+    on = enabled() and nightly_budget_usd() > 0 and anthropic_configured()
+    if not on:
+        return {"enabled": False, "next_run_at": None}
+    now = now or _now()
+    run = now.replace(hour=SUBMIT_HOUR_UTC, minute=SUBMIT_MINUTE_UTC, second=0, microsecond=0)
+    if run <= now:
+        run += timedelta(days=1)
+    while run.weekday() >= 5:          # Sat/Sun: the submit job runs Mon-Fri only
+        run += timedelta(days=1)
+    return {"enabled": True, "next_run_at": run.isoformat()}
 
 
 def latest_brief(db, symbol: str, max_age_days: int = 7) -> Optional[Dict[str, Any]]:

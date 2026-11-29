@@ -6,13 +6,13 @@
  */
 import { useQuery } from '@tanstack/react-query'
 import StockBrief from '@/components/stocks/StockBrief'
-import { fetchBrief } from '@/lib/stockBrief'
+import { fetchBriefState } from '@/lib/stockBrief'
 
 export function useStockBrief(symbol: string | null | undefined) {
   const sym = (symbol || '').toUpperCase()
   return useQuery({
-    queryKey: ['stock-brief', sym],
-    queryFn: ({ signal }) => fetchBrief(sym, signal),
+    queryKey: ['stock-brief', 'v2', sym],
+    queryFn: ({ signal }) => fetchBriefState(sym, signal),
     enabled: !!sym,
     staleTime: 10 * 60_000,
     retry: 1,
@@ -30,5 +30,5 @@ export default function AiBriefCard({ symbol, compact = false }: { symbol: strin
       </div>
     )
   }
-  return <StockBrief symbol={symbol.toUpperCase()} brief={q.data ?? null} context="research" compact={compact} />
+  return <StockBrief symbol={symbol.toUpperCase()} brief={q.data?.brief ?? null} emptyText={q.data?.emptyText} context="research" compact={compact} />
 }

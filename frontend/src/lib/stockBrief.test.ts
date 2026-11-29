@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import fixture from './__fixtures__/stockBriefNVDA.json'
-import { briefAsOfLabel, briefSources, citationChipLabel, citationHref, parseBrief, type BriefCitation } from './stockBrief'
+import { BRIEF_EMPTY_TEXT, briefEmptyText, briefAsOfLabel, briefSources, citationChipLabel, citationHref, parseBrief, type BriefCitation } from './stockBrief'
 
 const clone = () => JSON.parse(JSON.stringify(fixture))
 
@@ -66,5 +66,20 @@ describe('formatting', () => {
     expect(ids[0]).toBe('quote:NVDA')
     expect(new Set(ids).size).toBe(ids.length)
     expect(ids).toContain('calc:brief_delta:NVDA:1a2b3c4d')
+  })
+})
+
+
+describe('briefEmptyText', () => {
+  it('names the next run with an explicit ET date when the pipeline is on', () => {
+    const t = briefEmptyText({ status: 'none', pipeline: { enabled: true, next_run_at: '2026-11-30T22:30:00+00:00' } })
+    expect(t).toContain('The next nightly run is Monday, Nov 30 at 5:30 PM ET')
+    expect(t).not.toContain('today')
+  })
+  it('says paused instead of promising a nightly summary when off', () => {
+    expect(briefEmptyText({ pipeline: { enabled: false, next_run_at: null } })).toMatch(/^AI summaries are paused/)
+  })
+  it('falls back for older responses', () => {
+    expect(briefEmptyText({ status: 'none' })).toBe(BRIEF_EMPTY_TEXT)
   })
 })
