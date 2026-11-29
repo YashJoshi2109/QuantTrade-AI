@@ -222,15 +222,13 @@ def quote_metrics(q: Optional[dict]) -> Dict[str, Optional[float]]:
 
 def _user_can_email(db: Session, user_id: int) -> Optional[str]:
     """Email alerts are a Pro feature (same policy as watchlist alerts)."""
-    from app.models.billing import Subscription
     from app.models.user import User
-    from app.services.billing_service import subscription_entitled
+    from app.services.billing_service import email_alerts_entitled
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user or not user.email:
         return None
-    sub = db.query(Subscription).filter(Subscription.user_id == user_id).first()
-    return user.email if subscription_entitled(sub) else None
+    return user.email if email_alerts_entitled(db, user) else None
 
 
 def default_send_email(to: str, title: str, body: str, symbol: str) -> None:

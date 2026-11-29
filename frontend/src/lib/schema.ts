@@ -4,7 +4,7 @@
  * /pricing. Prices come from lib/pricing so markup always matches the page.
  * No ratings or reviews: none exist, so none are marked up.
  */
-import { PRO_MONTHLY, PRO_YEARLY_TOTAL, PRO_YEARLY_TRIAL_DAYS } from './pricing'
+import { FREE_SUMMARY, PRO_MONTHLY, PRO_YEARLY_TOTAL, PRO_YEARLY_TRIAL_DAYS } from './pricing'
 import { SITE_NAME, SITE_URL, absoluteUrl } from './seo'
 
 export const ORG_ID = `${SITE_URL}/#organization`
@@ -93,7 +93,7 @@ export const webAppSchema = {
       priceCurrency: 'USD',
       url: absoluteUrl('/pricing'),
       availability: 'https://schema.org/InStock',
-      description: 'Markets dashboard, basic symbol research, 3 Copilot messages per day, watchlist of 5 symbols',
+      description: FREE_SUMMARY,
     },
     {
       '@type': 'Offer',

@@ -34,7 +34,7 @@ const CAPABILITIES = [
   { icon: BarChart3, title: 'Research Workspace', body: 'Symbol pages with real-time prices, technical charts with 20+ indicators, and SEC filing-linked deep-dives powered by a RAG pipeline. The AI copilot generates dated investment theses with cited sources drawn from actual filings and earnings transcripts.', accent: 'cyan' },
   { icon: Globe, title: 'Market intelligence', body: 'Live macro and risk signals on the dashboard: Fed and Treasury indicators from FRED, a cross-asset market radar with the Fear & Greed index, commodities and volatility, Polymarket prediction markets, trade-policy headlines and internet and energy infrastructure status.', accent: 'blue' },
   { icon: TrendingUp, title: 'Strategy Backtester', body: 'Rule-based strategy evaluation against historical OHLCV data. Outputs Sharpe ratio, max drawdown, win rate, Monte Carlo simulations, and annotated trade logs. Supports custom entry/exit signals and position sizing.', accent: 'emerald' },
-  { icon: Brain, title: 'AI Copilot', body: 'Context-aware research assistant trained on filings, earnings, and geopolitical events. Generates structured investment memos with source citations. Queries are grounded in real data — not hallucinated generalities. Unlimited queries on Pro.', accent: 'violet' },
+  { icon: Brain, title: 'AI Copilot', body: 'Context-aware research assistant trained on filings, earnings, and geopolitical events. Generates structured investment memos with source citations. Queries are grounded in real data — not hallucinated generalities. 20 AI requests a day on Free, 200 on Pro.', accent: 'violet' },
   { icon: Zap, title: 'Ideas Lab', body: 'AI-generated trading setups scored by confidence (0–100%). Filter by sentiment (bullish/bearish/neutral), timeframe, and sector. Each idea lists primary catalysts and links directly to the research workspace for deeper analysis.', accent: 'yellow' },
   { icon: Layers, title: 'Markets Overview', body: 'Sector heatmaps across NYSE, NASDAQ, and AMEX. Top gainers and losers, major index tracking (SPX, NDX, DJI, RUT), earnings calendar, options flow, and commodity prices — all on fast auto-refresh cycles.', accent: 'rose' },
 ]
@@ -120,7 +120,7 @@ export default function AboutPage() {
               {[
                 { label: 'Data Sources', value: '14+', icon: Database },
                 { label: 'Assets Tracked', value: '12K+', icon: TrendingUp },
-                { label: 'AI Queries', value: '∞ Pro', icon: Brain },
+                { label: 'AI requests / day', value: '200 Pro', icon: Brain },
                 { label: 'Markets', value: '60+', icon: Globe },
               ].map(s => (
                 <div key={s.label} className="bg-surface-raised border border-line-subtle rounded-2xl p-5 backdrop-blur-sm">
@@ -330,7 +330,7 @@ function MobileAbout() {
     { label: 'Data Sources', value: '14+' },
     { label: 'Assets',       value: '12K+' },
     { label: 'Markets',      value: '60+' },
-    { label: 'AI Queries',   value: '∞ Pro' },
+    { label: 'AI requests / day', value: '200 Pro' },
   ]
 
   return (

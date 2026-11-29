@@ -46,7 +46,7 @@ Data sources, with honest timeliness:
 
 ## Plans
 
-- [Pricing](https://www.quanttrade.us/pricing): Free plan (markets dashboard and major indices, basic symbol research, 3 Copilot messages per day, watchlist of 5 symbols, CoinRealm starter chapters). Pro is $29.99/month or $299/year with a 10-day free trial on the yearly plan: unlimited AI copilot, full strategy backtester with Monte Carlo, SEC filing deep-dives, advanced watchlist and alerts, full CoinRealm and priority support.
+- [Pricing](https://www.quanttrade.us/pricing): Free plan: 20 AI requests per day, markets dashboard, research and SEC filings, the strategy backtester with Monte Carlo, 10 watchlists of 100 symbols, 50 price alerts and the full CoinRealm game. Pro is $29.99/month or $299/year with a 10-day free trial on the yearly plan: 200 AI requests per day, 50 AI images per day, more voice mentor time and email alerts for price alerts and your watchlist.
 
 ## Policies
 
