@@ -125,7 +125,7 @@ The deflated Sharpe ratio is 0.83 to 0.99 with 40 cumulative trials. It is the p
 **Stability of the best-IC variants.** These were run with `--force-robustness`, 5 seeds x 3 fold offsets. They are not selected by the rule, so they are reported but cannot be promoted:
 
 - `pit_ensemble`, on the panel without Lazy Prices: IC is +0.026 to +0.034 in all 15 runs, with t from 2.7 to 3.6. Gate runs score 6/10 to 9/10, and only 5 of 15 runs reach 8/10 with IC > 0.03. Sharpe is below SPY in every run.
-- ROBUST_FUND
+- `pit_fund`, on the final panel: IC is +0.028 to +0.035 (median +0.031), with t from 2.6 to 3.4. 11 of 15 runs have IC > 0.03 and 10 of 15 reach 8/10. Every run fails Sharpe (0.55 to 0.72 against SPY's 0.89) and max drawdown (−45% to −61% against SPY's −29% to −31%). This is the closest variant so far: its IC sits just above the threshold, but the long-only top-20 portfolio does not beat SPY on a risk-adjusted basis.
 
 **Verdict: NOT READY.** No variant is robust. `/predictions` stays `not_ready`.
 
@@ -182,6 +182,7 @@ Against the FF5 residual return, the value and profitability ICs roughly halve, 
   - `s3://…/experiments/<id>.json` when `ML_TRACK_S3=1`
   - the table directly when `ML_TRACK_DB=1`
   - the table through `POST /api/v1/internal/ml/experiments` when `ML_TRACK_API` is set (callback secret).
+- Only the 31 MB CI panel `ci100-v1` and the full panel's `meta.json` are in S3. The full panel (540 MB) and the raw store (2.0 GB) stay local. Push them with `python -m ml.pit_backfill push --root $R --sub panels/<id>` before running the workflow in `mode=full`.
 - Versioned panels are stored as `panels/<date>-<sha256[:12]>/` with `panel.parquet`, `meta.json`, `spy.parquet`, `sectors.json`, `ff5_daily.parquet` and `live.parquet`. They are pushed and pulled with `PitStore.push` / `PitStore.pull`.
 - `.github/workflows/ml-gate-weekly.yml` runs every Sunday on a fixed small panel. The panel id and sha256 are pinned, and the run checks the invariants:
   - placebo IC is about 0
