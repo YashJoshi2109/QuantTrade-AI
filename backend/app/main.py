@@ -255,24 +255,76 @@ def _start_scheduler():
             max_instances=1,
             coalesce=True,
         )
-        # Portfolio value history: one snapshot per portfolio after the US close
-        # (21:30 UTC is after 16:00 ET in both EST and EDT), Mon-Fri.
+        # Post-close pipeline (app.services.eod_verify.post_close). Both jobs tick
+        # every 5 min 17:00-23:55 UTC Mon-Fri and act once per NYSE session:
+        #   eod_bar_ingest             from close + EOD_BAR_SETTLE_MIN (10; DST /
+        #                              early-close aware): store held tickers'
+        #                              session bars (retried each tick), then
+        #                              snapshot every portfolio at those closes
+        #                              once all are stored, or at close + 60 min.
+        #   portfolio_daily_snapshots  fallback at close + 60 min if the chain
+        #                              has not snapshotted. Holidays are no-ops.
+        def _eod_bar_ingest():
+            db = SessionLocal()
+            try:
+                from app.services.eod_verify.post_close import tick_ingest
+
+                res = tick_ingest(db)
+                if "skipped" not in res:
+                    print(f"📥 EOD bar ingest + snapshots: {res}")
+            except Exception as e:
+                print(f"⚠️ EOD bar ingest job error: {e}")
+            finally:
+                db.close()
+
         def _portfolio_snapshots():
             db = SessionLocal()
             try:
-                from app.services.portfolio_history import run_daily_snapshots_sync
+                from app.services.eod_verify.post_close import tick_snapshot
 
-                res = run_daily_snapshots_sync(db)
-                print(f"📈 Portfolio snapshots: {res}")
+                res = tick_snapshot(db)
+                if "skipped" not in res:
+                    print(f"📈 Portfolio snapshots (fallback): {res}")
             except Exception as e:
                 print(f"⚠️ Portfolio snapshot job error: {e}")
             finally:
                 db.close()
 
         sched.add_job(
+            _eod_bar_ingest,
+            CronTrigger(day_of_week="mon-fri", hour="17-23", minute="*/5"),
+            id="eod_bar_ingest",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        sched.add_job(
             _portfolio_snapshots,
-            CronTrigger(day_of_week="mon-fri", hour=21, minute=30),
+            CronTrigger(day_of_week="mon-fri", hour="17-23", minute="2-59/5"),
             id="portfolio_daily_snapshots",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+        # Nightly end-of-day verification of bars and portfolio P&L, after the
+        # snapshots. No-ops on NYSE holidays (app.services.eod_verify).
+        def _eod_verification():
+            db = SessionLocal()
+            try:
+                from app.services.eod_verify import run_verification_sync
+
+                res = run_verification_sync(db)
+                print(f"🔎 EOD verification: {res}")
+            except Exception as e:
+                print(f"⚠️ EOD verification job error: {e}")
+            finally:
+                db.close()
+
+        sched.add_job(
+            _eod_verification,
+            CronTrigger(day_of_week="mon-fri", hour=22, minute=15),
+            id="eod_verification",
             replace_existing=True,
             max_instances=1,
             coalesce=True,

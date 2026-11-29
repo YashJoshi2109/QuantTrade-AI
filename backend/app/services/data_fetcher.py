@@ -15,25 +15,38 @@ from sqlalchemy.orm import Session
 
 
 def last_completed_session_date(now_utc: Optional[datetime] = None):
-    """Most recent US trading session whose daily bar is final.
+    """Most recent NYSE session whose daily bar is final.
 
-    Before ~16:30 ET the current session is still trading, so its daily bar is
-    partial and the previous weekday is returned. Exchange holidays are not
-    modelled (a holiday just yields a date with no upstream bar).
+    A session is final at its real close (13:00 ET on early-close days, 16:00
+    ET otherwise, app.services.market_calendar) plus a settle buffer of
+    ``EOD_BAR_SETTLE_MIN`` minutes (default 10) for the closing auction and the
+    provider's daily bar. Before that, and on weekends and NYSE holidays, the
+    previous trading day is returned.
     """
     from datetime import timezone
-    import pytz
+
+    from app.services import market_calendar as mc
 
     now_utc = now_utc or datetime.now(timezone.utc)
     if now_utc.tzinfo is None:
         now_utc = now_utc.replace(tzinfo=timezone.utc)
-    et = now_utc.astimezone(pytz.timezone("America/New_York"))
+    et = now_utc.astimezone(mc.ET)
     day = et.date()
-    if et.hour < 16 or (et.hour == 16 and et.minute < 30):
-        day -= timedelta(days=1)
-    while day.weekday() >= 5:  # Sat/Sun -> Friday
-        day -= timedelta(days=1)
-    return day
+    if mc.is_trading_day(day):
+        final_at = datetime.combine(day, mc.close_time(day), tzinfo=mc.ET) + timedelta(minutes=bar_settle_minutes())
+        if et >= final_at:
+            return day
+    return mc.previous_trading_day(day)
+
+
+def bar_settle_minutes() -> float:
+    """Minutes after the close before a session's daily bar counts as final."""
+    import os
+
+    try:
+        return max(0.0, float(os.environ.get("EOD_BAR_SETTLE_MIN", "") or 10))
+    except ValueError:
+        return 10.0
 
 
 class DataFetcher:

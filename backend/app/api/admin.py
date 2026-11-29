@@ -422,6 +422,21 @@ def data_freshness(db: Session = Depends(get_db)):
     return {"datasets": svc.freshness(explorer_engine(db.get_bind()))}
 
 
+@router.get("/data/verification")
+def data_verification(run_id: Optional[int] = Query(None, ge=1),
+                      severity: Optional[Literal["critical", "warning", "info"]] = None,
+                      page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
+                      db: Session = Depends(get_db)):
+    """Nightly end-of-day verification: recent runs + one run's issues (latest by default)."""
+    from app.services.eod_verify import admin_view
+    try:
+        return admin_view(db, run_id=run_id, severity=severity, page=page, page_size=page_size)
+    except Exception as e:  # noqa: BLE001  (tables not created yet)
+        logger.warning("admin verification view failed: %s", e)
+        return {"runs": [], "run": None, "issues": [], "total": 0, "page": page, "page_size": page_size,
+                "error": type(e).__name__}
+
+
 # ── Security & audit ─────────────────────────────────────────────────────────
 
 @router.get("/audit")
