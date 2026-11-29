@@ -551,3 +551,29 @@ def test_news_worker_check_statuses():
     assert ok["worker_alive"] and ok["status"] == DEGRADED      # alive but no ingest data -> degraded
     dead = asyncio.run(wh.check(R(None), now=now, with_db=False))
     assert not dead["worker_alive"] and dead["status"] == DOWN
+
+
+def test_news_worker_not_deployed_is_not_configured(monkeypatch):
+    """A stack that ships no news-worker container (local dev) must not report
+    the missing heartbeat as an outage; a stack that expects one still does."""
+    from app.services import system_probes as sp
+    from app.services.news_intel import worker_health as wh
+
+    async def dead(redis, now=None, **kw):
+        return {"status": DOWN, "detail": "No heartbeat from the news worker", "worker_alive": False}
+
+    async def alive(redis, now=None, **kw):
+        return {"status": OK, "detail": "Heartbeat 5s ago", "worker_alive": True, "last_ingest_ts": 1.0}
+
+    ctx = sp.ProbeContext(redis=None)
+    monkeypatch.setattr(wh, "check", dead)
+
+    monkeypatch.delenv("NEWS_WORKER_DEPLOYED", raising=False)
+    assert asyncio.run(sp.probe_news_worker(ctx)).status == DOWN          # prod default: worker expected
+
+    monkeypatch.setenv("NEWS_WORKER_DEPLOYED", "0")
+    res = asyncio.run(sp.probe_news_worker(ctx))
+    assert res.status == NOT_CONFIGURED and "NEWS_WORKER_DEPLOYED" in res.detail
+
+    monkeypatch.setattr(wh, "check", alive)                                # a worker started by hand still counts
+    assert asyncio.run(sp.probe_news_worker(ctx)).status == OK
