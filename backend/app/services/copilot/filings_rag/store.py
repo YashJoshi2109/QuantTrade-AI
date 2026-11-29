@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -23,7 +24,9 @@ from app.services.copilot.filings_rag.parse import (PARSER_VERSION, ParsedDoc, S
 
 logger = logging.getLogger(__name__)
 
-MEM_DOCS = 16
+# Parsed filings kept in RAM (a large 10-K holds ~70-135 MB once parsed).
+# The news-worker sets FILINGS_MEM_DOCS=1: it indexes each filing once.
+MEM_DOCS = int(os.getenv("FILINGS_MEM_DOCS", "16"))
 EARNINGS_ITEM = "2.02"
 FS_XREF_CHARS = 3000
 
@@ -97,6 +100,11 @@ class FilingsService:
         self._mem: "OrderedDict[Tuple[str, str], LoadedDoc]" = OrderedDict()
         self._lock = threading.Lock()
         self._doc_locks: Dict[Tuple[str, str], threading.Lock] = {}
+
+    def drop_cache(self) -> None:
+        """Forget every parsed document held in RAM (the disk cache stays)."""
+        with self._lock:
+            self._mem.clear()
 
     # selection --------------------------------------------------------------
     def cik(self, ticker: str) -> str:

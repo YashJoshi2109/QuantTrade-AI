@@ -136,9 +136,28 @@ async def refresh_ticker(ticker: str, redis, embed_fn, spec, svc=None) -> int:
             docs = []
         for ld in docs:
             new_chunks += await asyncio.to_thread(sec_index.index_document, ld, embed_fn, spec)
+        del docs
+        release_memory(svc)                # one parsed 10-K can hold >100 MB
         if redis is not None:
             await redis.sadd(_seen_key(ticker), f.accession)
     return new_chunks
+
+
+def release_memory(svc=None) -> None:
+    """Free parsed filings and hand freed heap back to the OS. The news-worker
+    shares a 512 MB container with the ONNX news models, so a parsed filing
+    must not outlive its indexing (prod OOM kills at ~510 MB RSS)."""
+    import gc
+    if svc is not None and hasattr(svc, "drop_cache"):
+        svc.drop_cache()
+    gc.collect()
+    try:
+        import ctypes
+        import sys
+        if sys.platform.startswith("linux"):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)   # glibc keeps freed arenas otherwise
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def run_once(redis, tickers: Optional[List[str]] = None) -> Dict[str, object]:
