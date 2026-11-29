@@ -175,7 +175,6 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
     () => [
       { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: '/' },
       { id: 'copilot', label: 'AI Copilot', icon: Sparkles, href: '/copilot' },
-      { id: 'monitor', label: 'Global Monitor', icon: Globe, href: '/monitor', badge: 'Preview' },
       { id: 'markets', label: 'Markets', icon: TrendingUp, href: '/markets' },
       { id: 'watchlist', label: 'Watchlist', icon: Bookmark, href: '/watchlist' },
       { id: 'portfolio', label: 'Portfolio', icon: Briefcase, href: '/portfolio' },

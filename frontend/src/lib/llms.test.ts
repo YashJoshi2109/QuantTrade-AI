@@ -85,3 +85,18 @@ describe('llms-full.txt', () => {
     expect(FULL).toContain(`$${PRO_MONTHLY.toFixed(2)}`)
   })
 })
+
+
+describe('plan copy stays truthful', () => {
+  it('llms.txt states the enforced limits and no unenforced claims', async () => {
+    const { PLAN_LIMITS } = await import('./pricing')
+    const plans = LLMS.slice(LLMS.indexOf('## Plans'))
+    expect(plans).toContain(`${PLAN_LIMITS.free.aiRequestsPerDay} AI requests per day`)
+    expect(plans).toContain(`${PLAN_LIMITS.pro.aiRequestsPerDay} AI requests per day`)
+    expect(plans).toContain(`${PLAN_LIMITS.pro.aiImagesPerDay} AI images per day`)
+    expect(plans).toContain(`${PLAN_LIMITS.shared.watchlists} watchlists of ${PLAN_LIMITS.shared.symbolsPerWatchlist} symbols`)
+    for (const banned of ['unlimited', 'priority support', '3 Copilot messages', 'watchlist of 5', 'starter chapters']) {
+      expect(plans.toLowerCase()).not.toContain(banned.toLowerCase())
+    }
+  })
+})

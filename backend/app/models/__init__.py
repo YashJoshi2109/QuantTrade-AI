@@ -127,3 +127,6 @@ from app.models.public_data import (  # noqa: E402,F401
 
 # AI stock briefs (nightly Message Batches job, app.services.stock_briefs)
 from app.models.stock_brief import StockBrief, StockBriefRun
+
+# Nightly end-of-day verification of bars and portfolio P&L (app.services.eod_verify)
+from app.models.eod_verification import EodVerificationRun, EodVerificationIssue  # noqa: E402,F401

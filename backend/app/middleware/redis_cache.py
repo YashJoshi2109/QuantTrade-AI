@@ -34,11 +34,30 @@ CACHE_PATHS: dict[str, int] = {
     "/api/v1/enhanced/news/": 120,
     "/api/v1/enhanced/api-stats": 30,
     "/api/v1/enhanced/prediction-alerts": 60,
+    # Dashboard intelligence feeds: TTL matched to how often each source moves.
+    # More specific prefixes must come before "/api/v1/monitor/" (first match wins).
+    "/api/v1/monitor/commodities": 30,          # VIX, metals, energy, FX, crypto
+    "/api/v1/monitor/polymarket-finance": 60,
+    "/api/v1/monitor/market-radar": 120,        # FRED + Fear & Greed
+    "/api/v1/monitor/internet-outages": 120,
+    "/api/v1/monitor/trade-policy": 300,
+    "/api/v1/monitor/economic-indicators": 600, # FRED: daily/weekly/monthly series
+    "/api/v1/monitor/energy-data": 600,
     "/api/v1/monitor/": 120,
     "/api/v1/ideas/trending": 60,
     # NOTE: never list auth-required/personalised endpoints here (e.g.
     # /api/v1/ideas/generate requires auth) — the cache key is not per-user.
 }
+
+# Sources that trade or change around the clock: the closed-market multiplier
+# below would otherwise freeze crypto, prediction markets, trade news and outage
+# data for 10 minutes every weekend and night.
+ALWAYS_LIVE_PREFIXES = (
+    "/api/v1/monitor/commodities",
+    "/api/v1/monitor/polymarket-finance",
+    "/api/v1/monitor/trade-policy",
+    "/api/v1/monitor/internet-outages",
+)
 
 # Cookie that carries the session JWT (see app.auth.jwt.COOKIE_NAME).
 AUTH_COOKIE_NAME = "qt_access_token"
@@ -82,6 +101,8 @@ def _get_ttl(path: str) -> Optional[int]:
 
     if base_ttl is None:
         return None
+    if path.startswith(ALWAYS_LIVE_PREFIXES):
+        return base_ttl
 
     status = _get_market_status()
     if status == "open":
@@ -90,6 +111,15 @@ def _get_ttl(path: str) -> Optional[int]:
         return min(base_ttl * 3, 600)
     else:  # closed
         return min(base_ttl * 5, 1800)
+
+
+def _with_cache_control(headers: dict, ttl: int) -> dict:
+    """Copy of `headers` with exactly one Cache-Control (ours). Header names are
+    case-insensitive: copying the inner response's lowercase `cache-control` and
+    adding `Cache-Control` used to send two conflicting headers."""
+    out = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
+    out["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate={ttl * 2}"
+    return out
 
 
 def _cache_key(path: str, query: str) -> str:
@@ -175,11 +205,7 @@ class RedisCacheMiddleware(BaseHTTPMiddleware):
                     return Response(
                         content=body,
                         status_code=200,
-                        headers={
-                            **dict(response.headers),
-                            "X-Cache": "MISS",
-                            "Cache-Control": f"public, max-age={ttl}, stale-while-revalidate={ttl * 2}",
-                        },
+                        headers={**_with_cache_control(dict(response.headers), ttl), "X-Cache": "MISS"},
                         media_type="application/json",
                     )
                 except Exception as e:

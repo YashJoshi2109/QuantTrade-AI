@@ -841,23 +841,25 @@ export default function AuthPage() {
                   {/* Terms checkbox (sign-up) */}
                   {mode === 'signup' && (
                     <motion.div initial={fieldInitial()} animate={fieldAnimate()} transition={fieldTransition(6)}>
-                      <label className="flex items-start gap-2.5 cursor-pointer group">
-                        <div className="relative mt-0.5 shrink-0">
+                      {/* The label toggles the input natively; no extra onClick (it would toggle twice and cancel out). */}
+                      <label htmlFor="terms-checkbox" className="flex items-start gap-2.5 cursor-pointer group py-1.5 -my-1.5 select-none [-webkit-tap-highlight-color:transparent]">
+                        <div className="relative mt-0.5 shrink-0 p-1 -m-1">
                           <input
                             type="checkbox"
                             checked={termsAccepted}
                             onChange={(e) => setTermsAccepted(e.target.checked)}
-                            className="sr-only"
+                            className="peer sr-only"
                             id="terms-checkbox"
+                            aria-describedby="terms-checkbox-text"
                           />
                           <div
-                            className={`w-4.5 h-4.5 rounded-md border transition-all duration-200 flex items-center justify-center ${
+                            aria-hidden
+                            className={`w-4.5 h-4.5 rounded-md border transition-all duration-200 flex items-center justify-center peer-focus-visible:ring-2 peer-focus-visible:ring-[#00D4FF]/60 peer-focus-visible:ring-offset-1 ${
                               termsAccepted
                                 ? 'bg-[#00D4FF] border-[#00D4FF]'
                                 : 'border-[var(--auth-line)] bg-[var(--auth-panel)] group-hover:border-[var(--auth-line-strong)]'
                             }`}
                             style={{ width: 18, height: 18 }}
-                            onClick={() => setTermsAccepted(!termsAccepted)}
                           >
                             {termsAccepted && (
                               <motion.svg
@@ -868,7 +870,7 @@ export default function AuthPage() {
                             )}
                           </div>
                         </div>
-                        <span className="text-[12px] text-[var(--auth-ink-3)] leading-relaxed" onClick={() => setTermsAccepted(!termsAccepted)}>
+                        <span id="terms-checkbox-text" className="text-[12px] text-[var(--auth-ink-3)] leading-relaxed">
                           I agree to the{' '}
                           <Link href="/terms" target="_blank" rel="noopener noreferrer"
                             className="text-[var(--auth-accent)] hover:underline" onClick={(e) => e.stopPropagation()}>

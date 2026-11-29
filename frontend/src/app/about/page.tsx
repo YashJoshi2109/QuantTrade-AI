@@ -24,12 +24,7 @@ const DATA_SOURCES = [
   { name: 'Polygon.io', desc: 'NYSE, NASDAQ, AMEX tick data and 12,000+ US stock symbols', category: 'Market Data' },
   { name: 'SEC EDGAR', desc: 'Regulatory filings — 10-K / 10-Q analysis via RAG pipeline', category: 'Filings' },
   { name: 'GDELT', desc: 'Global event corpus — news, conflict, social unrest signals', category: 'Intelligence' },
-  { name: 'ACLED', desc: 'Conflict and protest geolocation data with fatality counts', category: 'Intelligence' },
   { name: 'FRED', desc: 'U.S. Federal Reserve macro economic time series', category: 'Macro' },
-  { name: 'NASA FIRMS', desc: 'Satellite-derived fire and thermal hotspot data', category: 'Intelligence' },
-  { name: 'USGS', desc: 'Real-time earthquake monitoring and magnitude data', category: 'Intelligence' },
-  { name: 'OpenSky', desc: 'Live aviation ADS-B transponder feeds', category: 'Transport' },
-  { name: 'AIS Stream', desc: 'Maritime vessel position tracking — dark vessel detection', category: 'Transport' },
   { name: 'EIA', desc: 'U.S. energy production, pipeline, and infrastructure statistics', category: 'Macro' },
   { name: 'Polymarket', desc: 'Prediction market probabilities on geopolitical events', category: 'Markets' },
   { name: 'Guardian API', desc: 'Regional news classified by continent for global coverage', category: 'News' },
@@ -37,9 +32,9 @@ const DATA_SOURCES = [
 
 const CAPABILITIES = [
   { icon: BarChart3, title: 'Research Workspace', body: 'Symbol pages with real-time prices, technical charts with 20+ indicators, and SEC filing-linked deep-dives powered by a RAG pipeline. The AI copilot generates dated investment theses with cited sources drawn from actual filings and earnings transcripts.', accent: 'cyan' },
-  { icon: Globe, title: 'Global Monitor', body: 'Geopolitical intelligence with 3D globe and flat-map views. Toggle 12 intelligence layers — conflicts, sanctions, cyber threats, natural disasters, trade routes, pipelines, waterways, outages, and more. Powered by ACLED, GDELT, USGS, OpenSky, and AIS Stream.', accent: 'blue' },
+  { icon: Globe, title: 'Market intelligence', body: 'Live macro and risk signals on the dashboard: Fed and Treasury indicators from FRED, a cross-asset market radar with the Fear & Greed index, commodities and volatility, Polymarket prediction markets, trade-policy headlines and internet and energy infrastructure status.', accent: 'blue' },
   { icon: TrendingUp, title: 'Strategy Backtester', body: 'Rule-based strategy evaluation against historical OHLCV data. Outputs Sharpe ratio, max drawdown, win rate, Monte Carlo simulations, and annotated trade logs. Supports custom entry/exit signals and position sizing.', accent: 'emerald' },
-  { icon: Brain, title: 'AI Copilot', body: 'Context-aware research assistant trained on filings, earnings, and geopolitical events. Generates structured investment memos with source citations. Queries are grounded in real data — not hallucinated generalities. Unlimited queries on Pro.', accent: 'violet' },
+  { icon: Brain, title: 'AI Copilot', body: 'Context-aware research assistant trained on filings, earnings, and geopolitical events. Generates structured investment memos with source citations. Queries are grounded in real data — not hallucinated generalities. 20 AI requests a day on Free, 200 on Pro.', accent: 'violet' },
   { icon: Zap, title: 'Ideas Lab', body: 'AI-generated trading setups scored by confidence (0–100%). Filter by sentiment (bullish/bearish/neutral), timeframe, and sector. Each idea lists primary catalysts and links directly to the research workspace for deeper analysis.', accent: 'yellow' },
   { icon: Layers, title: 'Markets Overview', body: 'Sector heatmaps across NYSE, NASDAQ, and AMEX. Top gainers and losers, major index tracking (SPX, NDX, DJI, RUT), earnings calendar, options flow, and commodity prices — all on fast auto-refresh cycles.', accent: 'rose' },
 ]
@@ -125,7 +120,7 @@ export default function AboutPage() {
               {[
                 { label: 'Data Sources', value: '14+', icon: Database },
                 { label: 'Assets Tracked', value: '12K+', icon: TrendingUp },
-                { label: 'AI Queries', value: '∞ Pro', icon: Brain },
+                { label: 'AI requests / day', value: '200 Pro', icon: Brain },
                 { label: 'Markets', value: '60+', icon: Globe },
               ].map(s => (
                 <div key={s.label} className="bg-surface-raised border border-line-subtle rounded-2xl p-5 backdrop-blur-sm">
@@ -163,7 +158,7 @@ export default function AboutPage() {
                   <Clock className="w-5 h-5 text-violet-400 shrink-0 mt-0.5" />
                   <div>
                     <p className="text-fg-muted text-sm leading-relaxed">
-                      Every feature on this platform was built because it solved a real research problem: the Global Monitor exists because geopolitical risk is systematically underpriced by retail investors. The backtester exists because paper trading without historical validation is guesswork. The AI Copilot exists because reading a 100-page 10-K before an earnings call takes hours that most traders don't have.
+                      Every feature on this platform was built because it solved a real research problem: the market intelligence panels exist because macro and policy risk is easy to miss when you only watch prices. The backtester exists because paper trading without historical validation is guesswork. The AI Copilot exists because reading a 100-page 10-K before an earnings call takes hours that most traders don't have.
                     </p>
                   </div>
                 </div>
@@ -335,7 +330,7 @@ function MobileAbout() {
     { label: 'Data Sources', value: '14+' },
     { label: 'Assets',       value: '12K+' },
     { label: 'Markets',      value: '60+' },
-    { label: 'AI Queries',   value: '∞ Pro' },
+    { label: 'AI requests / day', value: '200 Pro' },
   ]
 
   return (

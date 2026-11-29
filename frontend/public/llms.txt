@@ -24,7 +24,6 @@ Prices may be delayed and come from third-party providers. Statistical and machi
 - [Classic backtester](https://www.quanttrade.us/backtest/classic): Compare eight named strategies side by side and scan a list of symbols.
 - [AI copilot](https://www.quanttrade.us/copilot): Ask about a US stock; answers cite dated sources. Tools cover quotes, fundamentals and SEC financial history, DCF, reverse DCF, WACC and scenario valuation, SEC filing search, risk metrics (beta, Sharpe, Sortino, drawdown, VaR), earnings event studies, insider and 13F data, short interest, the Treasury yield curve and Fama-French factor regressions.
 - [Ideas Lab](https://www.quanttrade.us/ideas-lab): AI-generated idea screens by sector with a confidence score; educational, not recommendations.
-- [Global monitor](https://www.quanttrade.us/monitor): Map of conflicts (ACLED), shipping (AIS), flights (ADS-B), cyber threats, sanctions and natural disasters next to the markets they may affect.
 
 ## Community
 
@@ -47,7 +46,7 @@ Data sources, with honest timeliness:
 
 ## Plans
 
-- [Pricing](https://www.quanttrade.us/pricing): Free plan (markets dashboard and major indices, basic symbol research, 3 Copilot messages per day, watchlist of 5 symbols, CoinRealm starter chapters). Pro is $29.99/month or $299/year with a 10-day free trial on the yearly plan: unlimited AI copilot, full strategy backtester with Monte Carlo, global monitor, SEC filing deep-dives, advanced watchlist and alerts, full CoinRealm and priority support.
+- [Pricing](https://www.quanttrade.us/pricing): Free plan: 20 AI requests per day, markets dashboard, research and SEC filings, the strategy backtester with Monte Carlo, 10 watchlists of 100 symbols, 50 price alerts and the full CoinRealm game. Pro is $29.99/month or $299/year with a 10-day free trial on the yearly plan: 200 AI requests per day, 50 AI images per day, more voice mentor time and email alerts for price alerts and your watchlist.
 
 ## Policies
 

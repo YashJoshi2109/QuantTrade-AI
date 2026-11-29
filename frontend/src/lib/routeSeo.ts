@@ -6,7 +6,7 @@
  * predictive.
  */
 import type { Metadata } from 'next'
-import { PRO_MONTHLY, PRO_YEARLY_TOTAL, PRO_YEARLY_TRIAL_DAYS } from './pricing'
+import { PLAN_LIMITS, PRO_MONTHLY, PRO_YEARLY_TOTAL, PRO_YEARLY_TRIAL_DAYS } from './pricing'
 import { pageMetadata, type PageSeo } from './seo'
 
 export const ROUTE_SEO = {
@@ -17,12 +17,12 @@ export const ROUTE_SEO = {
   },
   '/pricing': {
     title: 'Pricing: Free and Pro Plans',
-    description: `Free plan, or Pro at $${PRO_MONTHLY.toFixed(2)}/month or $${PRO_YEARLY_TOTAL}/year with a ${PRO_YEARLY_TRIAL_DAYS}-day free trial: unlimited AI copilot, full backtests, SEC filing depth.`,
+    description: `Free plan with ${PLAN_LIMITS.free.aiRequestsPerDay} AI requests a day, or Pro at $${PRO_MONTHLY.toFixed(2)}/month or $${PRO_YEARLY_TOTAL}/year (${PRO_YEARLY_TRIAL_DAYS}-day free trial on yearly): ${PLAN_LIMITS.pro.aiRequestsPerDay} AI requests a day and email alerts.`,
   },
   '/about': {
     title: 'About QuantTrade AI: Team, Data & Method',
     description:
-      'Who builds QuantTrade AI, which data providers feed it (Finnhub, Polygon, SEC EDGAR, FRED, ACLED, GDELT) and how the AI analysis is produced.',
+      'Who builds QuantTrade AI, which data providers feed it (Finnhub, Polygon, SEC EDGAR, FRED, GDELT) and how the AI analysis is produced.',
   },
   '/markets': {
     title: 'Stock Market Today: Indices & Sector Heatmap',
@@ -83,11 +83,6 @@ export const ROUTE_SEO = {
     title: 'AI Stock Research Copilot with Cited Sources',
     description:
       'Ask about any US stock. Answers cite their sources: SEC filings, financial statements, quotes and news, each dated. Forecasts are experimental.',
-  },
-  '/monitor': {
-    title: 'Geopolitical Risk Map for Markets',
-    description:
-      'Live map of conflicts (ACLED), shipping (AIS), flights (ADS-B), cyber threats, sanctions and natural disasters, alongside the markets they affect.',
   },
   '/community': {
     title: 'Trader Community: Stock Discussion & Ideas',

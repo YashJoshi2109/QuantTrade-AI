@@ -143,7 +143,6 @@ export default function SiteFooter() {
                 </p>
                 <ul className="space-y-1.5 text-fg-muted">
                   <li><IntentLink href="/" className="hover:text-fg-secondary transition-colors">Dashboard</IntentLink></li>
-                  <li><IntentLink href="/monitor" className="hover:text-fg-secondary transition-colors">Markets Monitor</IntentLink></li>
                   <li><IntentLink href="/ideas-lab" className="hover:text-fg-secondary transition-colors">Ideas Lab</IntentLink></li>
                   <li><IntentLink href="/backtest" className="hover:text-fg-secondary transition-colors">Backtest Engine</IntentLink></li>
                 </ul>

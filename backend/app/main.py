@@ -224,6 +224,15 @@ def _start_scheduler():
                 db.close()
 
         sched = BackgroundScheduler(timezone="UTC")
+        # Exactly-once jobs across processes (API + scheduler container, or several
+        # gunicorn workers): Redis leader lease + per-job lock on every add_job below.
+        from app.services.scheduler_guard import Leader, guard_scheduler, set_current, sync_redis_from_env
+        _guard_redis = sync_redis_from_env()
+        _leader = Leader(_guard_redis) if _guard_redis is not None else None
+        if _leader is not None:
+            _leader.start()
+        set_current(_leader)
+        guard_scheduler(sched, redis=_guard_redis, leader=_leader)
         # Nightly at 00:30 UTC — refresh universe
         sched.add_job(_nightly_sync, CronTrigger(hour=0, minute=30), id="exchange_nightly_sync", replace_existing=True)
         # Weekly cleanup — Sunday 03:00 UTC
@@ -255,24 +264,76 @@ def _start_scheduler():
             max_instances=1,
             coalesce=True,
         )
-        # Portfolio value history: one snapshot per portfolio after the US close
-        # (21:30 UTC is after 16:00 ET in both EST and EDT), Mon-Fri.
+        # Post-close pipeline (app.services.eod_verify.post_close). Both jobs tick
+        # every 5 min 17:00-23:55 UTC Mon-Fri and act once per NYSE session:
+        #   eod_bar_ingest             from close + EOD_BAR_SETTLE_MIN (10; DST /
+        #                              early-close aware): store held tickers'
+        #                              session bars (retried each tick), then
+        #                              snapshot every portfolio at those closes
+        #                              once all are stored, or at close + 60 min.
+        #   portfolio_daily_snapshots  fallback at close + 60 min if the chain
+        #                              has not snapshotted. Holidays are no-ops.
+        def _eod_bar_ingest():
+            db = SessionLocal()
+            try:
+                from app.services.eod_verify.post_close import tick_ingest
+
+                res = tick_ingest(db)
+                if "skipped" not in res:
+                    print(f"📥 EOD bar ingest + snapshots: {res}")
+            except Exception as e:
+                print(f"⚠️ EOD bar ingest job error: {e}")
+            finally:
+                db.close()
+
         def _portfolio_snapshots():
             db = SessionLocal()
             try:
-                from app.services.portfolio_history import run_daily_snapshots_sync
+                from app.services.eod_verify.post_close import tick_snapshot
 
-                res = run_daily_snapshots_sync(db)
-                print(f"📈 Portfolio snapshots: {res}")
+                res = tick_snapshot(db)
+                if "skipped" not in res:
+                    print(f"📈 Portfolio snapshots (fallback): {res}")
             except Exception as e:
                 print(f"⚠️ Portfolio snapshot job error: {e}")
             finally:
                 db.close()
 
         sched.add_job(
+            _eod_bar_ingest,
+            CronTrigger(day_of_week="mon-fri", hour="17-23", minute="*/5"),
+            id="eod_bar_ingest",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        sched.add_job(
             _portfolio_snapshots,
-            CronTrigger(day_of_week="mon-fri", hour=21, minute=30),
+            CronTrigger(day_of_week="mon-fri", hour="17-23", minute="2-59/5"),
             id="portfolio_daily_snapshots",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+        # Nightly end-of-day verification of bars and portfolio P&L, after the
+        # snapshots. No-ops on NYSE holidays (app.services.eod_verify).
+        def _eod_verification():
+            db = SessionLocal()
+            try:
+                from app.services.eod_verify import run_verification_sync
+
+                res = run_verification_sync(db)
+                print(f"🔎 EOD verification: {res}")
+            except Exception as e:
+                print(f"⚠️ EOD verification job error: {e}")
+            finally:
+                db.close()
+
+        sched.add_job(
+            _eod_verification,
+            CronTrigger(day_of_week="mon-fri", hour=22, minute=15),
+            id="eod_verification",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -456,6 +517,13 @@ async def lifespan(app: FastAPI):
         from app.api.forecast import forecast_warm_loop, warm_forecasts
 
         async def _warm_then_loop():
+            # Singleton work: with several workers/processes only the scheduler
+            # leader warms forecasts (others read the shared Redis cache).
+            from app.services import scheduler_guard as _sg
+            await asyncio.to_thread(_sg.wait_decided, 15.0)
+            if not _sg.leads():
+                _warmup.mark_skipped("not the scheduler leader")
+                return
             await _warmup.run_startup_warmup(lambda tickers: warm_forecasts(tickers, pause=0.0))
             await forecast_warm_loop(initial_delay=30.0)
 
@@ -488,16 +556,26 @@ async def lifespan(app: FastAPI):
             from app.services.system_probes import build_collector
 
             _provider_meter.install()
-            status_collector = build_collector(app=app, redis=getattr(app.state, "redis", None))
-            # Admin console: persisted status history (30-day availability) + ops events.
-            from app.services.admin_metrics import status_history_loop
-            status_collector.add_task(status_history_loop)
-            _system_status.set_collector(status_collector)
-            status_collector.start()
+            # The scheduler container (SCHEDULER_MODE=separate) keeps the provider meter
+            # (paid-API quota counts) but leaves probing to the API that serves the page.
+            if os.environ.get("SYSTEM_STATUS_COLLECTOR", "1") == "0":
+                print("ℹ️ SYSTEM_STATUS_COLLECTOR=0: provider meter on, probe collector off in this process")
+            else:
+                status_collector = build_collector(app=app, redis=getattr(app.state, "redis", None))
+                # Admin console: persisted status history (30-day availability) + ops events.
+                from app.services.admin_metrics import status_history_loop
+                status_collector.add_task(status_history_loop)
+                _system_status.set_collector(status_collector)
+                status_collector.start()
         except Exception as e:
             print(f"⚠️ System status collector not started: {e}")
 
     yield
+    try:
+        from app.services import scheduler_guard as _sg
+        _sg.release_current()
+    except Exception:  # noqa: BLE001
+        pass
     if status_collector is not None:
         await status_collector.stop()
         _system_status.set_collector(None)
@@ -591,12 +669,14 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
             return response
 
         path = request.url.path
-        for cache_path, max_age in self.CACHE_PATHS.items():
-            if path.startswith(cache_path):
-                response.headers["Cache-Control"] = (
-                    f"public, max-age={max_age}, stale-while-revalidate={max_age * 2}"
-                )
-                break
+        # Paths the Redis cache serves use its TTL policy (per feed, market-hours
+        # aware), so browser and server caches agree; this map covers the rest.
+        from app.middleware.redis_cache import _get_ttl
+        max_age = _get_ttl(path) if path.startswith("/api/v1/monitor/") else None
+        if max_age is None:
+            max_age = next((a for p, a in self.CACHE_PATHS.items() if path.startswith(p)), None)
+        if max_age is not None:
+            response.headers["Cache-Control"] = f"public, max-age={max_age}, stale-while-revalidate={max_age * 2}"
 
         return response
 

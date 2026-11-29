@@ -32,7 +32,6 @@ const ROUTE_DEPENDENCIES: { prefix: string; services: readonly string[] | '*'; c
   { prefix: '/portfolio', services: [...QUOTES] },
   { prefix: '/alerts', services: [...QUOTES] },
   { prefix: '/ideas-lab', services: [...QUOTES, 'forecast'] },
-  { prefix: '/monitor', services: [...QUOTES, 'news_worker'] },
   { prefix: '/copilot', services: ['copilot_llm'] },
   { prefix: '/backtest', services: ['backtests', 'yahoo'] },
   { prefix: '/mlops', services: ['ml_gate', 'forecast'] },

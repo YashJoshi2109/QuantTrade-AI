@@ -10,7 +10,6 @@ from typing import Any, Dict, List
 
 from sqlalchemy.orm import Session, joinedload
 
-from app.models.billing import Subscription
 from app.models.community import Notification
 from app.models.news import NewsArticle
 from app.models.user import User
@@ -19,7 +18,6 @@ from app.services.billing_emails import (
     send_watchlist_news_alert_email,
     send_watchlist_price_alert_email,
 )
-from app.services.billing_service import subscription_entitled
 from app.services.quote_cache import QuoteCacheService
 from app.services.user_preferences_service import load_preferences, set_internal_key
 
@@ -196,18 +194,16 @@ def _process_user_news_alerts(db: Session, user: User) -> None:
 
 
 async def run_watchlist_alerts(db: Session) -> None:
-    subs = db.query(Subscription).all()
-    for sub in subs:
-        if not subscription_entitled(sub):
-            continue
-        user = db.query(User).filter(User.id == sub.user_id).first()
+    from app.services.billing_service import email_alert_user_ids
+    for uid in email_alert_user_ids(db):
+        user = db.query(User).filter(User.id == uid).first()
         if not user or not user.email:
             continue
         try:
             await _process_user_price_alerts(db, user)
             _process_user_news_alerts(db, user)
         except Exception as exc:
-            logger.exception("Watchlist alerts error user_id=%s: %s", sub.user_id, exc)
+            logger.exception("Watchlist alerts error user_id=%s: %s", uid, exc)
 
 
 def run_watchlist_alerts_sync(db: Session) -> None:
