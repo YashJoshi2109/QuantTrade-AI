@@ -80,8 +80,16 @@ def test_rerank_is_off_by_default_and_env_gated(monkeypatch):
     monkeypatch.setenv("COPILOT_RERANK", "haiku")
     monkeypatch.setattr(retrieval, "rerank_order", lambda m, q, docs, n: calls.append(m) or list(reversed(range(len(docs)))))
     _search_env(monkeypatch, [_v3(x, k * 1000, k * 1000 + 10) for k, x in enumerate("abcdef")], [])
-    out = asyncio.run(retrieval.search_filings("demand", ["TSLA"], limit=2))
+    from app.services import ai_guard
+
+    def search_as(tier):
+        with ai_guard.use_context(ai_guard.GuardContext(feature="copilot", user_id=1, tier=tier)):
+            return asyncio.run(retrieval.search_filings("demand", ["TSLA"], limit=2))
+
+    out = search_as("pro")
     assert calls == ["haiku"] and [c.id for c in out] == ["filing:f", "filing:e"]
+    out = search_as("free")                     # free plan: plain hybrid order, no rerank call
+    assert calls == ["haiku"] and [c.id for c in out] != ["filing:f", "filing:e"]
 
 
 def test_haiku_rerank_parses_order(monkeypatch):
