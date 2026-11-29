@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useMemo } from 'react'
 import { useTheme } from 'next-themes'
+import { TONE_TEXT } from '@/lib/toneClasses'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import AppLayout from '@/components/AppLayout'
 import MobileLayout from '@/components/layout/MobileLayout'
@@ -317,11 +318,10 @@ export function WorldIndicesGrid({ continent, currency, rates }: { continent: Co
             </span>
           </div>
           <span
-            className="text-[10px] font-black font-mono tabular-nums px-1.5 py-0.5 rounded-md"
+            className={`text-[10px] font-black font-mono tabular-nums px-1.5 py-0.5 rounded-md ${up ? TONE_TEXT.positive : TONE_TEXT.negative}`}
             style={{
               background: neonBg + '0.12)',
               border: `1px solid ${neonBg}0.35)`,
-              color: neon,
             }}
           >
             {typeof q.change_percent === 'number' && Number.isFinite(q.change_percent) ? `${up ? '+' : ''}${q.change_percent.toFixed(2)}%` : '—'}

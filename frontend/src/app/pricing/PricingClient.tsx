@@ -491,7 +491,7 @@ function MobileProCard({
             <Crown className="w-5 h-5 text-[#00D9FF]" />
           </div>
           <div>
-            <div className="text-[9px] uppercase tracking-[0.18em] mb-1 font-bold text-[#00D9FF]">Most Popular</div>
+            <div className="text-[9px] uppercase tracking-[0.18em] mb-1 font-bold text-cyan-700 dark:text-[#00D9FF]">Most Popular</div>
             <h2 className="text-[18px] font-bold text-fg-primary leading-tight">QuantTrade Pro</h2>
           </div>
         </div>
