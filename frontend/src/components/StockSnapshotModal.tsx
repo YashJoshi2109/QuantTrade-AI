@@ -11,6 +11,8 @@ import Link from 'next/link'
 import { ChartContainer, ChartTooltip, type ChartConfig } from '@/components/ui/line-charts-1'
 import { Area, ComposedChart, XAxis, YAxis } from 'recharts'
 import { useThemeTokens } from '@/hooks/useThemeTokens'
+import { useMarketPhase } from '@/hooks/useMarketRefresh'
+import { TONE_TEXT } from '@/lib/toneClasses'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 export interface SnapshotStock {
@@ -51,6 +53,16 @@ function fmtVol(n: number | undefined) {
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`
   return String(n)
+}
+
+/** "Live · 2:41 PM ET" while open, else "As of Fri 4:00 PM ET" (quote/bar time, not the clock). */
+function asOfLabel(ms: number | undefined, live: boolean): string {
+  if (!ms) return live ? 'Live' : 'Delayed'
+  const d = new Date(ms)
+  const time = d.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })
+  if (live) return `Live · ${time} ET`
+  const day = d.toLocaleDateString('en-US', { timeZone: 'America/New_York', weekday: 'short' })
+  return `As of ${day} ${time} ET`
 }
 
 // ── Recharts-based stock area chart ──────────────────────────────────────────
@@ -138,11 +150,11 @@ function chartRangeParam(tab: ChartTab): string {
 
 // ── Quick Stat Row ─────────────────────────────────────────────────────────────
 function StatRow({ label, value, highlight }: { label: string; value: string; highlight?: 'green' | 'red' | 'blue' }) {
-  const cls = highlight === 'green' ? 'text-emerald-400' : highlight === 'red' ? 'text-red-400' : highlight === 'blue' ? 'text-cyan-400' : 'text-fg-primary'
+  const cls = highlight === 'green' ? TONE_TEXT.positive : highlight === 'red' ? TONE_TEXT.negative : highlight === 'blue' ? TONE_TEXT.info : 'text-fg-primary'
   return (
-    <div className="flex items-center justify-between py-2.5 border-b border-line-subtle last:border-0">
-      <span className="text-[11px] text-fg-muted font-medium">{label}</span>
-      <span className={`text-[12px] font-bold font-mono tabular-nums ${cls}`}>{value}</span>
+    <div className="flex items-center justify-between gap-3 py-2.5 border-b border-line-subtle last:border-0">
+      <span className="shrink-0 text-[11px] text-fg-muted font-medium">{label}</span>
+      <span className={`min-w-0 text-right text-[12px] font-bold font-mono tabular-nums ${cls}`}>{value}</span>
     </div>
   )
 }
@@ -162,6 +174,12 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
   const [liveStock, setLiveStock] = useState<SnapshotStock | null>(null)
   const [sparkPrices, setSparkPrices] = useState<number[]>([])
   const [dataLoading, setDataLoading] = useState(false)
+  // Volume and quote time: Finnhub /quote has no volume, so the session volume
+  // is summed from the 1D bars; the "as of" time is the quote's own timestamp.
+  const [sessionVolume, setSessionVolume] = useState<number | undefined>(undefined)
+  const [quoteTime, setQuoteTime] = useState<number | undefined>(undefined)
+  const [lastBarTime, setLastBarTime] = useState<number | undefined>(undefined)
+  const phase = useMarketPhase()
 
   // Merge prop with live quote (live takes precedence when available)
   const s = liveStock ?? stock
@@ -181,6 +199,9 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
     if (!stock?.symbol) return
     setLiveStock(null)
     setSparkPrices([])
+    setSessionVolume(undefined)
+    setQuoteTime(undefined)
+    setLastBarTime(undefined)
     let cancelled = false
 
     async function fetchLiveData() {
@@ -208,6 +229,7 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
             liveChange = q.d
             liveChangePct = q.dp
             liveVolume = q.v || undefined
+            if (q.t) setQuoteTime(Number(q.t) * 1000)
           }
         }
 
@@ -275,6 +297,14 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
         const data = await res.json()
         if (Array.isArray(data.closes) && data.closes.length > 1) {
           setSparkPrices(data.closes.filter((v: number) => v > 0))
+        } else {
+          setSparkPrices([])
+        }
+        if (range === '1d' && Array.isArray(data.volumes)) {
+          const v = data.volumes.reduce((a: number, b: number) => a + (Number.isFinite(b) ? b : 0), 0)
+          setSessionVolume(v > 0 ? v : undefined)
+          const ts: number[] = Array.isArray(data.timestamps) ? data.timestamps : []
+          if (ts.length) setLastBarTime(ts[ts.length - 1] * 1000)
         }
       } catch { /* non-fatal */ }
     }
@@ -290,7 +320,13 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
   if (!stock) return null
 
   const aiSignal = up ? 'Bullish' : (s?.change_percent ?? 0) < -2 ? 'Bearish' : 'Neutral'
-  const aiColor = aiSignal === 'Bullish' ? 'text-emerald-400' : aiSignal === 'Bearish' ? 'text-red-400' : 'text-amber-400'
+  const aiColor = aiSignal === 'Bullish' ? TONE_TEXT.positive : aiSignal === 'Bearish' ? TONE_TEXT.negative : TONE_TEXT.caution
+  const volume = s?.volume ?? sessionVolume
+  const rangeHigh = sparkPrices.length ? Math.max(...sparkPrices) : undefined
+  const rangeLow = sparkPrices.length ? Math.min(...sparkPrices) : undefined
+  const sessionLabel = chartTab === '1D' && phase !== 'open' && lastBarTime
+    ? `Last session · ${new Date(lastBarTime).toLocaleDateString('en-US', { timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric' })}`
+    : chartTab === '1D' ? 'Today · 1D' : `${chartTab} range`
 
   return (
     <AnimatePresence>
@@ -303,8 +339,10 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.2 }}
-            className="fixed inset-0 z-[999] cursor-pointer"
-            style={{ backdropFilter: 'blur(18px) saturate(1.6)', background: 'var(--surface-overlay)' }}
+            // Dim + blur the page so the busy heatmap behind cannot bleed into the card
+            // (colour via .qt-modal-backdrop: inline backgrounds lose to a global rule).
+            className="qt-modal-backdrop fixed inset-0 z-[999] cursor-pointer"
+            style={{ backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)' }}
             onClick={onClose}
           />
 
@@ -319,12 +357,16 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
             style={{ pointerEvents: 'none' }}
           >
             <div
-              className="relative w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`${stock.name || stock.symbol} (${stock.symbol}) snapshot`}
+              // Opaque chrome surface (.qt-modal-surface): --surface-raised is ~13% white
+              // in dark mode, which let the heatmap tiles show through every stat.
+              className="qt-modal-surface relative w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col"
               style={{
                 pointerEvents: 'auto',
-                background: 'var(--surface-raised)',
-                border: '1px solid rgba(255,255,255,0.10)',
-                borderTop: '1px solid rgba(255,255,255,0.16)',
+                border: '1px solid var(--border-default)',
+                borderTop: '1px solid var(--border-strong)',
                 borderRadius: 24,
                 boxShadow: [
                   'inset 0 1px 0 rgba(255,255,255,0.10)',
@@ -377,17 +419,19 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
                     </div>
 
                     {/* AI signal strip */}
-                    <div className="flex items-center gap-3 mt-2 text-[10px] font-bold">
-                      <span className="flex items-center gap-1">
-                        <Zap className="w-3 h-3 text-amber-400" />
-                        <span className="text-fg-muted">AI Signal:</span>
+                    {/* Status strip: chips wrap as whole units on narrow screens. */}
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold">
+                      <span className="flex items-center gap-1 whitespace-nowrap" title="Today's move: above 0% bullish, below -2% bearish">
+                        <Zap className="w-3 h-3 text-amber-500" aria-hidden />
+                        <span className="text-fg-muted">Momentum</span>
                         <span className={aiColor}>{aiSignal}</span>
                       </span>
-                      <span className="text-fg-muted">·</span>
-                      <span className="text-fg-muted">Market Open</span>
-                      <span className="text-fg-muted">·</span>
-                      <span className="text-fg-muted">
-                        {dataLoading ? 'Updating…' : `Live · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
+                      <span className="flex items-center gap-1.5 whitespace-nowrap text-fg-muted">
+                        <span className={`h-1.5 w-1.5 rounded-full ${phase === 'open' ? 'bg-emerald-500 motion-safe:animate-pulse' : phase === 'extended' ? 'bg-amber-500' : 'bg-slate-400'}`} aria-hidden />
+                        {phase === 'open' ? 'Market open' : phase === 'extended' ? 'Extended hours' : 'Market closed'}
+                      </span>
+                      <span className="whitespace-nowrap text-fg-muted">
+                        {dataLoading ? 'Updating…' : asOfLabel(quoteTime ?? lastBarTime, phase === 'open')}
                       </span>
                     </div>
                   </div>
@@ -425,7 +469,7 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
               <div className="flex flex-col md:flex-row flex-1 overflow-y-auto md:overflow-hidden">
 
                 {/* LEFT: Chart */}
-                <div className="flex-1 min-w-0 flex flex-col min-h-[300px] md:min-h-0 border-b md:border-b-0 md:border-r border-line-subtle">
+                <div className="flex-1 shrink-0 md:shrink min-w-0 flex flex-col md:min-h-0 border-b md:border-b-0 md:border-r border-line-subtle">
 
                   {/* Chart toolbar */}
                   <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-line-subtle shrink-0 overflow-x-auto mac-scrollbar">
@@ -479,27 +523,29 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
                   </div>
 
                   {/* Chart area */}
-                  <div className="flex-1 relative p-4 min-h-0">
-                    <div className="h-full w-full rounded-2xl overflow-hidden relative"
-                      style={{ background: 'var(--surface-base)', border: '1px solid rgba(255,255,255,0.05)' }}>
-                      <StockAreaChart positive={up} prices={sparkPrices} />
+                  {/* Explicit height: inside the scrolling phone layout a flex-1/h-full
+                      chain resolved to 0px and Recharts drew nothing. */}
+                  <div className="relative shrink-0 h-60 md:h-auto md:flex-1 md:min-h-[16rem]">
+                    <div className="absolute inset-4 rounded-2xl overflow-hidden"
+                      style={{ background: 'var(--surface-base)', border: '1px solid var(--border-subtle)' }}>
+                      {sparkPrices.length >= 2 ? (
+                        <StockAreaChart positive={up} prices={sparkPrices} />
+                      ) : (
+                        <div className="flex h-full items-center justify-center text-xs text-fg-muted" role="status">
+                          {dataLoading ? 'Loading chart…' : 'No price history for this range'}
+                        </div>
+                      )}
 
-                      {/* Price labels */}
-                      <div className="absolute top-3 left-3 text-[10px] font-mono text-fg-muted font-bold">
-                        {s?.week_52_high ? fmt(s.week_52_high) : '52W High'}
-                      </div>
-                      <div className="absolute bottom-3 left-3 text-[10px] font-mono text-fg-muted font-bold">
-                        {s?.week_52_low ? fmt(s.week_52_low) : '52W Low'}
-                      </div>
-                      <div className="absolute top-3 right-3 text-[10px] font-mono font-bold" style={{ color: neon }}>
-                        {CHART_TABS.indexOf(chartTab) > 0 ? 'Historical View' : 'Live · 1D'}
-                      </div>
-
-                      {/* Current price line */}
-                      <div className="absolute left-0 right-0" style={{ bottom: `${up ? 22 : 78}%`, borderTop: `1px dashed ${neon}40` }}>
-                        <span className="absolute right-1 -top-2.5 text-[9px] font-mono font-bold" style={{ color: neon }}>
-                          {fmt(s?.price)}
-                        </span>
+                      {/* High/low of the range actually on screen (was 52W labels pinned to
+                          any range, plus a price line at a fixed 22%/78% height). */}
+                      {rangeHigh != null && (
+                        <div className="pointer-events-none absolute top-2 left-3 text-[10px] font-mono text-fg-muted font-bold">H {fmt(rangeHigh)}</div>
+                      )}
+                      {rangeLow != null && (
+                        <div className="pointer-events-none absolute bottom-2 left-3 text-[10px] font-mono text-fg-muted font-bold">L {fmt(rangeLow)}</div>
+                      )}
+                      <div className={`pointer-events-none absolute top-2 right-3 text-[10px] font-mono font-bold ${up ? TONE_TEXT.positive : TONE_TEXT.negative}`}>
+                        {sessionLabel}
                       </div>
                     </div>
                   </div>
@@ -508,12 +554,12 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
                   <div className="px-4 pb-3 shrink-0">
                     <div className="flex items-center justify-between mb-1">
                       <span className="text-[9px] text-fg-muted font-mono uppercase tracking-widest">Volume</span>
-                      <span className="text-[10px] text-fg-secondary font-mono font-bold">{fmtVol(s?.volume)}</span>
+                      <span className="text-[10px] text-fg-secondary font-mono font-bold">{fmtVol(volume)}</span>
                     </div>
                     <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'rgba(255,255,255,0.06)' }}>
                       <motion.div className="h-full rounded-full"
                         initial={{ width: 0 }}
-                        animate={{ width: `${Math.min(100, ((s?.volume ?? 1) / (s?.avg_volume ?? 1)) * 60)}%` }}
+                        animate={{ width: `${volume && s?.avg_volume ? Math.min(100, (volume / s.avg_volume) * 60) : 0}%` }}
                         transition={{ duration: 0.8, ease: 'easeOut' }}
                         style={{ background: neon }}
                       />
@@ -530,7 +576,7 @@ export default function StockSnapshotModal({ stock, onClose, onAddToWatchlist }:
                   <div className="flex-1 overflow-y-auto px-4 py-1 mac-scrollbar">
                     <StatRow label="Market Cap"  value={fmt(s?.market_cap, 2, '')} />
                     <StatRow label="P/E Ratio"   value={s?.pe_ratio?.toFixed(2) ?? '—'} />
-                    <StatRow label="Volume"      value={fmtVol(s?.volume)} highlight="blue" />
+                    <StatRow label="Volume"      value={fmtVol(volume)} highlight="blue" />
                     <StatRow label="Avg Volume"  value={fmtVol(s?.avg_volume)} />
                     <StatRow label="52W High"    value={fmt(s?.week_52_high)} highlight="green" />
                     <StatRow label="52W Low"     value={fmt(s?.week_52_low)}  highlight="red" />
