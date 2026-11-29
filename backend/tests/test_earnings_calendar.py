@@ -184,6 +184,45 @@ def test_next_earnings_prefers_symbol_query_then_window():
     assert asyncio.run(cal.next_earnings("NONE", today=today, symbol_fn=sym_fn, window_fn=window)) is None
 
 
+def test_next_earnings_horizon_reaches_past_the_window_clamp():
+    """AAPL reports ~62 days out: the per-symbol lookups must use the full horizon;
+    only the market-wide window stays clamped to MAX_WINDOW_DAYS."""
+    today = date(2026, 11, 28)
+    seen = {}
+
+    def sym_fn(sym, s, e):
+        seen["sym_end"] = e
+        return None                                   # Finnhub has nothing
+
+    async def window(s, e, today=None):
+        seen["win_end"] = e.isoformat()
+        return {"rows": [], "sources": {}}
+
+    def yf_fn(sym, s, e):
+        seen["yf_end"] = e
+        return [{"symbol": sym, "date": "2027-01-28", "hour": "amc"}]
+
+    ev = asyncio.run(cal.next_earnings("AAPL", today=today, horizon_days=100,
+                                       symbol_fn=sym_fn, window_fn=window, yf_fn=yf_fn))
+    assert ev["date"] == "2027-01-28" and ev["hour"] == "amc"
+    assert seen["sym_end"] == "2027-03-08"            # today + 100
+    assert seen["win_end"] <= (today + __import__("datetime").timedelta(days=cal.MAX_WINDOW_DAYS)).isoformat()
+
+    # Outside the horizon -> None; a 30-day "none" does not poison a 100-day lookup.
+    ev30 = asyncio.run(cal.next_earnings("AAPL", today=today, horizon_days=30,
+                                         symbol_fn=sym_fn, window_fn=window, yf_fn=yf_fn))
+    assert ev30 is None
+
+
+def test_yf_next_rows_parses_future_dates_and_hour():
+    import pandas as pd
+    idx = pd.DatetimeIndex([pd.Timestamp("2027-01-28 16:00", tz="America/New_York"),
+                            pd.Timestamp("2026-10-30 16:00", tz="America/New_York")])
+    df = pd.DataFrame({"EPS Estimate": [2.6, 1.7], "Reported EPS": [float("nan"), 1.8]}, index=idx)
+    rows = cal.yf_upcoming_rows("AAPL", df, "2026-11-28", "2027-03-08")
+    assert rows == [{"symbol": "AAPL", "date": "2027-01-28", "hour": "amc", "eps_estimate": 2.6}]
+
+
 # ── API ──────────────────────────────────────────────────────────────────────
 
 @pytest.fixture

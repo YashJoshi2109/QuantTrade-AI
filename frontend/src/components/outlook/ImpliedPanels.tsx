@@ -5,6 +5,7 @@
  * implied vs realized, and market-implied vs model ("perception vs model").
  * Shared by desktop and mobile; ``compact`` switches tables to stacked cards.
  */
+import { useEarningsCalendar } from '@/lib/earnings'
 import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 
@@ -299,9 +300,45 @@ export function ProbabilityPanel({ symbol, compact = false }: { symbol: string; 
 
 // ── earnings: implied vs realized ───────────────────────────────────────────
 
-export function EarningsPanel({ symbol, compact = false }: { symbol: string; compact?: boolean }) {
+/** Mega-cap reports in the next 30 days, offered when the symbol has no earnings (funds). */
+function UpcomingReporters({ today, onPick, compact }: { today: string; onPick?: (s: string) => void; compact: boolean }) {
+  const end = new Date(`${today}T12:00:00Z`)
+  end.setUTCDate(end.getUTCDate() + 30)
+  const cal = useEarningsCalendar({ start: today, end: end.toISOString().slice(0, 10), scope: 'all', cap: 'mega', sector: '' }, !!today)
+  const rows = (cal.data?.rows ?? []).filter((r) => r.status === 'upcoming').slice(0, compact ? 4 : 6)
+  if (!rows.length) return null
+  return (
+    <div className="mt-3">
+      <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-fg-muted">Upcoming mega-cap reports</p>
+      <div className="flex flex-wrap gap-2">
+        {rows.map((r) => (
+          <button key={`${r.symbol}-${r.date}`} type="button" onClick={() => onPick?.(r.symbol)} disabled={!onPick}
+            className="inline-flex min-h-[2.75rem] items-center gap-2 rounded-lg border border-line-default bg-surface-raised px-3 text-sm hover:border-indigo-500/40 hover:bg-surface-hover disabled:cursor-default md:min-h-0 md:py-1.5">
+            <span className="font-semibold text-fg-primary">{r.symbol}</span>
+            <span className="tabular-nums text-xs text-fg-muted">{fmtDate(r.date, true)}{r.hour_label ? ` · ${r.hour_label}` : ''}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function EarningsPanel({ symbol, compact = false, onPickSymbol }: { symbol: string; compact?: boolean; onPickSymbol?: (s: string) => void }) {
   const q = useEarningsOutlook(symbol)
   const d = q.data
+  const horizon = d?.horizon_days ?? 60
+  // Funds/ETFs: no past reactions and nothing scheduled. Four "—" cards and an empty
+  // chart said nothing; say why and offer stocks that do report soon instead.
+  if (d && !q.isLoading && !d.next_earnings && !d.history.length) {
+    return (
+      <Panel compact={compact} title="Earnings: priced vs past moves" subtitle="The move options price for the next report, against how far this stock actually moved after past reports.">
+        <EmptyState>
+          {symbol} has no earnings reports on record and none scheduled in the next {horizon} days. ETFs and funds do not report earnings; pick a stock to compare its priced move with past reactions.
+        </EmptyState>
+        <UpcomingReporters today={d.today} onPick={onPickSymbol} compact={compact} />
+      </Panel>
+    )
+  }
   const imp = d?.implied
   const ref = imp?.event_move_pct ?? imp?.straddle_move_pct ?? null
   const maxAbs = Math.max(ref ?? 0, ...(d?.history ?? []).map((m) => Math.abs(m.move_pct)), 1)
@@ -317,7 +354,7 @@ export function EarningsPanel({ symbol, compact = false }: { symbol: string; com
             <Stat
               label="Next report"
               value={<span className="text-base">{d.next_earnings ? fmtDate(d.next_earnings.date, true) : '—'}</span>}
-              sub={d.next_earnings ? [d.next_earnings.hour?.toUpperCase(), d.next_earnings.fiscal_period].filter(Boolean).join(' · ') || undefined : 'None scheduled in 60 days'}
+              sub={d.next_earnings ? [d.next_earnings.hour?.toUpperCase(), d.next_earnings.fiscal_period].filter(Boolean).join(' · ') || undefined : `None scheduled in ${horizon} days`}
             />
             <Stat label="Implied event move" value={imp?.event_move_pct != null ? `±${fmtPct(imp.event_move_pct)}` : '—'} sub={imp ? `straddle to ${fmtDate(imp.expiration)} ±${fmtPct(imp.straddle_move_pct)}` : undefined} />
             <Stat label="Avg past move" value={d.summary.avg_abs_move_pct != null ? `±${fmtPct(d.summary.avg_abs_move_pct)}` : '—'} sub={d.summary.count ? `median ±${fmtPct(d.summary.median_abs_move_pct)} · ${d.summary.count} reports` : undefined} />
