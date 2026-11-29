@@ -59,9 +59,13 @@ from app.models.edgar import CompanyEDGAR, FinancialStatement
 # Paid-AI usage accounting + deterministic result cache (app.services.ai_guard)
 from app.models.ai_usage import AIUsageEvent, AIResultCache
 
+# Copilot router decisions (app.services.copilot.route_log)
+from app.models.copilot_route_event import CopilotRouteEvent
+
 __all__ = [
     "AIUsageEvent",
     "AIResultCache",
+    "CopilotRouteEvent",
     "User",
     "Symbol",
     "PriceBar",

@@ -39,8 +39,10 @@ import MobileLayout from '@/components/layout/MobileLayout'
 import { Switch as Toggle } from '@/components/ui/switch'
 
 // ─── Section card ────────────────────────────────────────────────────
-function SettingsCard({ icon: Icon, title, subtitle, children, accent = 'cyan' }: {
+function SettingsCard({ icon: Icon, title, subtitle, children, accent = 'cyan', id }: {
   icon: LucideIcon; title: string; subtitle?: string; children: React.ReactNode; accent?: string
+  /** Anchor for /settings#<id> (Copilot open_settings action, deep links). */
+  id?: string
 }) {
   const colors: Record<string, string> = {
     cyan:   'text-cyan-400 bg-cyan-500/10 border-cyan-500/20',
@@ -51,10 +53,11 @@ function SettingsCard({ icon: Icon, title, subtitle, children, accent = 'cyan' }
   }
   return (
     <motion.section
+      id={id}
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35 }}
-      className="bg-surface-raised border border-line-subtle rounded-2xl overflow-hidden backdrop-blur-sm"
+      className="bg-surface-raised border border-line-subtle rounded-2xl overflow-hidden backdrop-blur-sm scroll-mt-24"
     >
       <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-line-subtle flex items-center gap-3">
         <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${colors[accent]}`}>
@@ -149,6 +152,21 @@ function SettingsPageContent() {
     }
   }, [authLoading, isAuthenticated, refreshBillingAndPrefs])
 
+  // /settings#billing (Copilot "open billing settings"): the cards render after
+  // auth resolves, so scroll to the anchor once they exist. Desktop and mobile
+  // layouts are both mounted: scroll to the visible copy.
+  useEffect(() => {
+    if (authLoading) return
+    const id = window.location.hash.slice(1)
+    if (!/^[a-z]+$/.test(id)) return
+    const t = setTimeout(() => {
+      const els = Array.from(document.querySelectorAll<HTMLElement>(`[id="${id}"]`))
+      const el = els.find((e) => e.offsetParent !== null) ?? els[0]
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 50)
+    return () => clearTimeout(t)
+  }, [authLoading, isAuthenticated])
+
   async function patchPreferences(patch: Record<string, unknown>) {
     setPrefsSaving(true)
     try {
@@ -205,7 +223,7 @@ function SettingsPageContent() {
         {/* Theme needs no account: signed-out visitors can switch it here too
             (stored on this device; saved to the account once they sign in). */}
         <div className="mt-6">
-          <SettingsCard icon={Palette} title="Appearance" subtitle="Light or dark theme on this device" accent="cyan">
+          <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme on this device" accent="cyan">
             <AppearanceSettings />
           </SettingsCard>
         </div>
@@ -257,12 +275,12 @@ function SettingsPageContent() {
           <div className="space-y-5">
 
             {/* Appearance */}
-            <SettingsCard icon={Palette} title="Appearance" subtitle="Light or dark theme, saved to your account" accent="cyan">
+            <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme, saved to your account" accent="cyan">
               <AppearanceSettings />
             </SettingsCard>
 
             {/* Profile */}
-            <SettingsCard icon={User} title="Profile" subtitle="Your account identity and avatar" accent="cyan">
+            <SettingsCard icon={User} title="Profile" id="profile" subtitle="Your account identity and avatar" accent="cyan">
               <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4 sm:gap-6">
                 <div className="relative group shrink-0">
                   {avatarUrl ? (
@@ -299,7 +317,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* Passkey / Security */}
-            <SettingsCard icon={Fingerprint} title="Passkeys & Security" subtitle="Sign in with biometrics — no password needed" accent="violet">
+            <SettingsCard icon={Fingerprint} title="Passkeys & Security" id="security" subtitle="Sign in with biometrics — no password needed" accent="violet">
               <div className="space-y-4">
                 <p className="text-sm text-fg-muted leading-relaxed">
                   Passkeys use your device's biometrics (Face ID, Touch ID, Windows Hello) to sign you
@@ -376,7 +394,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* AI Customization */}
-            <SettingsCard icon={Brain} title="AI Copilot" subtitle="Tailor the AI to your trading style (Pro)" accent="violet">
+            <SettingsCard icon={Brain} title="AI Copilot" id="copilot" subtitle="Tailor the AI to your trading style (Pro)" accent="violet">
               <div className="relative min-h-[200px]">
                 {!isPro && (
                   <div className="absolute inset-0 z-10 flex flex-col items-center justify-center rounded-xl bg-surface-overlay backdrop-blur-md border border-line-default/50 px-6 py-8 text-center">
@@ -451,7 +469,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* Account info & billing */}
-            <SettingsCard icon={CreditCard} title="Billing & Subscription" subtitle="Manage your plan and payment method" accent="emerald">
+            <SettingsCard icon={CreditCard} title="Billing & Subscription" id="billing" subtitle="Manage your plan and payment method" accent="emerald">
               <div className="space-y-4">
                 {feedbackBanner && (
                   <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-xs text-cyan-100 flex items-start justify-between gap-2">
@@ -559,7 +577,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* Notifications */}
-            <SettingsCard icon={Bell} title="Notifications" subtitle="Configure alert preferences" accent="amber">
+            <SettingsCard icon={Bell} title="Notifications" id="notifications" subtitle="Configure alert preferences" accent="amber">
               <div className="space-y-4">
                 {[
                   { id: 'volatility', label: 'Market Volatility Alerts', desc: 'Notify when watched assets move >5% in 1 hour' },

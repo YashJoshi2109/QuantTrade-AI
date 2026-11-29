@@ -5,6 +5,8 @@
  * Handles: intent detection → structured data → LLM token streaming → meta
  */
 
+import { parseCopilotAction, type CopilotAction } from '@/lib/copilot-actions'
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface CopilotQuote {
@@ -168,7 +170,19 @@ export interface StockAnalysisData {
   prediction?: { summary: string }
 }
 
-export type CopilotIntent = 'stock_analysis' | 'comparison' | 'screener' | 'sector' | 'text'
+export type CopilotIntent =
+  | 'stock_analysis' | 'comparison' | 'screener' | 'sector' | 'text'
+  // router lanes answered by the site assistant
+  | 'site_help' | 'site_action' | 'account'
+
+/** SSE `route`: which lane / model tier the router picked (transparency). */
+export interface CopilotRoute {
+  lane: string
+  tier: 'fast' | 'standard' | 'deep' | null
+  model_label: string | null
+  reason?: string
+  adjustments?: string[]
+}
 
 export interface CopilotStructuredData extends StockAnalysisData {
   // Comparison intent
@@ -328,6 +342,8 @@ export interface CopilotDone {
   provider?: string | null
   final_text?: string | null
   refusal?: string | null
+  route?: CopilotRoute | null
+  actions?: unknown[]
   citations: CitationData[]
   latency_ms?: Record<string, number>
   postcheck?: {
@@ -364,6 +380,10 @@ export interface CopilotStreamCallbacks {
   onToolCall?: (message: string) => void
   onToolResult?: (message: string) => void
   onNoFilings?: (symbol: string) => void
+  /** Router decision (lane, model tier, model label). */
+  onRoute?: (route: CopilotRoute) => void
+  /** Allowlisted UI action (validated; unknown actions never reach this). */
+  onAction?: (action: CopilotAction) => void
   /** Non-2xx response (429 limits, 503 budget pause, 401/403/413). When set,
    *  it is called instead of onError so the UI can show a calm inline notice. */
   onHttpError?: (status: number, detail: string, retryAfter: string | null) => void
@@ -510,6 +530,16 @@ export async function streamCopilotAnalysis(
             case 'no_filings':
               callbacks.onNoFilings?.(data.symbol as string)
               break
+
+            case 'route':
+              callbacks.onRoute?.(data as CopilotRoute)
+              break
+
+            case 'action': {
+              const action = parseCopilotAction(data)
+              if (action) callbacks.onAction?.(action)
+              break
+            }
 
             case 'citation':
               callbacks.onCitation?.({ ...(data as CitationData), source_n: (data as CitationData).n })

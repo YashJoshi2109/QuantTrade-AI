@@ -135,7 +135,10 @@ PORTFOLIO_TOOLS = CORE_TOOLS + (
     "analyze_portfolio_risk", "factor_regression", "analyze_price_behavior", "backtest_strategy",
     "treasury_yield_curve",
 )
-TOOL_PROFILES: Dict[str, Optional[tuple]] = {"core": CORE_TOOLS, "portfolio": PORTFOLIO_TOOLS, "full": None}
+# site: the site assistant lanes (router site_help / account); its tools
+# (site_help, account_status) are per-request plugins passed as ``extra``.
+TOOL_PROFILES: Dict[str, Optional[tuple]] = {"core": CORE_TOOLS, "portfolio": PORTFOLIO_TOOLS, "full": None,
+                                             "site": ()}
 # Planner capabilities the core profile can answer (a matched capability outside
 # this set needs the full tool list).
 CORE_CAPABILITIES = frozenset({"statements", "growth_margins", "market_value", "multiples", "risk_metrics",

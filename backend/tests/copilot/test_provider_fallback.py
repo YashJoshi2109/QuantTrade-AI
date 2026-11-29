@@ -94,13 +94,13 @@ def providers(monkeypatch):
     built = {"bedrock": [], "anthropic": []}
     script: List[dict] = []
 
-    def bedrock(model_id, temperature, max_tokens, streaming):
+    def bedrock(model_id, temperature, max_tokens, streaming, effort=None):
         m = FailingBedrock(model_id=model_id,
                            callbacks=bc._guard("bedrock", model_id, max_tokens) + [bc.BedrockBreakerCallback(model_id)])
         built["bedrock"].append(m)
         return m
 
-    def anthropic(model, max_tokens, temperature, streaming=False):
+    def anthropic(model, max_tokens, temperature, streaming=False, effort=None):
         m = FakeAnthropic(model=model, callbacks=bc._guard("anthropic", model, max_tokens))
         m._script = script
         built["anthropic"].append(m)

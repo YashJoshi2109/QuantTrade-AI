@@ -1,6 +1,10 @@
 """Copilot request pipeline.
 
   resolve tickers (server-side; UI symbol wins)
+    -> router: lane / model tier / tool profile / cache policy             => SSE `route`
+       canned (greeting, off topic) and site_action (UI action) need no LLM => SSE `action`
+       site_help / account: help-center articles + account_status on the
+       fast tier with the site prompt (no ticker packs)
     -> refusal gates (off-topic / unknown ticker / no data) — no LLM call
     -> TickerContextPacks in parallel (per-source timeouts, 60s cache)   => SSE `context`
     -> deep questions only: planner (capabilities -> tools discovered from
@@ -24,7 +28,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
 
-from app.services.copilot import composer, planner
+from app.services.copilot import composer, planner, route_log, router as copilot_router, site_kb, site_tools
+from app.services.copilot import actions as ui_actions
 from app.services.copilot.context_pack import build_pack
 from app.services.copilot.memory import ConversationMemory, InMemoryStore
 from app.services.copilot.models import TickerContextPack
@@ -47,8 +52,20 @@ _CACHE_REJECTED: set = set()
 MAX_TOOL_ROUNDS = int(os.getenv("COPILOT_MAX_TOOL_ROUNDS", "4"))
 GROUNDING_REPAIR = os.getenv("COPILOT_GROUNDING_REPAIR", "1").lower() not in ("0", "false", "no")
 DISCLAIMER = "\n\n*Informational only, not financial advice.*"
-OFF_TOPIC_REPLY = ("I'm QuantTrade's markets copilot, so I can only help with stocks, ETFs, "
-                   "company financials and the economy. Try asking about a ticker.")
+OFF_TOPIC_REPLY = ("I'm QuantTrade's markets copilot, so I can help with stocks, ETFs, company financials "
+                   "and the economy, and with using QuantTrade (your plan, settings, alerts, billing). "
+                   "Try asking about a ticker.")
+CANNED_REPLIES = {
+    "off_topic": OFF_TOPIC_REPLY,
+    "greeting": ("Hi! Ask me about a stock, an ETF or the market (for example \"How did NVDA do last quarter?\"), "
+                 "or about using QuantTrade: your plan, settings, alerts or billing."),
+    "empty": "Ask me about a ticker, the market, or how to use QuantTrade.",
+    "abuse": ("I'm here to help with markets and with using QuantTrade. Ask me about a stock or your account "
+              "whenever you're ready."),
+}
+# canned kinds that are refusals (the UI renders them as a calm info panel)
+CANNED_REFUSALS = {"off_topic", "abuse"}
+SITE_LLM_LANES = ("site_help", "account")
 
 NEEDS_FILINGS = re.compile(
     r"\b(risk|risks|10-?k|10-?q|8-?k|filing|filings|guidance|guide[ds]?|segment|customer|customers|"
@@ -79,13 +96,17 @@ class LLMHandle:
     make: Callable[[], Any]          # -> LangChain chat model (bind_tools + astream)
 
 
-def default_llm_chain(deep: bool = False, tier: Optional[str] = None, is_eval: bool = False) -> List[LLMHandle]:
-    """Configured provider chain.  Deep questions use copilot_deep_candidates()
-    (COPILOT_MODEL_DEEP first when set and the tier may use it: pro / admin /
-    eval) and the larger LLM_MAX_TOKENS_DEEP cap."""
-    from app.services.agentic.bedrock_client import (build_copilot_llm, copilot_deep_candidates,
-                                                     copilot_llm_candidates)
-    cands = copilot_deep_candidates(tier=tier, is_eval=is_eval) if deep else copilot_llm_candidates()
+def default_llm_chain(deep: bool = False, tier: Optional[str] = None, is_eval: bool = False,
+                      model_tier: Optional[str] = None) -> List[LLMHandle]:
+    """Configured provider chain for a router model tier (fast = Haiku first,
+    standard = the answer chain, deep = copilot_deep_candidates(): COPILOT_MODEL_DEEP
+    first when set and the user tier may use it, pro / admin / eval).  Deep
+    questions get the larger LLM_MAX_TOKENS_DEEP cap.  model_tier None keeps
+    the pre-router behaviour (deep -> deep chain, else standard)."""
+    from app.services.agentic.bedrock_client import build_copilot_llm
+    if model_tier is None:
+        model_tier = "deep" if deep else "standard"
+    cands = copilot_router.tier_candidates(model_tier, user_tier=tier, is_eval=is_eval)
     return [LLMHandle(c.provider, c.model, (lambda c=c: build_copilot_llm(c, deep=deep)))
             for c in cands]
 
@@ -153,7 +174,10 @@ def structured_compat(pack: TickerContextPack) -> Optional[Dict[str, Any]]:
 class CopilotEngine:
     def __init__(self, db, *, sources=None, llm_chain: Optional[Sequence[LLMHandle]] = None,
                  memory_store=None, use_pack_cache: bool = True,
-                 extra_tools: Optional[Dict[str, Dict[str, Any]]] = None):
+                 extra_tools: Optional[Dict[str, Dict[str, Any]]] = None,
+                 chain_factory: Optional[Callable[[Optional[str], bool], Sequence[LLMHandle]]] = None,
+                 account_loader: Optional[Callable[[int, Optional[str]], Any]] = None,
+                 route_classifier: Optional[Callable[[str], Any]] = None):
         if sources is None:
             from app.services.copilot.sources import LiveSources
             sources = LiveSources()
@@ -170,20 +194,84 @@ class CopilotEngine:
         self.resolver = TickerResolver(db)
         self.last_trace: Dict[str, Any] = {}
         self.last_messages: List[Any] = []
+        # chain_factory(model_tier, deep) -> handles: overrides the configured
+        # chain per router tier (llm_chain, when given, wins for every tier).
+        self.chain_factory = chain_factory
+        # account_loader(user_id, tier) -> AccountFact (async or sync); default
+        # reads billing + ai_guard (site_tools.load_account).
+        self.account_loader = account_loader
+        self.route_classifier = route_classifier
+        self.last_route: Optional[copilot_router.Route] = None
 
     # ── helpers ──────────────────────────────────────────────────────────────
-    async def _canned(self, trace: Trace, req: CopilotRequest, text: str, refusal: str,
-                      mem: ConversationMemory, conversation_id: str) -> AsyncIterator[Event]:
+    def _finish(self, trace: Trace, route: Optional[copilot_router.Route], **log: Any) -> Dict[str, Any]:
+        """Finish the trace and write the route decision (copilot_route_events)."""
+        data = trace.finish()
+        self.last_trace = data
+        if route is not None:
+            log.setdefault("error", data.get("error"))
+            log.setdefault("refusal", data.get("refusal"))
+            route_log.record(route, data, **log)
+        return data
+
+    async def _canned(self, trace: Trace, req: CopilotRequest, text: str, refusal: Optional[str],
+                      mem: ConversationMemory, conversation_id: str,
+                      route: Optional[copilot_router.Route] = None,
+                      actions: Sequence[Dict[str, Any]] = ()) -> AsyncIterator[Event]:
+        if route is not None:
+            yield "route", route.event(None)
+        for a in actions:
+            yield "action", a
         trace.mark("first_token")
         yield "token", {"text": text}
         trace.set(refusal=refusal, model=None)
         mem.turns += [{"role": "user", "content": req.message}, {"role": "assistant", "content": text}]
+        if route is not None:
+            mem.lane = route.lane
+            mem.last_action = actions[-1] if actions else None
         await self.memory.save(req.user_id, conversation_id, mem)
-        data = trace.finish()
-        self.last_trace = data
+        data = self._finish(trace, route)
         yield "done", {"request_id": req.request_id, "conversation_id": conversation_id, "model": None,
                        "provider": None, "refusal": refusal, "final_text": text, "citations": [],
-                       "latency_ms": data["stages_ms"], "postcheck": None, "usage": {"llm_calls": 0}}
+                       "latency_ms": data["stages_ms"], "postcheck": None, "usage": {"llm_calls": 0},
+                       "route": route.event(None) if route is not None else None,
+                       "actions": list(actions)}
+
+    async def _signals(self, req: CopilotRequest) -> copilot_router.RouteSignals:
+        """Live router inputs: user tier, remaining token budget, global pause,
+        circuit breakers (only for the configured chain; an injected chain is
+        what it is)."""
+        from app.services import ai_guard
+        ctx = ai_guard.current_context()
+        sig = copilot_router.RouteSignals(
+            user_tier=ctx.tier if ctx else None, is_eval=bool(req.eval or (ctx and ctx.is_eval)),
+            circuit_open=copilot_router.default_circuit_open if self.llm_chain is None else None)
+        if ctx is not None and ctx.user_id and not ctx.system and not ctx.is_eval:
+            try:
+                u = await asyncio.wait_for(asyncio.to_thread(
+                    ai_guard.usage_summary, ctx.user_id, ctx.tier, ctx.limits_override), 1.0)
+                sig.tokens_remaining = u.get("tokens_remaining")
+                sig.tokens_limit = u.get("tokens_limit")
+                sig.budget_paused = bool(u.get("paused"))
+            except Exception:  # noqa: BLE001 - signals never fail a request
+                pass
+        return sig
+
+    async def _account(self, user_id: int, tier: Optional[str]):
+        loader = self.account_loader
+        if loader is None:
+            return await site_tools.load_account_async(self.db, user_id, tier)
+        out = loader(user_id, tier)
+        if asyncio.iscoroutine(out):
+            out = await out
+        return out
+
+    @staticmethod
+    def _site_action_text(action: Dict[str, Any]) -> str:
+        if action["type"] == "set_theme":
+            return (f"Done: {action['theme']} mode is on. Use **Undo** in the notice if you change your mind, "
+                    f"or switch it any time in Settings > Appearance.")
+        return f"Tap **{action['label']}** below to go there."
 
     # ── main ─────────────────────────────────────────────────────────────────
     async def run(self, req: CopilotRequest) -> AsyncIterator[Event]:
@@ -210,31 +298,97 @@ class CopilotEngine:
                 self.resolver.resolve, req.message, req.symbol, mem.tickers,
                 planner.DEEP_MAX_TICKERS if deep else None)
         trace.set(tickers=res.symbols, unknown=res.unknown, ticker_sources=[t.source for t in res.tickers])
-        yield "intent", {"intent": "stock_analysis" if res.tickers else "text",
-                         "symbol": res.primary.symbol if res.primary else None, "symbols": res.symbols,
-                         "unknown": res.unknown}
 
-        if not res.tickers and not res.finance_related:
-            async for ev in self._canned(trace, req, OFF_TOPIC_REPLY, "off_topic", mem, conversation_id):
+        # ── route ───────────────────────────────────────────────────────────
+        with trace.stage("route"):
+            signals = await self._signals(req)
+            route = await copilot_router.decide_async(
+                req.message, res, prev_lane=mem.lane or None, last_action=mem.last_action, signals=signals,
+                deep=deep, classifier=self.route_classifier)
+        self.last_route = route
+        site = route.lane in SITE_LLM_LANES
+        deep = route.lane == "deep"
+        trace.set(route={"lane": route.lane, "tier": route.model_tier, "reason": route.reason,
+                         "tool_profile": route.tool_profile, "cache_policy": route.cache_policy,
+                         "adjustments": list(route.adjustments)}, deep=deep)
+        if route.lane in copilot_router.SITE_LANES:
+            yield "intent", {"intent": route.lane, "symbol": None, "symbols": [], "unknown": []}
+        else:
+            yield "intent", {"intent": "stock_analysis" if res.tickers else "text",
+                             "symbol": res.primary.symbol if res.primary else None, "symbols": res.symbols,
+                             "unknown": res.unknown}
+
+        # HOOK(answer_cache): a semantic answer cache (separate module) looks up
+        # here, keyed on route.lane + route.cache_policy (never for site_action /
+        # "never" / per-user policies across users) and short-circuits on a hit.
+        # route_log records cache_status ("none" until it exists).
+
+        if route.lane == "canned":
+            kind = route.canned or "off_topic"
+            async for ev in self._canned(trace, req, CANNED_REPLIES.get(kind, OFF_TOPIC_REPLY),
+                                         kind if kind in CANNED_REFUSALS else None, mem, conversation_id, route):
                 yield ev
             return
-        if not res.tickers and res.unknown:
+        if route.lane == "site_action" and route.action:
+            async for ev in self._canned(trace, req, self._site_action_text(route.action), None, mem,
+                                         conversation_id, route, actions=[route.action]):
+                yield ev
+            return
+        if not site and not res.tickers and not res.finance_related:
+            async for ev in self._canned(trace, req, OFF_TOPIC_REPLY, "off_topic", mem, conversation_id, route):
+                yield ev
+            return
+        if not site and not res.tickers and res.unknown:
             names = ", ".join(res.unknown[:3])
             text = (f"I couldn't find **{names}** in our symbol universe, so I have no price, filings or "
                     f"financials for it. Check the ticker spelling (share classes look like BRK.B), or tell "
                     f"me the company name.")
-            async for ev in self._canned(trace, req, text, "unknown_ticker", mem, conversation_id):
+            async for ev in self._canned(trace, req, text, "unknown_ticker", mem, conversation_id, route):
                 yield ev
             return
 
-        # ── context packs ───────────────────────────────────────────────────
+        # ── context packs (finance) / help articles + account (site) ────────
         filings_q = req.message if NEEDS_FILINGS.search(req.message or "") else None
         packs: Dict[str, TickerContextPack] = {}
-        with trace.stage("context"):
-            built = await asyncio.gather(*[
-                build_pack(rt, self.sources, filings_query=filings_q, use_cache=self.use_pack_cache)
-                for rt in res.tickers])
         registry = FactRegistry()
+        site_blocks: List[str] = []
+        site_actions: List[Dict[str, Any]] = []
+        built: List[TickerContextPack] = []
+        from app.services import ai_guard as _guard
+        _ctx = _guard.current_context()
+        if site:
+            with trace.stage("site_kb"):
+                query = req.message
+                if route.reason.startswith("follow-up"):
+                    prev_q = next((t["content"] for t in reversed(mem.turns) if t.get("role") == "user"), "")
+                    query = f"{prev_q} {req.message}"
+                kb = site_tools.kb_facts(query, 2)
+                registry.add_all(kb)
+                if kb:
+                    site_blocks.append(context_block("site_kb", site_kb.kb_version(), site_tools.kb_payload(kb)))
+                    hit = site_kb.best(query)
+                    if hit is not None and route.lane == "site_help":
+                        for link in hit.article.links[:2]:
+                            a = (ui_actions.open_settings(link["path"].split("#", 1)[1]) if "#" in link["path"]
+                                 else ui_actions.navigate(link["path"], f"Open {link['label']}"))
+                            if a is not None:
+                                site_actions.append(a)
+                trace.docs([f.id for f in kb])
+            if route.lane == "account":
+                with trace.stage("account"):
+                    try:
+                        acct = await asyncio.wait_for(self._account(req.user_id, _ctx.tier if _ctx else None), 5.0)
+                        registry.add(acct)
+                        site_blocks.append(context_block("account", acct.as_of, site_tools.compact_fact(acct)))
+                    except Exception as e:  # noqa: BLE001 - the model can still call account_status
+                        trace.set(account_error=type(e).__name__)
+            for a in site_actions:
+                yield "action", a
+        else:
+            with trace.stage("context"):
+                built = list(await asyncio.gather(*[
+                    build_pack(rt, self.sources, filings_query=filings_q, use_cache=self.use_pack_cache)
+                    for rt in res.tickers]))
         for p in built:
             packs[p.ticker] = p
             registry.add_all(p.facts())
@@ -247,24 +401,28 @@ class CopilotEngine:
                 yield "structured_data", sd
         trace.set(pack_errors={p.ticker: p.errors for p in built}, pack_cached=[p.ticker for p in built if p.cached])
 
-        if res.tickers and all(p.is_empty() and p.identity.status == "ok" for p in built):
+        if not site and res.tickers and all(p.is_empty() and p.identity.status == "ok" for p in built):
             text = (f"I don't have any market data, filings or financials for "
                     f"{', '.join(res.symbols)} right now, so I can't answer without guessing. "
                     f"Try again shortly or ask about another ticker.")
-            async for ev in self._canned(trace, req, text, "no_data", mem, conversation_id):
+            async for ev in self._canned(trace, req, text, "no_data", mem, conversation_id, route):
                 yield ev
             return
 
         # ── generation: tool-use loop ───────────────────────────────────────
-        notes = [f"{rt.symbol}: {rt.identity.note}" for rt in res.tickers if rt.identity.note]
-        if res.unknown:
+        notes = [] if site else [f"{rt.symbol}: {rt.identity.note}" for rt in res.tickers if rt.identity.note]
+        if res.unknown and not site:
             notes.append(f"Not found in symbol universe: {', '.join(res.unknown)}")
         async def pack_builder(rt):
             return await build_pack(rt, self.sources, use_cache=self.use_pack_cache)
 
+        tool_extra = dict(self.extra_tools)
+        if site:
+            tier_now = _ctx.tier if _ctx else None
+            tool_extra.update(site_tools.site_plugins(lambda: self._account(req.user_id, tier_now)))
         executor = ToolExecutor(self.sources, registry, self.resolver, packs, pack_builder,
                                 timeout_s=planner.DEEP_TOOL_TIMEOUT_S if deep else None,
-                                extra=self.extra_tools)
+                                extra=tool_extra)
 
         # ── deep: plan + parallel prefetch ──────────────────────────────────
         plan: Optional[planner.Plan] = None
@@ -299,20 +457,34 @@ class CopilotEngine:
             trace.set(plan=[{"cap": s.capability, "status": s.status, "tools": s.tools} for s in plan.steps])
             yield "plan", plan.event()
 
-        messages: List[Any] = [SystemMessage(system_prompt(deep))]
+        if site:
+            extra_blocks = site_blocks + extra_blocks
+        messages: List[Any] = [SystemMessage(system_prompt(deep, site=site))]
         for role, content in history_messages(mem.turns):
             messages.append(HumanMessage(content) if role == "human" else _ai(content))
         messages.append(HumanMessage(user_turn(req.message, built, notes=notes, extra_blocks=extra_blocks)))
 
-        from app.services import ai_guard as _guard
-        _ctx = _guard.current_context()
-        chain = list(self.llm_chain if self.llm_chain is not None else default_llm_chain(
-            deep, tier=_ctx.tier if _ctx else None, is_eval=bool(req.eval or (_ctx and _ctx.is_eval))))
+        if self.llm_chain is not None:
+            chain = list(self.llm_chain)
+        elif self.chain_factory is not None:
+            chain = list(self.chain_factory(route.model_tier, deep))
+        else:
+            chain = default_llm_chain(deep, tier=_ctx.tier if _ctx else None,
+                                      is_eval=bool(req.eval or (_ctx and _ctx.is_eval)), model_tier=route.model_tier)
         if not chain:
             llm_stats.stats.record(provider=None, model=None, ok=False, error="no LLM provider configured")
+            top_id = next((fid for fid in registry.facts if fid.startswith("kb:")), None) if site else None
+            art = site_kb.get_article(top_id[3:]) if top_id else None
+            if art is not None and route.lane == "site_help":
+                # the help article itself is the answer when no model is configured
+                async for ev in self._canned(trace, req, art.render(), None, mem, conversation_id, route,
+                                             actions=site_actions):
+                    yield ev
+                return
             yield "error", {"message": "No LLM provider is configured."}
-            trace.set(error="no_llm"); self.last_trace = trace.finish()
+            trace.set(error="no_llm"); self._finish(trace, route)
             return
+        yield "route", route.event(chain[0].model)
 
         parts: List[str] = []
         used: Optional[LLMHandle] = None
@@ -323,8 +495,8 @@ class CopilotEngine:
         base_cap = ai_guard.io_caps()["max_tokens_sonnet"]
         meter = ai_guard.StreamMeter(deep_token_cap(base_cap) if deep else base_cap)
         # one of three fixed, byte-stable tool sets (cacheable prefix), see tools.TOOL_PROFILES
-        tool_profile = select_tool_profile(req.message, deep)
-        tools = lc_tools(self.extra_tools, profile=tool_profile)
+        tool_profile = route.tool_profile or select_tool_profile(req.message, deep)
+        tools = lc_tools(tool_extra, profile=tool_profile)
         trace.set(tool_profile=tool_profile, tools_bound=len(tools))
         max_rounds = planner.DEEP_MAX_TOOL_ROUNDS if deep else MAX_TOOL_ROUNDS
         bound_llm = None
@@ -343,7 +515,7 @@ class CopilotEngine:
                 # Provider-specific system message + cache breakpoints (no-op
                 # for OpenAI / OpenRouter / scripted models).
                 cache_on = prompt_cache_enabled(handle.provider) and handle.model not in _CACHE_REJECTED
-                messages[0] = system_message(handle.provider, cache=cache_on, deep=deep)
+                messages[0] = system_message(handle.provider, cache=cache_on, deep=deep, site=site)
                 call_kw = cache_call_kwargs(handle.provider, cache=cache_on)
                 trace.set(prompt_cache=cache_on, chain_index=idx)
                 for rnd in range(max_rounds + 1):
@@ -414,7 +586,7 @@ class CopilotEngine:
                 break
             except ai_guard.AIQuotaError as e:
                 yield "error", {"message": e.detail, "status": e.status_code}
-                trace.set(error="quota"); self.last_trace = trace.finish()
+                trace.set(error="quota"); self._finish(trace, route)
                 return
             except ModelRefusal:
                 # Safety classifier declined: retry the whole question on the next
@@ -431,7 +603,7 @@ class CopilotEngine:
                                            latency_ms=(time.perf_counter() - t_gen) * 1000,
                                            first_token_ms=first_token_ms, error="refusal")
                     yield "error", {"message": "The model declined to answer this question."}
-                    trace.set(error="refusal", refused=refused); self.last_trace = trace.finish()
+                    trace.set(error="refusal", refused=refused); self._finish(trace, route)
                     return
                 continue
             except Exception as e:
@@ -450,7 +622,8 @@ class CopilotEngine:
                                            latency_ms=(time.perf_counter() - t_gen) * 1000,
                                            first_token_ms=first_token_ms, error=type(e).__name__)
                     yield "error", {"message": f"The language model failed ({type(e).__name__}). Please retry."}
-                    trace.set(error=type(e).__name__); self.last_trace = trace.finish()
+                    trace.set(error=type(e).__name__)
+                    self._finish(trace, route, model=handle.model, provider=handle.provider)
                     return
                 continue          # fall through to the next provider (nothing streamed yet)
 
@@ -493,7 +666,7 @@ class CopilotEngine:
             pc = (composer.finalize(answer, registry, req.message, plan) if deep
                   else run_postcheck(answer, registry, req.message))
         final = pc.text
-        if "not financial advice" not in final.lower():
+        if not site and "not financial advice" not in final.lower():
             final += DISCLAIMER
             if not pc.changed and not repaired:
                 yield "token", {"text": DISCLAIMER}
@@ -510,7 +683,10 @@ class CopilotEngine:
                 yield "citation", c
 
         mem.turns += [{"role": "user", "content": req.message}, {"role": "assistant", "content": final[:4000]}]
-        mem.tickers = res.symbols or mem.tickers
+        if not site:
+            mem.tickers = res.symbols or mem.tickers
+        mem.lane = route.lane
+        mem.last_action = None
         try:
             await asyncio.wait_for(self.memory.save(req.user_id, conversation_id, mem), 2.0)
         except Exception:
@@ -520,8 +696,11 @@ class CopilotEngine:
                   refused=refused or None, rounds=rounds, llm_calls=llm_calls, output_tokens_est=meter.tokens,
                   cited=pc.cited_ids, invalid_citations=pc.invalid_citations,
                   unverified_numbers=pc.unverified_numbers, policy_flags=pc.policy_flags)
-        data = trace.finish()
-        self.last_trace = data
+        postcheck_ok = not (pc.unverified_numbers or pc.invalid_citations or pc.policy_flags or pc.leak_blocked
+                            or getattr(pc, "removed_numbers", None))
+        # HOOK(answer_cache): store here when postcheck_ok and route.cache_policy allows it.
+        data = self._finish(trace, route, model=used.model if used else None,
+                            provider=used.provider if used else None, postcheck_ok=postcheck_ok)
         yield "done", {
             "request_id": req.request_id, "conversation_id": conversation_id,
             "model": used.model if used else None, "provider": used.provider if used else None,
@@ -532,6 +711,8 @@ class CopilotEngine:
             "refusal": None,
             "deep": deep,
             "plan": plan.event() if plan is not None else None,
+            "route": route.event(used.model if used else None),
+            "actions": site_actions,
         }
 
 
