@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { useTheme } from 'next-themes'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/contexts/AuthContext'
@@ -61,6 +62,8 @@ import CopilotEmptyState from '@/components/copilot/CopilotEmptyState'
 import CopilotHistoryPanel from '@/components/copilot/CopilotHistoryPanel'
 import CopilotUsageMeter from '@/components/copilot/CopilotUsageMeter'
 import CopilotLlmBanner from '@/components/status/CopilotLlmBanner'
+import { CopilotThemeToast } from '@/components/copilot/CopilotActions'
+import { applyThemeAction, isLinkAction, type CopilotTheme } from '@/lib/copilot-actions'
 import {
   AssistantAnswer,
   LimitNoticeCard,
@@ -620,6 +623,13 @@ function CopilotInner({ variant }: { variant: 'desktop' | 'mobile' }) {
   const queryClient = useQueryClient()
   const reduceMotion = useReducedMotion()
   const isMobile = variant === 'mobile'
+  const { resolvedTheme, setTheme } = useTheme()
+  const themeRef = useRef<string | undefined>(resolvedTheme)
+  useEffect(() => {
+    themeRef.current = resolvedTheme
+  }, [resolvedTheme])
+  const [themeToast, setThemeToast] = useState<{ theme: CopilotTheme; undo?: () => void; key: number } | null>(null)
+  const dismissThemeToast = useCallback(() => setThemeToast(null), [])
 
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -867,6 +877,22 @@ function CopilotInner({ variant }: { variant: 'desktop' | 'mobile' }) {
             onToolCall: () => setStage('data'),
             onToolResult: () => setStage('streaming'),
             onCitation: (c) => patch(aid, (m) => ({ ...m, citations: [...(m.citations ?? []).filter((x) => x.id !== c.id), c] })),
+            onRoute: (route) => patch(aid, (m) => ({ ...m, route })),
+            // set_theme runs at once (only in the visible layout; both are mounted) with an Undo;
+            // page / settings actions become buttons the user taps (desktop and mobile).
+            onAction: (action) => {
+              if (action.type === 'set_theme') {
+                if (!isVisible()) return
+                const undo = applyThemeAction(action, setTheme, themeRef.current)
+                themeRef.current = action.theme
+                setThemeToast({ theme: action.theme, undo, key: Date.now() })
+              } else if (isLinkAction(action)) {
+                patch(aid, (m) => ({
+                  ...m,
+                  actions: [...(m.actions ?? []).filter((x) => x.path !== action.path), action].slice(0, 4),
+                }))
+              }
+            },
             onNoFilings: (sym) => patch(aid, (m) => ({ ...m, noFilings: (m.noFilings ?? []).includes(sym) ? m.noFilings : [...(m.noFilings ?? []), sym] })),
             onToken: (t) => {
               setStage('streaming')
@@ -1196,6 +1222,7 @@ function CopilotInner({ variant }: { variant: 'desktop' | 'mobile' }) {
                         onCitationClick={(c) => { setShowDashboard(false); setActiveCitation(c) }}
                         onRegenerate={streaming ? undefined : () => regenerate(m.id)}
                         onAsk={ask}
+                        onOpenAction={(path) => router.push(path)}
                       />
                     ),
                   )}
@@ -1264,6 +1291,18 @@ function CopilotInner({ variant }: { variant: 'desktop' | 'mobile' }) {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* ─── Theme switched by the Copilot: Undo ─── */}
+      {themeToast && (
+        <div
+          className={cn(
+            'pointer-events-none fixed inset-x-0 z-[96] flex justify-center px-4',
+            isMobile ? 'bottom-[calc(7.5rem+env(safe-area-inset-bottom))]' : 'bottom-8',
+          )}
+        >
+          <CopilotThemeToast key={themeToast.key} theme={themeToast.theme} onUndo={themeToast.undo} onDismiss={dismissThemeToast} />
+        </div>
+      )}
     </div>
   )
 }

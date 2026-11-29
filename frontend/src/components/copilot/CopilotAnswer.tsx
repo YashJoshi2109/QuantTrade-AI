@@ -22,7 +22,9 @@ import {
   MinusCircle,
   XCircle,
 } from 'lucide-react'
-import type { CitationData, CopilotDone, CopilotPlan, CopilotProgress } from '@/lib/copilot-engine'
+import type { CitationData, CopilotDone, CopilotPlan, CopilotProgress, CopilotRoute } from '@/lib/copilot-engine'
+import type { CopilotLinkAction } from '@/lib/copilot-actions'
+import { CopilotActionButtons } from '@/components/copilot/CopilotActions'
 import {
   collapseProgress,
   isNumericCell,
@@ -67,6 +69,10 @@ export interface CopilotMessageView {
   /** Deep questions: plan + streamed progress of long-running steps. */
   plan?: CopilotPlan | null
   progress?: CopilotProgress[]
+  /** Router decision for this answer (lane, tier, model label). */
+  route?: CopilotRoute | null
+  /** Page / settings buttons the Copilot suggested (site assistant). */
+  actions?: CopilotLinkAction[]
 }
 
 const KIND_ICON: Record<string, typeof FileText> = {
@@ -438,6 +444,7 @@ export function AssistantAnswer({
   onCitationClick,
   onRegenerate,
   onAsk,
+  onOpenAction,
 }: {
   msg: CopilotMessageView
   now: number
@@ -448,6 +455,8 @@ export function AssistantAnswer({
   onCitationClick: (c: CitationData) => void
   onRegenerate?: () => void
   onAsk?: (q: string) => void
+  /** Navigate for a suggested page button (navigate / open_settings actions). */
+  onOpenAction?: (path: string) => void
 }) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -541,6 +550,10 @@ export function AssistantAnswer({
         <div className="rounded-2xl border border-[var(--cp-line)] bg-[var(--cp-panel)] p-4 sm:p-5">{answerBody}</div>
       ) : (
         answerBody
+      )}
+
+      {msg.actions && msg.actions.length > 0 && onOpenAction && (
+        <CopilotActionButtons actions={msg.actions} onOpen={onOpenAction} />
       )}
 
       {msg.noFilings && msg.noFilings.length > 0 && done && (
