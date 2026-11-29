@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import AppLayout from '@/components/AppLayout'
 import MobileMLOps from '@/components/layout/MobileMLOps'
+import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
 import BottomNav from '@/components/layout/BottomNav'
 import MLStatusPanels from '@/components/mlops/MLStatusPanels'
 import { useAuth } from '@/contexts/AuthContext'
@@ -2365,6 +2366,7 @@ function DesktopMLOps() {
     <AppLayout>
       <div className="min-h-screen bg-surface-base">
         <div className="w-full max-w-[1400px] mx-auto px-4 sm:px-6 py-4 sm:py-8">
+          <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} className="mb-4" />
 
           {/* ── Header ─────────────────────────────────────────────────── */}
           <motion.div
@@ -2476,6 +2478,7 @@ function DesktopMLOpsGate() {
     return (
       <AppLayout>
         <div className="mx-auto max-w-md px-4 py-12">
+          <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} className="mb-6" />
           <h1 className="mb-6 text-2xl font-bold text-fg-primary">MLOps</h1>
           <SignInPrompt
             icon={Lock}

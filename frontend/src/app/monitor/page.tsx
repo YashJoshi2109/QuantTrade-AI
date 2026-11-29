@@ -14,6 +14,7 @@ import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
 import MobileLayout from '@/components/layout/MobileLayout'
 import CollapsingHeader from '@/components/layout/CollapsingHeader'
+import PreviewBanner, { MONITOR_PREVIEW_ITEMS, MONITOR_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
 import {
   Globe, Activity, AlertTriangle, TrendingDown, TrendingUp, Zap, Filter,
   RefreshCw, Maximize2, Minimize2, Radio, Crosshair, Landmark, CloudLightning,
@@ -284,6 +285,7 @@ function MonitorDesktop() {
   return (
     <AppLayout>
       <div className="min-h-screen bg-surface-base text-fg-primary flex flex-col -mx-4 md:-mx-6 -my-4 md:-my-6">
+        <PreviewBanner feature="Global Monitor" detail={MONITOR_PREVIEW_TEXT} items={MONITOR_PREVIEW_ITEMS} className="mx-4 mt-3 md:mx-6" />
 
         {/* ── TOP STATUS BAR ─────────────────────────────────────── */}
         <div className="border-b border-line-subtle bg-chrome/95 backdrop-blur-xl sticky top-0 z-30 shrink-0">
@@ -809,6 +811,7 @@ function MonitorMobile() {
 
         {/* Content sections */}
         <div className="flex-1 px-4 py-4 space-y-4">
+          <PreviewBanner feature="Global Monitor" detail={MONITOR_PREVIEW_TEXT} items={MONITOR_PREVIEW_ITEMS} />
           {/* Globe Preview */}
           <section id="mobile-globe">
             <div className="bg-surface-raised/80 rounded-2xl border border-line-subtle overflow-hidden h-64 relative">
