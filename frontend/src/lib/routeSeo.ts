@@ -6,7 +6,7 @@
  * predictive.
  */
 import type { Metadata } from 'next'
-import { PRO_MONTHLY, PRO_YEARLY_TOTAL, PRO_YEARLY_TRIAL_DAYS } from './pricing'
+import { PLAN_LIMITS, PRO_MONTHLY, PRO_YEARLY_TOTAL, PRO_YEARLY_TRIAL_DAYS } from './pricing'
 import { pageMetadata, type PageSeo } from './seo'
 
 export const ROUTE_SEO = {
@@ -17,7 +17,7 @@ export const ROUTE_SEO = {
   },
   '/pricing': {
     title: 'Pricing: Free and Pro Plans',
-    description: `Free plan, or Pro at $${PRO_MONTHLY.toFixed(2)}/month or $${PRO_YEARLY_TOTAL}/year with a ${PRO_YEARLY_TRIAL_DAYS}-day free trial: unlimited AI copilot, full backtests, SEC filing depth.`,
+    description: `Free plan with ${PLAN_LIMITS.free.aiRequestsPerDay} AI requests a day, or Pro at $${PRO_MONTHLY.toFixed(2)}/month or $${PRO_YEARLY_TOTAL}/year (${PRO_YEARLY_TRIAL_DAYS}-day free trial on yearly): ${PLAN_LIMITS.pro.aiRequestsPerDay} AI requests a day and email alerts.`,
   },
   '/about': {
     title: 'About QuantTrade AI: Team, Data & Method',
