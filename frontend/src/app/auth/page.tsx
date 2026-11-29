@@ -12,7 +12,7 @@
  * Security (OWASP):
  *   - Shared field rules (lib/authValidation, mirrored server-side) checked
  *     before any request; specific inline errors, focus on the first one
- *   - Password: 12+ chars, upper, lower, number, special — live checklist
+ *   - Password: 8+ chars and 3 of upper / lower / number / special — live checklist
  *   - Rate-limit UX on OTP resend
  *   - No sensitive data logged to console
  *   - CSRF-safe (JWT in localStorage, SameSite headers on API)
@@ -904,7 +904,7 @@ export default function AuthPage() {
                         type={showPw ? 'text' : 'password'}
                         value={password}
                         onChange={(e) => { setPassword(e.target.value); clearFieldError('password') }}
-                        placeholder={mode === 'signup' ? 'Min. 12 characters' : '••••••••••••'}
+                        placeholder={mode === 'signup' ? 'Min. 8 characters' : '••••••••'}
                         required
                         className={`qt-input pr-12${fieldErrors.password ? ' error' : ''}`}
                         autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}

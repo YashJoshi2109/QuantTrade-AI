@@ -10,7 +10,9 @@ Each validator returns an error message (str) or None when the value is fine.
 import re
 from typing import Optional
 
-PASSWORD_MIN_LENGTH = 12
+PASSWORD_MIN_LENGTH = 8
+# Character types: at least this many of upper / lower / number / special.
+PASSWORD_MIN_CLASSES = 3
 # bcrypt only reads the first 72 bytes; bcrypt>=5 raises on anything longer.
 PASSWORD_MAX_BYTES = 72
 
@@ -33,14 +35,10 @@ def password_error(password: Optional[str]) -> Optional[str]:
         return f"Password must be at least {PASSWORD_MIN_LENGTH} characters."
     if len(pw.encode("utf-8")) > PASSWORD_MAX_BYTES:
         return f"Password is too long. Use at most {PASSWORD_MAX_BYTES} characters."
-    if not re.search(r"[A-Z]", pw):
-        return "Password must include an uppercase letter (A-Z)."
-    if not re.search(r"[a-z]", pw):
-        return "Password must include a lowercase letter (a-z)."
-    if not re.search(r"[0-9]", pw):
-        return "Password must include a number (0-9)."
-    if not re.search(r"[^A-Za-z0-9]", pw):
-        return "Password must include a special character, like ! @ # or $."
+    classes = sum(bool(re.search(p, pw)) for p in (r"[A-Z]", r"[a-z]", r"[0-9]", r"[^A-Za-z0-9]"))
+    if classes < PASSWORD_MIN_CLASSES:
+        return ("Password must mix at least 3 of: uppercase letters, lowercase letters, "
+                "numbers and special characters (like ! @ # or $).")
     return None
 
 

@@ -82,11 +82,10 @@ def _first_msg(resp):
 
 @pytest.mark.parametrize("pw,fragment", [
     ("", "Enter a password"),
-    ("Sh0rt!", "at least 12"),
-    ("alllowercase1!", "uppercase"),
-    ("ALLUPPERCASE1!", "lowercase"),
-    ("NoDigitsHere!!", "number"),
-    ("NoSpecials1234", "special"),
+    ("Sh0rt!", "at least 8"),
+    ("alllowercase", "at least 3 of"),
+    ("ALLUPPER1234", "at least 3 of"),
+    ("12345678!!!!", "at least 3 of"),
     ("Aa1!" + "x" * 69, "too long"),
 ])
 def test_password_error_names_the_failing_rule(pw, fragment):
@@ -141,7 +140,7 @@ def test_otp_error():
 def test_register_rejects_weak_password_with_specific_message(client, session_factory, otp_calls):
     r = _register(client, password="password")
     assert r.status_code == 422
-    assert "at least 12" in _first_msg(r)
+    assert "at least 3 of" in _first_msg(r)   # 8 chars, one type
     assert otp_calls == []  # code not burned
     db = session_factory()
     assert db.query(User).count() == 0
@@ -257,3 +256,8 @@ def test_reset_wrong_code_gives_specific_message(client):
                     json={"email": "user@example.com", "otp": "000000", "new_password": "N3w-Strong-pass"})
     assert r.status_code == 400
     assert "Invalid or expired verification code" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("pw", ["Password1", "password1!", "PASSWORD1!", "Password!"])
+def test_password_three_of_four_classes_is_enough(pw):
+    assert v.password_error(pw) is None

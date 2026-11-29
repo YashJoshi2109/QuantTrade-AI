@@ -345,7 +345,7 @@ function ForgotPasswordContent() {
                         required
                         aria-invalid={pwError ? true : undefined}
                         aria-describedby={pwError ? 'reset-new-password-error reset-password-rules' : 'reset-password-rules'}
-                        placeholder="At least 12 characters"
+                        placeholder="At least 8 characters"
                         className={`w-full pl-10 pr-10 py-2.5 bg-surface-hover border ${pwError ? 'border-red-500/60' : 'border-line-subtle'} rounded-xl text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30 transition-all`}
                         autoComplete="new-password"
                       />

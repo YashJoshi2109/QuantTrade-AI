@@ -8,7 +8,9 @@
  * Every validator returns a human message, or null when the value is fine.
  */
 
-export const PASSWORD_MIN_LENGTH = 12
+export const PASSWORD_MIN_LENGTH = 8
+/** At least this many character types (upper / lower / number / special). */
+export const PASSWORD_MIN_CLASSES = 3
 /** bcrypt reads at most 72 bytes; the server rejects longer passwords. */
 export const PASSWORD_MAX_BYTES = 72
 export const USERNAME_MIN_LENGTH = 3
@@ -50,7 +52,8 @@ function utf8Length(value: string): number {
   return new TextEncoder().encode(value).length
 }
 
-/** The checklist shown under every new-password field. All rules are required. */
+/** The checklist shown under every new-password field: length is required,
+ *  plus at least PASSWORD_MIN_CLASSES of the four character types. */
 export function passwordRules(password: string): PasswordRule[] {
   return [
     { id: 'length', label: `At least ${PASSWORD_MIN_LENGTH} characters`, met: password.length >= PASSWORD_MIN_LENGTH },
@@ -61,24 +64,24 @@ export function passwordRules(password: string): PasswordRule[] {
   ]
 }
 
-const RULE_MESSAGES: Record<PasswordRule['id'], string> = {
-  length: `Password must be at least ${PASSWORD_MIN_LENGTH} characters.`,
-  upper: 'Password must include an uppercase letter (A-Z).',
-  lower: 'Password must include a lowercase letter (a-z).',
-  number: 'Password must include a number (0-9).',
-  special: 'Password must include a special character, like ! @ # or $.',
+const CLASS_IDS = ['upper', 'lower', 'number', 'special'] as const
+
+/** How many of the four character types the password uses. */
+export function passwordClassCount(password: string): number {
+  return passwordRules(password).filter((r) => (CLASS_IDS as readonly string[]).includes(r.id) && r.met).length
 }
 
-/** For sign-up and reset: every checklist rule must pass. */
+/** For sign-up and reset: 8+ characters and at least 3 of the 4 character types. */
 export function validateNewPassword(password: string): string | null {
   if (!password) return 'Enter a password.'
-  const rules = passwordRules(password)
-  if (!rules[0].met) return RULE_MESSAGES.length
+  if (password.length < PASSWORD_MIN_LENGTH) return `Password must be at least ${PASSWORD_MIN_LENGTH} characters.`
   if (utf8Length(password) > PASSWORD_MAX_BYTES) {
     return `Password is too long. Use at most ${PASSWORD_MAX_BYTES} characters.`
   }
-  const unmet = rules.find((r) => !r.met)
-  return unmet ? RULE_MESSAGES[unmet.id] : null
+  if (passwordClassCount(password) < PASSWORD_MIN_CLASSES) {
+    return 'Password must mix at least 3 of: uppercase letters, lowercase letters, numbers and special characters (like ! @ # or $).'
+  }
+  return null
 }
 
 export function isPasswordValid(password: string): boolean {

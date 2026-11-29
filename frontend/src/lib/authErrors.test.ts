@@ -12,10 +12,10 @@ describe('readDetail', () => {
   })
   it('turns a FastAPI 422 array into its first msg, without the Pydantic prefix', () => {
     const detail = [
-      { loc: ['body', 'password'], msg: 'Value error, Password must be at least 12 characters.', type: 'value_error' },
+      { loc: ['body', 'password'], msg: 'Value error, Password must be at least 8 characters.', type: 'value_error' },
       { loc: ['body', 'username'], msg: 'Value error, Choose a username.', type: 'value_error' },
     ]
-    expect(readDetail(detail)).toEqual({ message: 'Password must be at least 12 characters.', field: 'password' })
+    expect(readDetail(detail)).toEqual({ message: 'Password must be at least 8 characters.', field: 'password' })
   })
   it('rewrites the raw email-validator message', () => {
     const detail = [{ loc: ['body', 'email'], msg: 'value is not a valid email address: An email address must have an @-sign.' }]

@@ -3,13 +3,13 @@
 import { useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { CheckCircle2, Circle } from 'lucide-react'
-import { isPasswordValid, passwordRules } from '@/lib/authValidation'
+import { isPasswordValid, passwordClassCount, passwordRules } from '@/lib/authValidation'
 
 function getStrength(pw: string) {
   const rules = passwordRules(pw)
   const met = rules.filter((r) => r.met).length
   if (!pw) return { score: 0, label: '', color: '', rules }
-  // "Strong" only when every required rule passes — the same test the server applies.
+  // "Strong" when the password passes the same test the server applies.
   if (isPasswordValid(pw)) return { score: 4, label: 'Strong', color: '#00E5A0', rules }
   if (met <= 2) return { score: 1, label: 'Too weak', color: '#FF4757', rules }
   if (met === 3) return { score: 2, label: 'Weak', color: '#FF8C42', rules }
@@ -29,6 +29,7 @@ interface PasswordStrengthProps {
  */
 export function PasswordStrength({ password, className = '', id }: PasswordStrengthProps) {
   const { score, label, color, rules } = useMemo(() => getStrength(password), [password])
+  const classCount = passwordClassCount(password)
 
   return (
     <div id={id} className={`space-y-2.5 ${className}`}>
@@ -63,9 +64,9 @@ export function PasswordStrength({ password, className = '', id }: PasswordStren
         )}
       </AnimatePresence>
 
-      {/* Rules checklist — every item is required */}
+      {/* Rules checklist: length is required, plus at least 3 of the 4 character types */}
       <ul className="grid grid-cols-1 gap-1" aria-label="Password requirements">
-        {rules.map((rule) => {
+        {rules.slice(0, 1).map((rule) => {
           const Icon = rule.met ? CheckCircle2 : Circle
           return (
             <li key={rule.id} className="flex items-center gap-2" style={{ opacity: rule.met ? 1 : 0.7 }}>
@@ -80,6 +81,28 @@ export function PasswordStrength({ password, className = '', id }: PasswordStren
               >
                 {rule.label}
                 <span className="sr-only">{rule.met ? ' (done)' : ' (required)'}</span>
+              </span>
+            </li>
+          )
+        })}
+        <li className="pt-1 text-[11px] font-medium" style={{ color: 'var(--auth-ink-3)' }}>
+          And at least 3 of these ({classCount}/4):
+        </li>
+        {rules.slice(1).map((rule) => {
+          const Icon = rule.met ? CheckCircle2 : Circle
+          return (
+            <li key={rule.id} className="flex items-center gap-2" style={{ opacity: rule.met ? 1 : 0.7 }}>
+              <Icon
+                aria-hidden
+                className="w-3.5 h-3.5 shrink-0 transition-colors duration-300"
+                style={{ color: rule.met ? 'var(--auth-ok)' : 'var(--auth-ink-3)' }}
+              />
+              <span
+                className="text-[11px] transition-colors duration-300"
+                style={{ color: rule.met ? 'var(--auth-ink-2)' : 'var(--auth-ink-3)' }}
+              >
+                {rule.label}
+                <span className="sr-only">{rule.met ? ' (done)' : ' (one of 4)'}</span>
               </span>
             </li>
           )

@@ -34,15 +34,15 @@ describe('new password', () => {
   })
   it('names the first unmet rule', () => {
     expect(validateNewPassword('')).toBe('Enter a password.')
-    expect(validateNewPassword('Ab1!')).toMatch(/at least 12/)
-    expect(validateNewPassword('alllowercase1!')).toMatch(/uppercase/)
-    expect(validateNewPassword('ALLUPPERCASE1!')).toMatch(/lowercase/)
-    expect(validateNewPassword('NoDigitsHere!!')).toMatch(/number/)
-    expect(validateNewPassword('NoSpecials1234')).toMatch(/special/)
+    expect(validateNewPassword('Ab1!')).toMatch(/at least 8/)
+    expect(validateNewPassword('alllowercase')).toMatch(/at least 3 of/)
+    expect(validateNewPassword('12345678!!')).toMatch(/at least 3 of/)
   })
-  it('requires every rule (a short 3-of-5 password is no longer "strong")', () => {
+  it('8+ characters with 3 of the 4 character types is enough', () => {
     expect(isPasswordValid('Ab1')).toBe(false)
-    expect(isPasswordValid('S3cure-pass!')).toBe(true)
+    expect(isPasswordValid('Password1')).toBe(true)      // upper + lower + number
+    expect(isPasswordValid('password1!')).toBe(true)     // lower + number + special
+    expect(isPasswordValid('password12')).toBe(false)    // only two types
   })
   it('caps at 72 bytes like the server (bcrypt)', () => {
     expect(validateNewPassword('Aa1!' + 'x'.repeat(68))).toBeNull()
