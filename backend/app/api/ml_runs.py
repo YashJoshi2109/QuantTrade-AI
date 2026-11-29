@@ -1215,3 +1215,73 @@ def get_effective_config():
         "config_hash": config.config_hash(),
         "source": str(config_path) if config_path.exists() else "defaults",
     }
+
+
+# ── Research tracking (gate-pipeline experiments, shadow scorer) ───────────────
+# Machine-to-machine, callback-secret auth (CI posts here). Research metadata only:
+# nothing written here changes what /api/v1/predictions or /forecasts serve.
+
+def _require_callback_secret(request: Request) -> None:
+    expected = _get_callback_secret()
+    provided = request.headers.get("X-ML-Callback-Secret", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Callback secret not configured on server")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Invalid callback secret")
+
+
+class ExperimentRecord(BaseModel):
+    model_config = {"extra": "allow"}
+
+    id: str = Field(..., min_length=8, max_length=64)
+    kind: str = "gate_run"
+    source: str = "local"
+
+
+@internal_router.post("/internal/ml/experiments")
+def record_experiment(rec: ExperimentRecord, request: Request, db: Session = Depends(get_db)):
+    """Upsert one gate-pipeline run into ml_experiments (idempotent by id)."""
+    _require_callback_secret(request)
+    from app.models.ml_experiment import MLExperiment
+    data = rec.model_dump()
+    cols = {c.name for c in MLExperiment.__table__.columns} - {"created_at"}
+    row = db.get(MLExperiment, data["id"]) or MLExperiment(id=data["id"])
+    for k, v in data.items():
+        if k in cols:
+            setattr(row, k, v)
+    db.add(row)
+    db.commit()
+    return {"status": "accepted", "id": data["id"]}
+
+
+class ShadowPayload(BaseModel):
+    model_id: str = Field(..., min_length=3, max_length=80)
+    scores: List[dict] = Field(default_factory=list)   # {score_date, symbol, score, rank_pct}
+    ic: List[dict] = Field(default_factory=list)       # {score_date, horizon, ic, n_names}
+
+
+@internal_router.post("/internal/ml/shadow")
+def record_shadow(p: ShadowPayload, request: Request, db: Session = Depends(get_db)):
+    """Store shadow-scorer output: daily scores and realized IC (never served)."""
+    _require_callback_secret(request)
+    from datetime import date as _date
+    from app.models.ml_experiment import MLShadowIC, MLShadowScore
+    n_s = n_i = 0
+    for s in p.scores[:5000]:
+        d = _date.fromisoformat(str(s["score_date"])[:10])
+        sym = str(s["symbol"])[:16]
+        row = (db.query(MLShadowScore).filter_by(model_id=p.model_id, score_date=d, symbol=sym).one_or_none()
+               or MLShadowScore(model_id=p.model_id, score_date=d, symbol=sym))
+        row.score, row.rank_pct = float(s["score"]), s.get("rank_pct")
+        db.add(row)
+        n_s += 1
+    for r in p.ic[:2000]:
+        d = _date.fromisoformat(str(r["score_date"])[:10])
+        h = int(r.get("horizon", 20))
+        row = (db.query(MLShadowIC).filter_by(model_id=p.model_id, score_date=d, horizon=h).one_or_none()
+               or MLShadowIC(model_id=p.model_id, score_date=d, horizon=h))
+        row.ic, row.n_names = r.get("ic"), r.get("n_names")
+        db.add(row)
+        n_i += 1
+    db.commit()
+    return {"status": "accepted", "scores": n_s, "ic": n_i}

@@ -242,12 +242,90 @@ async def forecast_benchmarks(tickers=None) -> Dict[str, Any]:
     }
 
 
+# ── Gate-pipeline experiments + shadow scorer (ml_experiments, ml_shadow_ic) ──
+
+GATE_KEYS = ["mean_wf_ic_gt_threshold", "ic_hit_rate_gt_threshold", "beats_spy_cumulative", "sharpe_gt_spy_sharpe",
+             "maxdd_lte_spy_maxdd", "max_symbol_frequency_ok", "max_symbol_return_contribution_ok",
+             "max_sector_return_contribution_ok", "correction_regime_ic_ok", "regime_positive_fraction_ok"]
+
+
+def gate_experiments(db: Session, limit: int = 12) -> Dict[str, Any]:
+    """Recent gate-pipeline runs with their 10-point gate vectors. Falls back to
+    the committed research candidate (ml_promotion_status.json) when the table
+    is empty, and says so."""
+    from app.models.ml_experiment import MLExperiment
+
+    rows = db.query(MLExperiment).order_by(MLExperiment.created_at.desc()).limit(limit).all()
+    items = [{
+        "id": r.id, "source": r.source, "phase": r.phase, "created_at": _iso(r.created_at),
+        "panel_id": r.panel_id, "panel_sha256": (r.panel_sha256 or "")[:16] or None,
+        "n_symbols": r.n_symbols, "date_min": r.date_min, "date_max": r.date_max,
+        "best_variant": r.best_variant, "gates_passed": r.gates_passed, "verdict": r.verdict,
+        "robust": bool(r.robust), "mean_ic": r.mean_ic, "ic_tstat": r.ic_tstat, "placebo_ic": r.placebo_ic,
+        "ff5_residual_ic": r.ff5_residual_ic, "gate_vector": r.gate_vector or [],
+        "variants": {k: {kk: v.get(kk) for kk in ("mean_ic", "ic_tstat", "placebo_ic", "ff5_residual_ic",
+                                                  "gates_passed", "gate_vector")}
+                     for k, v in (r.variants or {}).items()},
+        "robustness": {k: (r.robustness or {}).get(k) for k in ("n_runs", "min_gates", "max_gates", "ic_min",
+                                                                "ic_median", "ic_max", "runs_passing", "all_pass")},
+        "artifact_uri": r.artifact_uri,
+    } for r in rows]
+    if items:
+        return {"status": "ok", "source": "postgres", "gate_keys": GATE_KEYS, "experiments": items,
+                "empty_reason": None}
+    from app.services.model_status import ml_model_status
+    rc = (ml_model_status() or {}).get("research_candidate") or {}
+    if rc:
+        sc = {c.get("key"): c.get("passed") for c in rc.get("scorecard") or []}
+        items = [{"id": f"committed-{rc.get('phase')}", "source": "committed", "phase": rc.get("phase"),
+                  "created_at": rc.get("evaluated_at"), "n_symbols": (rc.get("data") or {}).get("n_symbols"),
+                  "date_min": (rc.get("data") or {}).get("date_min"), "date_max": (rc.get("data") or {}).get("date_max"),
+                  "best_variant": rc.get("variant"), "gates_passed": rc.get("gates_passed"),
+                  "verdict": rc.get("verdict"), "robust": bool(rc.get("robust")), "mean_ic": rc.get("mean_ic"),
+                  "ic_tstat": rc.get("ic_tstat_nonoverlap"), "placebo_ic": rc.get("placebo_ic"),
+                  "ff5_residual_ic": None, "gate_vector": rc.get("gate_vector") or [bool(sc.get(k)) for k in GATE_KEYS],
+                  "variants": {k: {"gates_passed": v} for k, v in (rc.get("variants") or {}).items()},
+                  "robustness": rc.get("robustness") or {}, "artifact_uri": None}]
+    return {"status": "empty" if not items else "ok", "source": "committed" if items else None,
+            "gate_keys": GATE_KEYS, "experiments": items,
+            "empty_reason": ("No gate-pipeline run has been recorded in ml_experiments yet; showing the committed "
+                             "research candidate. The weekly ML Gate workflow records each run.") if items else
+            "No gate-pipeline run has been recorded yet."}
+
+
+def shadow_status(db: Session, days: int = 260) -> Dict[str, Any]:
+    """Live (out-of-sample) IC of the shadow-scored research candidate."""
+    from app.models.ml_experiment import MLShadowIC, MLShadowScore
+
+    latest = db.query(MLShadowScore.model_id, func.max(MLShadowScore.score_date)).group_by(
+        MLShadowScore.model_id).order_by(func.max(MLShadowScore.score_date).desc()).first()
+    if not latest:
+        return {"status": "empty", "model_id": None, "series": [], "empty_reason": (
+            "The shadow scorer has not run yet. It scores the best research candidate daily and records "
+            "its realized 20-day IC; ML signals stay hidden until a model passes the gate and >= 3 months "
+            "of live IC are tracked.")}
+    model_id, last_date = latest
+    ics = (db.query(MLShadowIC).filter(MLShadowIC.model_id == model_id)
+           .order_by(MLShadowIC.score_date.desc()).limit(days).all())
+    series = [{"date": r.score_date.isoformat(), "ic": r.ic, "n": r.n_names, "horizon": r.horizon}
+              for r in reversed(ics)]
+    vals = [s["ic"] for s in series if s["ic"] is not None]
+    n_scored = db.query(func.count(func.distinct(MLShadowScore.score_date))).filter(
+        MLShadowScore.model_id == model_id).scalar() or 0
+    return {"status": "ok", "model_id": model_id, "last_score_date": last_date.isoformat() if last_date else None,
+            "score_days": n_scored, "series": series,
+            "mean_ic": (sum(vals) / len(vals)) if vals else None, "ic_days": len(vals),
+            "empty_reason": None if vals else ("Scores are recorded, but no 20-day forward window has closed yet, "
+                                               "so there is no realized IC to show.")}
+
+
 async def build_status(db: Session) -> Dict[str, Any]:
     import asyncio
 
     now = datetime.now(timezone.utc)
     sync_part = await asyncio.to_thread(
-        lambda: {"registry": _section(model_registry, db), "data_freshness": _section(data_freshness, db, now)})
+        lambda: {"registry": _section(model_registry, db), "data_freshness": _section(data_freshness, db, now),
+                 "experiments": _section(gate_experiments, db), "shadow": _section(shadow_status, db)})
     try:
         bench = await forecast_benchmarks()
     except Exception as e:
@@ -259,6 +337,8 @@ async def build_status(db: Session) -> Dict[str, Any]:
         "gate": _section(gate_status),
         "registry": sync_part["registry"],
         "data_freshness": sync_part["data_freshness"],
+        "experiments": sync_part["experiments"],
+        "shadow": sync_part["shadow"],
         "forecast_benchmarks": bench,
         "file_stores": {
             "status": "ephemeral",

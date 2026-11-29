@@ -1,0 +1,119 @@
+name: ML Gate (weekly)
+
+# Runs the unchanged 10-point walk-forward gate (backend/ml/gate_pipeline.py) on
+# the point-in-time SEC panel. Replaces the paused LSTM nightly as the scheduled
+# ML job.
+#
+#   ci   (weekly + manual): fixed small panel pinned below (S3, sha256-checked);
+#        ~10 min; checks pipeline invariants (placebo IC ~0, 10-check gate vector,
+#        no READY without robustness). A model failing the gate does NOT fail CI.
+#   full (manual only): a full panel id from the S3 registry, 5 seeds x 3 fold
+#        offsets; hours on a 4-core runner.
+#
+# Every run is recorded in ml_experiments (via POST /api/v1/internal/ml/experiments)
+# and as JSON under s3://$ML_S3_BUCKET/experiments/. Recording never changes what
+# is served: /api/v1/predictions stays not_ready until a model passes the gate.
+
+on:
+  schedule:
+    - cron: '0 6 * * 0'          # Sunday 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'ci (fixed small panel) | full (panel_id below)'
+        default: 'ci'
+      panel_id:
+        description: 'full mode: panel id under s3://.../pit-store/panels/'
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-gate-${{ github.event.inputs.mode || 'ci' }}
+  cancel-in-progress: false
+
+env:
+  # Fixed CI panel: 100 names sampled from the PIT top-1000 universe, 2014-2026 (built with
+  # `python -m ml.pit_panel --sample-symbols 100 --seed 7 --start 2014-01-01 --panel-id ci100-v1`).
+  CI_PANEL_ID: 'ci100-v1'
+  CI_PANEL_SHA256: '387065cea518053b44cd7b9fd31b0073e8c7defaf2e7ba95ccecd6056e1f5e49'
+  ML_S3_BUCKET: 'quanttrade-ml-artifacts-208638972407'
+  AWS_REGION: 'us-east-2'
+
+jobs:
+  gate:
+    name: Gate pipeline (${{ github.event.inputs.mode || 'ci' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ./backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Decide panel source
+        id: src
+        env:
+          HAS_AWS: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+        run: |
+          if [ "$HAS_AWS" = "true" ]; then echo "s3=1" >> "$GITHUB_OUTPUT"; else echo "s3=0" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Run gate (CI, fixed small panel)
+        if: github.event.inputs.mode != 'full'
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          ML_TRACK_S3: ${{ steps.src.outputs.s3 }}
+          ML_TRACK_API: ${{ secrets.QUANTTRADE_API_BASE_URL }}
+          ML_CALLBACK_SECRET: ${{ secrets.ML_CALLBACK_SECRET }}
+          ML_TRACK_SOURCE: ci_small
+        run: |
+          if [ "${{ steps.src.outputs.s3 }}" = "1" ]; then
+            python -m ml.ci_gate --panel-id "$CI_PANEL_ID" ${CI_PANEL_SHA256:+--sha256 "$CI_PANEL_SHA256"} \
+              --out ci_gate_out --track
+          else
+            echo "::warning::No AWS credentials: running the gate on a synthetic panel (mechanics only, not recorded)"
+            python -m ml.ci_gate --synthetic --out ci_gate_out
+          fi
+
+      - name: Run gate (full, manual)
+        if: github.event.inputs.mode == 'full'
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          ML_TRACK_S3: '1'
+          ML_TRACK_API: ${{ secrets.QUANTTRADE_API_BASE_URL }}
+          ML_CALLBACK_SECRET: ${{ secrets.ML_CALLBACK_SECRET }}
+          ML_TRACK_SOURCE: manual_full
+          PANEL_ID: ${{ github.event.inputs.panel_id }}
+        run: |
+          test -n "$PANEL_ID" || { echo "panel_id is required in full mode"; exit 1; }
+          python -c "from ml.pit_store import PitStore; PitStore('pit_store').pull('panels/$PANEL_ID')"
+          python -m ml.gate_pipeline --source pit --pit-panel "pit_store/panels/$PANEL_ID" \
+            --robustness pit5x3 --force-robustness --train-every 5 --n-jobs 4 \
+            --n-trials-cumulative 40 --out gate_full_out --track
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml-gate-${{ github.event.inputs.mode || 'ci' }}-${{ github.run_id }}
+          path: |
+            backend/ci_gate_out/
+            backend/gate_full_out/
+          if-no-files-found: ignore
+          retention-days: 30

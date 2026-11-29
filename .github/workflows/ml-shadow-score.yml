@@ -1,0 +1,62 @@
+name: ML Shadow Score
+
+# Shadow scorer (backend/ml/shadow_scorer.py): scores the best research
+# candidate on the newest panel and records its realized (live) 20-day IC.
+# Scores are never served. Off until the repo variable ML_SHADOW_ENABLED is
+# 'true': the panel must first be refreshed daily (prices + open-quarter
+# filings), which is not automated yet; until then run it by hand after
+# uploading a fresh panel (python -m ml.pit_panel ... && python -m ml.pit_backfill push --sub panels/<id>).
+
+on:
+  schedule:
+    - cron: '30 22 * * 1-5'      # weekdays 22:30 UTC, after the US close
+  workflow_dispatch:
+    inputs:
+      panel_id:
+        description: 'panel id under s3://.../pit-store/panels/'
+        required: true
+      variant:
+        description: 'research candidate variant'
+        default: 'pit_composite'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-shadow-score
+  cancel-in-progress: false
+
+env:
+  ML_S3_BUCKET: 'quanttrade-ml-artifacts-208638972407'
+  AWS_REGION: 'us-east-2'
+
+jobs:
+  score:
+    if: github.event_name == 'workflow_dispatch' || vars.ML_SHADOW_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        working-directory: ./backend
+        run: pip install -r requirements.txt
+      - name: Score and record live IC
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          ML_TRACK_API: ${{ secrets.QUANTTRADE_API_BASE_URL }}
+          ML_CALLBACK_SECRET: ${{ secrets.ML_CALLBACK_SECRET }}
+          PANEL_ID: ${{ github.event.inputs.panel_id || vars.ML_SHADOW_PANEL_ID }}
+          VARIANT: ${{ github.event.inputs.variant || vars.ML_SHADOW_VARIANT || 'pit_composite' }}
+        run: |
+          test -n "$PANEL_ID" || { echo "no panel id (input or vars.ML_SHADOW_PANEL_ID)"; exit 1; }
+          python -c "from ml.pit_store import PitStore; s=PitStore('pit_store'); s.pull('panels/$PANEL_ID'); s.pull('shadow')"
+          python -m ml.shadow_scorer --panel "pit_store/panels/$PANEL_ID" --variant "$VARIANT" --history pit_store/shadow
+          python -c "from ml.pit_store import PitStore; print(len(PitStore('pit_store').push('shadow')), 'history files uploaded')"
