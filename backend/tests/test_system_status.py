@@ -572,6 +572,9 @@ def test_news_worker_not_deployed_is_not_configured(monkeypatch):
     assert asyncio.run(sp.probe_news_worker(ctx)).status == DOWN          # prod default: worker expected
 
     monkeypatch.setenv("NEWS_WORKER_DEPLOYED", "0")
+    monkeypatch.delenv("APP_ENV", raising=False)                            # flag ignored outside dev
+    assert asyncio.run(sp.probe_news_worker(ctx)).status == DOWN
+    monkeypatch.setenv("APP_ENV", "development")
     res = asyncio.run(sp.probe_news_worker(ctx))
     assert res.status == NOT_CONFIGURED and "NEWS_WORKER_DEPLOYED" in res.detail
 

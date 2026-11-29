@@ -433,7 +433,20 @@ def month_keys(today: date, count: int = 12) -> List[str]:
     return [_add_months(first, i).strftime("%Y-%m") for i in range(count)]
 
 
-def regular_amount(amounts: List[float]) -> Optional[float]:
+def _on_cadence(dates: Optional[List[date]]) -> bool:
+    """The last two payments are a normal period apart (not a duplicated or
+    same-week row): gap >= half the median of the earlier gaps. True when
+    dates are unknown."""
+    if not dates or len(dates) < 3:
+        return True
+    gaps = [(b - a).days for a, b in zip(dates[:-1], dates[1:])]
+    prev = [g for g in gaps[-6:-1] if g > 0]
+    if not prev:
+        return True
+    return gaps[-1] >= 0.5 * statistics.median(prev)
+
+
+def regular_amount(amounts: List[float], dates: Optional[List[date]] = None) -> Optional[float]:
     """Latest regular payment; a one-off special (>1.5x or <0.5x the median of the
     previous up to 4 payments) falls back to that median.
 
@@ -449,7 +462,7 @@ def regular_amount(amounts: List[float]) -> Optional[float]:
         return last
     med = statistics.median(prev)
     if med > 0 and (last > 1.5 * med or last < 0.5 * med):
-        if last > 0 and abs(amounts[-2] - last) <= 0.05 * last:
+        if last > 0 and abs(amounts[-2] - last) <= 0.05 * last and _on_cadence(dates):
             return last
         return med
     return last
@@ -477,7 +490,7 @@ def project_holding(symbol: str, shares: float, history: Optional[dict], today: 
         hp.status, hp.note = "suspended", "No recent dividend: may be suspended"
         hp.frequency = freq
         return hp
-    amount = regular_amount([a for _, a in divs])
+    amount = regular_amount([a for _, a in divs], [d for d, _ in divs])
     hp.frequency, hp.amount_per_share = freq, amount
 
     nxt_ex = history.get("next_ex_date")
