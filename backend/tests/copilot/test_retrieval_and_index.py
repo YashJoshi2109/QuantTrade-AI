@@ -182,7 +182,7 @@ def test_sec_refresh_indexes_through_filings_rag(monkeypatch):
     monkeypatch.setattr(sec_index, "index_document", lambda ld, e, s: seen.append((ld.form, ld.ref.accession)) or 1)
     n = asyncio.run(sec_refresh.refresh_ticker(F.TICKER, None, None, None, svc=svc))
     forms = [f for f, _ in seen]
-    assert n == len(seen) and forms.count("10-K") == 1 and "10-Q" in forms
+    assert n == len(seen) and forms.count("10-K") == 3 and "10-Q" in forms     # 3 years of annual reports
     assert "EX-99.1" in forms                                   # earnings 8-K press release
     assert sec_refresh._seen_key("AAPL") == f"copilot:sec:seen:{sec_index.CHUNKS_COLLECTION}:AAPL"
 
@@ -194,6 +194,58 @@ def test_sec_refresh_selects_only_new_accessions():
           F("q2", "10-Q", "2026-07-22"), F("q1", "10-Q", "2026-04-22"), F("q0", "10-Q", "2025-10-22"),
           F("s", "S-8", "2026-05-01")]
     first = [f.accession_num for f in select_new(fl, set(), first_run=True)]
-    assert first == ["q3", "q2", "q1", "k1"]
+    assert first == ["q3", "q2", "q1", "k1", "k0"]          # newest 3 10-Qs, both 10-Ks; S-8 never
     later = [f.accession_num for f in select_new(fl, {"k1", "q3", "q2", "q1", "q0", "k0"}, first_run=False)]
     assert later == []
+    # depth is the same on every run: q0 (4th 10-Q) is never pulled in later
+    assert [f.accession_num for f in select_new(fl, {"k1", "q3", "q2", "q1", "k0"})] == []
+
+
+def test_sec_refresh_forms_and_depth():
+    from app.services.copilot.sec_refresh import FORM_DEPTH, LISTED_FORMS, select_new
+    assert {"20-F", "40-F", "6-K", "10-K/A"} <= set(FORM_DEPTH) and "10-K/A" not in LISTED_FORMS
+    F = lambda acc, form, d: SimpleNamespace(accession_num=acc, filing_type=form, filed_date=d)
+    fl = [F(f"a{y}", "20-F", f"{y}-04-01") for y in range(2021, 2027)] + [
+        F("x1", "6-K", "2026-11-01"), F("x2", "6-K", "2026-10-01"), F("x3", "6-K", "2026-09-01"),
+        F("ka2", "10-K/A", "2026-04-20"), F("ka1", "10-K/A", "2025-04-20")]
+    got = [f.accession_num for f in select_new(fl, set())]
+    assert got == ["x1", "x2", "ka2", "a2026", "a2025", "a2024"]
+
+
+def test_sec_refresh_universe_priority(monkeypatch):
+    from app.services import stock_briefs
+    from app.services.copilot import sec_refresh
+    monkeypatch.setattr(stock_briefs, "universe_symbols", lambda: ["zts", "AAPL", "ZBRA"])
+    u = sec_refresh.universe()
+    assert u[:len(sec_refresh.UNIVERSE)] == sec_refresh.UNIVERSE and u[-2:] == ["ZTS", "ZBRA"]
+    assert len(u) == len(set(u))
+
+
+def test_sec_refresh_stops_at_capacity(monkeypatch):
+    from app.services.copilot import sec_refresh
+    from app.services.agentic import bedrock_client as bc
+    monkeypatch.setattr(sec_index, "ensure_collections", lambda d: None)
+    monkeypatch.setattr(sec_index, "chunk_count", lambda: sec_refresh.MAX_CHUNKS)
+    monkeypatch.setattr(bc, "embedding_spec", lambda: SimpleNamespace(dim=1536, key="openai:x:1536"))
+    called = []
+
+    async def fake_refresh(*a, **k):
+        called.append(a[0])
+        return 1
+
+    monkeypatch.setattr(sec_refresh, "refresh_ticker", fake_refresh)
+    st = asyncio.run(sec_refresh.run_once(None, tickers=["AAPL", "MSFT"]))
+    assert st["stopped"] == "capacity" and called == []
+
+
+def test_existing_collection_gets_quantized_once(monkeypatch):
+    calls = []
+    c = SimpleNamespace(update_collection=lambda name, **kw: calls.append(kw))
+    monkeypatch.setenv("COPILOT_QDRANT_QUANTIZE", "1")
+    plain = SimpleNamespace(config=SimpleNamespace(quantization_config=None))
+    assert sec_index.ensure_storage_layout(c, plain) is True
+    assert calls and calls[0]["quantization_config"].scalar.always_ram is True
+    done = SimpleNamespace(config=SimpleNamespace(quantization_config=object()))
+    assert sec_index.ensure_storage_layout(c, done) is False and len(calls) == 1
+    monkeypatch.setenv("COPILOT_QDRANT_QUANTIZE", "0")
+    assert sec_index.ensure_storage_layout(c, plain) is False

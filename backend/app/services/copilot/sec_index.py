@@ -128,6 +128,35 @@ def qdrant():
     return QdrantClient(**kw)
 
 
+def quantize_enabled() -> bool:
+    """int8 scalar quantization in RAM + original vectors and payloads on disk
+    (~4x less RAM per vector; search rescores with the originals)."""
+    return os.getenv("COPILOT_QDRANT_QUANTIZE", "1").lower() in ("1", "true", "yes")
+
+
+def _quantization():
+    from qdrant_client.models import ScalarQuantization, ScalarQuantizationConfig, ScalarType
+    return ScalarQuantization(scalar=ScalarQuantizationConfig(type=ScalarType.INT8, quantile=0.99, always_ram=True))
+
+
+def ensure_storage_layout(c, info) -> bool:
+    """Bring an existing collection to the quantized, on-disk layout in place
+    (no re-index; Qdrant rebuilds the quantized copy in the background).
+    Returns True if an update was sent."""
+    from qdrant_client.models import VectorParamsDiff
+    if not quantize_enabled() or info.config.quantization_config is not None:
+        return False
+    c.update_collection(CHUNKS_COLLECTION, quantization_config=_quantization(),
+                        vectors_config={DENSE: VectorParamsDiff(on_disk=True)})
+    logger.info("%s: enabled int8 quantization + on-disk vectors", CHUNKS_COLLECTION)
+    return True
+
+
+def chunk_count() -> int:
+    info = qdrant().get_collection(CHUNKS_COLLECTION)
+    return int(info.points_count or 0)
+
+
 def ensure_collections(dim: int) -> None:
     from qdrant_client.models import (Distance, HnswConfigDiff, Modifier, PayloadSchemaType,
                                       SparseVectorParams, VectorParams)
@@ -139,12 +168,19 @@ def ensure_collections(dim: int) -> None:
         if size != dim:
             raise RuntimeError(f"{CHUNKS_COLLECTION} has dim={size} but pinned embedder dim={dim}; "
                                "set COPILOT_CHUNKS_COLLECTION to a new name and re-index")
+        try:
+            ensure_storage_layout(c, info)
+        except Exception as e:  # noqa: BLE001  (layout is an optimisation; never block indexing)
+            logger.warning("%s: storage layout update failed: %s", CHUNKS_COLLECTION, e)
         return
+    q = quantize_enabled()
     c.create_collection(
         CHUNKS_COLLECTION,
-        vectors_config={DENSE: VectorParams(size=dim, distance=Distance.COSINE)},
+        vectors_config={DENSE: VectorParams(size=dim, distance=Distance.COSINE, on_disk=q)},
         sparse_vectors_config={SPARSE: SparseVectorParams(modifier=Modifier.IDF)},
         hnsw_config=HnswConfigDiff(m=16, ef_construct=100),
+        quantization_config=_quantization() if q else None,
+        on_disk_payload=q,
     )
     for f, t in [("ticker", PayloadSchemaType.KEYWORD), ("filing_type", PayloadSchemaType.KEYWORD),
                  ("section", PayloadSchemaType.KEYWORD), ("accession", PayloadSchemaType.KEYWORD),
