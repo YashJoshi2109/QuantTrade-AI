@@ -538,3 +538,12 @@ def test_ensure_price_alert_columns_is_idempotent():
     ensure_price_alert_columns(eng)
     assert "last_event_key" in {c["name"] for c in inspect(eng).get_columns("price_alerts")}
     ensure_price_alert_columns(create_engine("sqlite://"))  # no table: no-op
+
+
+def test_yf_upcoming_rows_reads_utc_index_in_eastern_time():
+    import pandas as pd
+    idx = pd.DatetimeIndex([pd.Timestamp("2027-01-28 13:30", tz="UTC"),       # 8:30 AM ET -> bmo
+                            pd.Timestamp("2027-02-25 02:00", tz="UTC")])      # Feb 24 9 PM ET -> amc
+    df = pd.DataFrame({"EPS Estimate": [1.0, 2.0], "Reported EPS": [float("nan"), float("nan")]}, index=idx)
+    rows = cal.yf_upcoming_rows("X", df, "2026-11-28", "2027-03-08")
+    assert [(r["date"], r["hour"]) for r in rows] == [("2027-01-28", "bmo"), ("2027-02-24", "amc")]

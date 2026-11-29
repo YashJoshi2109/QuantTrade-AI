@@ -333,7 +333,7 @@ export function EarningsPanel({ symbol, compact = false, onPickSymbol }: { symbo
     return (
       <Panel compact={compact} title="Earnings: priced vs past moves" subtitle="The move options price for the next report, against how far this stock actually moved after past reports.">
         <EmptyState>
-          {symbol} has no earnings reports on record and none scheduled in the next {horizon} days. ETFs and funds do not report earnings; pick a stock to compare its priced move with past reactions.
+          No earnings reports on record for {symbol} and none scheduled in the next {horizon} days. ETFs and funds do not report earnings; recent listings have no history yet. Pick a reporting stock to compare its priced move with past reactions.
         </EmptyState>
         <UpcomingReporters today={d.today} onPick={onPickSymbol} compact={compact} />
       </Panel>

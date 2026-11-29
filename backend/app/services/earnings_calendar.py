@@ -449,6 +449,10 @@ def yf_upcoming_rows(symbol: str, df: Any, start: str, end: str) -> List[dict]:
     for ts, row in df.iterrows():
         if _finite(row.get("Reported EPS")) is not None or not hasattr(ts, "date"):
             continue
+        # Read date and hour in ET: a UTC-indexed frame would put a 9:30 ET open
+        # report at 13-14h (no bmo/amc) and can roll the date near midnight.
+        if getattr(ts, "tzinfo", None) is not None and hasattr(ts, "tz_convert"):
+            ts = ts.tz_convert("America/New_York")
         d = ts.date().isoformat()
         if not (start <= d <= end):
             continue
@@ -530,7 +534,10 @@ async def next_earnings(
         if yrows:
             event = within(next_event_map(yrows, today).get(symbol))
     # Cache the answer (including "none known") for an hour.
-    await cache_service.set(key, {"event": event}, TTL_FUTURE)
+    # A long-horizon "none" (funds, or no date published yet) is kept 6h so the
+    # yfinance fallback is not re-scraped on every Outlook view.
+    ttl = TTL_FUTURE if event is not None or horizon <= MAX_WINDOW_DAYS - 1 else max(TTL_FUTURE, 6 * 3600)
+    await cache_service.set(key, {"event": event}, ttl)
     return event
 
 

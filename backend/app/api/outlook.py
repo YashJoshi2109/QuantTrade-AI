@@ -595,7 +595,8 @@ async def earnings_outlook(symbol: str):
                   "the figure comparable with past one-day reactions."),
         "disclaimer": DISCLAIMER,
     }
-    await cache_service.set(key, body, 1800)
+    # A missing next report can be a transient provider failure: keep it briefly.
+    await cache_service.set(key, body, 1800 if nxt else 300)
     return body
 
 
