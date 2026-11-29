@@ -241,6 +241,8 @@ services:
       - NEWS_INTEL_MODELS=1
       - NEWS_INTEL_THREADS=1
       - NEWS_AI_DAILY_LIMIT=50
+      # SEC filing index: keep one parsed filing in RAM (512M limit, ONNX models resident)
+      - FILINGS_MEM_DOCS=1
       - DB_POOL_SIZE=2
       - DB_MAX_OVERFLOW=2
       - FINNHUB_API_KEY=${FINNHUB_API_KEY:-}

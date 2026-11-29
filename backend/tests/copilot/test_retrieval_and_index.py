@@ -249,3 +249,29 @@ def test_existing_collection_gets_quantized_once(monkeypatch):
     assert sec_index.ensure_storage_layout(c, done) is False and len(calls) == 1
     monkeypatch.setenv("COPILOT_QDRANT_QUANTIZE", "0")
     assert sec_index.ensure_storage_layout(c, plain) is False
+
+
+def test_sec_refresh_frees_each_parsed_filing(monkeypatch):
+    """The news-worker must not keep parsed filings around (512 MB container)."""
+    from app.services.copilot import sec_refresh
+    from app.services.copilot.filings_rag.store import FilingsService
+    from . import filings_fixtures as F
+    svc = FilingsService(F.FakeEdgar())
+    monkeypatch.setattr(sec_index, "accession_indexed", lambda t, a: False)
+    held = []
+    monkeypatch.setattr(sec_index, "index_document", lambda ld, e, s: held.append(len(svc._mem)) or 1)
+    released = []
+    real = sec_refresh.release_memory
+    monkeypatch.setattr(sec_refresh, "release_memory", lambda s=None: (real(s), released.append(len(svc._mem))))
+    asyncio.run(sec_refresh.refresh_ticker(F.TICKER, None, None, None, svc=svc))
+    assert released and all(n == 0 for n in released)      # cache emptied after every filing
+    assert max(held) <= 2                                   # at most a filing + its press release
+
+
+def test_filings_mem_docs_env(monkeypatch):
+    import importlib
+    from app.services.copilot.filings_rag import store
+    monkeypatch.setenv("FILINGS_MEM_DOCS", "1")
+    assert importlib.reload(store).MEM_DOCS == 1
+    monkeypatch.delenv("FILINGS_MEM_DOCS")
+    assert importlib.reload(store).MEM_DOCS == 16
