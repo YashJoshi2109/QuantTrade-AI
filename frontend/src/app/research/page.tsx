@@ -32,6 +32,7 @@ import {
   type PriceRange,
 } from '@/lib/researchData'
 import { ResearchStatusBanner } from '@/components/research/ResearchStatusBanner'
+import AiBriefCard from '@/components/research/AiBriefCard'
 import UnknownTicker from '@/components/research/UnknownTicker'
 import { keyStatsSource } from '@/lib/researchKeyStats'
 import { useChartPrefs, useResearchSymbol, useResearchTab } from '@/lib/researchPrefs'
@@ -291,6 +292,8 @@ function ResearchContent() {
               onSyncData={handleSyncData}
               syncing={syncing}
             />
+
+            {!hidePrice && <AiBriefCard symbol={selectedSymbol} />}
 
             {hidePrice ? (
               <RetiredPricePlaceholder identity={tickerIdentity} />

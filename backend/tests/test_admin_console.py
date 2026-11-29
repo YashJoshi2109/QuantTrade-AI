@@ -103,7 +103,7 @@ ROUTE_CASES = [
     ("POST", "/users/2/unsuspend", REASON), ("POST", "/users/2/ai-quota", {**REASON, "reset_today": True}),
     ("POST", "/users/2/plan", {**REASON, "plan": "pro"}),
     ("POST", "/users/2/conversations/c1/view", REASON),
-    ("GET", "/ai", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
+    ("GET", "/ai", None), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
     ("GET", "/activity", None), ("GET", "/data/tables", None), ("GET", "/data/tables/users", None),
     ("GET", "/data/freshness", None), ("GET", "/audit", None), ("GET", "/security", None),
     ("POST", "/export-log", {"page": "overview", "format": "csv"}),

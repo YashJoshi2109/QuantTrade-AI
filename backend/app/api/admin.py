@@ -340,6 +340,18 @@ def ai_observability(range: RangeKey = "7d", db: Session = Depends(get_db)):
             "telemetry": svc.copilot_telemetry_block(db, w)}
 
 
+@router.get("/ai/briefs")
+def ai_stock_briefs(db: Session = Depends(get_db)):
+    """Nightly AI stock brief job: config, recent batch runs, cost, reject reasons."""
+    from app.services import stock_briefs
+    try:
+        return stock_briefs.admin_status(db)
+    except Exception as e:  # noqa: BLE001  (tables not created yet)
+        logger.warning("admin briefs status failed: %s", e)
+        return {"config": stock_briefs.config_status(), "runs": [], "published_symbols_7d": 0,
+                "cost_30d_usd": 0.0, "top_reject_reasons": [], "error": type(e).__name__}
+
+
 @router.get("/revenue")
 def revenue(range: RangeKey = "30d", db: Session = Depends(get_db)):
     w = svc.window(range)

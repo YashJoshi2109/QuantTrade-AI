@@ -3,6 +3,9 @@ Stock screener API (public, read-only).
 
   GET /api/v1/screener        filter + sort + paginate the screener snapshot
   GET /api/v1/screener/meta   filters with bounds, presets, sort fields, sectors with counts
+  POST /api/v1/screener/nl    {"query": "..."} -> screener params (AI, signed-in users;
+                              see app.services.nl_screener). The client then runs the
+                              normal GET with those params.
 
 Range filters (each optional, inclusive): ``{key}_min`` / ``{key}_max`` for
   mcap ($ billions), price, pe, ps, div_yield (%), rev_growth (% YoY), margin (%),
@@ -24,9 +27,12 @@ in its threadpool, off the event loop.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.api.auth import require_auth
 from app.db.database import get_db
+from app.models.user import User
 from app.services import screener_service as svc
 
 router = APIRouter(prefix="/screener", tags=["screener"])
@@ -68,3 +74,24 @@ def screener_meta(response: Response, db: Session = Depends(get_db)):
         "universe": universe,
         "as_of": as_of.isoformat() if as_of else None,
     }
+
+
+class NLQuery(BaseModel):
+    query: str = Field(..., min_length=2, max_length=300)
+
+
+@router.post("/nl")
+def screen_natural_language(body: NLQuery, request: Request, response: Response,
+                            user: User = Depends(require_auth), db: Session = Depends(get_db)):
+    """Natural-language screen -> validated screener params (never stock data).
+    Falls back to a keyword parser when AI is off / unconfigured / out of budget."""
+    from app.api.ai_quota import build_context
+    from app.services import ai_guard, nl_screener
+
+    ctx = build_context(request, user, db, nl_screener.FEATURE)
+    out = nl_screener.interpret(body.query, ctx)
+    limit = nl_screener.per_day(ctx.tier)
+    out["limit_per_day"] = limit
+    out["remaining_today"] = -1 if limit < 0 else max(0, limit - ai_guard.feature_used(user.id, nl_screener.FEATURE))
+    response.headers["Cache-Control"] = "no-store"
+    return out

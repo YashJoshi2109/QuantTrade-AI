@@ -1,0 +1,58 @@
+{
+  "status": "ok",
+  "symbol": "NVDA",
+  "as_of": "2026-11-27T22:31:04+00:00",
+  "published_at": "2026-11-27T23:02:11+00:00",
+  "model": "claude-haiku-5-5",
+  "bullets": [
+    {
+      "topic": "happening",
+      "label": "What's happening",
+      "text": "NVDA closed at $150.49, up 0.80% on the day, as analysts described its China and Asia exposure as a containable 15% to 20% of revenue.",
+      "citations": [
+        {"id": "quote:NVDA", "kind": "quote", "label": "NVDA quote", "source": "canonical quote", "as_of": "2026-11-27T18:00:00+00:00"},
+        {"id": "news:4812", "kind": "news", "label": "Dan Ives Calls Nvidia’s China and Asia Exposure a “Containable 15% to 20%” of Revenue", "publisher": "Yahoo Finance", "url": "https://www.tikr.com/blog/dan-ives-calls-nvidias-china-and-asia-exposure-a-containable-15-to-20-of-revenue-huang-faces-congress-next-week"}
+      ]
+    },
+    {
+      "topic": "valuation",
+      "label": "Valuation",
+      "text": "Trailing P/E is 16.0 and forward P/E 9.1, with the price well below the 52-week high of $243.37.",
+      "citations": [
+        {"id": "fund:NVDA", "kind": "fundamentals", "label": "NVDA key stats", "source": "fundamentals", "snippet": "P/E 16.04, forward P/E 9.06"}
+      ]
+    },
+    {
+      "topic": "earnings",
+      "label": "Earnings",
+      "text": "Q3 FY2027 revenue was $57.0B, up 62.5% year over year, with net income of $31.9B. No next earnings date is in the data.",
+      "citations": [
+        {"id": "fs:NVDA:2027-Q3", "kind": "statement", "label": "NVDA Q3 FY2027 (10-Q)", "source": "SEC XBRL", "period": "Q3 FY2027", "filing_type": "10-Q"}
+      ]
+    },
+    {
+      "topic": "ownership",
+      "label": "Insiders & institutions",
+      "text": "Insiders made 37 open-market sales and no purchases over 90 days, net -4,362,118 shares; 21 of the sales were under 10b5-1 plans.",
+      "citations": [
+        {"id": "pub:insiders:NVDA", "kind": "public_data", "label": "NVDA SEC Form 4 insider transactions (SEC)", "source": "SEC EDGAR Form 4"}
+      ]
+    },
+    {
+      "topic": "risks",
+      "label": "Risks",
+      "text": "The 10-K lists export controls on advanced chips to China and customer concentration among large cloud providers as key risks.",
+      "citations": [
+        {"id": "filing:NVDA-10K-FY2026-1A-3", "kind": "filing", "label": "NVDA 10-K 2026 · Item 1A", "filing_type": "10-K", "section": "Item 1A", "url": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000023/nvda-20260125.htm"}
+      ]
+    }
+  ],
+  "changed": {
+    "text": "The price rose 2.1% versus the previous summary and one new headline was added; the reported period and Form 4 data are unchanged.",
+    "citations": [
+      {"id": "calc:brief_delta:NVDA:1a2b3c4d", "kind": "computed", "label": "NVDA since the previous summary", "source": "QuantTrade (previous AI summary)"}
+    ]
+  },
+  "sources": [],
+  "disclaimer": "Built only from the data on this page. Not investment advice."
+}

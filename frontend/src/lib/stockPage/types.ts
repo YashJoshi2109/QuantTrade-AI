@@ -3,6 +3,7 @@
  * fields the page uses are typed; every one is optional because any source can
  * be missing, and the page skips a sentence rather than invent a number.
  */
+import type { StockBrief } from '@/lib/stockBrief'
 
 export interface IdentityPayload {
   ticker?: string
@@ -226,6 +227,8 @@ export interface StockPageData {
   forecast: ForecastSummary | null
   overview: CompanyOverviewPayload | null
   bars: PriceBar[]
+  /** nightly AI summary (lib/stockBrief); null = none published yet */
+  brief?: StockBrief | null
   /** when this page's data was assembled (UTC ISO) */
   fetchedAt: string
 }

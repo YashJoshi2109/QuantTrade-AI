@@ -119,3 +119,6 @@ from app.models.public_data import (  # noqa: E402,F401
     PublicDataLoad, PitFundamentalFact, InsiderTransaction, InstitutionalHolding,
     InstitutionalOwnershipSummary, ShortInterest, ShortSaleVolume, MacroObservation, FilingLanguageMetric,
 )
+
+# AI stock briefs (nightly Message Batches job, app.services.stock_briefs)
+from app.models.stock_brief import StockBrief, StockBriefRun
