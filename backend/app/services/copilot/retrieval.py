@@ -153,9 +153,12 @@ def rerank_order(mode: str, query: str, docs: List[str], top_n: int) -> List[int
 # ── Qdrant legs ──────────────────────────────────────────────────────────────
 
 def _dense(vec, flt, limit) -> List[Hit]:
+    from qdrant_client.models import QuantizationSearchParams, SearchParams
     from app.services.copilot.sec_index import CHUNKS_COLLECTION, DENSE, qdrant
+    # quantized collection: search the int8 copy, rescore 2x candidates with the originals
+    params = SearchParams(quantization=QuantizationSearchParams(rescore=True, oversampling=2.0))
     r = qdrant().query_points(CHUNKS_COLLECTION, query=vec, using=DENSE, query_filter=flt,
-                              limit=limit, with_payload=True)
+                              limit=limit, with_payload=True, search_params=params)
     return [Hit(str(p.id), p.payload or {}, p.score) for p in r.points]
 
 
