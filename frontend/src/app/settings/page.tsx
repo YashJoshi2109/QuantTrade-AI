@@ -222,7 +222,8 @@ function SettingsPageContent() {
         />
         {/* Theme needs no account: signed-out visitors can switch it here too
             (stored on this device; saved to the account once they sign in). */}
-        <div className="mt-6">
+        {/* Mobile only: desktop has the theme toggle in the header. */}
+        <div className="mt-6 md:hidden">
           <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme on this device" accent="cyan">
             <AppearanceSettings />
           </SettingsCard>
@@ -274,10 +275,12 @@ function SettingsPageContent() {
 
           <div className="space-y-5">
 
-            {/* Appearance */}
-            <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme, saved to your account" accent="cyan">
-              <AppearanceSettings />
-            </SettingsCard>
+            {/* Appearance: mobile only; desktop has the theme toggle in the header. */}
+            <div className="md:hidden">
+              <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme, saved to your account" accent="cyan">
+                <AppearanceSettings />
+              </SettingsCard>
+            </div>
 
             {/* Profile */}
             <SettingsCard icon={User} title="Profile" id="profile" subtitle="Your account identity and avatar" accent="cyan">
