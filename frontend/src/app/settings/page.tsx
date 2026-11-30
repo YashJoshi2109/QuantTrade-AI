@@ -583,7 +583,7 @@ function SettingsPageContent() {
 
             {/* Linked brokerage (read-only); hidden entirely while the feature is off */}
             <LinkedFeatureGate>
-              <SettingsCard icon={Landmark} title="Brokerage" id="brokerage" subtitle="Connect a brokerage to see your holdings, read-only" accent="emerald">
+              <SettingsCard icon={Landmark} title="Brokerage" id="brokerage" subtitle="See your holdings, read-only" accent="emerald">
                 <LinkedConnectionsList />
               </SettingsCard>
             </LinkedFeatureGate>

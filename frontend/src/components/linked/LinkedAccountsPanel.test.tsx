@@ -37,6 +37,24 @@ describe('LinkedAccountsPanel', () => {
     expect(screen.queryByText(/No linked accounts yet/)).toBeNull()
   })
 
+  it.each(['table', 'stacked'] as const)('shows a chip for a connection that needs attention above the holdings (%s)', async (layout) => {
+    const h = { symbol: 'AAPL', account_id: 'a', institution_name: 'Tartan Bank', display_name: null, security_type: 'equity', quantity: 1, price: 1, market_value: 1, cost_basis: 1, currency: 'USD', option_underlying: null, option_type: null, option_strike: null, option_expiry: null, as_of: null }
+    vi.spyOn(linkedApi, 'holdings').mockResolvedValue({ ...empty, holdings: [h], as_of: '2026-11-30T14:15:00' })
+    vi.spyOn(linkedApi, 'connections').mockResolvedValue([conn({}), conn({ id: 'c2', institution_name: 'Fidelity', status: 'active' })])
+    wrap(<LinkedAccountsPanel layout={layout} />)
+    expect(await screen.findByText('Sign-in needed')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Fix in Settings' })).toHaveAttribute('href', '/settings#brokerage')
+    expect(screen.queryByText(/Fidelity/)).toBeNull()
+    expect(screen.getByText(/^As of Nov 30, 2026/)).toBeInTheDocument()
+  })
+
+  it('announces loading through an always-mounted status region', async () => {
+    vi.spyOn(linkedApi, 'holdings').mockReturnValue(new Promise(() => {}))
+    vi.spyOn(linkedApi, 'connections').mockResolvedValue([])
+    wrap(<LinkedAccountsPanel />)
+    expect(screen.getByRole('status')).toHaveTextContent('Loading linked accounts')
+  })
+
   it('with no connection offers to connect', async () => {
     vi.spyOn(linkedApi, 'connections').mockResolvedValue([])
     wrap(<LinkedAccountsPanel />)

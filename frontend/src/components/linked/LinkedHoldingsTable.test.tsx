@@ -66,4 +66,24 @@ describe('LinkedHoldingsTable', () => {
     expect(screen.getByText('Acme Bond 2030')).toBeInTheDocument()
     expect(screen.getByText('AAPL 150C 2027-01-15')).toBeInTheDocument()
   })
+
+  it('table: caption, row headers, focusable scroll region', () => {
+    render(<LinkedHoldingsTable holdings={holdings} />)
+    expect(screen.getByRole('table', { name: 'Linked brokerage holdings, sorted by value' })).toBeInTheDocument()
+    const region = screen.getByRole('region', { name: 'Holdings' })
+    expect(region).toHaveAttribute('tabindex', '0')
+    expect(screen.getByRole('rowheader', { name: /Acme Bond 2030/ })).toBeInTheDocument()
+  })
+
+  it('stacked: the market value is announced as a value', () => {
+    render(<LinkedHoldingsTable holdings={holdings} layout="stacked" />)
+    expect(screen.getAllByText('Value', { exact: false }).some((n) => n.className.includes('sr-only'))).toBe(true)
+  })
+
+  it('shows "As of" only when the server sent a time', () => {
+    const { rerender } = render(<LinkedHoldingsTable holdings={holdings} />)
+    expect(screen.queryByText(/^As of/)).toBeNull()
+    rerender(<LinkedHoldingsTable holdings={holdings} asOf="2026-11-30T14:15:00" />)
+    expect(screen.getByText(/^As of Nov 30, 2026/)).toBeInTheDocument()
+  })
 })

@@ -7,9 +7,7 @@ import { connectionStatus, isLinkedDisabled } from '@/lib/linked'
 import { useConnections, useLinkedHoldings } from '@/lib/useLinked'
 import ConnectFlow from './ConnectFlow'
 import LinkedHoldingsTable from './LinkedHoldingsTable'
-
-const primaryBtn =
-  'inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-[#fff] transition-colors duration-base ease-standard hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500'
+import { StatusRegion, linkCls, primaryBtn, secondaryBtn } from './ui'
 
 /**
  * "Linked accounts" section on the Portfolio page. The same component serves
@@ -24,6 +22,14 @@ export default function LinkedAccountsPanel({ layout = 'table' }: { layout?: 'ta
 
   const rows = holdings.data?.holdings ?? []
   const conns = connections.data ?? []
+  const attention = conns.filter((c) => c.status !== 'active')
+  const status = holdings.isLoading
+    ? 'Loading linked accounts'
+    : holdings.isError
+      ? ''
+      : rows.length > 0
+        ? `${rows.length} ${rows.length === 1 ? 'holding' : 'holdings'} loaded`
+        : ''
   return (
     <section id="linked" aria-label="Linked accounts" aria-busy={holdings.isLoading} className="hud-card scroll-mt-24 p-4 sm:p-5">
       <div className="mb-3 flex items-center justify-between gap-3">
@@ -31,20 +37,36 @@ export default function LinkedAccountsPanel({ layout = 'table' }: { layout?: 'ta
           <Landmark className="h-4 w-4 text-fg-muted" aria-hidden /> Linked accounts
         </h2>
         {rows.length > 0 && (
-          <button type="button" onClick={() => setOpen(true)} className="inline-flex min-h-11 items-center rounded-xl border border-line-default px-3 text-sm font-medium text-fg-secondary hover:bg-surface-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500">
+          <button type="button" onClick={() => setOpen(true)} className={secondaryBtn}>
             Connect a brokerage
           </button>
         )}
       </div>
+      <StatusRegion>{status}</StatusRegion>
       {holdings.isLoading ? (
-        <div className="space-y-2" aria-hidden>
-          <div className="h-5 w-40 animate-pulse rounded bg-surface-raised" />
-          <div className="h-11 w-full animate-pulse rounded bg-surface-raised" />
+        <div>
+          <span className="sr-only">Loading linked accounts</span>
+          <div className="space-y-2" aria-hidden>
+            <div className="h-5 w-40 animate-pulse rounded bg-surface-raised" />
+            <div className="h-11 w-full animate-pulse rounded bg-surface-raised" />
+          </div>
         </div>
       ) : holdings.isError ? (
         <p role="alert" className="text-sm text-red-600 dark:text-red-400">Could not load linked accounts. Try again in a moment.</p>
       ) : rows.length > 0 ? (
-        <LinkedHoldingsTable holdings={rows} layout={layout} />
+        <>
+          {attention.length > 0 && (
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              {attention.map((c) => (
+                <span key={c.id} className="rounded-full border border-line-default px-3 py-1 text-xs text-fg-secondary">
+                  <span className="font-medium text-fg-primary">{c.institution_name ?? 'Brokerage'}</span>: <span className={connectionStatus(c.status).tone}>{connectionStatus(c.status).label}</span>
+                </span>
+              ))}
+              <Link href="/settings#brokerage" className={linkCls}>Fix in Settings</Link>
+            </div>
+          )}
+          <LinkedHoldingsTable holdings={rows} layout={layout} asOf={holdings.data?.as_of} />
+        </>
       ) : conns.length > 0 ? (
         <div>
           <ul className="divide-y divide-line-subtle">
@@ -60,7 +82,7 @@ export default function LinkedAccountsPanel({ layout = 'table' }: { layout?: 'ta
           </ul>
           <p className="mt-2 text-sm text-fg-secondary">
             No holdings to show yet.{' '}
-            <Link href="/settings#brokerage" className="font-medium text-indigo-600 underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-indigo-400">
+            <Link href="/settings#brokerage" className={linkCls}>
               Manage in Settings
             </Link>
           </p>
