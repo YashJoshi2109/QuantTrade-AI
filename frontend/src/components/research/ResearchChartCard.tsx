@@ -13,7 +13,7 @@ import IndicatorToolbar from './IndicatorToolbar'
 import { AnchoredPopover, ChartSettingsPanel, type ChartSettingsProps, type ResearchChartPeriod } from './ResearchChartHeader'
 import { ScrubPrice, ScrubSwap, useScrubStore } from '@/components/motion/ChartScrub'
 import { ChartReveal } from '@/components/motion/ChartReveal'
-import { scrubChange, scrubDateLabel } from '@/lib/chartScrub'
+import { scrubDateLabel, scrubRead } from '@/lib/chartScrub'
 
 const iconBtn = (active = false) =>
   cn(
@@ -47,7 +47,6 @@ const fmtScrubPrice = (v: number) => '$' + v.toLocaleString('en-US', { minimumFr
 
 export function ResearchChartCard(p: ResearchChartCardProps) {
   const scrub = useScrubStore()
-  const scrubBase = p.priceData.length > 0 ? p.priceData[0].close : null
   const intraday = p.chartPeriod === '1D' || p.chartPeriod === '5D'
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [showIndicators, setShowIndicators] = useState(true)
@@ -186,12 +185,22 @@ export function ResearchChartCard(p: ResearchChartCardProps) {
               store={scrub}
               idle={null}
               active={(pt) => {
-                const chg = scrubChange(pt.price, scrubBase)
+                // Day change for that bar, and the change since the first bar on the chart
+                // (labelled: an unlabelled period % read like a one-day move).
+                const r = scrubRead(pt, p.priceData, intraday)
+                const tone = (v: number) => (v >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')
+                const pctTxt = (v: number) => (v >= 0 ? '+' : '') + v.toFixed(2) + '%'
                 return (
-                  <div className="pointer-events-none absolute left-3 top-2 z-10 flex items-baseline gap-2 rounded-lg border border-line-subtle bg-chrome/90 px-2.5 py-1 text-[13px] tabular-nums shadow-sm backdrop-blur" data-testid="chart-scrub-readout">
+                  <div className="pointer-events-none absolute left-3 top-2 z-10 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-lg border border-line-subtle bg-chrome/90 px-2.5 py-1 text-[13px] tabular-nums shadow-sm backdrop-blur" data-testid="chart-scrub-readout">
                     <ScrubPrice store={scrub} live={pt.price} format={fmtScrubPrice} className="font-semibold text-fg-primary" />
-                    {chg && <span className={chg.change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>{(chg.pct >= 0 ? '+' : '') + chg.pct.toFixed(2)}%</span>}
                     <span className="text-[12px] text-fg-muted">{scrubDateLabel(pt.time, intraday)}</span>
+                    {r.day && <span className={tone(r.day.change)} data-testid="chart-scrub-day">day {pctTxt(r.day.pct)}</span>}
+                    {r.since && (
+                      <span className="text-[12px]" data-testid="chart-scrub-since">
+                        <span className={tone(r.since.change)}>{pctTxt(r.since.pct)}</span>{' '}
+                        <span className="text-fg-muted">{r.since.label}</span>
+                      </span>
+                    )}
                   </div>
                 )
               }}

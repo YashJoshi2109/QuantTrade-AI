@@ -230,13 +230,32 @@ function ChartInner({
     chartRef.current = chart
     if (chartId) setChartApiForSync(chart)
 
+    // Follow the CONTAINER's size, not just the window: the sidebar collapsing,
+    // a grid reflow or zoom change its width without a window resize. A chart
+    // that was showing every bar is re-fitted to the new width (otherwise it
+    // keeps its old bar spacing and leaves a blank strip on the left); a view
+    // the user zoomed or panned is left as it is.
+    const container = chartContainerRef.current
+    let lastW = container?.clientWidth ?? 0
+    let lastH = container?.clientHeight ?? 0
     const handleResize = () => {
-      if (chartContainerRef.current && chart) {
-        chart.applyOptions({ width: chartContainerRef.current.clientWidth, height: chartContainerRef.current.clientHeight })
-      }
+      const el = chartContainerRef.current
+      if (!el || !chart) return
+      const w = el.clientWidth, h = el.clientHeight
+      if (w === lastW && h === lastH) return
+      lastW = w; lastH = h
+      const ts = chart.timeScale()
+      const range = ts.getVisibleLogicalRange()
+      const bars = mainSeriesRef.current?.data().length ?? 0
+      const showingAll = !range || bars === 0 || (range.from <= 0.5 && range.to >= bars - 1.5)
+      chart.applyOptions({ width: w, height: h })
+      if (showingAll) ts.fitContent()
     }
+    const ro = container && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null
+    if (ro && container) ro.observe(container)
     window.addEventListener('resize', handleResize)
     return () => {
+      ro?.disconnect()
       window.removeEventListener('resize', handleResize)
       chart.remove()
       chartRef.current = null
