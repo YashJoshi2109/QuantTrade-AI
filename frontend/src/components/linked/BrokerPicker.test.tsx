@@ -17,15 +17,16 @@ describe('BrokerPicker', () => {
     const onPick = vi.fn()
     render(<BrokerPicker brokers={brokers} onPick={onPick} />)
     const row = screen.getByRole('button', { name: /Zions/ })
-    expect(row).toBeDisabled()
-    expect(row).toHaveTextContent('At capacity')
+    expect(row).toHaveAttribute('aria-disabled', 'true')
+    expect(row).not.toBeDisabled()
+    expect(row).toHaveAccessibleName('Zions At capacity')
     fireEvent.click(row)
     expect(onPick).not.toHaveBeenCalled()
   })
 
-  it('marks linked brokers and lists frequent brokers before the rest', () => {
+  it('marks connected brokers and lists frequent brokers before the rest', () => {
     render(<BrokerPicker brokers={brokers} onPick={() => {}} />)
-    expect(screen.getByRole('button', { name: /Fidelity/ })).toHaveTextContent('Linked')
+    expect(screen.getByRole('button', { name: /Fidelity/ })).toHaveTextContent('Connected')
     const names = screen.getAllByRole('button').map((x) => x.textContent ?? '')
     expect(names.findIndex((t) => t.includes('Robinhood'))).toBeLessThan(names.findIndex((t) => t.includes('Ally')))
   })

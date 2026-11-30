@@ -8,14 +8,15 @@ import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import PlaidLinkButton from '@/components/linked/PlaidLinkButton'
-import { LinkedApiError, clearLinkSession, linkedApi, linkedErrorMessage, readLinkSession, repairSyncMessage } from '@/lib/linked'
+import { LinkedApiError, clearLinkSession, linkedApi, linkedErrorMessage, readLinkSession, repairSyncMessage, type ErrorAction } from '@/lib/linked'
+import { ErrorNotice, StatusRegion, linkCls, primaryBtn } from '@/components/linked/ui'
 
 type Saved = NonNullable<ReturnType<typeof readLinkSession>>
 
 function OAuthReturn() {
   const router = useRouter()
   const [saved, setSaved] = useState<Saved | null | undefined>(undefined)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<{ message: string; action: ErrorAction | null } | null>(null)
   const [repairFailed, setRepairFailed] = useState(false)
   useEffect(() => setSaved(readLinkSession()), [])
 
@@ -30,7 +31,7 @@ function OAuthReturn() {
         message = e instanceof LinkedApiError && e.code ? linkedErrorMessage(e) : repairSyncMessage(e)
       }
       if (message) {
-        setError(message)
+        setError({ message, action: null })
         setRepairFailed(true)
         return
       }
@@ -38,13 +39,18 @@ function OAuthReturn() {
     router.replace('/portfolio#linked')
   }
 
-  if (saved === undefined) return <p className="p-6 text-sm text-fg-muted">Finishing your connection…</p>
+  const startAgain = () => {
+    clearLinkSession()
+    router.replace('/settings#brokerage')
+  }
+
+  if (saved === undefined) return <div className="p-6"><StatusRegion>Finishing your connection</StatusRegion><p className="text-sm text-fg-muted">Finishing your connection…</p></div>
   if (!saved) {
     return (
       <div className="mx-auto max-w-md p-6">
         <h1 className="text-lg font-semibold text-fg-primary">We lost track of your connection</h1>
         <p className="mt-1 text-sm text-fg-secondary">Your session for this connection expired. Nothing was linked.</p>
-        <Link href="/settings#brokerage" className="mt-4 inline-flex min-h-11 items-center rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-[#fff] hover:bg-indigo-500">
+        <Link href="/settings#brokerage" className={`${primaryBtn} mt-4`}>
           Start again
         </Link>
       </div>
@@ -62,13 +68,13 @@ function OAuthReturn() {
           receivedRedirectUri={window.location.href}
           autoOpen
           onDone={() => void finish(saved.connectionId)}
-          onError={setError}
+          onError={(message, action) => setError({ message, action: action ?? null })}
           onTokenExpired={() => { clearLinkSession(); setSaved(null) }}
         />
       </div>
-      {error && <p role="alert" className="mt-3 text-sm text-red-600 dark:text-red-400">{error}</p>}
+      {error && <ErrorNotice message={error.message} action={error.action} onStartAgain={startAgain} returnTo="/settings#brokerage" />}
       {repairFailed && (
-        <Link href="/settings#brokerage" className="mt-3 inline-flex min-h-11 items-center text-sm font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+        <Link href="/settings#brokerage" className={linkCls}>
           Go to Settings
         </Link>
       )}

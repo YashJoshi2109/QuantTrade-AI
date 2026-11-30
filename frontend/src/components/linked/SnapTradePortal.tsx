@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import { useLinkedMutations } from '@/lib/useLinked'
-import { linkedErrorMessage } from '@/lib/linked'
+import { linkedErrorAction, linkedErrorMessage, type ErrorAction } from '@/lib/linked'
+import { StatusRegion, primaryBtn } from './ui'
 
 /**
  * snaptrade-react ships no "use client" directive and pulls in antd, so it is
@@ -17,9 +18,6 @@ const SnapTradeReact = dynamic(() => import('snaptrade-react').then((m) => m.Sna
 
 const RETRY_TEXT = 'The SnapTrade window was closed before the connection finished. Try again when you are ready.'
 const FAIL_TEXT = 'SnapTrade could not connect that account. Please try again.'
-
-const primaryBtn =
-  'inline-flex min-h-11 items-center justify-center rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-[#fff] transition-colors duration-base ease-standard hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50'
 
 /**
  * SnapTrade connection portal launcher. The portal URL embeds a short-lived
@@ -37,7 +35,7 @@ export default function SnapTradePortal({
   portalUrl: string
   brokerSlug: string
   onDone: (connectionId: string | null) => void
-  onError: (message: string) => void
+  onError: (message: string, action?: ErrorAction | null) => void
   /** Ask the server for a fresh portal URL (the old one lasts five minutes). */
   onRetry: () => void
 }) {
@@ -68,7 +66,7 @@ export default function SnapTradePortal({
       const res = await c.complete({ authorization_id: authorizationId, broker_slug: c.brokerSlug })
       c.onDone(res.connection_id)
     } catch (e) {
-      c.onError(linkedErrorMessage(e))
+      c.onError(linkedErrorMessage(e), linkedErrorAction(e))
     } finally {
       setSaving(false)
     }
@@ -105,8 +103,9 @@ export default function SnapTradePortal({
         onExit={onExit}
         contentLabel="Connect your brokerage with SnapTrade"
       />
+      <StatusRegion>{saving ? 'Connecting to your brokerage' : ''}</StatusRegion>
       {saving ? (
-        <p role="status" className="text-sm text-fg-muted">Connecting…</p>
+        <p className="text-sm text-fg-muted">Connecting…</p>
       ) : (
         !open && (
           <button type="button" className={primaryBtn} onClick={onRetry}>

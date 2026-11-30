@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -13,7 +13,7 @@ const nav = vi.hoisted(() => ({ replace: vi.fn() }))
 vi.mock('next/navigation', () => ({ useRouter: () => nav }))
 
 import LinkedOAuthPage from './page'
-import { linkedApi } from '@/lib/linked'
+import { LinkedApiError, linkedApi } from '@/lib/linked'
 
 const wrap = () =>
   render(<QueryClientProvider client={new QueryClient()}><LinkedOAuthPage /></QueryClientProvider>)
@@ -32,7 +32,7 @@ describe('/linked/oauth', () => {
     window.sessionStorage.setItem('qt.linked.linkToken', 'link-1')
     window.sessionStorage.setItem('qt.linked.brokerSlug', 'fidelity')
     wrap()
-    await screen.findByRole('button', { name: /Open Plaid/ })
+    await screen.findByRole('button', { name: /Continue to Plaid/ })
     expect(plaid.open).toHaveBeenCalledTimes(1)
     expect(plaid.config?.token).toBe('link-1')
     expect(plaid.config?.receivedRedirectUri).toBe(window.location.href)
@@ -42,7 +42,7 @@ describe('/linked/oauth', () => {
     const sync = vi.spyOn(linkedApi, 'sync').mockResolvedValue({ holdings: 3, transactions: 0, status: 'active' })
     savedUpdate('')
     wrap()
-    await screen.findByRole('button', { name: /Open Plaid/ })
+    await screen.findByRole('button', { name: /Continue to Plaid/ })
     await act(async () => { await plaid.config!.onSuccess('public-x', {}) })
     await waitFor(() => expect(nav.replace).toHaveBeenCalledWith('/portfolio#linked'))
     expect(sync).toHaveBeenCalledWith('c1')
@@ -53,7 +53,7 @@ describe('/linked/oauth', () => {
     vi.spyOn(linkedApi, 'sync').mockResolvedValue({ holdings: 0, transactions: 0, status: 'login_required' })
     savedUpdate()
     wrap()
-    await screen.findByRole('button', { name: /Open Plaid/ })
+    await screen.findByRole('button', { name: /Continue to Plaid/ })
     await act(async () => { await plaid.config!.onSuccess('public-x', {}) })
     expect(await screen.findByRole('alert')).toHaveTextContent(/sign in/i)
     expect(nav.replace).not.toHaveBeenCalled()
@@ -65,5 +65,25 @@ describe('/linked/oauth', () => {
     const link = await screen.findByRole('link', { name: 'Start again' })
     expect(link).toHaveAttribute('href', '/settings#brokerage')
     expect(plaid.open).not.toHaveBeenCalled()
+  })
+
+  it('closing Plaid shows a message and keeps the button to open it again', async () => {
+    window.sessionStorage.setItem('qt.linked.linkToken', 'link-1')
+    window.sessionStorage.setItem('qt.linked.brokerSlug', 'fidelity')
+    wrap()
+    await screen.findByRole('button', { name: /Continue to Plaid/ })
+    act(() => plaid.config!.onExit(null, {}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Plaid closed before you finished.')
+  })
+
+  it('a spent-token failure offers Start again, which clears the saved session', async () => {
+    window.sessionStorage.setItem('qt.linked.linkToken', 'link-1')
+    window.sessionStorage.setItem('qt.linked.brokerSlug', 'fidelity')
+    wrap()
+    await screen.findByRole('button', { name: /Continue to Plaid/ })
+    vi.spyOn(linkedApi, 'exchange').mockRejectedValue(new LinkedApiError('x', 409, 'persist_failed'))
+    await act(async () => { await plaid.config!.onSuccess('pt', { institution: { institution_id: 'i', name: 'F' } }) })
+    fireEvent.click(await screen.findByRole('button', { name: 'Start again' }))
+    expect(window.sessionStorage.getItem('qt.linked.linkToken')).toBeNull()
   })
 })

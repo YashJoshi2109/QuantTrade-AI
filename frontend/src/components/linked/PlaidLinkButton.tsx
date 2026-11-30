@@ -3,7 +3,10 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { usePlaidLink, type PlaidLinkOnSuccess, type PlaidLinkOnExit } from 'react-plaid-link'
 import { useLinkedMutations } from '@/lib/useLinked'
-import { linkedErrorMessage } from '@/lib/linked'
+import { linkedErrorAction, linkedErrorMessage, linkedErrorText, type ErrorAction } from '@/lib/linked'
+import { primaryBtn } from './ui'
+
+export const PLAID_CLOSED_TEXT = 'Plaid closed before you finished. Open it again when you are ready.'
 
 /**
  * Plaid Link launcher. Mount it only when the flow reaches the Plaid step:
@@ -29,7 +32,7 @@ export default function PlaidLinkButton({
   receivedRedirectUri?: string
   autoOpen?: boolean
   onDone: (connectionId: string | null) => void
-  onError: (message: string) => void
+  onError: (message: string, action?: ErrorAction | null) => void
   onTokenExpired?: () => void
 }) {
   const { exchange } = useLinkedMutations()
@@ -61,12 +64,21 @@ export default function PlaidLinkButton({
       })
       c.onDone(res.connection_id)
     } catch (e) {
-      c.onError(linkedErrorMessage(e))
+      c.onError(linkedErrorMessage(e), linkedErrorAction(e))
     }
   }, [])
 
+  const button = useRef<HTMLButtonElement>(null)
   const onExit = useCallback<PlaidLinkOnExit>((err) => {
-    if (err?.error_code === 'INVALID_LINK_TOKEN') cb.current.onTokenExpired?.()
+    const c = cb.current
+    if (err?.error_code === 'INVALID_LINK_TOKEN') {
+      c.onTokenExpired?.()
+      return
+    }
+    // Plaid's own sentence when it has one; closing the window is not an error but needs a way back.
+    c.onError(err ? err.display_message || linkedErrorText('provider_error') : PLAID_CLOSED_TEXT)
+    // The Plaid window took focus with it when it closed.
+    button.current?.focus({ preventScroll: true })
   }, [])
 
   const config = useMemo(
@@ -85,12 +97,14 @@ export default function PlaidLinkButton({
 
   return (
     <button
+      ref={button}
       type="button"
       onClick={() => open()}
       disabled={!ready || exchange.isPending}
-      className="inline-flex min-h-11 items-center justify-center rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-[#fff] transition-colors duration-base ease-standard hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50"
+      aria-busy={exchange.isPending || undefined}
+      className={primaryBtn}
     >
-      {exchange.isPending ? 'Connecting…' : 'Open Plaid'}
+      {exchange.isPending ? 'Connecting…' : 'Continue to Plaid'}
     </button>
   )
 }

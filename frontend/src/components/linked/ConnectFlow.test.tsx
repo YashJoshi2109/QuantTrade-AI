@@ -61,7 +61,7 @@ async function toPlaidStep() {
   const agree = await screen.findByRole('button', { name: 'Agree and Continue' })
   fireEvent.click(screen.getByRole('checkbox'))
   fireEvent.click(agree)
-  await screen.findByRole('button', { name: /Open Plaid/ })
+  await screen.findByRole('button', { name: /Continue to Plaid/ })
   return { consent, link }
 }
 
@@ -123,7 +123,7 @@ describe('ConnectFlow', () => {
     const consent = vi.spyOn(linkedApi, 'consent')
     wrap(<ConnectFlow open onClose={() => {}} />)
     const row = await screen.findByRole('button', { name: /Zions/ })
-    expect(row).toBeDisabled()
+    expect(row).toHaveAttribute('aria-disabled', 'true')
     fireEvent.click(row)
     expect(consent).not.toHaveBeenCalled()
     expect(screen.queryByRole('checkbox')).toBeNull()
