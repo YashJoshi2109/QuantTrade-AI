@@ -117,7 +117,7 @@ When `PLAID_ENV=production`, only some users may start a new connection (`/link`
 
 ### Request limits per user
 
-Counted per user in Redis (or in process memory when Redis is down), each answered with 429 `rate_limited` when exceeded:
+Counted per user in Redis (or in process memory when Redis is down), each answered with 429 `rate_limited` when exceeded. The exchange and link limits count only real provider attempts: a request refused earlier (403 `beta_only`, 428 consent, 409 duplicate or in progress, 409 `user_limit` or `slots_full`) is not counted. An exchange that reaches Plaid counts even if Plaid fails it.
 
 - `/plaid/exchange`: 3 per 24 hours.
 - `/link` for a new connection: 10 per hour.
@@ -149,7 +149,7 @@ Upgrading from Trial to a paid plan is one-way and starts per-Item billing. Afte
 
 Disconnecting asks the provider to remove the Item. If that fails for any reason (outage, wrong keys, SnapTrade switched off), the app first writes a row to `linked_pending_removals` (provider, provider item id, the sealed credential, attempt count, last error code), then deletes the connection and its accounts, holdings and transactions as usual. The table has no link to users, so rows survive account deletion. A revocation webhook removes nothing at the provider and writes no row.
 
-The daily job retries up to 5 rows per run (SnapTrade rows wait while SnapTrade is off). A row is deleted when the removal succeeds or the provider says the item no longer exists (`ITEM_NOT_FOUND`). Each failure logs `linked pending removal failed item=<id> code=<code>`. After 30 attempts the job logs `linked_pending_removal_gave_up` once and stops retrying, but keeps the row.
+The daily job retries up to 5 rows per run, fewest attempts first and then oldest, so rows that keep failing never block newer ones (SnapTrade rows wait while SnapTrade is off). Pending placeholders (no Item exists) are deleted without a provider call and never recorded. A row is deleted when the removal succeeds or the provider says the item no longer exists (`ITEM_NOT_FOUND`). Each failure logs `linked pending removal failed item=<id> code=<code>`; a cleared row logs only its own row id. After 30 attempts the job logs `linked_pending_removal_gave_up` once and stops retrying, but keeps the row.
 
 To clear rows by hand: remove the Item in the Plaid Dashboard (search by item id), then delete the row:
 
@@ -189,7 +189,7 @@ Dropping a key that still protects a token makes that connection fail to open. T
 
 ## Webhook verification keys
 
-Plaid signs each webhook with a key named by the `kid` in the token header. The app rejects a `kid` that is empty, longer than 64 characters or contains anything other than letters, digits, `.`, `_` and `-`, before any lookup. Keys are fetched from Plaid's `/webhook_verification_key/get` and cached per process. A cached key is fetched again after 24 hours and dropped if Plaid now marks it expired. A `kid` whose fetch failed is refused for 60 seconds without calling Plaid. All uncached fetches share a budget of 10 per minute; beyond it the webhook is answered 401 without calling Plaid, and Plaid retries later. A token whose `iat` is not a finite number is rejected.
+Plaid signs each webhook with a key named by the `kid` in the token header. The app rejects a `kid` that is empty, longer than 64 characters or contains anything other than letters, digits, `.`, `_` and `-`, before any lookup. Keys are fetched from Plaid's `/webhook_verification_key/get` and cached per process. A cached key is refreshed after 24 hours when the fetch budget allows. If no fetch is available, or the refresh fails, the cached key keeps being served (it was not expired when stored); it is replaced only by a successful fetch and dropped only when that fetch shows Plaid has expired it. A `kid` whose fetch failed is not fetched again for 60 seconds (an unknown `kid` is refused meanwhile; a known one is served from cache). All fetches share a budget of 10 per minute, of which unknown `kid`s may use at most 8, so 2 are always left for refreshing known keys; an unknown `kid` beyond that is answered 401 without calling Plaid, and Plaid retries later. A token whose `iat` is not a finite number is rejected.
 
 ## Incident steps
 
