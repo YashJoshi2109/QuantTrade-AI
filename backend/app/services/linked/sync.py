@@ -202,4 +202,10 @@ def sync_all(db: Session) -> int:
         except Exception as exc:
             db.rollback()
             logger.warning("linked sync_all connection=%s code=%s", cid, type(exc).__name__)
+    try:
+        from app.services.linked.delete import retry_pending_removals  # delete imports this module
+        retry_pending_removals(db)
+    except Exception as exc:
+        db.rollback()
+        logger.warning("linked pending removal retry failed code=%s", type(exc).__name__)
     return ok

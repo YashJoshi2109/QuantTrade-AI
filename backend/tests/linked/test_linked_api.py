@@ -28,6 +28,9 @@ class FakePlaid:
         self.removed = []
         self.exchange_error = None
         self.holdings_error = None
+        self.institution = (None, None)  # what /item/get reports
+        self.institution_error = None
+        self.remove_error = None
 
     def create_link(self, user_id, *, broker, update_for=None):
         self.link_calls.append((user_id, broker.slug if broker else None, update_for))
@@ -49,6 +52,13 @@ class FakePlaid:
 
     def remove(self, credential):
         self.removed.append(credential)
+        if self.remove_error:
+            raise self.remove_error
+
+    def item_institution(self, access_token):
+        if self.institution_error:
+            raise self.institution_error
+        return self.institution
 
 
 @pytest.fixture
@@ -108,7 +118,7 @@ def env(monkeypatch):
 
 
 def _consent(c, headers=None):
-    r = c.post("/api/v1/linked/consent", json={"provider": "plaid", "copy_version": "v1"},
+    r = c.post("/api/v1/linked/consent", json={"provider": "plaid", "copy_version": "2026-11-30"},
                headers=headers or c.a)
     assert r.status_code == 204, r.text
 
@@ -169,7 +179,7 @@ def test_consent_stores_hashed_ip(env):
     _consent(env)
     s = env.SL()
     row = s.execute(select(LinkConsent)).scalar_one()
-    assert row.user_id == 1 and row.copy_version == "v1"
+    assert row.user_id == 1 and row.copy_version == "2026-11-30"
     assert row.ip_hash == hashlib.sha256(("testclient" + settings.SECRET_KEY).encode()).hexdigest()
     s.close()
 
@@ -613,15 +623,16 @@ def test_webhook_buckets_and_ip_hash_use_forwarded_client(env, keypair):
     assert proxy.post("/api/v1/linked/plaid/webhook", content=b"{}",
                       headers={**h, "X-Forwarded-For": "198.51.100.9"}).status_code == 401
 
+    hashes = []
     for xff in ("203.0.113.7", "198.51.100.9"):
-        r = proxy.post("/api/v1/linked/consent", json={"provider": "plaid", "copy_version": "v1"},
+        r = proxy.post("/api/v1/linked/consent", json={"provider": "plaid", "copy_version": "2026-11-30"},
                        headers={**env.a, "X-Forwarded-For": xff})
         assert r.status_code == 204
-    s = env.SL()
-    hashes = [c.ip_hash for c in s.execute(select(LinkConsent).order_by(LinkConsent.accepted_at)).scalars()]
-    s.close()
+        s = env.SL()
+        hashes.append(s.execute(select(LinkConsent.ip_hash)).scalar_one())  # one upserted row
+        s.close()
     assert len(set(hashes)) == 2
-    assert hashlib.sha256(("203.0.113.7" + settings.SECRET_KEY).encode()).hexdigest() in hashes
+    assert hashes[0] == hashlib.sha256(("203.0.113.7" + settings.SECRET_KEY).encode()).hexdigest()
 
 
 def test_exchange_first_use_race_returns_retry(env, monkeypatch):
@@ -676,49 +687,193 @@ def test_sync_rate_limited(env):
     assert r2.json()["detail"]["code"] == "rate_limited"
 
 
-def test_failed_sync_takes_no_cooldown(env):
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock(env, monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(env.api, "_now", c)
+    return c
+
+
+class FakeRedis:
+    """Enough of redis.asyncio for the limiter, with expiry on an injected clock."""
+
+    def __init__(self, clock, fail_expire=False):
+        self.clock, self.fail_expire = clock, fail_expire
+        self.data = {}  # key -> [value, expires_at or None]
+        self.calls = []
+
+    def _live(self, key):
+        item = self.data.get(key)
+        if item and item[1] is not None and item[1] <= self.clock():
+            del self.data[key]
+            return None
+        return item
+
+    async def set(self, key, val, nx=False, ex=None):
+        self.calls.append(("set", key, nx, ex))
+        if nx and self._live(key):
+            return None
+        self.data[key] = [val, self.clock() + ex if ex else None]
+        return True
+
+    async def ttl(self, key):
+        item = self._live(key)
+        if item is None:
+            return -2
+        return -1 if item[1] is None else int(item[1] - self.clock())
+
+    async def expire(self, key, seconds):
+        self.calls.append(("expire", key, seconds))
+        if self.fail_expire:
+            raise ConnectionError("expire failed")
+        item = self._live(key)
+        if item:
+            item[1] = self.clock() + seconds
+        return bool(item)
+
+    async def incr(self, key):
+        item = self._live(key)
+        if item is None:
+            item = self.data[key] = [0, None]
+        item[0] = int(item[0]) + 1
+        return item[0]
+
+    def pipeline(self, transaction=True):
+        redis, ops = self, []
+
+        class Pipe:
+            def set(self, *a, **k):
+                ops.append(("set", a, k))
+                return self
+
+            def incr(self, *a, **k):
+                ops.append(("incr", a, k))
+                return self
+
+            async def execute(self):
+                return [await getattr(redis, name)(*a, **k) for name, a, k in ops]
+
+        return Pipe()
+
+
+def test_failed_sync_keeps_short_cooldown(env, clock):
     cid = _seed_conn(env)
+    url = f"/api/v1/linked/connections/{cid}/sync"
     env.fake.holdings_error = PlaidError("ITEM_LOGIN_REQUIRED", "login", 400)
-    r1 = env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    r1 = env.post(url, headers=env.a)
     assert r1.status_code == 200 and r1.json()["status"] == "login_required"
     env.fake.holdings_error = None
-    r2 = env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    assert env.post(url, headers=env.a).status_code == 429  # never released
+    clock.t += 59
+    assert env.post(url, headers=env.a).status_code == 429
+    clock.t += 2
+    r2 = env.post(url, headers=env.a)
     assert r2.status_code == 200 and r2.json()["status"] == "active"
-    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 429
+    clock.t += 599
+    assert env.post(url, headers=env.a).status_code == 429  # success keeps 600 s
 
 
-def test_update_mode_link_clears_sync_cooldown(env):
+def test_sync_exception_keeps_short_cooldown(env, clock, monkeypatch):
+    cid = _seed_conn(env)
+    url = f"/api/v1/linked/connections/{cid}/sync"
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(env.api, "sync_connection", boom)
+    with pytest.raises(RuntimeError):
+        env.post(url, headers=env.a)
+    monkeypatch.undo()
+    monkeypatch.setattr(env.api, "_now", clock)
+    assert env.post(url, headers=env.a).status_code == 429
+    clock.t += 61
+    assert env.post(url, headers=env.a).status_code == 200
+
+
+def test_update_mode_link_shortens_sync_cooldown(env, clock):
     _consent(env)
     cid = _seed_conn(env)
-    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
-    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 429
+    url = f"/api/v1/linked/connections/{cid}/sync"
+    assert env.post(url, headers=env.a).status_code == 200
+    assert env.post(url, headers=env.a).status_code == 429
     assert env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code == 200
-    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+    assert env.post(url, headers=env.a).status_code == 429  # shortened, not cleared
+    clock.t += 31
+    assert env.post(url, headers=env.a).status_code == 200
 
 
-def test_update_mode_link_clears_redis_cooldown(env):
-    class R:
-        def __init__(self):
-            self.seen, self.deleted = set(), []
+def test_update_mode_link_never_lengthens_or_creates_cooldown(env, clock):
+    _consent(env)
+    cid = _seed_conn(env)
+    url = f"/api/v1/linked/connections/{cid}/sync"
+    assert env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code == 200
+    assert env.post(url, headers=env.a).status_code == 200  # no cooldown was created
+    env.fake.holdings_error = PlaidError("ITEM_LOGIN_REQUIRED", "login", 400)
+    clock.t += 601
+    assert env.post(url, headers=env.a).json()["status"] == "login_required"  # 60 s cooldown
+    clock.t += 50
+    assert env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code == 200
+    assert env.post(url, headers=env.a).status_code == 429
+    clock.t += 11
+    assert env.post(url, headers=env.a).status_code == 200  # 60 s, not stretched to 30 more
 
-        async def set(self, key, val, nx=False, ex=None):
-            if key in self.seen:
-                return None
-            self.seen.add(key)
-            return True
 
-        async def delete(self, key):
-            self.deleted.append(key)
-            self.seen.discard(key)
-
-    r = R()
+def test_update_mode_link_shortens_redis_cooldown(env, clock):
+    r = FakeRedis(clock)
     env.app_.state.redis = r
     _consent(env)
     cid = _seed_conn(env)
-    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+    url = f"/api/v1/linked/connections/{cid}/sync"
+    assert env.post(url, headers=env.a).status_code == 200
     assert env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code == 200
-    assert r.deleted == [f"linked:sync:{cid}"]
-    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+    assert ("expire", f"linked:sync:{cid}", 30) in r.calls
+    assert env.post(url, headers=env.a).status_code == 429
+    clock.t += 31
+    assert env.post(url, headers=env.a).status_code == 200
+
+
+def test_failed_sync_sets_redis_short_cooldown(env, clock):
+    r = FakeRedis(clock)
+    env.app_.state.redis = r
+    cid = _seed_conn(env)
+    env.fake.holdings_error = PlaidError("ITEM_LOGIN_REQUIRED", "login", 400)
+    env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    assert ("set", f"linked:sync:{cid}", False, 60) in r.calls
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 429
+
+
+def test_update_mode_link_limited_per_connection(env):
+    _consent(env)
+    cid = _seed_conn(env)
+    other = _seed_conn(env, inst="ins_11", item="item-2", slug="schwab")
+    codes = [env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code
+             for _ in range(7)]
+    assert codes == [200] * 6 + [429]
+    assert env.post("/api/v1/linked/link", json={"connection_id": other}, headers=env.a).status_code == 200
+
+
+def test_webhook_limiter_atomic_when_expire_fails(env, keypair, clock):
+    _, jwk = keypair
+    env.app_.dependency_overrides[env.api.get_webhook_key_lookup] = lambda: (lambda kid: jwk)
+    r = FakeRedis(clock, fail_expire=True)
+    env.app_.state.redis = r
+    codes = [env.post("/api/v1/linked/plaid/webhook", content=b"{}",
+                      headers={"Plaid-Verification": "junk"}).status_code for _ in range(61)]
+    assert codes[:60] == [401] * 60 and codes[60] == 429
+    key = "linked:wh:testclient"
+    assert r.data[key][1] is not None  # the counter carries a TTL; it cannot stick
+    assert not any(c[0] == "expire" for c in r.calls)
+    clock.t += 61
+    assert env.post("/api/v1/linked/plaid/webhook", content=b"{}",
+                    headers={"Plaid-Verification": "junk"}).status_code == 401
 
 
 def test_sync_other_users_connection_404(env):

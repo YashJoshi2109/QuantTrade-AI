@@ -109,7 +109,11 @@ class LinkedTransaction(Base):
 
 
 class LinkConsent(Base):
+    """One row per user, provider and copy version; accepting again refreshes it."""
     __tablename__ = "link_consents"
+    __table_args__ = (
+        UniqueConstraint("user_id", "provider", "copy_version", name="uq_link_consent_user_provider_version"),
+    )
 
     id = Column(String(36), primary_key=True, default=_uuid)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -136,4 +140,36 @@ class SnapTradeUser(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     snaptrade_user_id = Column(String(64), nullable=False, unique=True)
     user_secret_enc = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class LinkedUserBudget(Base):
+    """Lifetime connections one user has spent per provider.
+
+    Moves in lock-step with ProviderSlot: incremented in the same transaction as
+    the slot reservation and decremented only with a definitive-rejection refund.
+    Disconnecting never lowers it.
+    """
+    __tablename__ = "linked_user_budgets"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    provider = Column(String(20), primary_key=True)
+    used = Column(Integer, nullable=False, default=0)
+
+
+class LinkedPendingRemoval(Base):
+    """A provider Item whose removal failed and must be retried.
+
+    Written before the connection row is deleted, so the only copy of the item
+    id and sealed credential is never lost. No foreign key to users: it must
+    outlive the user's account deletion.
+    """
+    __tablename__ = "linked_pending_removals"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    provider = Column(String(20), nullable=False)
+    provider_item_id = Column(String(255), nullable=False)
+    credential_enc = Column(Text, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error_code = Column(String(100))
     created_at = Column(DateTime(timezone=True), server_default=func.now())

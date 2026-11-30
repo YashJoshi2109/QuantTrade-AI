@@ -162,3 +162,165 @@ def test_account_delete_survives_linked_db_error(db, monkeypatch):
     monkeypatch.setattr(d, "remove_all_for_user", failing_statement)
     ads.delete_user_account(db, db.get(User, 1))
     assert db.get(User, 1) is None
+
+
+# ---- pending removals (failed provider removals are kept and retried) -----
+
+def _pending(db):
+    from app.services.linked.models import LinkedPendingRemoval
+    return db.execute(select(LinkedPendingRemoval)).scalars().all()
+
+
+@pytest.mark.parametrize("error", [TimeoutError("down"), PlaidError("INVALID_API_KEYS", "bad keys", 400),
+                                   ValueError("unknown linked provider: plaid")])
+def test_failed_removal_records_pending_removal_and_deletes_data(db, error, caplog):
+    from app.services.linked.delete import remove_connection
+    from app.services.linked.models import LinkedAccount, LinkedConnection, LinkedHolding
+    c = _conn(db)
+    sealed = c.credential_enc
+    with caplog.at_level("DEBUG"):
+        assert remove_connection(db, c.id, 1, provider=Recorder(error)) is True
+    assert _count(db, LinkedConnection) == 0
+    assert _count(db, LinkedAccount) == 0 and _count(db, LinkedHolding) == 0
+    rows = _pending(db)
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.provider, row.provider_item_id, row.attempts) == ("plaid", "item-1", 1)
+    assert row.credential_enc == sealed and crypto.open_(row.credential_enc) == "tok-item-1"
+    assert row.last_error_code
+    assert "item-1" in caplog.text and "tok-item-1" not in caplog.text and sealed not in caplog.text
+
+
+def test_item_not_found_needs_no_pending_removal(db):
+    from app.services.linked.delete import remove_connection
+    c = _conn(db)
+    assert remove_connection(db, c.id, 1, provider=Recorder(PlaidError("ITEM_NOT_FOUND", "gone", 400))) is True
+    assert _pending(db) == []
+
+
+def test_successful_removal_and_revoke_path_record_nothing(db):
+    from app.services.linked.delete import remove_connection
+    c1 = _conn(db, item="i1", inst="a")
+    c2 = _conn(db, item="i2", inst="b")
+    assert remove_connection(db, c1.id, 1, provider=Recorder()) is True
+    assert remove_connection(db, c2.id, 1, provider=Recorder(TimeoutError("x")), call_provider=False) is True
+    assert _pending(db) == []
+
+
+def test_pending_removal_written_before_row_delete(db, monkeypatch):
+    """If the delete cannot be committed, the connection row (and its credential) stays."""
+    from sqlalchemy.orm import Session
+    from app.services.linked.delete import remove_connection
+    from app.services.linked.models import LinkedConnection
+    c = _conn(db)
+    cid = c.id
+    real = Session.commit
+
+    def boom(self):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(Session, "commit", boom)
+    with pytest.raises(RuntimeError):
+        remove_connection(db, cid, 1, provider=Recorder(TimeoutError("x")))
+    monkeypatch.setattr(Session, "commit", real)
+    db.rollback()
+    assert db.get(LinkedConnection, cid) is not None
+
+
+def test_pending_removals_survive_account_deletion(db, monkeypatch):
+    from app.models.user import User
+    from app.services import account_delete_service as ads
+    from app.services.linked import delete as d
+    _conn(db)
+    monkeypatch.setattr(d, "get_provider", lambda name: Recorder(TimeoutError("plaid down")))
+    ads.delete_user_account(db, db.get(User, 1))
+    assert db.get(User, 1) is None
+    rows = _pending(db)
+    assert len(rows) == 1 and rows[0].provider_item_id == "item-1"
+
+
+def _tombstone(db, item="item-9", provider="plaid", attempts=1, token="tok-9"):
+    from app.services.linked.models import LinkedPendingRemoval
+    row = LinkedPendingRemoval(provider=provider, provider_item_id=item, credential_enc=crypto.seal(token),
+                               attempts=attempts, last_error_code="TimeoutError")
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_retry_clears_on_success_and_on_item_not_found(db, monkeypatch):
+    from app.services.linked import delete as d
+    _tombstone(db, item="a", token="tok-a")
+    _tombstone(db, item="b", token="tok-b")
+    calls = []
+
+    class P:
+        def remove(self, credential):
+            calls.append(credential)
+            if credential == "tok-b":
+                raise PlaidError("ITEM_NOT_FOUND", "gone", 400)
+
+    monkeypatch.setattr(d, "get_provider", lambda name: P())
+    assert d.retry_pending_removals(db) == 2
+    assert sorted(calls) == ["tok-a", "tok-b"]
+    assert _pending(db) == []
+
+
+def test_retry_failure_counts_attempts_and_logs_item_not_token(db, monkeypatch, caplog):
+    from app.services.linked import delete as d
+    _tombstone(db, item="item-x", token="tok-x")
+    monkeypatch.setattr(d, "get_provider", lambda name: Recorder(PlaidError("INTERNAL_SERVER_ERROR", "x", 500)))
+    with caplog.at_level("DEBUG"):
+        assert d.retry_pending_removals(db) == 0
+    row = _pending(db)[0]
+    assert row.attempts == 2 and row.last_error_code == "INTERNAL_SERVER_ERROR"
+    assert "item-x" in caplog.text and "tok-x" not in caplog.text
+
+
+def test_retry_at_most_five_per_run(db, monkeypatch):
+    from app.services.linked import delete as d
+    for i in range(7):
+        _tombstone(db, item=f"i{i}", token=f"t{i}")
+    rec = Recorder()
+    monkeypatch.setattr(d, "get_provider", lambda name: rec)
+    assert d.retry_pending_removals(db) == 5
+    assert len(rec.removed) == 5 and len(_pending(db)) == 2
+
+
+def test_retry_gives_up_after_30_attempts_but_keeps_row(db, monkeypatch, caplog):
+    from app.services.linked import delete as d
+    _tombstone(db, item="stuck", attempts=29)
+    _tombstone(db, item="dead", attempts=30)
+    rec = Recorder(TimeoutError("x"))
+    monkeypatch.setattr(d, "get_provider", lambda name: rec)
+    with caplog.at_level("DEBUG"):
+        d.retry_pending_removals(db)
+    assert len(rec.removed) == 1  # the 30-attempt row is no longer tried
+    assert "linked_pending_removal_gave_up item=stuck" in caplog.text
+    assert {r.provider_item_id: r.attempts for r in _pending(db)} == {"stuck": 30, "dead": 30}
+    d.retry_pending_removals(db)
+    assert len(rec.removed) == 1
+
+
+def test_retry_skips_snaptrade_while_off(db, monkeypatch):
+    from app.config import settings
+    from app.services.linked import delete as d
+    monkeypatch.setattr(settings, "SNAPTRADE_ENABLED", False)
+    _tombstone(db, item="st-auth", provider="snaptrade")
+    monkeypatch.setattr(d, "get_provider", lambda name: pytest.fail("nothing may reach SnapTrade"))
+    assert d.retry_pending_removals(db) == 0
+    assert _pending(db)[0].attempts == 1
+
+
+def test_sync_all_retries_pending_removals(db, monkeypatch):
+    from app.config import settings
+    from app.services.linked import delete as d
+    from app.services.linked import sync as s
+    monkeypatch.setattr(settings, "LINKED_ENABLED", True)
+    monkeypatch.setattr(settings, "PLAID_CLIENT_ID", "client-id")
+    monkeypatch.setattr(settings, "PLAID_SECRET", "secret")
+    _tombstone(db)
+    rec = Recorder()
+    monkeypatch.setattr(d, "get_provider", lambda name: rec)
+    s.sync_all(db)
+    assert rec.removed == ["tok-9"] and _pending(db) == []

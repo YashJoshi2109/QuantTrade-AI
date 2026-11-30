@@ -392,7 +392,7 @@ def env(monkeypatch):
 
 
 def _consent(c, provider="snaptrade", headers=None):
-    r = c.post("/api/v1/linked/consent", json={"provider": provider, "copy_version": "v1"},
+    r = c.post("/api/v1/linked/consent", json={"provider": provider, "copy_version": "2026-11-30"},
                headers=headers or c.a)
     assert r.status_code == 204, r.text
 
@@ -658,3 +658,55 @@ def test_remove_all_for_user_inert_without_snaptrade_user(env, db):
     boom = FakeSnapTrade()
     boom.delete_user = lambda *_: pytest.fail("must not call SnapTrade for a user without a row")
     assert remove_all_for_user(db, 2, snaptrade=boom) == 0
+
+
+def test_delete_while_snaptrade_off_records_pending_removal(env, monkeypatch):
+    from app.services.linked import delete as d
+    from app.services.linked.models import LinkedConnection, LinkedPendingRemoval
+    _consent(env)
+    env.post("/api/v1/linked/link", json={"broker_slug": "robinhood"}, headers=env.a)
+    cid = _complete(env).json()["connection_id"]
+    env.settings.SNAPTRADE_ENABLED = False
+    assert env.delete(f"/api/v1/linked/connections/{cid}", headers=env.a).status_code == 204
+    assert env.fake.removed == []  # nothing reached SnapTrade
+    s = env.SL()
+    assert s.get(LinkedConnection, cid) is None
+    row = s.execute(select(LinkedPendingRemoval)).scalar_one()
+    assert row.provider == "snaptrade" and row.provider_item_id == "auth-1"
+    assert json.loads(crypto.open_(row.credential_enc)) == {
+        "user_id": "qt-1", "user_secret": SECRET, "authorization_id": "auth-1"}
+    assert d.retry_pending_removals(s) == 0  # still off: waits, no attempt spent
+    assert s.execute(select(LinkedPendingRemoval.attempts)).scalar_one() == 1
+    env.settings.SNAPTRADE_ENABLED = True
+    monkeypatch.setattr(d, "get_provider", lambda name: env.fake)
+    assert d.retry_pending_removals(s) == 1
+    assert env.fake.removed == [{"user_id": "qt-1", "user_secret": SECRET, "authorization_id": "auth-1"}]
+    assert s.execute(select(LinkedPendingRemoval)).first() is None
+    s.close()
+
+
+def test_provider_transactions_stop_at_page_cap(monkeypatch, caplog):
+    from app.services.linked import snaptrade_adapter as sa
+    r = _replies()
+    r["get_account_transactions"] = lambda kw: {
+        "data": [{"id": f"t{kw['offset']}", "trade_date": "2026-11-01", "type": "FEE", "amount": 1}],
+        "pagination": {"offset": kw["offset"], "limit": kw["limit"], "total": 10**9},
+    }
+    prov, sdk = _provider(r)
+    with caplog.at_level("WARNING"):
+        prov.fetch_transactions(CRED, date(2026, 1, 1), date(2026, 11, 30))
+    per_acct = [kw["account_id"] for _, m, kw in sdk.calls if m == "get_account_transactions"]
+    assert per_acct.count("st-acct-1") == sa._MAX_PAGES == 50
+    assert "linked_pagination_capped provider=snaptrade" in caplog.text
+
+
+def test_snaptrade_client_pins_sdk_loggers(monkeypatch):
+    import logging
+    from app.services.linked.snaptrade_adapter import SnapTradeProvider
+    monkeypatch.setattr("app.config.settings.SNAPTRADE_CONSUMER_KEY", "ck")
+    monkeypatch.setattr("app.config.settings.SNAPTRADE_CLIENT_ID", "cid")
+    for name in ("snaptrade_client", "snaptrade_client.rest"):
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    SnapTradeProvider().client  # builds the real SDK client; no network call
+    for name in ("snaptrade_client", "snaptrade_client.rest"):
+        assert logging.getLogger(name).level == logging.WARNING, name
