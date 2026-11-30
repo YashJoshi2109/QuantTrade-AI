@@ -18,7 +18,7 @@ describe('BrokerPicker', () => {
     render(<BrokerPicker brokers={brokers} onPick={onPick} />)
     const row = screen.getByRole('button', { name: /Zions/ })
     expect(row).toBeDisabled()
-    expect(row).toHaveTextContent('Waitlist')
+    expect(row).toHaveTextContent('At capacity')
     fireEvent.click(row)
     expect(onPick).not.toHaveBeenCalled()
   })

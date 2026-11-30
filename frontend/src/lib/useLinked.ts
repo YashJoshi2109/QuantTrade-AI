@@ -6,7 +6,7 @@
  * the portfolio section and the connect flow stay in step.
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { isLinkedDisabled, linkedApi, linkedKeys, type ExchangeBody } from '@/lib/linked'
+import { holdingsPollInterval, isLinkedDisabled, linkedApi, linkedKeys, type ExchangeBody } from '@/lib/linked'
 
 const noRetryWhenDisabled = (count: number, e: unknown) => !isLinkedDisabled(e) && count < 1
 
@@ -18,8 +18,16 @@ export function useConnections(enabled = true) {
   return useQuery({ queryKey: linkedKeys.connections, queryFn: linkedApi.connections, enabled, staleTime: 20_000, retry: noRetryWhenDisabled })
 }
 
-export function useLinkedHoldings(enabled = true) {
-  return useQuery({ queryKey: linkedKeys.holdings, queryFn: linkedApi.holdings, enabled, staleTime: 20_000, retry: noRetryWhenDisabled })
+/** pollSince: timestamp when polling started (right after connecting), or null for no polling. */
+export function useLinkedHoldings(enabled = true, pollSince: number | null = null) {
+  return useQuery({
+    queryKey: linkedKeys.holdings,
+    queryFn: linkedApi.holdings,
+    enabled,
+    staleTime: 20_000,
+    retry: noRetryWhenDisabled,
+    refetchInterval: (q) => holdingsPollInterval(pollSince, q.state.data?.holdings.length),
+  })
 }
 
 export function useLinkedMutations() {

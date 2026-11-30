@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { DISCONNECT_CONFIRM, isLinkedDisabled, linkedErrorMessage, type LinkedConnection } from '@/lib/linked'
 import { fmtDate } from '@/lib/portfolio'
 import { useConnections, useLinkedMutations } from '@/lib/useLinked'
@@ -17,6 +17,16 @@ const NEEDS_FIX = new Set(['login_required', 'pending_disconnect'])
 const btn =
   'inline-flex min-h-11 items-center justify-center rounded-xl border border-line-default px-3 text-sm font-medium text-fg-secondary transition-colors duration-base ease-standard hover:bg-surface-raised hover:text-fg-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 disabled:opacity-50'
 
+function ConfirmPanel({ name, children }: { name: string; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => ref.current?.focus(), [])
+  return (
+    <div ref={ref} tabIndex={-1} role="alertdialog" aria-label={`Confirm disconnecting ${name}`} className="mt-3 rounded-xl border border-line-default bg-surface-base p-3 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500">
+      {children}
+    </div>
+  )
+}
+
 /** Settings "Brokerage" card body: connections, sync, fix, disconnect. */
 export default function LinkedConnectionsList() {
   const list = useConnections()
@@ -25,6 +35,13 @@ export default function LinkedConnectionsList() {
   const [fix, setFix] = useState<FixTarget | undefined>()
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
+  const trigger = useRef<HTMLElement | null>(null)
+  const connectBtn = useRef<HTMLButtonElement>(null)
+  const closeConfirm = (success = false) => {
+    setConfirmId(null)
+    const el = success ? connectBtn.current : trigger.current
+    requestAnimationFrame(() => el?.focus())
+  }
 
   const openFlow = (target?: FixTarget) => { setFix(target); setFlowOpen(true) }
 
@@ -35,7 +52,7 @@ export default function LinkedConnectionsList() {
   const doRemove = (c: LinkedConnection) => {
     setMessage(null)
     remove.mutate(c.id, {
-      onSuccess: () => setConfirmId(null),
+      onSuccess: () => closeConfirm(true),
       onError: (e) => setMessage(linkedErrorMessage(e)),
     })
   }
@@ -74,12 +91,12 @@ export default function LinkedConnectionsList() {
                       Fix connection
                     </button>
                   )}
-                  <button type="button" className={btn} onClick={() => setConfirmId(c.id)} aria-label={`Disconnect ${name}`}>
+                  <button type="button" className={btn} onClick={(e) => { trigger.current = e.currentTarget; setConfirmId(c.id) }} aria-label={`Disconnect ${name}`}>
                     Disconnect
                   </button>
                 </div>
                 {confirmId === c.id && (
-                  <div role="alertdialog" aria-label={`Confirm disconnecting ${name}`} className="mt-3 rounded-xl border border-line-default bg-surface-base p-3">
+                  <ConfirmPanel name={name}>
                     <p className="text-sm text-fg-secondary">{DISCONNECT_CONFIRM}</p>
                     <div className="mt-3 flex flex-wrap gap-2">
                       <button
@@ -90,9 +107,9 @@ export default function LinkedConnectionsList() {
                       >
                         {remove.isPending ? 'Deleting…' : 'Delete data and disconnect'}
                       </button>
-                      <button type="button" className={btn} onClick={() => setConfirmId(null)}>Cancel</button>
+                      <button type="button" className={btn} onClick={() => closeConfirm()}>Cancel</button>
                     </div>
-                  </div>
+                  </ConfirmPanel>
                 )}
               </li>
             )
@@ -101,13 +118,14 @@ export default function LinkedConnectionsList() {
       )}
       {message && <p role="alert" className="mb-3 text-sm text-red-600 dark:text-red-400">{message}</p>}
       <button
+        ref={connectBtn}
         type="button"
         onClick={() => openFlow()}
         className="inline-flex min-h-11 items-center justify-center rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-[#fff] transition-colors duration-base ease-standard hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
       >
         Connect a brokerage
       </button>
-      {flowOpen && <ConnectFlow open={flowOpen} onClose={() => setFlowOpen(false)} fix={fix} />}
+      <ConnectFlow open={flowOpen} onClose={() => setFlowOpen(false)} fix={fix} />
     </div>
   )
 }

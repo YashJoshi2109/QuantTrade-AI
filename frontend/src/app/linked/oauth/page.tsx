@@ -7,8 +7,6 @@
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import AppLayout from '@/components/AppLayout'
-import MobileLayout from '@/components/layout/MobileLayout'
 import PlaidLinkButton from '@/components/linked/PlaidLinkButton'
 import { clearLinkSession, readLinkSession } from '@/lib/linked'
 
@@ -53,11 +51,14 @@ function OAuthReturn() {
   )
 }
 
+/**
+ * Exactly one OAuthReturn is mounted: it auto-opens Link with a one-time token,
+ * so a per-breakpoint duplicate (desktop + mobile layouts) would open Link twice.
+ */
 export default function LinkedOAuthPage() {
   return (
-    <>
-      <div className="hidden md:block"><AppLayout><OAuthReturn /></AppLayout></div>
-      <div className="md:hidden"><MobileLayout><OAuthReturn /></MobileLayout></div>
-    </>
+    <main className="min-h-screen bg-surface-base">
+      <OAuthReturn />
+    </main>
   )
 }

@@ -43,7 +43,7 @@ export default function ConsentStep({
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex min-h-11 items-center justify-center rounded-xl border border-line-default px-4 text-sm font-medium text-fg-secondary hover:bg-surface-raised"
+            className="inline-flex min-h-11 items-center justify-center rounded-xl border border-line-default px-4 text-sm font-medium text-fg-secondary hover:bg-surface-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
           >
             Back
           </button>

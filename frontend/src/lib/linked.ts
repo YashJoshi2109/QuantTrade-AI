@@ -187,7 +187,7 @@ const ERROR_TEXT: Record<string, string> = {
   consent_required: 'Please accept the connection terms first.',
   already_linked: 'This broker is already linked. Use Fix connection if it stopped syncing.',
   slots_full:
-    'We are at capacity for new connections right now. Join the waitlist and we will tell you when a spot opens.',
+    'We are at capacity for new connections right now. Please check back soon.',
   slots_full_retry: 'That took a moment too long. Please try again.',
   provider_unavailable: 'This broker is not available yet.',
   provider_error: 'The connection service could not finish that. Please try again in a few minutes.',
@@ -238,6 +238,14 @@ export function filterBrokers(brokers: Broker[], query: string): Broker[] {
   const q = squash(query)
   if (!q) return brokers
   return brokers.filter((b) => squash(b.name).includes(q))
+}
+
+/** Poll for holdings right after connecting: every 3 s for up to 60 s, until some arrive. */
+export const HOLDINGS_POLL_MS = 3000
+export const HOLDINGS_POLL_MAX_MS = 60_000
+export function holdingsPollInterval(startedAt: number | null, count: number | undefined, now = Date.now()): number | false {
+  if (startedAt == null || count) return false
+  return now - startedAt < HOLDINGS_POLL_MAX_MS ? HOLDINGS_POLL_MS : false
 }
 
 // ── holdings ────────────────────────────────────────────────────────────────

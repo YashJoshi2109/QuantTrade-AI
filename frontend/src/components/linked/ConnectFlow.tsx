@@ -19,7 +19,7 @@ type Step = 'pick' | 'consent' | 'plaid' | 'done' | 'unavailable'
 export interface FixTarget { brokerSlug: string; connectionId: string }
 
 const secondaryBtn =
-  'inline-flex min-h-11 items-center justify-center rounded-xl border border-line-default px-4 text-sm font-medium text-fg-secondary hover:bg-surface-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500'
+  'inline-flex min-h-11 items-center justify-center rounded-xl border border-line-default px-4 text-sm font-medium text-fg-secondary hover:bg-surface-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500'
 
 function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const brokers = useBrokers()
@@ -31,7 +31,8 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [connectedId, setConnectedId] = useState<string | null>(null)
-  const holdings = useLinkedHoldings(step === 'done')
+  const [doneAt, setDoneAt] = useState<number | null>(null)
+  const holdings = useLinkedHoldings(step === 'done', doneAt)
   const connectionId = fix?.connectionId
 
   /** Ask the server for a Link token. Throws nothing; routes errors to the UI. */
@@ -100,6 +101,7 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
     setConnectedId(id ?? connectionId ?? null)
     const target = id ?? connectionId
     if (target && fix) sync.mutate(target)
+    setDoneAt(Date.now())
     setStep('done')
   }
 

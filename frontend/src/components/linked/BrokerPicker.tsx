@@ -14,7 +14,7 @@ function Row({ broker, onPick }: { broker: Broker; onPick: (b: Broker) => void }
       <button type="button" className={rowCls} disabled={disabled} onClick={() => onPick(broker)}>
         <span className="min-w-0 truncate">{broker.name}</span>
         {broker.status === 'linked' && <span className="shrink-0 text-xs font-medium text-emerald-700 dark:text-emerald-400">Linked</span>}
-        {broker.status === 'waitlist' && <span className="shrink-0 text-xs text-fg-muted">Waitlist</span>}
+        {broker.status === 'waitlist' && <span className="shrink-0 text-xs text-fg-muted">At capacity</span>}
       </button>
     </li>
   )

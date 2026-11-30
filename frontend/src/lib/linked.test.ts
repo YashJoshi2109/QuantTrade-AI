@@ -3,6 +3,7 @@ import {
   CONSENT_COPY_VERSION,
   consentCopy,
   filterBrokers,
+  holdingsPollInterval,
   holdingTitle,
   linkedApi,
   linkedErrorText,
@@ -89,7 +90,7 @@ describe('holding labels', () => {
 describe('linkedErrorText', () => {
   it('maps known codes to plain sentences', () => {
     expect(linkedErrorText('slots_full')).toBe(
-      'We are at capacity for new connections right now. Join the waitlist and we will tell you when a spot opens.',
+      'We are at capacity for new connections right now. Please check back soon.',
     )
     expect(linkedErrorText('already_linked')).toBe(
       'This broker is already linked. Use Fix connection if it stopped syncing.',
@@ -132,5 +133,15 @@ describe('linkedApi', () => {
   it('surfaces the error code from detail', async () => {
     ok({ detail: { code: 'slots_full', message: 'full' } }, 409)
     await expect(linkedApi.brokers()).rejects.toMatchObject({ status: 409, code: 'slots_full' })
+  })
+})
+
+describe('holdingsPollInterval', () => {
+  it('polls every 3 s for 60 s while holdings are empty, then stops', () => {
+    expect(holdingsPollInterval(null, 0, 1000)).toBe(false)
+    expect(holdingsPollInterval(1000, 0, 1000)).toBe(3000)
+    expect(holdingsPollInterval(1000, undefined, 60_999)).toBe(3000)
+    expect(holdingsPollInterval(1000, 0, 61_000)).toBe(false)
+    expect(holdingsPollInterval(1000, 4, 2000)).toBe(false)
   })
 })
