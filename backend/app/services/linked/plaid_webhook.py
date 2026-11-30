@@ -51,15 +51,20 @@ def _check_kid(kid) -> str:
 class PlaidKeyCache:
     """Caches verification JWKs by kid, guarding Plaid's key endpoint.
 
-    - A cached key is refetched after KEY_TTL; a key Plaid now marks expired is dropped.
+    - A cached key is refetched after KEY_TTL when a token is free.
     - A kid whose fetch failed is refused for NEGATIVE_TTL without calling Plaid.
-    - Uncached fetches share one token bucket (FETCHES_PER_MINUTE across all
-      callers); over it, the lookup fails without calling Plaid.
+    - Fetches share one token bucket (FETCHES_PER_MINUTE across all callers).
+      Unknown kids may not spend the last KNOWN_KID_RESERVE tokens; over the
+      limit an unknown kid fails without calling Plaid.
+    - A stale key is still served (its stored expired_at is null) when no
+      token is free or the refresh fails; it is replaced only by a successful
+      fetch and dropped only when that fetch shows expired_at set.
     """
 
     KEY_TTL = 24 * 3600
     NEGATIVE_TTL = 60
     FETCHES_PER_MINUTE = 10
+    KNOWN_KID_RESERVE = 2  # tokens unknown kids can never spend: kept for refreshing known keys
 
     def __init__(self, fetch: Callable[[str], dict], *, clock: Callable[[], float] = time.monotonic):
         self._fetch = fetch
@@ -70,11 +75,12 @@ class PlaidKeyCache:
         self._refilled_at = clock()
         self._lock = threading.Lock()
 
-    def _take_token(self, now: float) -> bool:
+    def _take_token(self, now: float, *, keep: int = 0) -> bool:
+        """Spend one token, leaving at least ``keep`` in the bucket."""
         rate = self.FETCHES_PER_MINUTE / 60.0
         self._tokens = min(float(self.FETCHES_PER_MINUTE), self._tokens + (now - self._refilled_at) * rate)
         self._refilled_at = now
-        if self._tokens < 1:
+        if self._tokens < 1 + keep:
             return False
         self._tokens -= 1
         return True
@@ -86,24 +92,34 @@ class PlaidKeyCache:
             cached = self._keys.get(kid)
             if cached is not None and now - cached[0] < self.KEY_TTL:
                 return cached[1]
-            if self._failed.get(kid, 0.0) > now:
-                raise WebhookAuthError("key recently unavailable")
-            if not self._take_token(now):
-                raise WebhookAuthError("key fetch rate limited")
+            if cached is not None:
+                # Past its refresh age. Refresh only when a token is free (known
+                # kids may use the reserve); otherwise keep serving the stale key,
+                # whose stored expired_at is null, so a flood of unknown kids can
+                # never starve genuine webhooks.
+                if self._failed.get(kid, 0.0) > now or not self._take_token(now):
+                    return cached[1]
+            else:
+                if self._failed.get(kid, 0.0) > now:
+                    raise WebhookAuthError("key recently unavailable")
+                if not self._take_token(now, keep=self.KNOWN_KID_RESERVE):
+                    raise WebhookAuthError("key fetch rate limited")
         try:
             key = self._fetch(kid)
         except Exception:
             with self._lock:
-                self._keys.pop(kid, None)
                 for k in [k for k, until in self._failed.items() if until <= now]:
                     del self._failed[k]
                 self._failed[kid] = now + self.NEGATIVE_TTL
+            if cached is not None:
+                logger.warning("plaid webhook key refresh failed; serving cached key")
+                return cached[1]  # never dropped on a failed refresh
             raise
         with self._lock:
             if isinstance(key, dict) and key.get("expired_at") is None:
                 self._keys[kid] = (now, key)
             else:
-                self._keys.pop(kid, None)  # expired or unusable: never served from cache
+                self._keys.pop(kid, None)  # Plaid says expired or unusable: never served again
         return key
 
 

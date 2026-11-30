@@ -213,17 +213,17 @@ def test_uncached_fetches_share_a_global_bucket():
     clock = Clock()
     calls = []
     cache = PlaidKeyCache(lambda k: calls.append(k) or {"expired_at": None}, clock=clock)
-    for i in range(10):
+    for i in range(8):  # unknown kids may spend 8 of the 10 tokens
         cache.get(f"kid{i}")
     with pytest.raises(WebhookAuthError):
-        cache.get("kid10")
-    assert len(calls) == 10
+        cache.get("kid8")
+    assert len(calls) == 8
     assert cache.get("kid3") == {"expired_at": None}  # cached keys are not limited
     clock.t += 6  # one token refills every 6 s
-    cache.get("kid10")
-    assert len(calls) == 11
+    cache.get("kid8")
+    assert len(calls) == 9
     with pytest.raises(WebhookAuthError):
-        cache.get("kid11")
+        cache.get("kid9")
 
 
 def test_failed_fetches_spend_bucket_tokens():
@@ -235,12 +235,12 @@ def test_failed_fetches_spend_bucket_tokens():
         raise RuntimeError("no such key")
 
     cache = PlaidKeyCache(fetch, clock=clock)
-    for i in range(10):
+    for i in range(8):
         with pytest.raises(RuntimeError):
             cache.get(f"forged{i}")
     with pytest.raises(WebhookAuthError):
-        cache.get("forged10")
-    assert len(calls) == 10
+        cache.get("forged8")
+    assert len(calls) == 8
 
 
 def test_cached_key_refetched_after_24h_and_dropped_when_expired():
@@ -434,3 +434,102 @@ def test_unknown_type_ignored(db):
 def test_other_provider_item_not_matched(db):
     _conn(db, provider="snaptrade")
     assert handle_plaid_event(db, _ev("HOLDINGS", "DEFAULT_UPDATE"), sync=SyncSpy()) == "ignored"
+
+
+def _flood(cache, n=50, prefix="forged"):
+    for i in range(n):
+        try:
+            cache.get(f"{prefix}{i}")
+        except Exception:
+            pass
+
+
+def test_stale_key_served_when_bucket_empty(keypair):
+    pem, jwk = keypair
+    clock = Clock(NOW)
+    calls = []
+
+    def fetch(kid):
+        calls.append(kid)
+        if kid != "k1":
+            raise RuntimeError("no such key")
+        return jwk
+
+    cache = PlaidKeyCache(fetch, clock=clock)
+    verify_plaid_webhook(BODY, _sign(pem, iat=clock.t), key_lookup=cache.get, now=clock.t)
+    clock.t += 24 * 3600 + 1  # stale; the bucket has fully refilled
+    _flood(cache)  # attacker spends every token unknown kids may use
+    cache._tokens = 0  # and suppose the reserve is gone too
+    verify_plaid_webhook(BODY, _sign(pem, iat=clock.t), key_lookup=cache.get, now=clock.t)
+    assert calls.count("k1") == 1  # served stale, no refresh possible
+
+
+def test_stale_key_served_when_refresh_fails_and_retried_later(keypair):
+    pem, jwk = keypair
+    clock = Clock(NOW)
+    state = {"fail": False, "n": 0}
+
+    def fetch(kid):
+        state["n"] += 1
+        if state["fail"]:
+            raise RuntimeError("plaid down")
+        return jwk
+
+    cache = PlaidKeyCache(fetch, clock=clock)
+    cache.get("k1")
+    clock.t += 24 * 3600 + 1
+    state["fail"] = True
+    verify_plaid_webhook(BODY, _sign(pem, iat=clock.t), key_lookup=cache.get, now=clock.t)
+    assert state["n"] == 2  # refresh tried and failed; stale key served
+    verify_plaid_webhook(BODY, _sign(pem, iat=clock.t), key_lookup=cache.get, now=clock.t)
+    assert state["n"] == 2  # not retried inside the 60 s back-off
+    clock.t += 61
+    state["fail"] = False
+    assert cache.get("k1") == jwk
+    assert state["n"] == 3  # retried later and replaced
+    clock.t += 10
+    cache.get("k1")
+    assert state["n"] == 3  # fresh again
+
+
+def test_refreshed_key_marked_expired_is_rejected_and_removed(keypair):
+    pem, jwk = keypair
+    clock = Clock(NOW)
+    answers = [jwk, {**jwk, "expired_at": 1700000000}, {**jwk, "expired_at": 1700000000}]
+    calls = []
+
+    def fetch(kid):
+        calls.append(kid)
+        return answers[min(len(calls), 3) - 1]
+
+    cache = PlaidKeyCache(fetch, clock=clock)
+    cache.get("k1")
+    clock.t += 24 * 3600 + 1
+    with pytest.raises(WebhookAuthError):
+        verify_plaid_webhook(BODY, _sign(pem, iat=clock.t), key_lookup=cache.get, now=clock.t)
+    assert "k1" not in cache._keys
+    with pytest.raises(WebhookAuthError):
+        verify_plaid_webhook(BODY, _sign(pem, iat=clock.t), key_lookup=cache.get, now=clock.t)
+    assert len(calls) == 3  # never served from cache again
+
+
+def test_unknown_kid_flood_cannot_spend_reserved_tokens(keypair):
+    _, jwk = keypair
+    clock = Clock(NOW)
+    calls = []
+
+    def fetch(kid):
+        calls.append(kid)
+        if kid.startswith("forged"):
+            raise RuntimeError("no such key")
+        return jwk
+
+    cache = PlaidKeyCache(fetch, clock=clock)
+    for kid in ("k1", "k2"):
+        cache.get(kid)
+    clock.t += 24 * 3600 + 1  # both stale; bucket full again
+    _flood(cache)
+    assert sum(k.startswith("forged") for k in calls) == 8
+    cache.get("k1")
+    cache.get("k2")
+    assert calls.count("k1") == 2 and calls.count("k2") == 2  # both refreshed from the reserve
