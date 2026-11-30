@@ -6,14 +6,15 @@ A "linked account" is a brokerage account a user connects so the app can read th
 
 ## Architecture
 
-- Tables (`backend/app/services/linked/models.py`): `linked_connections`, `linked_accounts`, `linked_holdings`, `linked_transactions`, `link_consents`, `provider_slots`, and a SnapTrade user table.
+- Tables (`backend/app/services/linked/models.py`): `linked_connections`, `linked_accounts`, `linked_holdings`, `linked_transactions`, `link_consents`, `provider_slots`, `linked_user_budgets` (per-user lifetime count), `linked_pending_removals` (provider removals still to retry), and a SnapTrade user table.
 - Provider adapters: `plaid_adapter.py` and `snaptrade_adapter.py` implement one shared interface (`types.py`). `catalog.py` lists supported brokers and routes each to a provider.
 - Routes (`backend/app/api/linked.py`, prefix `/api/v1/linked`): `/brokers`, `/consent`, `/link`, `/plaid/exchange`, `/snaptrade/complete`, `/connections`, `/connections/{id}/sync`, `DELETE /connections/{id}`, `/holdings`, `/transactions`.
-- Daily job: `linked_daily_sync` runs at 22:30 UTC in the backend scheduler and refreshes every connection in status `active`, `error` or `pending_disconnect`. There is no separate container.
-- Webhooks: `POST /api/v1/linked/plaid/webhook` (verified with Plaid's signed JWT and a body hash) and `POST /api/v1/linked/snaptrade/webhook` (verified with the SnapTrade signature; returns 404 while SnapTrade is off).
+- Daily job: `linked_daily_sync` runs at 22:30 UTC in the backend scheduler and refreshes every connection in status `active`, `error` or `pending_disconnect`, then retries up to 5 pending removals (see "Pending removals"). There is no separate container.
+- Webhooks: `POST /api/v1/linked/plaid/webhook` (verified with Plaid's signed JWT and a body hash; see "Webhook verification keys") and `POST /api/v1/linked/snaptrade/webhook` (verified with the SnapTrade signature; returns 404 while SnapTrade is off).
 - Accounts: only Plaid accounts of type `investment` or `brokerage` are stored. Checking, savings, credit and loan accounts that come with the same Item are dropped, and rows stored for them earlier are deleted at the next sync.
-- Which broker a connection is: Link opens on the picked broker when the catalog knows its Plaid institution id, but the user can still choose another institution inside Plaid. At exchange the app stores the broker that matches the institution Plaid returns. When no catalog broker matches, `broker_slug` is `other`. The broker list marks a broker "Linked" by institution id. A stored slug counts only for a broker that has no catalog institution id, and `other` never counts. Brokers without a catalog id therefore show "Linked" only for connections made before this rule. Duplicates are still blocked by institution id at exchange.
-- Credentials: the provider access token is encrypted with Fernet (`crypto.py`) and stored in `linked_connections.credential_enc`. Brokerage passwords and account numbers are never stored.
+- Which broker a connection is: Link opens on the picked broker when the catalog knows its Plaid institution id, but the user can still choose another institution inside Plaid. After the exchange the app asks Plaid (`/item/get`) which institution the new Item belongs to and stores that institution id, name and matching broker. The values the browser sent are used only when that lookup fails. When no catalog broker matches, `broker_slug` is `other`. The broker list marks a broker "Linked" by institution id. A stored slug counts only for a broker that has no catalog institution id, and `other` never counts. Brokers without a catalog id therefore show "Linked" only for connections made before this rule. Duplicates are still blocked by institution id at exchange, first on the browser's value and again on Plaid's (see "Slot accounting").
+- Credentials: the provider access token is encrypted with Fernet (`crypto.py`) and stored in `linked_connections.credential_enc`. Brokerage passwords and account numbers are never stored. The Plaid and SnapTrade SDK loggers are pinned to WARNING when their clients are built, and the database engine hides bound parameters from logs and errors.
+- Responses: `/holdings`, `/transactions` and `/connections` are sent with `Cache-Control: no-store`. `/holdings` carries `as_of`, the time of the newest successful sync across the user's connections.
 - Copilot tool: `get_my_linked_holdings` (`backend/app/services/copilot/linked_tools.py`) runs only when the model calls it for the signed-in user.
 - Frontend: the Connect flow is in `frontend/src/components/linked/`, used on Settings (section "Brokerage") and Portfolio.
 
@@ -23,12 +24,14 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 
 | Setting | Code default | Meaning |
 | --- | --- | --- |
-| `LINKED_ENABLED` | `True` | Master switch. When false, or when the feature is not ready (see "Readiness"), every linked route returns 404, the daily job does nothing and the Copilot tool is not offered. |
+| `LINKED_ENABLED` | `False` | Master switch. When false, or when the feature is not ready (see "Readiness"), every linked route returns 404, the daily job does nothing and the Copilot tool is not offered. |
 | `LINKED_TOKEN_KEYS` | empty | Comma-separated Fernet keys. The first key encrypts; all keys can decrypt. Required before any connection can be saved. |
 | `PLAID_CLIENT_ID` | empty | Plaid client id. |
 | `PLAID_SECRET` | empty | Plaid secret for the environment in `PLAID_ENV`. |
 | `PLAID_ENV` | `sandbox` | `sandbox` or `production`. Surrounding spaces and letter case are ignored (`Production ` works). Any other value fails settings validation and stops the entire backend at startup, not just this feature. |
-| `PLAID_ITEM_LIMIT` | `10` | Lifetime Plaid connection budget. See "Slot accounting". |
+| `PLAID_ITEM_LIMIT` | `10` | Lifetime Plaid connection budget. See "Slot accounting". A value that is not a whole number of 0 or more is ignored with a warning in the log and the default is used. |
+| `PLAID_USER_ITEM_LIMIT` | `2` | Lifetime Plaid connections one user may spend. Same fallback rule as `PLAID_ITEM_LIMIT`. See "Per-user limit". |
+| `LINKED_BETA_USER_IDS` | empty | Production only. Comma-separated user ids allowed to make new connections. Empty means admins only. See "Production beta". |
 | `PLAID_WEBHOOK_URL` | empty | Sent to Plaid with each link token so Plaid knows where to post events. |
 | `PLAID_REDIRECT_URI` | empty | Sent with each link token for OAuth institutions. Must match the Plaid Dashboard exactly. |
 | `LINKED_TRANSACTIONS_ENABLED` | `False` | Also pull investment transactions. See "Transactions switch". |
@@ -45,9 +48,9 @@ The feature is live only when all of these hold: `LINKED_ENABLED` is true, `PLAI
 `.github/workflows/deploy.yml` passes these through. A value is written to `.env` only when it is non-empty.
 
 - Secrets (GitHub Secrets of the same name): `LINKED_TOKEN_KEYS`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`, `PLAID_WEBHOOK_URL`, `PLAID_REDIRECT_URI`, `SNAPTRADE_ENABLED`, `SNAPTRADE_CLIENT_ID`, `SNAPTRADE_CONSUMER_KEY`.
-- Repository variables with literal fallbacks: `LINKED_ENABLED` (falls back to `0`), `PLAID_ITEM_LIMIT` (`10`), `LINKED_TRANSACTIONS_ENABLED` (`0`).
+- Repository variables with literal fallbacks: `LINKED_ENABLED` (falls back to `0`), `PLAID_ITEM_LIMIT` (`10`), `PLAID_USER_ITEM_LIMIT` (`2`), `LINKED_BETA_USER_IDS` (empty), `LINKED_TRANSACTIONS_ENABLED` (`0`).
 
-The workflow falls back to `LINKED_ENABLED=0`, not the code default of true. This is deliberate. See the next section.
+Both the workflow and the code default to off. Before anything is copied to the server, the step "Check linked account settings" fails the deploy if any of these values contains a line break (a line break would split the value across `.env` lines). It names the setting but never prints the value. Store the value on one line and deploy again.
 
 ## Default behavior and the half-configured state
 
@@ -80,7 +83,7 @@ Only the account owner can do these. Nobody else should handle the values.
 7. First run in Sandbox. Set `PLAID_ENV=sandbox` with the Sandbox secret, set the repository variable `LINKED_ENABLED=1`, and deploy. Connect "First Platypus Bank" with the test login `user_good` / `pass_good`. Check that holdings appear, then disconnect.
    Sandbox connections do not count against the plan at Plaid, but the app counts them in `provider_slots` in whatever database the backend is using. Disconnecting never lowers the count. A Sandbox run against the production database therefore leaves `provider_slots.used` at 1 or more. A local development database is separate from production, so local Sandbox testing does not change the production count.
 8. Before switching to production, delete any remaining Sandbox test connections and reset the counter in the production database (the UPDATE is in "Correcting `provider_slots.used` by hand", with `used` set to 0 for provider `plaid`).
-9. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection.
+9. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection. In production only admins (or the users in `LINKED_BETA_USER_IDS`) can start a new connection; see "Production beta".
 10. Send the written questions in "Open questions" before real users are invited.
 
 ## Slot accounting
@@ -94,11 +97,39 @@ How the app tracks this:
 - The slot is refunded in one case only: Plaid answers the exchange with a 4xx and a real `error_code`. Then Plaid refused the call and no Item exists. A 5xx, a timeout or a non-JSON reply may arrive after Plaid acted, so the slot stays spent.
 - Disconnecting never touches `provider_slots`.
 - When no slots are left, `/link` returns 409 `slots_full` and the broker shows as waitlist.
+- After the exchange the app asks Plaid which institution the Item belongs to. If it is an institution this user already has a connection for, the new Item is removed at Plaid (or recorded as a pending removal if that fails), the placeholder is deleted, and the user gets 409 `already_linked` ("<institution> is already linked."). Plaid counted the Item, so the global slot and the user's count both stay spent.
+
+### Per-user limit
+
+Table `linked_user_budgets` (one row per user and provider) counts the lifetime Plaid connections each user has spent. It moves in lock-step with `provider_slots`: it is incremented in the same transaction as the slot reservation and decremented only in the same refund (a definitive Plaid rejection). Disconnecting never lowers it, so disconnecting and reconnecting counts again. When `used` reaches `PLAID_USER_ITEM_LIMIT`, `/link` (new links) and `/plaid/exchange` return 409 `user_limit` with "You have reached the limit of brokerage connections for your account." Fixing an existing connection (update mode) is never limited.
+
+To give one user one more connection, lower their count by hand (this does not change the global slot count, which still caps the whole plan):
+
+```
+UPDATE linked_user_budgets SET used = used - 1 WHERE user_id = <id> AND provider = 'plaid' AND used > 0;
+```
+
+To change the allowance for everyone, set the repository variable `PLAID_USER_ITEM_LIMIT` and deploy.
+
+### Production beta
+
+When `PLAID_ENV=production`, only some users may start a new connection (`/link` without a connection id, `/plaid/exchange`, and a new SnapTrade connection). If `LINKED_BETA_USER_IDS` lists ids, only those users may; admins not on the list may not. If it is empty, only admins (`ADMIN_EMAILS`) may. Everyone else gets 403 `beta_only`, and `GET /brokers` shows every broker as `waitlist` for them. Existing connections of any user keep working: list, holdings, sync, "Fix connection" and disconnect. In sandbox everyone may connect. To admit a user, add their id to the repository variable and deploy.
+
+### Request limits per user
+
+Counted per user in Redis (or in process memory when Redis is down), each answered with 429 `rate_limited` when exceeded:
+
+- `/plaid/exchange`: 3 per 24 hours.
+- `/link` for a new connection: 10 per hour.
+- `/link` in update mode ("Fix connection"): 6 per hour per connection.
+- `/consent`: 10 per hour.
+- The Plaid and SnapTrade webhooks: 60 per minute per client IP. The Redis counter is created with its expiry in one step, so it cannot be left without one.
 
 ### Log codes
 
 - `linked_slot_spent_unbacked`: the slot was spent but the connection could not be saved (for example the database write failed; a missing or invalid encryption key cannot cause it, because the readiness gate keeps the feature off). The user saw an error. What to do: nothing is lost beyond one slot, because the placeholder is removed. Find the cause from the exception class in the log line (`code=`) and fix it. If you are sure no Item exists at Plaid, you may refund the slot by hand.
-- `linked_orphan_item_not_removed`: the app also failed to remove the Item at Plaid after a failed save. An Item exists at Plaid that the app does not know about. What to do: remove it in the Plaid Dashboard if it is listed, or leave it. It still counts as a slot, and `used` already reflects that.
+- `linked_orphan_item_not_removed`: the app also failed to remove the Item at Plaid after a failed save (or after a duplicate found by the `/item/get` check). The line carries `item=` (the Plaid item id, not a secret). The app records it in `linked_pending_removals` and the daily job retries the removal; see "Pending removals". It still counts as a slot, and `used` already reflects that.
+- `linked_pagination_capped`: a transactions fetch stopped after 50 pages. The sync keeps what it read. Repeated lines for one connection point to a provider paging bug.
 
 ### Correcting `provider_slots.used` by hand
 
@@ -113,6 +144,21 @@ Never set it below the number of Items that exist at Plaid, or the app will let 
 ### Raising `PLAID_ITEM_LIMIT` after an upgrade
 
 Upgrading from Trial to a paid plan is one-way and starts per-Item billing. After upgrading, set the repository variable `PLAID_ITEM_LIMIT` to the new cap and deploy. The stored limit updates at the next reservation. Do not edit `used`.
+
+## Pending removals
+
+Disconnecting asks the provider to remove the Item. If that fails for any reason (outage, wrong keys, SnapTrade switched off), the app first writes a row to `linked_pending_removals` (provider, provider item id, the sealed credential, attempt count, last error code), then deletes the connection and its accounts, holdings and transactions as usual. The table has no link to users, so rows survive account deletion. A revocation webhook removes nothing at the provider and writes no row.
+
+The daily job retries up to 5 rows per run (SnapTrade rows wait while SnapTrade is off). A row is deleted when the removal succeeds or the provider says the item no longer exists (`ITEM_NOT_FOUND`). Each failure logs `linked pending removal failed item=<id> code=<code>`. After 30 attempts the job logs `linked_pending_removal_gave_up` once and stops retrying, but keeps the row.
+
+To clear rows by hand: remove the Item in the Plaid Dashboard (search by item id), then delete the row:
+
+```
+SELECT id, provider, provider_item_id, attempts, last_error_code, created_at FROM linked_pending_removals;
+DELETE FROM linked_pending_removals WHERE id = '<id>';
+```
+
+To retry a given-up row, set `attempts = 0` for it. Never copy `credential_enc` anywhere; it is a sealed access token.
 
 ## Transactions switch
 
@@ -139,7 +185,11 @@ Dropping a key that still protects a token makes that connection fail to open. T
 | `revoked` | The user withdrew permission at the institution. The app deletes the connection and its data at once, so this state is not stored. | The connection disappears |
 | `pending` | Internal placeholder while an exchange is in flight. | Never shown |
 
-"Sync now" (`POST /connections/{id}/sync`) has a 10-minute cooldown per connection. The cooldown is kept only after a successful sync of an active connection. A failed sync releases it, and issuing a "Fix connection" link token clears it, so a user who has just repaired a connection can sync straight away.
+"Sync now" (`POST /connections/{id}/sync`) has a cooldown per connection. After a successful sync it is 10 minutes. After any other outcome (a failed sync, an error) it is 60 seconds; it is never released outright, so repeated failing syncs stay bounded. Issuing a "Fix connection" link token shortens a running cooldown to at most 30 seconds (it never creates or lengthens one), so a user who has just repaired a connection can sync again shortly.
+
+## Webhook verification keys
+
+Plaid signs each webhook with a key named by the `kid` in the token header. The app rejects a `kid` that is empty, longer than 64 characters or contains anything other than letters, digits, `.`, `_` and `-`, before any lookup. Keys are fetched from Plaid's `/webhook_verification_key/get` and cached per process. A cached key is fetched again after 24 hours and dropped if Plaid now marks it expired. A `kid` whose fetch failed is refused for 60 seconds without calling Plaid. All uncached fetches share a budget of 10 per minute; beyond it the webhook is answered 401 without calling Plaid, and Plaid retries later. A token whose `iat` is not a finite number is rejected.
 
 ## Incident steps
 
@@ -162,7 +212,7 @@ Set the repository variable `LINKED_ENABLED=0` and deploy. (Removing a required 
 
 - Read-only. No code path places an order or moves money.
 - Pull-based only. Nothing sends notifications built on linked data. SnapTrade's policy requires analysis to be user-requested. Do not add alerts, emails or digests that use linked holdings.
-- Consent first. The user must tick the consent checkbox (unchecked every time the step is shown) and press "Agree and Continue". A click carried over from the previous screen, such as the second click of a double click on a broker, is ignored. The server stores a record (`link_consents`) with the copy version and a hashed IP. `/link` returns 428 without it.
+- Consent first. The user must tick the consent checkbox (unchecked every time the step is shown) and press "Agree and Continue". A click carried over from the previous screen, such as the second click of a double click on a broker, is ignored. The server stores one record per user, provider and copy version (`link_consents`), with a hashed IP; accepting again refreshes the time and hash. Only a consent to the current copy version counts (`CONSENT_COPY_VERSION` in `backend/app/api/linked.py`, now `2026-11-30`; the frontend must send the same value). `/consent` rejects any other version with 422 `consent_outdated`. `/link` and `/plaid/exchange` return 428 without a current consent. When the consent copy changes, bump the constant in both places; every user then consents again.
 - The AI model receives only ticker, name, type, quantity, market value, weight and cost basis per holding, plus portfolio totals (also registered as the `linked:totals` fact so a quoted total is not marked unverified), an as-of time (the broker's price date, else the last successful sync) and a `needs_reconnect` flag. It never receives account names, institution names, ids or tokens. The tool's description tells the model to describe and analyze, not to give trade instructions.
 - No "buy" or "sell" advice. Screen copy reads "Read-only. Informational only, not investment advice." The privacy page has a "Linked brokerage accounts" section.
 
