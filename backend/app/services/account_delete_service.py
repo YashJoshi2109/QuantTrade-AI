@@ -44,5 +44,13 @@ def delete_user_account(db: Session, user: User) -> None:
     db.query(ConnectedAccount).filter(ConnectedAccount.user_id == user_id).delete()
     db.query(APIUsage).filter(APIUsage.user_id == user_id).delete()
 
+    try:
+        from app.services.linked.delete import remove_all_for_user
+
+        remove_all_for_user(db, user_id)
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Linked cleanup failed user_id=%s: %s", user_id, type(exc).__name__)
+
     db.delete(user)
     db.commit()

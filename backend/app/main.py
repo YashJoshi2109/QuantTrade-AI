@@ -339,6 +339,27 @@ def _start_scheduler():
             max_instances=1,
             coalesce=True,
         )
+        # Linked (read-only) investment accounts: daily holdings refresh, 22:30 UTC.
+        def _linked_daily_sync():
+            db = SessionLocal()
+            try:
+                from app.services.linked.sync import sync_all
+
+                n = sync_all(db)
+                print(f"🔗 Linked accounts synced: {n}")
+            except Exception as e:
+                print(f"⚠️ Linked daily sync error: {e}")
+            finally:
+                db.close()
+
+        sched.add_job(
+            _linked_daily_sync,
+            CronTrigger(hour=22, minute=30),
+            id="linked_daily_sync",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         # ── Real-time Ideas Lab scheduler jobs ──
         from apscheduler.triggers.interval import IntervalTrigger
         from app.services.idea_scheduler import (
