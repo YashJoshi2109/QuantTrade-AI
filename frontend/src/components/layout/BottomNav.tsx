@@ -15,7 +15,7 @@ import { cn } from '@/lib/utils'
 import MoreMenu from './MoreMenu'
 import { prefetchOnce } from '@/lib/intentPrefetch'
 import ThemeToggle from '@/components/ui/theme-toggle'
-import { tapFeedback } from '@/lib/motion'
+import { POP_TIMES, SCALE, spring, tapFeedback, tween, useMotionPrefs } from '@/lib/motion'
 
 interface NavItem {
   label: string
@@ -91,6 +91,7 @@ export default function BottomNav() {
   const pathname = usePathname()
   const router = useRouter()
   const [isMoreOpen, setIsMoreOpen] = useState(false)
+  const { reduced } = useMotionPrefs()
   // A More item navigates; close the sheet once the route changes.
   useEffect(() => setIsMoreOpen(false), [pathname])
 
@@ -142,9 +143,10 @@ export default function BottomNav() {
                       className="absolute -top-7 flex flex-col items-center justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                     >
                       <motion.div
-                        whileTap={{ scale: 0.85 }}
+                        whileTap={{ scale: SCALE.pressIcon }}
+                        transition={spring('press', reduced)}
                         className={cn(
-                          'w-14 h-14 rounded-full flex items-center justify-center border-2 transition-all duration-300',
+                          'w-14 h-14 rounded-full flex items-center justify-center border-2 transition-[background-color,border-color,box-shadow] duration-base',
                           isActive
                             ? 'bg-gradient-to-br from-[#007AFF] to-[#00D9FF] border-transparent shadow-[0_0_24px_rgba(0,217,255,0.5),0_4px_16px_rgba(0,122,255,0.4)]'
                             : 'bg-surface-raised border-line-subtle shadow-[0_4px_14px_rgba(0,0,0,0.22)]'
@@ -160,7 +162,7 @@ export default function BottomNav() {
                           decoding="async"
                           alt="Copilot" 
                           className={cn(
-                            'w-12 h-12 object-contain scale-[1.2] transition-all duration-300',
+                            'w-12 h-12 object-contain scale-[1.2] transition-[filter,opacity] duration-base',
                             isActive ? 'brightness-[0] invert drop-shadow-[0_0_12px_rgba(255,255,255,0.8)]' : 'brand-logo opacity-100'
                           )}
                         />
@@ -191,19 +193,27 @@ export default function BottomNav() {
                   className="relative flex min-h-[3.25rem] flex-col items-center justify-center gap-0.5 py-1 text-[11px] leading-none font-medium transition-all z-10 w-full rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                 >
                   <motion.div
-                    whileTap={{ scale: 0.9 }}
-                    className="relative flex h-8 w-8 items-center justify-center rounded-2xl"
+                    whileTap={{ scale: SCALE.pressIcon }}
+                    transition={spring('press', reduced)}
+                    className="relative flex h-8 w-12 items-center justify-center rounded-2xl"
                   >
                     {isActive && (
                       <motion.div
                         layoutId="active-nav-indicator"
                         className="absolute inset-0 bg-sky-600/10 dark:bg-cyan-400/15 rounded-2xl"
-                        transition={{ type: 'spring', bounce: 0.25, duration: 0.5 }}
+                        transition={spring('indicator', reduced)}
                       />
                     )}
-                    <span className={cn('relative z-10 transition-colors', isActive ? ACTIVE_TEXT : 'text-fg-secondary')}>
+                    {/* Keyed on isActive: the icon that just became active winds up, overshoots, settles. */}
+                    <motion.span
+                      key={isActive ? 'on' : 'off'}
+                      initial={isActive && !reduced ? { scale: SCALE.pop[0] } : false}
+                      animate={isActive && !reduced ? { scale: [...SCALE.pop] } : { scale: 1 }}
+                      transition={{ ...tween('slow', 'standard', reduced), times: [...POP_TIMES] }}
+                      className={cn('relative z-10 transition-colors', isActive ? ACTIVE_TEXT : 'text-fg-secondary')}
+                    >
                       {item.icon}
-                    </span>
+                    </motion.span>
                   </motion.div>
                   <span className={cn('mt-0.5 transition-colors', isActive ? cn(ACTIVE_TEXT, 'font-semibold') : 'text-fg-secondary')}>
                     {item.label}

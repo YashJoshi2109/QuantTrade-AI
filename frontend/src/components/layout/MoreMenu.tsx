@@ -110,7 +110,8 @@ function MenuItem({
       className={cn(
         'w-full flex items-center justify-between rounded-2xl px-3 py-3 mb-2',
         'bg-surface-raised border border-line-subtle backdrop-blur-xl',
-        'active:scale-[0.97] transition-transform duration-150 text-left',
+        // Press squash comes from the global button rule in globals.css.
+        'text-left',
         danger && 'bg-red-500/5 border-red-500/30 text-red-400'
       )}
     >
@@ -206,10 +207,11 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
       }
     >
         <div className="min-h-0 flex-1 px-4 pb-3 space-y-4 max-h-[70dvh] overflow-y-auto overscroll-contain scrollbar-hide">
-          {/* Trading & Game */}
+          {/* Groups mirror lib/navGroups (desktop sidebar): at most five per group,
+              most-used first. Home, Markets, Copilot and Research live in the tab bar. */}
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-fg-muted mb-1.5">
-              Trading &amp; Game
+              Your money
             </p>
             <MenuItem
               icon={<Bookmark className="w-4 h-4 text-yellow-400" />}
@@ -218,16 +220,28 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               href="/watchlist"
             />
             <MenuItem
-              icon={<Filter className="w-4 h-4 text-emerald-400" />}
-              title="Stock Screener"
-              description="Filter stocks by valuation, growth, dividends, RSI and trend."
-              href="/screener"
-            />
-            <MenuItem
               icon={<Briefcase className="w-4 h-4 text-indigo-400" />}
               title="Portfolio"
               description="Holdings, P&L, allocation and simulated paper trading."
               href="/portfolio"
+            />
+            <MenuItem
+              icon={<BellRing className="w-4 h-4 text-amber-400" />}
+              title="Price Alerts"
+              description="Price, daily-move and RSI alerts on any ticker."
+              href="/alerts"
+            />
+          </div>
+
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-fg-muted mb-1.5">
+              Research tools
+            </p>
+            <MenuItem
+              icon={<Filter className="w-4 h-4 text-emerald-400" />}
+              title="Stock Screener"
+              description="Filter stocks by valuation, growth, dividends, RSI and trend."
+              href="/screener"
             />
             <MenuItem
               icon={<CalendarDays className="w-4 h-4 text-amber-500" />}
@@ -247,11 +261,17 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               description="Implied moves, event calendar, hedge and scenario planners."
               href="/outlook"
             />
+          </div>
+
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-fg-muted mb-1.5">
+              Learn and build
+            </p>
             <MenuItem
-              icon={<MessageCircle className="w-4 h-4 text-cyan-400" />}
-              title="Community"
-              description="Financial discussions, analysis and ideas."
-              href="/community"
+              icon={<ShieldAlert className="w-4 h-4 text-amber-400" />}
+              title="Backtesting"
+              description="Test strategies against historical data."
+              href="/backtest"
             />
             <MenuItem
               icon={<Lightbulb className="w-4 h-4 text-purple-400" />}
@@ -260,10 +280,16 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               href="/ideas-lab"
             />
             <MenuItem
-              icon={<ShieldAlert className="w-4 h-4 text-amber-400" />}
-              title="Backtesting"
-              description="Test strategies against historical data."
-              href="/backtest"
+              icon={<MessageCircle className="w-4 h-4 text-cyan-400" />}
+              title="Community"
+              description="Financial discussions, analysis and ideas."
+              href="/community"
+            />
+            <MenuItem
+              icon={<DollarSign className="w-4 h-4 text-amber-500" />}
+              title="CoinRealm Game"
+              description="Play the financial literacy RPG."
+              href="/game"
             />
             <MenuItem
               icon={<BrainIcon className="w-4 h-4 text-violet-400" />}
@@ -272,12 +298,6 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               href="/mlops"
               badge="Preview"
               badgeColor={PREVIEW_BADGE}
-            />
-            <MenuItem
-              icon={<DollarSign className="w-4 h-4 text-amber-500" />}
-              title="CoinRealm Game"
-              description="Play the financial literacy RPG."
-              href="/game"
             />
           </div>
 
@@ -326,12 +346,6 @@ export default function MoreMenu({ open, onClose }: MoreMenuProps) {
               title="Notifications"
               description="Control alerts, emails and signals."
               href="/settings/notifications"
-            />
-            <MenuItem
-              icon={<BellRing className="w-4 h-4 text-amber-400" />}
-              title="Price Alerts"
-              description="Price, daily-move and RSI alerts on any ticker."
-              href="/alerts"
             />
           </div>
 

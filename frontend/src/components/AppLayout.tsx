@@ -2,6 +2,9 @@
 
 import { useState, useEffect, ReactNode, useMemo } from 'react'
 import IntentLink from '@/components/nav/IntentLink'
+import { motion } from 'framer-motion'
+import { groupNavItems } from '@/lib/navGroups'
+import { spring, useMotionPrefs } from '@/lib/motion'
 import { usePathname } from 'next/navigation'
 import {
   LayoutDashboard,
@@ -203,6 +206,8 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
     ],
     [planPro, user?.is_admin]
   )
+  const groupedMenu = useMemo(() => groupNavItems(menuItems), [menuItems])
+  const { reduced } = useMotionPrefs()
 
   return (
     <div className="min-h-screen">
@@ -315,9 +320,16 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
           <div className="relative h-full flex flex-col overflow-hidden">
             {/* Navigation */}
             <nav className="flex-1 p-4 overflow-y-auto">
-              {!railOnly && <div className="sidebar-label hud-label mb-4 px-2">Navigation</div>}
-              <ul className="space-y-1">
-                {menuItems.map((item) => {
+              {/* Miller/Hick: small named groups (lib/navGroups, shared with the mobile More sheet). */}
+              {groupedMenu.map((group, gi) => (
+              <div key={group.id} role="group" aria-labelledby={railOnly ? undefined : `nav-group-${group.id}`} aria-label={railOnly ? group.label : undefined} className={gi > 0 ? 'mt-3' : undefined}>
+                {railOnly ? (
+                  gi > 0 && <div className="mx-3 mb-3 h-px bg-line-subtle" aria-hidden />
+                ) : (
+                  <div id={`nav-group-${group.id}`} className="sidebar-label hud-label mb-1.5 px-2">{group.label}</div>
+                )}
+              <ul className="space-y-0.5">
+                {group.items.map((item) => {
                   const Icon = item.icon
                   const isActive = item.id === 'game' ? isGameActive : pathname === item.href
                   const isAmber = (item as { amber?: boolean }).amber
@@ -325,7 +337,7 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                     <li key={item.id}>
                       <IntentLink
                         href={item.href}
-                        className={`relative w-full flex items-center ${railOnly ? 'justify-center' : 'gap-3'} px-4 py-3 rounded-xl transition-all group ${
+                        className={`relative w-full flex items-center ${railOnly ? 'justify-center' : 'gap-3'} px-4 py-2.5 min-h-[44px] rounded-xl transition-all group ${
                           isAmber
                             ? isActive
                               ? 'bg-amber-500/15 border border-amber-500/30 text-amber-300'
@@ -337,7 +349,12 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                         title={railOnly ? item.label : undefined}
                       >
                         {isActive && !railOnly && !isAmber && (
-                          <div className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-8 bg-gradient-to-b from-blue-400 to-cyan-400 rounded-r-full" />
+                          // Shared layoutId: the bar slides between items (slow in/out, small follow-through).
+                          <motion.div
+                            layoutId="sidebar-active-bar"
+                            transition={spring('indicator', reduced)}
+                            className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-8 bg-gradient-to-b from-blue-400 to-cyan-400 rounded-r-full"
+                          />
                         )}
                         <Icon className={`w-5 h-5 ${isAmber ? (isActive ? 'text-amber-400' : 'group-hover:text-amber-400') : isActive ? 'text-blue-400' : 'group-hover:text-blue-400'} transition-colors`} />
                         {!railOnly && (
@@ -385,6 +402,8 @@ export default function AppLayout({ children, symbol, hideFooter, hideSidebar = 
                   )
                 })}
               </ul>
+              </div>
+              ))}
             </nav>
 
             {/* User Profile */}

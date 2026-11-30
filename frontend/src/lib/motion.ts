@@ -38,7 +38,29 @@ export const SPRING = {
   sheet: { type: 'spring' as const, stiffness: 420, damping: 38, mass: 0.9 },
   /** Press feedback, star pop. */
   press: { type: 'spring' as const, stiffness: 700, damping: 30, mass: 0.6 },
+  /**
+   * Active-item indicators that travel (sidebar bar, bottom-nav pill): eases in
+   * and out with one small overshoot that settles (follow-through), never a wobble.
+   */
+  indicator: { type: 'spring' as const, stiffness: 380, damping: 30, mass: 0.8 },
 }
+
+/**
+ * Press and pop scales, one vocabulary for desktop and mobile.
+ * press: squash on pointer down. pop: an item that just became active winds
+ * up (dips), overshoots, then settles (anticipation, then follow-through).
+ */
+export const SCALE = {
+  press: 0.97,
+  pressIcon: 0.88,
+  pop: [1, 0.9, 1.12, 1] as const,
+} as const
+
+/** Keyframe timing for SCALE.pop: short wind-up, quick overshoot, slow settle. */
+export const POP_TIMES = [0, 0.18, 0.55, 1] as const
+
+/** Doherty threshold: feedback must start within this many ms of an action. */
+export const DOHERTY_MS = 400
 
 export type SpringToken = keyof typeof SPRING
 
