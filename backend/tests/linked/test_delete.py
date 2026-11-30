@@ -127,3 +127,20 @@ def test_account_delete_removes_linked(db, monkeypatch):
     assert _count(db, LinkedConnection) == 0
     assert _count(db, LinkedAccount) == 0 and _count(db, LinkedHolding) == 0
     assert db.get(User, 1) is None
+
+
+def test_account_delete_survives_linked_failure(db, monkeypatch):
+    from app.models.billing import BillingCustomer
+    from app.models.user import User
+    from app.services import account_delete_service as ads
+    from app.services.linked import delete as d
+    db.add(BillingCustomer(user_id=1, stripe_customer_id="cus_1"))
+    db.commit()
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(d, "remove_all_for_user", boom)
+    ads.delete_user_account(db, db.get(User, 1))
+    assert db.get(User, 1) is None
+    assert _count(db, BillingCustomer) == 0

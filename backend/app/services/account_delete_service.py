@@ -39,18 +39,19 @@ def delete_user_account(db: Session, user: User) -> None:
                     exc,
                 )
 
-    db.query(Subscription).filter(Subscription.user_id == user_id).delete()
-    db.query(BillingCustomer).filter(BillingCustomer.user_id == user_id).delete()
-    db.query(ConnectedAccount).filter(ConnectedAccount.user_id == user_id).delete()
-    db.query(APIUsage).filter(APIUsage.user_id == user_id).delete()
-
+    # Best-effort and first: it commits per connection, so it must run before
+    # any pending ORM deletes below; it never rolls back the caller's work.
     try:
         from app.services.linked.delete import remove_all_for_user
 
         remove_all_for_user(db, user_id)
     except Exception as exc:
-        db.rollback()
         logger.warning("Linked cleanup failed user_id=%s: %s", user_id, type(exc).__name__)
+
+    db.query(Subscription).filter(Subscription.user_id == user_id).delete()
+    db.query(BillingCustomer).filter(BillingCustomer.user_id == user_id).delete()
+    db.query(ConnectedAccount).filter(ConnectedAccount.user_id == user_id).delete()
+    db.query(APIUsage).filter(APIUsage.user_id == user_id).delete()
 
     db.delete(user)
     db.commit()

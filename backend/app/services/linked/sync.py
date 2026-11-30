@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 _FIRST_SYNC_DAYS = 730  # 24 months
 _INCREMENTAL_DAYS = 30
+# error is retried so a transient failure heals; login_required/revoked need user action
+_SYNCABLE = ("active", "error", "pending_disconnect")
 
 
 @dataclass(frozen=True)
@@ -162,7 +164,7 @@ def sync_all(db: Session) -> int:
     if not settings.LINKED_ENABLED:
         return 0
     ids = db.execute(
-        select(LinkedConnection.id).where(LinkedConnection.status == "active")
+        select(LinkedConnection.id).where(LinkedConnection.status.in_(_SYNCABLE))
     ).scalars().all()
     ok = 0
     for cid in ids:

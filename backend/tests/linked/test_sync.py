@@ -206,3 +206,19 @@ def test_get_provider():
     assert isinstance(get_provider("plaid"), PlaidProvider)
     with pytest.raises(ValueError):
         get_provider("other")
+
+
+def test_sync_all_retries_error_skips_login_required(db):
+    from app.services.linked import sync as s
+    err = _conn(db, provider_item_id="i1", institution_id="a", status="error", last_error_code="ReadTimeout")
+    lr = _conn(db, provider_item_id="i2", institution_id="b", status="login_required")
+    orig = s.get_provider
+    s.get_provider = lambda name: FakeProvider()
+    try:
+        assert s.sync_all(db) == 1
+    finally:
+        s.get_provider = orig
+    db.refresh(err)
+    db.refresh(lr)
+    assert err.status == "active" and err.last_error_code is None
+    assert lr.status == "login_required"
