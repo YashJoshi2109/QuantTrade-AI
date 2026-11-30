@@ -28,12 +28,14 @@ import {
   useEffect,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { useDialogA11y, useScrollLock } from '@/lib/dialogA11y'
 import { EASE, SPRING, durationS } from '@/lib/motion'
+import { PRESS_SETTLE_MS } from '@/lib/pressGuard'
 import { RUBBER_BAND, backdropOpacity, shouldDismiss } from '@/lib/sheetDrag'
 import { cn } from '@/lib/utils'
 
@@ -60,6 +62,19 @@ export interface BottomSheetProps {
   /** Focus the dialog (or [data-autofocus]) on open. Default true. */
   autoFocus?: boolean
   testId?: string
+  /**
+   * Opt-in. false: the backdrop, Escape and drag-down do not close the sheet
+   * (use while a request is in flight). Default true.
+   */
+  dismissible?: boolean
+  /**
+   * Opt-in guarded backdrop, for sheets whose content swaps in place under the
+   * pointer (a wizard). Change the key on every step change. Then the backdrop
+   * closes on click (never on mousedown, so the click that follows cannot fall
+   * through to the page behind), ignores presses within PRESS_SETTLE_MS of a
+   * key change, and keeps absorbing pointer events while the sheet exits.
+   */
+  backdropGuardKey?: string | number
 }
 
 const NO_DRAG = 'button,a,input,select,textarea,[role="tab"],[role="switch"],[data-no-drag]'
@@ -94,11 +109,25 @@ function SheetPanel({
   showHandle,
   autoFocus,
   testId,
+  dismissible = true,
+  backdropGuardKey,
 }: Omit<BottomSheetProps, 'open'>) {
   const ref = useRef<HTMLDivElement>(null)
   const isPresent = useIsPresent()
+  const guarded = backdropGuardKey !== undefined
+  const guardUntil = useRef(0)
+  const pressOk = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (guarded) guardUntil.current = performance.now() + PRESS_SETTLE_MS
+  }, [guarded, backdropGuardKey])
+  const settled = () => performance.now() >= guardUntil.current
+  const dismissibleRef = useRef(dismissible)
+  dismissibleRef.current = dismissible
+  const dismiss = () => {
+    if (dismissibleRef.current) onClose()
+  }
   // Focus goes back to the opener as soon as the exit starts.
-  useDialogA11y(ref, isPresent, onClose, { autoFocus })
+  useDialogA11y(ref, isPresent, dismiss, { autoFocus })
   // Phones: lock the page behind the sheet. The desktop drawer never did, and
   // hiding the scrollbar there would shift the whole layout sideways.
   useScrollLock(side === 'bottom')
@@ -119,7 +148,7 @@ function SheetPanel({
   }
 
   const onDragEnd = (_: unknown, info: PanInfo) => {
-    if (shouldDismiss(info.offset.y, info.velocity.y, height.current || ref.current?.offsetHeight || 0)) onClose()
+    if (shouldDismiss(info.offset.y, info.velocity.y, height.current || ref.current?.offsetHeight || 0)) dismiss()
   }
 
   const motionProps =
@@ -152,14 +181,25 @@ function SheetPanel({
   // (!important), which would make the backdrop and panel transparent.
   return (
     <div className={cn('qt-sheet-root', mobileOnly && 'md:hidden')} data-testid={testId ? `${testId}-root` : undefined}>
-      <div className={cn('fixed inset-0', zClassName, !isPresent && 'pointer-events-none')}>
+      <div className={cn('fixed inset-0', zClassName, !isPresent && !guarded && 'pointer-events-none')}>
         {size !== 'full' && (
           <motion.div
             className="absolute inset-0"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1, transition: { duration: durationS('base'), ease: EASE.standard } }}
             exit={{ opacity: 0, transition: { duration: durationS('base'), ease: EASE.exit } }}
-            onMouseDown={onClose}
+            {...(guarded
+              ? {
+                  onPointerDown: () => { pressOk.current = settled() },
+                  onClick: (e: ReactMouseEvent) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    const ok = pressOk.current ?? true
+                    pressOk.current = null
+                    if (ok && settled() && isPresent) dismiss()
+                  },
+                }
+              : { onMouseDown: dismiss })}
             aria-hidden
           >
             <motion.div

@@ -8,6 +8,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { holdingsPollInterval, isLinkedDisabled, linkedApi, linkedKeys, type ExchangeBody } from '@/lib/linked'
 
+/** Mutations that finish a connection. The connect sheet must not close while one is running. */
+export const WRITE_KEY = ['linked', 'connect-write'] as const
+
 const noRetryWhenDisabled = (count: number, e: unknown) => !isLinkedDisabled(e) && count < 1
 
 export function useBrokers(enabled = true) {
@@ -34,8 +37,8 @@ export function useLinkedMutations() {
   const qc = useQueryClient()
   const invalidate = () => qc.invalidateQueries({ queryKey: linkedKeys.all })
   return {
-    exchange: useMutation({ mutationFn: (body: ExchangeBody) => linkedApi.exchange(body), onSuccess: invalidate }),
-    snaptradeComplete: useMutation({ mutationFn: (body: { authorization_id: string; broker_slug: string }) => linkedApi.snaptradeComplete(body), onSuccess: invalidate }),
+    exchange: useMutation({ mutationKey: WRITE_KEY, mutationFn: (body: ExchangeBody) => linkedApi.exchange(body), onSuccess: invalidate }),
+    snaptradeComplete: useMutation({ mutationKey: WRITE_KEY, mutationFn: (body: { authorization_id: string; broker_slug: string }) => linkedApi.snaptradeComplete(body), onSuccess: invalidate }),
     sync: useMutation({ mutationFn: (id: string) => linkedApi.sync(id), onSuccess: invalidate }),
     remove: useMutation({ mutationFn: (id: string) => linkedApi.remove(id), onSuccess: invalidate }),
     invalidate,

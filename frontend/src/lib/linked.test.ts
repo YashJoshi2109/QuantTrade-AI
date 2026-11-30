@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CONSENT_COPY_VERSION,
   consentCopy,
+  connectionStatus,
   filterBrokers,
+  linkedErrorAction,
   holdingsPollInterval,
   holdingTitle,
   linkedApi,
@@ -58,6 +60,11 @@ describe('filterBrokers', () => {
     expect(filterBrokers(list, 'INTERACTIVE').map((x) => x.slug)).toEqual(['ib'])
     expect(filterBrokers(list, 'e*trade').map((x) => x.slug)).toEqual(['etrade'])
   })
+  it('also matches the slug', () => {
+    expect(filterBrokers([b('tastytrade', 'tastytrade Inc'), b('ib', 'Interactive Brokers')], 'ibkr')).toEqual([])
+    expect(filterBrokers([b('ib', 'Interactive Brokers')], 'ib').map((x) => x.slug)).toEqual(['ib'])
+    expect(filterBrokers([b('td-ameritrade', 'Ameritrade')], 'td').map((x) => x.slug)).toEqual(['td-ameritrade'])
+  })
   it('returns everything for an empty query', () => {
     expect(filterBrokers(list, '  ')).toHaveLength(3)
   })
@@ -108,6 +115,23 @@ describe('linkedErrorText', () => {
       'We connected to your broker but could not save the connection. Please try again in a few minutes.',
     )
     expect(linkedErrorText('not_found')).not.toMatch(/something went wrong/i)
+  })
+  it('explains the beta and limit codes', () => {
+    expect(linkedErrorText('user_limit')).toBe('You have reached the limit of brokerage connections for your account.')
+    expect(linkedErrorText('beta_only')).toBe('Brokerage connections are in a limited beta. Your account does not have access yet.')
+  })
+  it('names the next action for recoverable failures', () => {
+    expect(linkedErrorAction(Object.assign(new Error('x'), { status: 401 }))).toBe('sign_in')
+    for (const code of ['persist_failed', 'user_limit', 'beta_only', 'slots_full']) {
+      expect(linkedErrorAction({ code })).toBe('start_again')
+    }
+    expect(linkedErrorAction({ code: 'already_linked' })).toBe('settings')
+    expect(linkedErrorAction({ code: 'provider_error' })).toBeNull()
+    expect(linkedErrorAction(new Error('x'))).toBeNull()
+  })
+  it('shows a sentence-cased label, never the raw enum, for an unknown connection status', () => {
+    expect(connectionStatus('some_new_state').label).toBe('Needs attention')
+    expect(connectionStatus('active').label).toBe('Connected')
   })
   it('falls back for unknown codes', () => {
     expect(linkedErrorText('???')).toMatch(/something went wrong/i)

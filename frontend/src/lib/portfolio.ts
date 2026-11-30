@@ -241,6 +241,14 @@ export function fmtDate(iso: string): string {
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
+/** "Nov 30, 2026, 2:15 PM" in the viewer's time zone; em dash when the value is not a date. */
+export function fmtDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+}
+
 /** Client-side preflight for a paper order so the form can show cost / buying power. */
 export function estimateOrder(
   side: 'BUY' | 'SELL',

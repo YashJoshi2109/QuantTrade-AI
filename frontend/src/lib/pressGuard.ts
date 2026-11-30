@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent, PointerEvent } from 'react'
 
 /** Presses this soon after the region appears belong to the gesture that opened it. */
@@ -13,19 +13,26 @@ export const PRESS_SETTLE_MS = 400
  * whatever is now under the pointer. Reproduced in Brave/Chromium with real
  * mouse events: it checked the consent box. Keyboard and programmatic
  * activation (click detail 0) are not pointer gestures and always pass.
+ * So does a click that arrives with no press at all once the settle window is
+ * over: that is how voice control and switch control activate things.
  *
- * Spread the returned handlers on the region's root element.
+ * `onSwallow` runs whenever a click is cancelled, so the region can tell the
+ * person to try again. Spread the returned handlers on the region's root element.
  */
-export function usePressGuard(settleMs: number = PRESS_SETTLE_MS) {
+export function usePressGuard(settleMs: number = PRESS_SETTLE_MS, onSwallow?: () => void) {
   const shownAt = useRef<number | null>(null)
   const armed = useRef(false)
+  const pressSeen = useRef(false)
+  const swallowRef = useRef(onSwallow)
+  swallowRef.current = onSwallow
   useEffect(() => {
     shownAt.current = performance.now()
   }, [])
+  const sinceShown = () => (shownAt.current === null ? 0 : performance.now() - shownAt.current)
 
   const onPointerDownCapture = useCallback((e: PointerEvent) => {
-    const since = shownAt.current === null ? 0 : performance.now() - shownAt.current
-    armed.current = e.isPrimary !== false && since >= settleMs
+    pressSeen.current = true
+    armed.current = e.isPrimary !== false && sinceShown() >= settleMs
   }, [settleMs])
 
   const onMouseDownCapture = useCallback((e: MouseEvent) => {
@@ -35,7 +42,7 @@ export function usePressGuard(settleMs: number = PRESS_SETTLE_MS) {
   // One press allows one click. The disarm waits for the end of the task so a
   // label can still forward its click to its checkbox.
   const disarmSoon = useCallback(() => {
-    setTimeout(() => { armed.current = false }, 0)
+    setTimeout(() => { armed.current = false; pressSeen.current = false }, 0)
   }, [])
 
   const onClickCapture = useCallback((e: MouseEvent) => {
@@ -44,6 +51,8 @@ export function usePressGuard(settleMs: number = PRESS_SETTLE_MS) {
       disarmSoon()
       return
     }
+    if (!pressSeen.current && sinceShown() >= settleMs) return // assistive activation, no pointer press
+    swallowRef.current?.()
     e.preventDefault() // also cancels the label forwarding the click to its checkbox
     e.stopPropagation()
   }, [disarmSoon])
@@ -52,4 +61,14 @@ export function usePressGuard(settleMs: number = PRESS_SETTLE_MS) {
     () => ({ onPointerDownCapture, onMouseDownCapture, onPointerUpCapture: disarmSoon, onClickCapture }),
     [onPointerDownCapture, onMouseDownCapture, disarmSoon, onClickCapture],
   )
+}
+
+/** False for the settle window after mount, then true. Drives a "not live yet" cue. */
+export function usePressSettled(settleMs: number = PRESS_SETTLE_MS): boolean {
+  const [settled, setSettled] = useState(false)
+  useEffect(() => {
+    const t = setTimeout(() => setSettled(true), settleMs)
+    return () => clearTimeout(t)
+  }, [settleMs])
+  return settled
 }

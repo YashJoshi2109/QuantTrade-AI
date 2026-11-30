@@ -77,6 +77,8 @@ export interface LinkedHolding {
 export interface LinkedHoldingsResponse {
   accounts: LinkedAccount[]
   holdings: LinkedHolding[]
+  /** ISO time of the newest successful sync. Older servers omit it. */
+  as_of?: string | null
   totals: { market_value: number; cash_value: number; by_type: Record<string, number> }
 }
 
@@ -206,6 +208,8 @@ const ERROR_TEXT: Record<string, string> = {
   rate_limited: 'This was synced recently. Please try again in a few minutes.',
   unknown_broker: 'We do not support that brokerage.',
   persist_failed: 'We connected to your broker but could not save the connection. Please try again in a few minutes.',
+  user_limit: 'You have reached the limit of brokerage connections for your account.',
+  beta_only: 'Brokerage connections are in a limited beta. Your account does not have access yet.',
   not_found: 'That connection no longer exists. Refresh the page to see your current connections.',
 }
 
@@ -221,6 +225,21 @@ export function linkedErrorMessage(e: unknown): string {
   }
   if (e instanceof ApiError && e.status === 401) return 'Please sign in to connect a brokerage.'
   return linkedErrorText(null)
+}
+
+/** What the person can do next after a failed step. null: nothing but read the message. */
+export type ErrorAction = 'sign_in' | 'start_again' | 'settings'
+
+/** Codes where retrying the same token or the same step can never work. */
+const START_AGAIN_CODES = new Set(['persist_failed', 'user_limit', 'beta_only', 'slots_full'])
+
+export function linkedErrorAction(e: unknown): ErrorAction | null {
+  if ((e as { status?: unknown })?.status === 401) return 'sign_in'
+  const code = (e as { code?: unknown })?.code
+  if (typeof code !== 'string') return null
+  if (START_AGAIN_CODES.has(code)) return 'start_again'
+  if (code === 'already_linked') return 'settings'
+  return null
 }
 
 /**
@@ -244,7 +263,7 @@ export const CONNECTION_STATUS: Record<string, { label: string; tone: string }> 
 }
 
 export function connectionStatus(status: string): { label: string; tone: string } {
-  return CONNECTION_STATUS[status] ?? { label: status, tone: 'text-fg-secondary' }
+  return CONNECTION_STATUS[status] ?? { label: 'Needs attention', tone: 'text-amber-700 dark:text-amber-400' }
 }
 
 /** True when the backend feature flag is off (every linked route 404s). */
@@ -275,7 +294,7 @@ const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
 export function filterBrokers(brokers: Broker[], query: string): Broker[] {
   const q = squash(query)
   if (!q) return brokers
-  return brokers.filter((b) => squash(b.name).includes(q))
+  return brokers.filter((b) => squash(b.name).includes(q) || squash(b.slug).includes(q))
 }
 
 /** Poll for holdings right after connecting: every 3 s for up to 60 s, until some arrive. */
