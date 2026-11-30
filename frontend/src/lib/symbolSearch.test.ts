@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   classifyKind,
+  normalizeSearchQuery,
   flattenGroups,
   groupSearchResults,
   highlightParts,
@@ -184,5 +185,24 @@ describe('typedTicker', () => {
     expect(typedTicker('BTC-USD')).toBe('BTC-USD')
     expect(typedTicker('apple inc')).toBeNull()
     expect(typedTicker('')).toBeNull()
+  })
+})
+
+describe('normalizeSearchQuery (Postel)', () => {
+  it.each([
+    ['$nvda', 'nvda'],
+    ['  NVDA.  ', 'NVDA'],
+    ['#AAPL', 'AAPL'],
+    ['nvda stock', 'nvda'],
+    ['Apple share price', 'Apple'],
+    ['ＮＶＤＡ', 'NVDA'],
+    ['stock', 'stock'],
+    ['', ''],
+  ])('%j -> %j', (raw, want) => {
+    expect(normalizeSearchQuery(raw)).toBe(want)
+  })
+
+  it('ranks a $-prefixed exact ticker first', () => {
+    expect(matchRank({ symbol: 'NVDA', name: 'NVIDIA Corp' }, '$nvda')).toBe(0)
   })
 })

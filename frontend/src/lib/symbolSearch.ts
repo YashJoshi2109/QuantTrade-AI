@@ -96,9 +96,22 @@ function globalToHit(r: GlobalSearchRow): SearchHit {
   }
 }
 
+/**
+ * Postel's law: accept what people type, search for what they mean.
+ * "$nvda", "  NVDA. ", "nvda stock", "#AAPL" and full-width "ＮＶＤＡ" all become
+ * the plain query. Only decoration is removed; a query that is nothing but a
+ * suffix word ("stock") is left alone.
+ */
+export function normalizeSearchQuery(raw: string): string {
+  let q = (raw ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim()
+  q = q.replace(/^[$#]+\s*/, '').replace(/[.,;:!?]+$/, '').trim()
+  const stripped = q.replace(/\s+(stock|stocks|shares|share price|price|ticker)$/i, '').trim()
+  return stripped || q
+}
+
 /** 0 exact ticker, 1 ticker prefix, 2 name prefix/word, 3 contains, 4 other. */
 export function matchRank(hit: Pick<SearchHit, 'symbol' | 'name'>, query: string): number {
-  const q = query.trim().toUpperCase()
+  const q = normalizeSearchQuery(query).toUpperCase()
   if (!q) return 4
   const sym = hit.symbol.toUpperCase()
   const name = hit.name.toUpperCase()
@@ -167,7 +180,7 @@ export interface HighlightPart {
 
 /** Split `text` around the first case-insensitive occurrence of `query`. */
 export function highlightParts(text: string, query: string): HighlightPart[] {
-  const q = query.trim()
+  const q = normalizeSearchQuery(query)
   if (!text) return []
   if (!q) return [{ text, match: false }]
   const i = text.toLowerCase().indexOf(q.toLowerCase())

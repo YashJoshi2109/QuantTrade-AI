@@ -8,8 +8,27 @@ module.exports = {
     // Class strings shared by desktop + mobile live in lib/ (e.g. lib/toneClasses.ts).
     './src/lib/**/*.{js,ts,jsx,tsx}',
   ],
+  // Hover styles only on devices that can hover, so a tap on a phone never
+  // leaves a button stuck in its hover state (Jakob's law: behave like native).
+  future: { hoverOnlyWhenSupported: true },
   theme: {
     extend: {
+      // Motion tokens (src/lib/motion.ts, --motion-* / --ease-* in globals.css).
+      // The bare `transition` / `duration-*`-less classes now ease in and out on
+      // the shared curve, and every token drops to 0 under reduced motion.
+      transitionTimingFunction: {
+        DEFAULT: 'var(--ease-standard)',
+        standard: 'var(--ease-standard)',
+        exit: 'var(--ease-exit)',
+        emphasized: 'var(--ease-emphasized)',
+      },
+      transitionDuration: {
+        DEFAULT: 'var(--motion-fast)',
+        instant: 'var(--motion-instant)',
+        fast: 'var(--motion-fast)',
+        base: 'var(--motion-base)',
+        slow: 'var(--motion-slow)',
+      },
       fontFamily: {
         sans: ['var(--font-inter)', 'Inter', 'system-ui', 'sans-serif'],
         display: ['var(--font-manrope)', 'Manrope', 'system-ui', 'sans-serif'],

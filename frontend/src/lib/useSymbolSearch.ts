@@ -16,7 +16,7 @@ import { apiUrl } from './api'
 import { throwIfNotOk } from './httpError'
 import { usePersistentState } from './persistentState'
 import { shouldRetryQuery } from './queryPolicy'
-import { parseRecent, pushRecent, type RecentSearch, type SearchHit, type SearchResponse } from './symbolSearch'
+import { normalizeSearchQuery, parseRecent, pushRecent, type RecentSearch, type SearchHit, type SearchResponse } from './symbolSearch'
 
 export const SEARCH_DEBOUNCE_MS = 180
 
@@ -43,7 +43,8 @@ export function symbolSearchKey(q: string) {
 
 /** Debounced search. `settled` is false while the debounce or request is pending. */
 export function useSymbolSearch(query: string, enabled = true) {
-  const debounced = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS)
+  const normalized = normalizeSearchQuery(query)
+  const debounced = useDebouncedValue(normalized, SEARCH_DEBOUNCE_MS)
   const active = enabled && debounced.length > 0
   const q = useQuery<SearchHit[]>({
     queryKey: symbolSearchKey(debounced),
@@ -54,12 +55,12 @@ export function useSymbolSearch(query: string, enabled = true) {
     retry: shouldRetryQuery,
     placeholderData: keepPreviousData,
   })
-  const pending = query.trim() !== debounced || q.isFetching
+  const pending = normalized !== debounced || q.isFetching
   return {
     debouncedQuery: debounced,
     results: active ? q.data ?? [] : [],
     /** True when there is nothing to show yet (first load for this query). */
-    loading: query.trim().length > 0 && pending && !(q.data && q.data.length > 0),
+    loading: normalized.length > 0 && pending && !(q.data && q.data.length > 0),
     pending,
     error: q.error,
   }

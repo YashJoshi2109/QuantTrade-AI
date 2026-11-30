@@ -11,12 +11,44 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
   transition-timing-function: ease !important;
 }
 
-/* Restore snappier transitions on interactive elements */
+/* Restore snappier transitions on interactive elements. Slow in / slow out on
+   the shared curve (tokens below; 0ms under reduced motion). `scale` is listed
+   so the press squash below eases back instead of snapping. */
 button, a, input, textarea, select,
 [role="button"], [role="tab"], [role="menuitem"] {
-  transition-property: background-color, border-color, color, opacity, transform, box-shadow;
-  transition-duration: 150ms;
-  transition-timing-function: ease;
+  transition-property: background-color, border-color, color, opacity, transform, scale, box-shadow;
+  transition-duration: var(--motion-fast, 140ms);
+  transition-timing-function: var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+}
+
+/* Press feedback (squash): every enabled button gives under the pointer within
+   one frame (Doherty: feedback well under 400ms). Uses the individual `scale`
+   property, which composes with Tailwind's `transform` (translate/rotate) rather
+   than overwriting it, so absolutely-centered buttons do not jump. Opt out with
+   data-no-press (drag handles, sliders, text-like links). Press and release
+   both ease on --ease-standard. */
+:where(button, [role="button"], [role="tab"], [role="menuitem"], summary):not(:disabled):not([aria-disabled="true"]):not([data-no-press]):active {
+  scale: 0.97;
+}
+
+/* Fitts's law: on touch screens, icon-only buttons and links get an invisible
+   44x44 hit area centred on the visible icon, without changing layout. :where()
+   keeps specificity at zero so Tailwind's absolute/fixed still win (those are
+   positioned already, which is all ::before needs). Opt in for anything else
+   with .touch-target. */
+@media (pointer: coarse) {
+  :where(button:has(> svg:only-child), a:has(> svg:only-child), .touch-target) {
+    position: relative;
+  }
+  :where(button:has(> svg:only-child), a:has(> svg:only-child), .touch-target)::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    translate: -50% -50%;
+  }
 }
 
 :root {
