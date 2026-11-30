@@ -9,6 +9,8 @@ are never logged.
 import hashlib
 import hmac
 import logging
+import math
+import re
 import threading
 import time
 from typing import Callable
@@ -32,26 +34,76 @@ _NO_TIME_CHECKS = {
 }
 
 
+_KID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
 class WebhookAuthError(Exception):
     """The webhook could not be authenticated."""
 
 
-class PlaidKeyCache:
-    """Caches verification JWKs by kid. Failed lookups are not cached."""
+def _check_kid(kid) -> str:
+    """A kid comes from an unverified header: reject anything odd before any lookup."""
+    if not isinstance(kid, str) or not _KID_RE.fullmatch(kid):
+        raise WebhookAuthError("bad kid")
+    return kid
 
-    def __init__(self, fetch: Callable[[str], dict]):
+
+class PlaidKeyCache:
+    """Caches verification JWKs by kid, guarding Plaid's key endpoint.
+
+    - A cached key is refetched after KEY_TTL; a key Plaid now marks expired is dropped.
+    - A kid whose fetch failed is refused for NEGATIVE_TTL without calling Plaid.
+    - Uncached fetches share one token bucket (FETCHES_PER_MINUTE across all
+      callers); over it, the lookup fails without calling Plaid.
+    """
+
+    KEY_TTL = 24 * 3600
+    NEGATIVE_TTL = 60
+    FETCHES_PER_MINUTE = 10
+
+    def __init__(self, fetch: Callable[[str], dict], *, clock: Callable[[], float] = time.monotonic):
         self._fetch = fetch
-        self._keys: dict[str, dict] = {}
+        self._clock = clock
+        self._keys: dict[str, tuple[float, dict]] = {}  # kid -> (fetched_at, jwk)
+        self._failed: dict[str, float] = {}  # kid -> refused until
+        self._tokens = float(self.FETCHES_PER_MINUTE)
+        self._refilled_at = clock()
         self._lock = threading.Lock()
 
+    def _take_token(self, now: float) -> bool:
+        rate = self.FETCHES_PER_MINUTE / 60.0
+        self._tokens = min(float(self.FETCHES_PER_MINUTE), self._tokens + (now - self._refilled_at) * rate)
+        self._refilled_at = now
+        if self._tokens < 1:
+            return False
+        self._tokens -= 1
+        return True
+
     def get(self, kid: str) -> dict:
+        _check_kid(kid)
+        now = self._clock()
         with self._lock:
-            key = self._keys.get(kid)
-        if key is not None:
-            return key
-        key = self._fetch(kid)
+            cached = self._keys.get(kid)
+            if cached is not None and now - cached[0] < self.KEY_TTL:
+                return cached[1]
+            if self._failed.get(kid, 0.0) > now:
+                raise WebhookAuthError("key recently unavailable")
+            if not self._take_token(now):
+                raise WebhookAuthError("key fetch rate limited")
+        try:
+            key = self._fetch(kid)
+        except Exception:
+            with self._lock:
+                self._keys.pop(kid, None)
+                for k in [k for k, until in self._failed.items() if until <= now]:
+                    del self._failed[k]
+                self._failed[kid] = now + self.NEGATIVE_TTL
+            raise
         with self._lock:
-            self._keys[kid] = key
+            if isinstance(key, dict) and key.get("expired_at") is None:
+                self._keys[kid] = (now, key)
+            else:
+                self._keys.pop(kid, None)  # expired or unusable: never served from cache
         return key
 
 
@@ -90,18 +142,18 @@ def verify_plaid_webhook(
         header = jwt.get_unverified_header(jwt_header)
         if header.get("alg") != "ES256":
             raise WebhookAuthError("unexpected alg")
-        kid = header.get("kid")
-        if not kid or not isinstance(kid, str):
-            raise WebhookAuthError("missing kid")
+        kid = _check_kid(header.get("kid"))
         try:
             jwk = key_lookup(kid)
+        except WebhookAuthError:
+            raise
         except Exception as exc:
             raise WebhookAuthError("key lookup failed") from exc
         if not isinstance(jwk, dict) or jwk.get("expired_at") is not None:
             raise WebhookAuthError("verification key unusable")
         claims = jwt.decode(jwt_header, jwk, algorithms=["ES256"], options=_NO_TIME_CHECKS)
         iat = claims.get("iat")
-        if isinstance(iat, bool) or not isinstance(iat, (int, float)):
+        if isinstance(iat, bool) or not isinstance(iat, (int, float)) or not math.isfinite(iat):
             raise WebhookAuthError("missing iat")
         if iat < now - MAX_SKEW_SECONDS or iat > now + MAX_SKEW_SECONDS:
             raise WebhookAuthError("iat out of window")

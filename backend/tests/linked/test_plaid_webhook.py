@@ -154,9 +154,18 @@ def test_key_cached_by_kid(keypair):
     assert calls == ["k1"]
 
 
-def test_key_failure_not_cached(keypair):
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def test_key_failure_negative_cached_for_60s(keypair):
     _, jwk = keypair
     state = {"n": 0}
+    clock = Clock()
 
     def fetch(kid):
         state["n"] += 1
@@ -164,11 +173,108 @@ def test_key_failure_not_cached(keypair):
             raise RuntimeError("transient")
         return jwk
 
-    cache = PlaidKeyCache(fetch)
+    cache = PlaidKeyCache(fetch, clock=clock)
     with pytest.raises(RuntimeError):
         cache.get("k1")
+    clock.t += 59
+    with pytest.raises(WebhookAuthError):
+        cache.get("k1")
+    assert state["n"] == 1  # refused without calling Plaid
+    clock.t += 2
     assert cache.get("k1") == jwk
     assert state["n"] == 2
+
+
+@pytest.mark.parametrize("kid", ["", "a" * 65, "k 1", "k/1", "../x", "k1\n", None, 5])
+def test_bad_kid_rejected_before_lookup(keypair, kid):
+    calls = []
+    cache = PlaidKeyCache(lambda k: calls.append(k) or {}, clock=Clock())
+    with pytest.raises(WebhookAuthError):
+        cache.get(kid)
+    assert calls == []
+
+
+@pytest.mark.parametrize("kid", ["a" * 65, "k 1", "k/1"])
+def test_bad_kid_in_header_rejected_before_lookup(keypair, kid):
+    pem, jwk = keypair
+    calls = []
+    with pytest.raises(WebhookAuthError):
+        verify_plaid_webhook(BODY, _sign(pem, kid=kid), key_lookup=lambda k: calls.append(k) or jwk, now=NOW)
+    assert calls == []
+
+
+def test_good_kid_shapes_accepted(keypair):
+    cache = PlaidKeyCache(lambda k: {"expired_at": None}, clock=Clock())
+    for kid in ("k1", "a" * 64, "6c5516e1-92dc-479e-a8ff-5a51992e0001", "A.b_c-9"):
+        assert cache.get(kid) == {"expired_at": None}
+
+
+def test_uncached_fetches_share_a_global_bucket():
+    clock = Clock()
+    calls = []
+    cache = PlaidKeyCache(lambda k: calls.append(k) or {"expired_at": None}, clock=clock)
+    for i in range(10):
+        cache.get(f"kid{i}")
+    with pytest.raises(WebhookAuthError):
+        cache.get("kid10")
+    assert len(calls) == 10
+    assert cache.get("kid3") == {"expired_at": None}  # cached keys are not limited
+    clock.t += 6  # one token refills every 6 s
+    cache.get("kid10")
+    assert len(calls) == 11
+    with pytest.raises(WebhookAuthError):
+        cache.get("kid11")
+
+
+def test_failed_fetches_spend_bucket_tokens():
+    clock = Clock()
+    calls = []
+
+    def fetch(kid):
+        calls.append(kid)
+        raise RuntimeError("no such key")
+
+    cache = PlaidKeyCache(fetch, clock=clock)
+    for i in range(10):
+        with pytest.raises(RuntimeError):
+            cache.get(f"forged{i}")
+    with pytest.raises(WebhookAuthError):
+        cache.get("forged10")
+    assert len(calls) == 10
+
+
+def test_cached_key_refetched_after_24h_and_dropped_when_expired():
+    clock = Clock()
+    answers = [{"kid": "k1", "expired_at": None}, {"kid": "k1", "expired_at": 1700000000},
+               {"kid": "k1", "expired_at": 1700000000}]
+    calls = []
+
+    def fetch(kid):
+        calls.append(kid)
+        return answers[len(calls) - 1]
+
+    cache = PlaidKeyCache(fetch, clock=clock)
+    assert cache.get("k1")["expired_at"] is None
+    clock.t += 24 * 3600 - 1
+    assert cache.get("k1")["expired_at"] is None
+    assert len(calls) == 1
+    clock.t += 2
+    assert cache.get("k1")["expired_at"] == 1700000000  # refetched, now expired
+    assert cache.get("k1")["expired_at"] == 1700000000  # not served from cache
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("iat", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_iat_rejected(keypair, iat):
+    from app.services.linked import plaid_webhook as pw
+    _, jwk = keypair
+    orig = pw.jwt.decode
+    try:
+        pw.jwt.decode = lambda *a, **k: {"iat": iat, "request_body_sha256": hashlib.sha256(BODY).hexdigest()}
+        with pytest.raises(WebhookAuthError):
+            verify_plaid_webhook(BODY, _sign(keypair[0]), key_lookup=_lookup(jwk), now=NOW)
+    finally:
+        pw.jwt.decode = orig
 
 
 def test_default_key_lookup_is_callable():
