@@ -28,7 +28,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
 
-from app.services.copilot import composer, planner, route_log, router as copilot_router, site_kb, site_tools
+from app.db import database
+from app.services.copilot import composer, linked_tools, planner, route_log, router as copilot_router, site_kb, site_tools
 from app.services.copilot import actions as ui_actions
 from app.services.copilot.context_pack import build_pack
 from app.services.copilot.memory import ConversationMemory, InMemoryStore
@@ -420,6 +421,8 @@ class CopilotEngine:
         if site:
             tier_now = _ctx.tier if _ctx else None
             tool_extra.update(site_tools.site_plugins(lambda: self._account(req.user_id, tier_now)))
+        elif req.user_id and database.SessionLocal is not None:
+            tool_extra.update(linked_tools.linked_plugins(req.user_id, database.SessionLocal))
         executor = ToolExecutor(self.sources, registry, self.resolver, packs, pack_builder,
                                 timeout_s=planner.DEEP_TOOL_TIMEOUT_S if deep else None,
                                 extra=tool_extra)
