@@ -12,7 +12,9 @@ import logging
 from datetime import date, datetime, timezone
 
 from app.config import settings
-from app.services.linked.types import NormalizedAccount, NormalizedHolding, NormalizedTransaction
+from app.services.linked.types import (
+    CURRENCY_LEN, NormalizedAccount, NormalizedHolding, NormalizedTransaction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +87,7 @@ def _code(value) -> str | None:
     """A currency arrives either as a code string or as an object with ``code``."""
     if isinstance(value, dict):
         value = value.get("code")
-    return str(value).upper()[:3] if value else None
+    return str(value).upper()[:CURRENCY_LEN] if value else None
 
 
 def _ticker(inst) -> str | None:

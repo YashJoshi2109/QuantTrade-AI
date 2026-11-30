@@ -7,6 +7,21 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Protocol
 
+# Lengths of the bounded string columns in models.py. Every normalized row is
+# clipped to them on construction, so a long provider value cannot fail a sync.
+CURRENCY_LEN = 16  # Plaid unofficial codes can be 4+ letters (USDT, DOGE)
+_ACCOUNT_LENGTHS = {"provider_account_id": 255, "name": 255, "type": 50, "subtype": 50, "currency": CURRENCY_LEN}
+_HOLDING_LENGTHS = {"security_type": 20, "symbol": 32, "display_name": 255, "currency": CURRENCY_LEN,
+                    "option_underlying": 32, "option_type": 10}
+_TXN_LENGTHS = {"provider_txn_id": 255, "type": 20, "subtype": 50, "symbol": 32, "currency": CURRENCY_LEN}
+
+
+def _clip(row, lengths: dict[str, int]) -> None:
+    for name, limit in lengths.items():
+        value = getattr(row, name)
+        if isinstance(value, str) and len(value) > limit:
+            object.__setattr__(row, name, value[:limit])
+
 if TYPE_CHECKING:
     from app.services.linked.catalog import BrokerEntry
     from app.services.linked.models import LinkedConnection
@@ -21,6 +36,9 @@ class NormalizedAccount:
     currency: str | None = None
     cash_value: float | None = None
     total_value: float | None = None
+
+    def __post_init__(self):
+        _clip(self, _ACCOUNT_LENGTHS)
 
 
 @dataclass(frozen=True)
@@ -40,6 +58,9 @@ class NormalizedHolding:
     option_expiry: date | None = None
     as_of: datetime | None = None
 
+    def __post_init__(self):
+        _clip(self, _HOLDING_LENGTHS)
+
 
 @dataclass(frozen=True)
 class NormalizedTransaction:
@@ -53,6 +74,9 @@ class NormalizedTransaction:
     price: float | None = None
     amount: float | None = None
     currency: str | None = None
+
+    def __post_init__(self):
+        _clip(self, _TXN_LENGTHS)
 
 
 class LinkedProvider(Protocol):

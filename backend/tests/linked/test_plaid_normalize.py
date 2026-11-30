@@ -160,6 +160,33 @@ def test_link_token_omits_empty_webhook_and_redirect(monkeypatch):
     assert "webhook" not in d and "redirect_uri" not in d
 
 
+def test_link_token_preselects_catalog_institution():
+    client = FakeClient()
+    PlaidProvider(client=client).create_link("42", broker=get_broker("fidelity"))
+    assert client.link_req.to_dict()["institution_id"] == "ins_12"
+    client = FakeClient()
+    PlaidProvider(client=client).create_link("42", broker=get_broker("vanguard"))  # no catalog id
+    assert "institution_id" not in client.link_req.to_dict()
+
+
+def test_link_token_retries_without_institution_when_rejected():
+    class Rejects(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.reqs = []
+
+        def link_token_create(self, req):
+            self.reqs.append(req.to_dict())
+            if "institution_id" in self.reqs[-1]:
+                raise PlaidError("INVALID_FIELD", "institution_id", 400)
+            return super().link_token_create(req)
+
+    client = Rejects()
+    out = PlaidProvider(client=client).create_link("42", broker=get_broker("fidelity"))
+    assert out == {"link_token": "link-sandbox-abc"}
+    assert [("institution_id" in r) for r in client.reqs] == [True, False]
+
+
 def test_link_token_update_mode(monkeypatch):
     from cryptography.fernet import Fernet
     monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", Fernet.generate_key().decode())
@@ -168,7 +195,10 @@ def test_link_token_update_mode(monkeypatch):
     PlaidProvider(client=client).create_link("42", broker=get_broker("fidelity"), update_for=conn)
     d = client.link_req.to_dict()
     assert d["access_token"] == "access-sandbox-secret"
-    assert "products" not in d
+    assert "products" not in d and "institution_id" not in d
+    client = FakeClient()
+    PlaidProvider(client=client).create_link("42", broker=None, update_for=conn)
+    assert client.link_req.to_dict()["access_token"] == "access-sandbox-secret"
 
 
 class PagedClient:

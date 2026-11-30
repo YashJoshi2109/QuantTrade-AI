@@ -40,9 +40,25 @@ BROKERS: tuple[BrokerEntry, ...] = (
 
 _BY_SLUG = {b.slug: b for b in BROKERS}
 
+# Stored as LinkedConnection.broker_slug when the institution the user linked
+# is not a catalog broker (Plaid lets the user pick any institution).
+OTHER_SLUG = "other"
 
-def get_broker(slug: str) -> BrokerEntry | None:
-    return _BY_SLUG.get(slug)
+
+def get_broker(slug: str | None) -> BrokerEntry | None:
+    return _BY_SLUG.get(slug) if slug else None
+
+
+def catalog_institution_id(broker: BrokerEntry, provider: str) -> str | None:
+    """The id a provider uses for this broker, when the catalog knows it."""
+    return broker.plaid_institution_id if provider == "plaid" else broker.snaptrade_slug
+
+
+def broker_for_institution(provider: str, institution_id: str | None) -> BrokerEntry | None:
+    """The catalog broker whose provider id is ``institution_id``, or None."""
+    if not institution_id:
+        return None
+    return next((b for b in BROKERS if catalog_institution_id(b, provider) == institution_id), None)
 
 
 def route_broker(slug: str, *, snaptrade_enabled: bool, slots_left: dict[str, int]) -> Provider | None:

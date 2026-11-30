@@ -53,7 +53,7 @@ class LinkedAccount(Base):
     name = Column(String(255))
     type = Column(String(50))
     subtype = Column(String(50))
-    currency = Column(String(3))
+    currency = Column(String(16))  # 4+ letter crypto codes (USDT, DOGE)
     cash_value = Column(Float)
     total_value = Column(Float)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now(), server_default=func.now())
@@ -76,7 +76,7 @@ class LinkedHolding(Base):
     price = Column(Float)
     market_value = Column(Float)
     cost_basis = Column(Float)
-    currency = Column(String(3))
+    currency = Column(String(16))  # 4+ letter crypto codes (USDT, DOGE)
     option_underlying = Column(String(32))
     option_type = Column(String(10))
     option_strike = Column(Float)
@@ -103,7 +103,7 @@ class LinkedTransaction(Base):
     quantity = Column(Float)
     price = Column(Float)
     amount = Column(Float)
-    currency = Column(String(3))
+    currency = Column(String(16))  # 4+ letter crypto codes (USDT, DOGE)
 
     account = relationship("LinkedAccount", back_populates="transactions")
 

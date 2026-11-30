@@ -1,4 +1,4 @@
-from app.services.linked.catalog import BROKERS, get_broker, route_broker
+from app.services.linked.catalog import BROKERS, broker_for_institution, get_broker, route_broker
 
 OPEN = {"plaid": 5, "snaptrade": 10**9}
 
@@ -66,3 +66,11 @@ def test_prefer_snaptrade_set():
     pref = {b.slug for b in BROKERS if b.prefer == "snaptrade"}
     assert pref == {"robinhood", "interactive-brokers", "webull", "public", "tastytrade",
                     "coinbase", "wealthsimple", "questrade"}
+
+
+def test_broker_for_institution():
+    assert broker_for_institution("plaid", "ins_12").slug == "fidelity"
+    assert broker_for_institution("plaid", "ins_tartan") is None
+    assert broker_for_institution("plaid", None) is None
+    assert broker_for_institution("snaptrade", "ROBINHOOD").slug == "robinhood"
+    assert broker_for_institution("snaptrade", "ins_12") is None

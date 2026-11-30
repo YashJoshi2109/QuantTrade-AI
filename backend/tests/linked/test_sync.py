@@ -233,3 +233,17 @@ def test_sync_all_retries_error_skips_login_required(db):
     db.refresh(lr)
     assert err.status == "active" and err.last_error_code is None
     assert lr.status == "login_required"
+
+
+def test_sync_removes_previously_stored_non_investment_accounts(db):
+    """Rows stored before the investment-only filter (checking, credit) go on the next sync."""
+    from app.services.linked.models import LinkedAccount, LinkedHolding
+    from app.services.linked.sync import sync_connection
+    c = _conn(db)
+    c.accounts.append(LinkedAccount(provider_account_id="chk", name="Checking", type="depository",
+                                    cash_value=5000.0, holdings=[LinkedHolding(symbol="CUR:USD")]))
+    db.commit()
+    assert sync_connection(db, c.id, provider=FakeProvider()).status == "active"
+    rows = db.execute(select(LinkedAccount.provider_account_id)).scalars().all()
+    assert rows == ["a1"]
+    assert _count(db, LinkedHolding) == 2

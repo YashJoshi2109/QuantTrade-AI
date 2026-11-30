@@ -25,7 +25,9 @@ from app.middleware.rate_limit import client_ip
 from app.config import settings
 from app.db.database import get_db
 from app.services.linked import crypto
-from app.services.linked.catalog import BROKERS, get_broker, route_broker
+from app.services.linked.catalog import (
+    BROKERS, OTHER_SLUG, broker_for_institution, catalog_institution_id, get_broker, route_broker,
+)
 from app.services.linked.delete import remove_connection
 from app.services.linked.models import (
     LinkConsent, LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
@@ -122,6 +124,21 @@ async def _set_once(request: Request, key: str, ttl: int) -> bool:
     return _local_count(key, ttl) == 1
 
 
+async def _clear_key(request: Request, key: str) -> None:
+    """Release a key taken by _set_once (Redis and the process-local fallback)."""
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            await _redis_call(redis.delete(key))
+        except Exception as exc:
+            logger.warning("linked rate-limit redis error code=%s", type(exc).__name__)
+    _local_hits.pop(key, None)
+
+
+def _sync_key(connection_id: str) -> str:
+    return f"linked:sync:{connection_id}"
+
+
 async def _within_limit(request: Request, key: str, limit: int, window: int) -> bool:
     redis = getattr(request.app.state, "redis", None)
     if redis is not None:
@@ -176,7 +193,9 @@ class ConsentIn(BaseModel):
 
 
 class LinkIn(BaseModel):
-    broker_slug: str = Field(min_length=1, max_length=100)
+    # Required for a new link; ignored in update mode (connection_id set),
+    # where the stored connection decides the provider and institution.
+    broker_slug: str | None = Field(default=None, max_length=100)
     connection_id: str | None = None
 
 
@@ -231,6 +250,7 @@ class AccountOut(BaseModel):
 
 class HoldingOut(BaseModel):
     account_id: str
+    institution_name: str | None  # display name only, tells two connections apart
     symbol: str | None
     display_name: str | None
     security_type: str
@@ -273,15 +293,32 @@ class TransactionOut(BaseModel):
 
 # ---- routes ----------------------------------------------------------------
 
+def _linked_broker(provider: str, institution_id: str | None, broker_slug: str | None):
+    """The catalog broker a stored connection really is, or None.
+
+    The institution id decides. A stored slug counts only for a broker the
+    catalog has no id for (so a legacy row whose picked broker differs from the
+    institution actually linked does not mark that broker), and "other" never does.
+    """
+    broker = broker_for_institution(provider, institution_id)
+    if broker is None and broker_slug != OTHER_SLUG:
+        candidate = get_broker(broker_slug)
+        if candidate is not None and catalog_institution_id(candidate, provider) is None:
+            broker = candidate
+    return broker
+
+
 @router.get("/brokers", response_model=list[BrokerOut])
 def list_brokers(user=Depends(require_auth), db: Session = Depends(get_db)):
     left = _all_slots_left(db)
-    linked = {
-        slug: prov for slug, prov in db.execute(
-            select(LinkedConnection.broker_slug, LinkedConnection.provider)
-            .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending")
-        ).all() if slug
-    }
+    linked: dict[str, str] = {}
+    for prov, inst, slug in db.execute(
+        select(LinkedConnection.provider, LinkedConnection.institution_id, LinkedConnection.broker_slug)
+        .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending")
+    ).all():
+        broker = _linked_broker(prov, inst, slug)
+        if broker is not None:
+            linked.setdefault(broker.slug, prov)
     out = []
     for b in BROKERS:
         routed = route_broker(b.slug, snaptrade_enabled=settings.SNAPTRADE_ENABLED, slots_left=left)
@@ -303,33 +340,46 @@ def record_consent(body: ConsentIn, request: Request, user=Depends(require_auth)
 
 
 @router.post("/link", response_model=LinkOut)
-def create_link(
+async def create_link(
     body: LinkIn,
+    request: Request,
     user=Depends(require_auth),
     db: Session = Depends(get_db),
     plaid: PlaidProvider = Depends(get_plaid_provider),
     snaptrade: SnapTradeProvider = Depends(get_snaptrade_provider),
 ):
-    broker = get_broker(body.broker_slug)
-    if broker is None:
-        raise _err(404, "unknown_broker", "That brokerage is not supported.")
+    out = await run_in_threadpool(_issue_link, body, user.id, db, plaid, snaptrade)
+    if body.connection_id is not None:
+        # The user is repairing this connection: the sync that follows must not
+        # be blocked by a cooldown taken while it was broken.
+        await _clear_key(request, _sync_key(body.connection_id))
+    return out
 
+
+def _issue_link(body: LinkIn, user_id: int, db: Session, plaid, snaptrade) -> LinkOut:
     update_for = None
     if body.connection_id is not None:
-        update_for = _own_connection(db, body.connection_id, user.id)
+        # Update mode needs only the connection; its stored slug may be "other"
+        # or not match the institution, so the broker comes from the row.
+        update_for = _own_connection(db, body.connection_id, user_id)
         provider = update_for.provider
+        broker = (broker_for_institution(provider, update_for.institution_id)
+                  or get_broker(update_for.broker_slug))
     else:
+        broker = get_broker(body.broker_slug)
+        if broker is None:
+            raise _err(404, "unknown_broker", "That brokerage is not supported.")
         provider = route_broker(
             broker.slug, snaptrade_enabled=settings.SNAPTRADE_ENABLED, slots_left=_all_slots_left(db)
         )
         if provider is None:
             raise _err(409, "slots_full", "Connections for this brokerage are full right now.")
 
-    if provider == "snaptrade" and (not settings.SNAPTRADE_ENABLED or broker.snaptrade_slug is None):
+    if provider == "snaptrade" and (not settings.SNAPTRADE_ENABLED or broker is None or broker.snaptrade_slug is None):
         raise _err(409, "provider_unavailable", "This brokerage cannot be linked yet.")
     if provider not in ("plaid", "snaptrade"):
         raise _err(409, "provider_unavailable", "This brokerage cannot be linked yet.")
-    if not _has_consent(db, user.id, provider):
+    if not _has_consent(db, user_id, provider):
         raise _err(428, "consent_required", "Please accept the connection terms first.")
 
     if update_for is None:
@@ -341,7 +391,7 @@ def create_link(
             same_broker = LinkedConnection.broker_slug == broker.slug
         dup = db.execute(
             select(LinkedConnection.id).where(
-                LinkedConnection.user_id == user.id, LinkedConnection.provider == provider, same_broker,
+                LinkedConnection.user_id == user_id, LinkedConnection.provider == provider, same_broker,
             ).limit(1)
         ).first()
         if dup is not None:
@@ -349,10 +399,10 @@ def create_link(
 
     try:
         if provider == "snaptrade":
-            _, secret = ensure_user(db, snaptrade, user.id)
-            result = snaptrade.create_link(user.id, broker=broker, update_for=update_for, user_secret=secret)
+            _, secret = ensure_user(db, snaptrade, user_id)
+            result = snaptrade.create_link(user_id, broker=broker, update_for=update_for, user_secret=secret)
         else:
-            result = plaid.create_link(user.id, broker=broker, update_for=update_for)
+            result = plaid.create_link(user_id, broker=broker, update_for=update_for)
     except Exception as exc:
         db.rollback()
         logger.warning("linked create_link error code=%s", getattr(exc, "code", None) or type(exc).__name__)
@@ -432,6 +482,9 @@ def plaid_exchange(
     except IntegrityError:
         db.rollback()
         raise _err(409, "slots_full_retry", "Please try again.")
+    # The institution the user actually linked decides the stored broker; the
+    # pick in our list is only where Link opened.
+    linked_broker = broker_for_institution("plaid", body.institution_id)
     placeholder_id = str(uuid.uuid4())
     try:
         db.add(LinkedConnection(
@@ -442,7 +495,7 @@ def plaid_exchange(
             credential_enc="",
             institution_id=body.institution_id,
             institution_name=body.institution_name,
-            broker_slug=body.broker_slug,
+            broker_slug=linked_broker.slug if linked_broker else OTHER_SLUG,
             status="pending",
         ))
         db.flush()
@@ -611,9 +664,18 @@ async def sync_now(
 ):
     conn = await run_in_threadpool(_own_connection, db, connection_id, user.id)
     provider = _provider_for(conn, plaid, snaptrade)
-    if not await _set_once(request, f"linked:sync:{connection_id}", SYNC_COOLDOWN_SECONDS):
+    key = _sync_key(connection_id)
+    if not await _set_once(request, key, SYNC_COOLDOWN_SECONDS):
         raise _err(429, "rate_limited", "This connection was synced recently. Try again in a few minutes.")
-    result = await run_in_threadpool(sync_connection, db, connection_id, provider=provider)
+    # The cooldown stays only after a successful sync of an active connection,
+    # so a user who has just repaired a broken one can retry at once.
+    kept = False
+    try:
+        result = await run_in_threadpool(sync_connection, db, connection_id, provider=provider)
+        kept = result.status == "active"
+    finally:
+        if not kept:
+            await _clear_key(request, key)
     return SyncOut(holdings=result.holdings, transactions=result.transactions, status=result.status)
 
 
@@ -635,11 +697,14 @@ def delete_connection(
 
 @router.get("/holdings", response_model=HoldingsOut)
 def get_holdings(user=Depends(require_auth), db: Session = Depends(get_db)):
-    accounts = db.execute(
-        select(LinkedAccount).join(LinkedConnection, LinkedConnection.id == LinkedAccount.connection_id)
+    pairs = db.execute(
+        select(LinkedAccount, LinkedConnection.institution_name)
+        .join(LinkedConnection, LinkedConnection.id == LinkedAccount.connection_id)
         .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending")
         .order_by(LinkedAccount.name)
-    ).scalars().all()
+    ).all()
+    accounts = [a for a, _ in pairs]
+    institution_of = {a.id: name for a, name in pairs}
     ids = [a.id for a in accounts]
     holdings = db.execute(
         select(LinkedHolding).where(LinkedHolding.account_id.in_(ids)).order_by(LinkedHolding.market_value.desc())
@@ -657,7 +722,7 @@ def get_holdings(user=Depends(require_auth), db: Session = Depends(get_db)):
         ],
         holdings=[
             HoldingOut(
-                account_id=h.account_id, symbol=h.symbol, display_name=h.display_name,
+                account_id=h.account_id, institution_name=institution_of.get(h.account_id), symbol=h.symbol, display_name=h.display_name,
                 security_type=h.security_type, quantity=h.quantity, price=h.price,
                 market_value=h.market_value, cost_basis=h.cost_basis, currency=h.currency,
                 option_underlying=h.option_underlying, option_type=h.option_type,

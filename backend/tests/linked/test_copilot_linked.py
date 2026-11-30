@@ -44,11 +44,11 @@ def factory():
     return maker
 
 
-def _conn(db, user_id, status="active", inst="ins_1"):
+def _conn(db, user_id, status="active", inst="ins_1", synced=None):
     from app.services.linked.models import LinkedConnection
     c = LinkedConnection(user_id=user_id, provider="plaid", provider_item_id=f"item-{user_id}-{inst}",
                          credential_enc="sealed", institution_id=inst,
-                         institution_name="Secret Brokerage Inc", status=status)
+                         institution_name="Secret Brokerage Inc", status=status, last_synced_at=synced)
     db.add(c)
     db.flush()
     return c
@@ -63,10 +63,10 @@ def _acct(db, conn, name="Joint Brokerage 1234", cash=100.0):
     return a
 
 
-def _hold(db, acct, symbol, mv, qty=1.0, cost=None, name=None, typ="equity"):
+def _hold(db, acct, symbol, mv, qty=1.0, cost=None, name=None, typ="equity", as_of=AS_OF):
     from app.services.linked.models import LinkedHolding
     db.add(LinkedHolding(account_id=acct.id, symbol=symbol, display_name=name or f"{symbol} Inc",
-                         security_type=typ, quantity=qty, market_value=mv, cost_basis=cost, as_of=AS_OF))
+                         security_type=typ, quantity=qty, market_value=mv, cost_basis=cost, as_of=as_of))
 
 
 def _call(factory, user_id):
@@ -85,7 +85,7 @@ def test_tool_returns_only_current_users_holdings(factory):
     facts, payload = _call(factory, 1)
     assert [h["symbol"] for h in payload["holdings"]] == ["AAPL"]
     assert "TSLA" not in json.dumps(payload)
-    assert [f.id for f in facts] == ["linked:AAPL"]
+    assert [f.id for f in facts if f.kind == "linked_holding"] == ["linked:AAPL"]
 
 
 def test_tool_payload_excludes_account_names_and_ids(factory):
@@ -220,3 +220,32 @@ def test_pending_placeholder_is_not_connected(factory):
     facts, payload = _call(factory, 1)
     assert payload["connected"] is False and payload["holdings"] == []
     assert facts == []
+
+
+def test_quoted_totals_are_grounded(factory):
+    from app.services.copilot.postcheck import run_postcheck
+    db = factory()
+    a = _acct(db, _conn(db, 1), cash=150.25)
+    _hold(db, a, "AAPL", 300.0)
+    _hold(db, a, "MSFT", 512.34)
+    db.commit()
+    db.close()
+    ex = tools.ToolExecutor(None, FactRegistry(), None, {}, None, extra=linked_tools.linked_plugins(1, factory))
+    asyncio.run(ex.run("get_my_linked_holdings", {}))
+    totals = ex.registry.get("linked:totals")
+    assert (totals.market_value, totals.cash_value, totals.positions) == (812.34, 150.25, 2)
+    text = "Your linked holdings are worth $812.34 in total, with $150.25 in cash."
+    assert "(unverified)" not in run_postcheck(text, ex.registry).text
+    assert "(unverified)" in run_postcheck("They are worth $999.99.", ex.registry).text
+
+
+def test_as_of_falls_back_to_last_sync_not_now(factory):
+    synced = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    db = factory()
+    a = _acct(db, _conn(db, 1, synced=synced))
+    _hold(db, a, "AAPL", 300.0, as_of=None)
+    db.commit()
+    db.close()
+    facts, payload = _call(factory, 1)
+    assert payload["as_of"] is not None and payload["as_of"].startswith("2026-11-20T14:00")
+    assert all(f.as_of == payload["as_of"] for f in facts)

@@ -30,6 +30,9 @@ _SECURITY_TYPES = {
 }
 
 
+# Plaid account types that hold securities ("brokerage" is the legacy name).
+_INVESTMENT_ACCOUNT_TYPES = ("investment", "brokerage")
+
 _FALLBACK_CODE = "PLAID_ERROR"
 
 
@@ -96,6 +99,10 @@ def _effective_value(h: dict) -> float | None:
 
 
 def normalize_holdings(resp: dict) -> tuple[list[NormalizedAccount], list[NormalizedHolding]]:
+    """Only investment accounts are kept: an Item can also carry checking,
+    credit and loan accounts, which are not holdings and would inflate cash."""
+    kept = [a for a in resp.get("accounts") or [] if a.get("type") in _INVESTMENT_ACCOUNT_TYPES]
+    kept_ids = {a["account_id"] for a in kept}
     securities = {s["security_id"]: s for s in resp.get("securities") or []}
     cash: dict[str, float] = {}
     totals: dict[str, float] = {}
@@ -103,6 +110,8 @@ def normalize_holdings(resp: dict) -> tuple[list[NormalizedAccount], list[Normal
 
     for h in resp.get("holdings") or []:
         acct = h["account_id"]
+        if acct not in kept_ids:
+            continue
         sec = securities.get(h.get("security_id")) or {}
         value = _effective_value(h)
         if value is not None:
@@ -133,7 +142,7 @@ def normalize_holdings(resp: dict) -> tuple[list[NormalizedAccount], list[Normal
         ))
 
     accounts = []
-    for a in resp.get("accounts") or []:
+    for a in kept:
         bal = a.get("balances") or {}
         aid = a["account_id"]
         accounts.append(NormalizedAccount(
@@ -241,6 +250,18 @@ class PlaidProvider:
             kwargs["webhook"] = settings.PLAID_WEBHOOK_URL
         if settings.PLAID_REDIRECT_URI:
             kwargs["redirect_uri"] = settings.PLAID_REDIRECT_URI
+        # Open Link on the picked broker when the catalog knows its id (never in
+        # update mode: the Item already fixes the institution). If Plaid refuses
+        # the id, fall back to the normal institution search; no slot is involved.
+        institution_id = broker.plaid_institution_id if (broker and update_for is None) else None
+        if institution_id:
+            try:
+                resp = self._call("link_token_create", LinkTokenCreateRequest(**kwargs, institution_id=institution_id))
+                return {"link_token": resp["link_token"]}
+            except PlaidError as exc:
+                if not exc.is_definitive_rejection:
+                    raise
+                logger.warning("plaid link preselect rejected code=%s", exc.code)
         resp = self._call("link_token_create", LinkTokenCreateRequest(**kwargs))
         return {"link_token": resp["link_token"]}
 

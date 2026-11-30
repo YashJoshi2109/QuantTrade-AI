@@ -27,9 +27,10 @@ class FakePlaid:
         self.link_calls = []
         self.removed = []
         self.exchange_error = None
+        self.holdings_error = None
 
     def create_link(self, user_id, *, broker, update_for=None):
-        self.link_calls.append((user_id, broker.slug, update_for))
+        self.link_calls.append((user_id, broker.slug if broker else None, update_for))
         return {"link_token": "link-sandbox-abc"}
 
     def exchange(self, public_token):
@@ -39,6 +40,8 @@ class FakePlaid:
         return RAW_TOKEN, f"item-{len(self.exchanged)}"
 
     def fetch_holdings(self, credential):
+        if self.holdings_error:
+            raise self.holdings_error
         return [], []
 
     def fetch_transactions(self, credential, start, end):
@@ -118,14 +121,14 @@ def _exchange(c, headers=None, **over):
     return c.post("/api/v1/linked/plaid/exchange", json={**EXCH, **over}, headers=headers or c.a)
 
 
-def _seed_conn(c, user_id=1, inst="ins_12", item="item-seed", slug="fidelity"):
+def _seed_conn(c, user_id=1, inst="ins_12", item="item-seed", slug="fidelity", status="active", name="Fidelity"):
     from app.services.linked.models import (
         LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
     )
     s = c.SL()
     conn = LinkedConnection(user_id=user_id, provider="plaid", provider_item_id=item,
                             credential_enc=crypto.seal("tok-secret"), institution_id=inst,
-                            institution_name="Fidelity", broker_slug=slug)
+                            institution_name=name, broker_slug=slug, status=status)
     conn.accounts.append(LinkedAccount(
         provider_account_id="acct-secret-1", name="Brokerage", type="investment", currency="USD",
         cash_value=100.0, total_value=1100.0,
@@ -238,7 +241,36 @@ def test_update_mode_other_users_connection_404(env):
     assert env.fake.link_calls == []
 
 
+@pytest.mark.parametrize("slug", [None, "other", "nope"])
+def test_update_mode_needs_no_known_broker_slug(env, slug):
+    _consent(env)
+    cid = _seed_conn(env, inst="ins_tartan", slug="other")
+    body = {"connection_id": cid} if slug is None else {"broker_slug": slug, "connection_id": cid}
+    r = env.post("/api/v1/linked/link", json=body, headers=env.a)
+    assert r.status_code == 200, r.text
+    assert env.fake.link_calls[-1][2].id == cid
+
+
+def test_new_link_still_needs_known_broker(env):
+    _consent(env)
+    assert env.post("/api/v1/linked/link", json={}, headers=env.a).json()["detail"]["code"] == "unknown_broker"
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "other"}, headers=env.a)
+    assert r.status_code == 404 and r.json()["detail"]["code"] == "unknown_broker"
+
+
 # ---- brokers --------------------------------------------------------------
+
+@pytest.mark.parametrize("inst,slug,linked", [
+    ("ins_tartan", "fidelity", set()),        # legacy row: picked Fidelity, linked another bank
+    ("ins_12", "other", {"fidelity"}),        # catalog institution id wins over the slug
+    ("ins_vg", "vanguard", {"vanguard"}),     # broker without a catalog id matches by slug
+    ("ins_tartan", "other", set()),           # "other" never marks a broker
+])
+def test_brokers_linked_by_institution(env, inst, slug, linked):
+    _seed_conn(env, inst=inst, slug=slug)
+    rows = env.get("/api/v1/linked/brokers", headers=env.a).json()
+    assert {b["slug"] for b in rows if b["status"] == "linked"} == linked
+
 
 def test_brokers_statuses(env, monkeypatch):
     from app.config import settings
@@ -286,6 +318,21 @@ def test_exchange_reserves_slot_and_stores_sealed_token(env):
     assert crypto.open_(conn.credential_enc) == RAW_TOKEN
     assert conn.provider_item_id == "item-1" and conn.user_id == 1
     assert conn.institution_id == "ins_12" and conn.broker_slug == "fidelity"
+    s.close()
+
+
+@pytest.mark.parametrize("inst,picked,stored", [
+    ("ins_12", "fidelity", "fidelity"),
+    ("ins_tartan", "fidelity", "other"),     # user chose another bank inside Plaid
+    ("ins_54", "fidelity", "robinhood"),     # the institution decides, not the pick
+])
+def test_exchange_derives_broker_from_institution(env, inst, picked, stored):
+    from app.services.linked.models import LinkedConnection
+    _consent(env)
+    r = _exchange(env, institution_id=inst, broker_slug=picked)
+    assert r.status_code == 200, r.text
+    s = env.SL()
+    assert s.execute(select(LinkedConnection.broker_slug)).scalar_one() == stored
     s.close()
 
 
@@ -629,6 +676,51 @@ def test_sync_rate_limited(env):
     assert r2.json()["detail"]["code"] == "rate_limited"
 
 
+def test_failed_sync_takes_no_cooldown(env):
+    cid = _seed_conn(env)
+    env.fake.holdings_error = PlaidError("ITEM_LOGIN_REQUIRED", "login", 400)
+    r1 = env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    assert r1.status_code == 200 and r1.json()["status"] == "login_required"
+    env.fake.holdings_error = None
+    r2 = env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    assert r2.status_code == 200 and r2.json()["status"] == "active"
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 429
+
+
+def test_update_mode_link_clears_sync_cooldown(env):
+    _consent(env)
+    cid = _seed_conn(env)
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 429
+    assert env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code == 200
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+
+
+def test_update_mode_link_clears_redis_cooldown(env):
+    class R:
+        def __init__(self):
+            self.seen, self.deleted = set(), []
+
+        async def set(self, key, val, nx=False, ex=None):
+            if key in self.seen:
+                return None
+            self.seen.add(key)
+            return True
+
+        async def delete(self, key):
+            self.deleted.append(key)
+            self.seen.discard(key)
+
+    r = R()
+    env.app_.state.redis = r
+    _consent(env)
+    cid = _seed_conn(env)
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+    assert env.post("/api/v1/linked/link", json={"connection_id": cid}, headers=env.a).status_code == 200
+    assert r.deleted == [f"linked:sync:{cid}"]
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+
+
 def test_sync_other_users_connection_404(env):
     cid = _seed_conn(env, user_id=1)
     assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.b).status_code == 404
@@ -670,6 +762,15 @@ def test_holdings_response_has_no_credentials(env):
     assert body["totals"]["market_value"] == pytest.approx(1100.0)
     assert body["totals"]["cash_value"] == pytest.approx(100.0)
     assert body["totals"]["by_type"] == {"equity": 1000.0, "cash": 100.0}
+
+
+def test_holdings_carry_institution_name(env):
+    _seed_conn(env)
+    _seed_conn(env, inst="ins_tartan", item="item-2", slug="other", name="Tartan Bank")
+    r = env.get("/api/v1/linked/holdings", headers=env.a)
+    names = sorted(h["institution_name"] for h in r.json()["holdings"] if h["symbol"] == "AAPL")
+    assert names == ["Fidelity", "Tartan Bank"]
+    assert "ins_" not in r.text and "item-" not in r.text
 
 
 def test_transactions_clamped_and_clean(env):

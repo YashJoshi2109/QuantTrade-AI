@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from app.services.copilot.models import Fact, utcnow_iso
@@ -52,6 +53,32 @@ class LinkedHoldingsFact(Fact):
         return d
 
 
+class LinkedTotalsFact(Fact):
+    """Portfolio totals, so a quoted total is grounded like any other figure."""
+    kind: str = "linked_totals"
+    market_value: Optional[float] = None
+    cash_value: Optional[float] = None
+    positions: Optional[int] = None
+
+    def label(self) -> str:
+        return "Your linked portfolio totals"
+
+    def ui(self) -> Dict[str, Any]:
+        d = super().ui()
+        if self.market_value is not None:
+            d["snippet"] = f"${self.market_value:,.2f} in positions" + (
+                f", ${self.cash_value:,.2f} cash" if self.cash_value else "")
+        return d
+
+
+def _iso(dt) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:  # SQLite drops the zone; stored values are UTC
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
 def _sum_opt(values: List[Optional[float]]) -> Optional[float]:
     present = [v for v in values if v is not None]
     return sum(present) if present else None
@@ -70,7 +97,7 @@ def _weights(market_values: List[float]) -> List[float]:
     return [c / 100 for c in cents]
 
 
-def load_linked_holdings(db, user_id: int) -> tuple[List[LinkedHoldingsFact], Dict[str, Any]]:
+def load_linked_holdings(db, user_id: int) -> tuple[List[Fact], Dict[str, Any]]:
     from app.services.linked.models import LinkedAccount, LinkedConnection, LinkedHolding
 
     conns = db.query(LinkedConnection).filter(
@@ -102,15 +129,21 @@ def load_linked_holdings(db, user_id: int) -> tuple[List[LinkedHoldingsFact], Di
     for r, w in zip(listed, _weights([r["market_value"] for r in listed])):
         r["weight_pct"] = w
 
-    as_of_dt = max((h.as_of for h in rows if h.as_of is not None), default=None)
-    as_of = as_of_dt.isoformat() if as_of_dt is not None else None
+    # Price date when the broker gave one, else the last successful sync; never
+    # "now", which would present stale data as fresh.
+    as_of_dt = (max((h.as_of for h in rows if h.as_of is not None), default=None)
+                or max((c.last_synced_at for c in conns if c.last_synced_at is not None), default=None))
+    as_of = _iso(as_of_dt)
     totals = {"market_value": sum(h.market_value for h in rows if h.market_value is not None),
               "cash_value": sum(a.cash_value for a in accounts if a.cash_value is not None),
               "positions": len(rows)}
-    facts = [LinkedHoldingsFact(id=f"linked:{r['symbol']}", source="Linked brokerage", as_of=as_of or utcnow_iso(),
+    facts: List[Fact] = [LinkedHoldingsFact(id=f"linked:{r['symbol']}", source="Linked brokerage", as_of=as_of or utcnow_iso(),
                                 ticker=r["symbol"], name=r["name"], security_type=r["type"],
                                 quantity=r["quantity"], market_value=r["market_value"],
                                 weight_pct=r["weight_pct"], cost_basis=r["cost_basis"]) for r in listed]
+    facts.append(LinkedTotalsFact(id="linked:totals", source="Linked brokerage", as_of=as_of or utcnow_iso(),
+                                  market_value=totals["market_value"], cash_value=totals["cash_value"],
+                                  positions=totals["positions"]))
     holdings = [{"symbol": r["symbol"], "name": r["name"], "type": r["type"], "quantity": r["quantity"],
                  "market_value": r["market_value"], "weight_pct": r["weight_pct"], "cost_basis": r["cost_basis"]}
                 for r in listed]
