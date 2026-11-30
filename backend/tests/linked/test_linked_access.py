@@ -401,3 +401,99 @@ def test_holdings_as_of_is_newest_successful_sync(env):
     s.close()
     as_of = env.get("/api/v1/linked/holdings", headers=env.a).json()["as_of"]
     assert datetime.fromisoformat(as_of) == datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+
+
+# ---- fix wave 3 -----------------------------------------------------------
+
+def _fail_second_broker_lookup(env, monkeypatch):
+    real = env.api.broker_for_institution
+    calls = {"n": 0}
+
+    def flaky(provider, institution_id):
+        calls["n"] += 1
+        if calls["n"] >= 2:  # the first call builds the placeholder; later ones run after the exchange
+            raise RuntimeError("db hiccup")
+        return real(provider, institution_id)
+
+    monkeypatch.setattr(env.api, "broker_for_institution", flaky)
+
+
+def test_failure_after_exchange_removes_item_and_keeps_counts(env, monkeypatch):
+    _consent(env)
+    env.fake.institution = ("ins_12", "Fidelity")
+    _fail_second_broker_lookup(env, monkeypatch)
+    r = _exchange(env, institution_id="ins_tartan")
+    assert r.status_code == 500 and r.json()["detail"]["code"] == "persist_failed"
+    assert env.fake.removed == [RAW_TOKEN]
+    assert _conn_rows(env) == []  # placeholder dropped
+    assert _slot_used(env) == 1 and _budget_used(env) == 1  # Plaid counted it
+    assert _pending_removals(env) == []
+
+
+def test_failure_after_exchange_with_failed_removal_records_it(env, monkeypatch, caplog):
+    _consent(env)
+    env.fake.institution = ("ins_12", "Fidelity")
+    env.fake.remove_error = TimeoutError("x")
+    _fail_second_broker_lookup(env, monkeypatch)
+    with caplog.at_level("DEBUG"):
+        r = _exchange(env, institution_id="ins_tartan")
+    assert r.status_code == 500
+    rows = _pending_removals(env)
+    assert len(rows) == 1 and rows[0].provider_item_id == "item-1"
+    assert crypto.open_(rows[0].credential_enc) == RAW_TOKEN
+    assert _conn_rows(env) == []
+    assert RAW_TOKEN not in caplog.text
+
+
+def test_refused_exchanges_do_not_spend_the_rate_limit(env, limit, monkeypatch):
+    from app.config import settings
+    limit(1)
+    assert _exchange(env).status_code == 428  # no consent
+    _consent(env)
+    _seed_conn(env, inst="ins_12", name="Fidelity")
+    assert _exchange(env).status_code == 409  # duplicate
+    monkeypatch.setattr(settings, "PLAID_ITEM_LIMIT", 0)
+    assert _exchange(env, institution_id="ins_11").json()["detail"]["code"] == "slots_full"
+    monkeypatch.setattr(settings, "PLAID_ITEM_LIMIT", 10)
+    assert _exchange(env, institution_id="ins_11").status_code == 200  # first real attempt
+    assert _exchange(env, institution_id="ins_54").json()["detail"]["code"] == "user_limit"
+    limit(10)
+    assert _exchange(env, institution_id="ins_54").status_code == 200
+    assert env.fake.exchanged == ["public-sandbox-x"] * 2
+
+
+def test_failed_real_exchanges_still_count(env, limit):
+    limit(10)
+    _consent(env)
+    env.fake.exchange_error = TimeoutError("read timed out")
+    codes = [_exchange(env, institution_id=i).status_code for i in ("ins_12", "ins_11", "ins_54")]
+    assert codes == [502, 502, 502]
+    env.fake.exchange_error = None
+    r = _exchange(env, institution_id="ins_115")
+    assert r.status_code == 429 and len(env.fake.exchanged) == 3
+
+
+def test_refused_new_links_do_not_spend_the_rate_limit(env, limit):
+    for _ in range(11):  # no consent yet
+        assert env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a).status_code == 428
+    _consent(env)
+    _seed_conn(env)
+    for _ in range(11):  # duplicate
+        assert env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a).status_code == 409
+    limit(0)
+    for _ in range(11):
+        r = env.post("/api/v1/linked/link", json={"broker_slug": "schwab"}, headers=env.a)
+        assert r.json()["detail"]["code"] == "user_limit"
+    limit(2)
+    assert env.post("/api/v1/linked/link", json={"broker_slug": "schwab"}, headers=env.a).status_code == 200
+    assert len(env.fake.link_calls) == 1
+
+
+def test_beta_ids_ignore_non_ascii_digits(env, production):
+    production.LINKED_BETA_USER_IDS = "², 1 ,٣"
+    _consent(env)
+    assert env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a).status_code == 200
+    assert _beta_only(env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.b))
+    production.LINKED_BETA_USER_IDS = "²"  # nothing valid listed: admins only, never a 500
+    assert env.get("/api/v1/linked/brokers", headers=env.b).status_code == 200
+    assert _beta_only(_exchange(env, headers=env.b))

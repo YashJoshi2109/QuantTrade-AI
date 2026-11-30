@@ -99,7 +99,7 @@ def _already_linked(institution_name: str | None) -> HTTPException:
 
 
 def _beta_user_ids() -> set[int]:
-    return {int(p) for p in settings.LINKED_BETA_USER_IDS.split(",") if p.strip().isdigit()}
+    return {int(p) for p in settings.LINKED_BETA_USER_IDS.split(",") if p.strip().isascii() and p.strip().isdigit()}
 
 
 def _may_create_links(user) -> bool:
@@ -456,15 +456,16 @@ async def create_link(
     snaptrade: SnapTradeProvider = Depends(get_snaptrade_provider),
 ):
     if body.connection_id is not None:
-        # Ownership first, so nobody can spend another user's per-connection budget.
-        await run_in_threadpool(_own_connection, db, body.connection_id, user.id)
         limit_key, limit = f"linked:rl:relink:{body.connection_id}", RELINK_LIMIT
     else:
         _require_beta(user)
         limit_key, limit = f"linked:rl:link:{user.id}", NEW_LINK_LIMIT
+    # Every refusal (ownership, routing, consent, duplicate, user limit) happens
+    # first; only a request that will ask the provider for a link is counted.
+    plan = await run_in_threadpool(_prepare_link, body, user.id, db)
     if not await _within_limit(request, limit_key, *limit):
         raise _rate_limited()
-    out = await run_in_threadpool(_issue_link, body, user.id, db, plaid, snaptrade)
+    out = await run_in_threadpool(_request_link, plan, user.id, db, plaid, snaptrade)
     if body.connection_id is not None:
         # The user is repairing this connection: the sync that follows should
         # not wait out a long cooldown, but it is never released outright.
@@ -472,7 +473,8 @@ async def create_link(
     return out
 
 
-def _issue_link(body: LinkIn, user_id: int, db: Session, plaid, snaptrade) -> LinkOut:
+def _prepare_link(body: LinkIn, user_id: int, db: Session) -> tuple:
+    """Every check before a link is requested: (provider, broker, update_for)."""
     update_for = None
     if body.connection_id is not None:
         # Update mode needs only the connection; its stored slug may be "other"
@@ -514,7 +516,11 @@ def _issue_link(body: LinkIn, user_id: int, db: Session, plaid, snaptrade) -> Li
         ).first()
         if dup is not None:
             raise _err(409, "already_linked", "You already linked this brokerage.")
+    return provider, broker, update_for
 
+
+def _request_link(plan: tuple, user_id: int, db: Session, plaid, snaptrade) -> LinkOut:
+    provider, broker, update_for = plan
     try:
         if provider == "snaptrade":
             _, secret = ensure_user(db, snaptrade, user_id)
@@ -567,6 +573,9 @@ async def plaid_exchange(
     plaid: PlaidProvider = Depends(get_plaid_provider),
 ):
     _require_beta(user)
+    await run_in_threadpool(_exchange_precheck, body, user.id, db)
+    # Charged only now, so refused requests (duplicate, consent, limits) never
+    # lock a user out: only attempts that go on to reserve a slot and call Plaid count.
     if not await _within_limit(request, f"linked:rl:exchange:{user.id}", *EXCHANGE_LIMIT):
         raise _rate_limited()
     connection_id = await run_in_threadpool(_exchange, body, user.id, db, plaid)
@@ -602,7 +611,8 @@ def _remove_unwanted_item(db: Session, plaid, access_token: str, item_id: str) -
         logger.error("linked pending removal not recorded item=%s code=%s", item_id, type(exc).__name__)
 
 
-def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
+def _exchange_precheck(body: ExchangeIn, user_id: int, db: Session) -> None:
+    """Every refusal that needs no lock, before the attempt is counted."""
     if get_broker(body.broker_slug) is None:
         raise _err(404, "unknown_broker", "That brokerage is not supported.")
     if not _has_consent(db, user_id, "plaid"):
@@ -625,7 +635,15 @@ def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
             raise _err(409, "already_linked", "A connection to this broker is already in progress.")
         else:
             raise _already_linked(existing.institution_name)
+    # Unlocked reads: the reservation below enforces both limits again under lock.
+    if user_slots_left(db, user_id, "plaid") <= 0:
+        raise _user_limit()
+    if slots_left(db, "plaid") <= 0:
+        raise _err(409, "slots_full", "Connections for this brokerage are full right now.")
 
+
+def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
+    """Reserve, exchange and activate. Runs after _exchange_precheck."""
     # (b) Plaid counts an Item at exchange and never frees it, so the committed
     # slot counts must never be lower than the Items that exist. Reserve the
     # user's slot and the global slot and insert an in-flight placeholder
@@ -692,35 +710,36 @@ def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
         _drop_placeholder(refund=definitive)
         raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
 
-    # (d) Plaid, not the client, says which institution this Item is. Fall back
-    # to the client's values only when Plaid cannot tell us.
-    real_id, real_name = _item_institution(plaid, access_token)
-    institution_id = real_id or body.institution_id
-    if institution_id != body.institution_id:
-        dup = db.execute(
-            select(LinkedConnection).where(
-                LinkedConnection.user_id == user_id,
-                LinkedConnection.provider == "plaid",
-                LinkedConnection.institution_id == institution_id,
-                LinkedConnection.status != "pending",
-            )
-        ).scalars().first()
-        if dup is not None:
-            # Plaid already counted this Item: both slots stay spent.
-            dup_name = dup.institution_name or real_name
-            _remove_unwanted_item(db, plaid, access_token, item_id)
-            _drop_placeholder(refund=False)
-            logger.warning("linked exchange duplicate institution after item lookup")
-            raise _already_linked(dup_name)
-        known = broker_for_institution("plaid", institution_id)
-        institution_name = real_name or (known.name if known else None)
-    else:
-        institution_name = real_name or body.institution_name
-    linked_broker = broker_for_institution("plaid", institution_id)
-
-    # (e) activate the placeholder. The slots are already committed; on failure
-    # only the placeholder is undone.
+    # From here an Item exists at Plaid. Any failure below removes it (or
+    # records it for removal), drops the placeholder and keeps both counts.
     try:
+        # (d) Plaid, not the client, says which institution this Item is. Fall
+        # back to the client's values only when Plaid cannot tell us.
+        real_id, real_name = _item_institution(plaid, access_token)
+        institution_id = real_id or body.institution_id
+        if institution_id != body.institution_id:
+            dup = db.execute(
+                select(LinkedConnection).where(
+                    LinkedConnection.user_id == user_id,
+                    LinkedConnection.provider == "plaid",
+                    LinkedConnection.institution_id == institution_id,
+                    LinkedConnection.status != "pending",
+                )
+            ).scalars().first()
+            if dup is not None:
+                # Plaid already counted this Item: both slots stay spent.
+                dup_name = dup.institution_name or real_name
+                _remove_unwanted_item(db, plaid, access_token, item_id)
+                _drop_placeholder(refund=False)
+                logger.warning("linked exchange duplicate institution after item lookup")
+                raise _already_linked(dup_name)
+            known = broker_for_institution("plaid", institution_id)
+            institution_name = real_name or (known.name if known else None)
+        else:
+            institution_name = real_name or body.institution_name
+        linked_broker = broker_for_institution("plaid", institution_id)
+
+        # (e) activate the placeholder. The slots are already committed.
         conn = db.get(LinkedConnection, placeholder_id)
         conn.credential_enc = crypto.seal(access_token)
         conn.provider_item_id = item_id
@@ -730,6 +749,8 @@ def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
         conn.status = "active"
         db.commit()
         return placeholder_id
+    except HTTPException:
+        raise
     except Exception as exc:
         db.rollback()
         _remove_unwanted_item(db, plaid, access_token, item_id)
