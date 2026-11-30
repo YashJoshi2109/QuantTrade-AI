@@ -90,3 +90,37 @@ export function scrubDateLabel(time: number, intraday: boolean): string {
     ? d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
     : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 }
+
+export interface ScrubRead {
+  /** Change from the first bar on the chart (what the % meant before, now labelled). */
+  since: { change: number; pct: number; label: string } | null
+  /** That bar's own day change (close vs the previous bar's close); daily bars only. */
+  day: { change: number; pct: number } | null
+}
+
+const shortDay = (iso: string) => {
+  const d = new Date(iso.length <= 10 ? `${iso}T12:00:00Z` : iso)
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+}
+
+/**
+ * Readout numbers for a scrubbed bar. `bars` is the chart's data, oldest first.
+ * The bar is found by the emitted index when it matches the price, else by the
+ * close (the chart may shift times into exchange wall-clock, so times differ).
+ */
+export function scrubRead(
+  pt: Pick<ScrubPoint, 'price' | 'index'>,
+  bars: { timestamp: string; close: number }[],
+  intraday: boolean,
+): ScrubRead {
+  if (!bars.length) return { since: null, day: null }
+  let i = typeof pt.index === 'number' && bars[pt.index] && Math.abs(bars[pt.index].close - pt.price) < 1e-6 ? pt.index : -1
+  if (i < 0) i = bars.findIndex((b) => Math.abs(b.close - pt.price) < 1e-6)
+  const base = scrubChange(pt.price, bars[0].close)
+  const since = base && i !== 0
+    ? { ...base, label: intraday ? 'since open' : `since ${shortDay(bars[0].timestamp)}` }
+    : null
+  const prev = !intraday && i > 0 ? bars[i - 1].close : null
+  const day = prev != null ? scrubChange(pt.price, prev) : null
+  return { since, day }
+}

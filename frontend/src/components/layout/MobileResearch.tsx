@@ -81,7 +81,7 @@ import {
 import { exchangeLabel, fmtChange, fmtNum, toneText } from '@/lib/researchTechnicals'
 import { ScrubPrice, ScrubSwap, useScrubStore } from '@/components/motion/ChartScrub'
 import { ChartReveal } from '@/components/motion/ChartReveal'
-import { scrubChange, scrubDateLabel } from '@/lib/chartScrub'
+import { scrubDateLabel, scrubRead } from '@/lib/chartScrub'
 import { StarPop } from '@/components/motion/PressScale'
 import { FadeSwap } from '@/components/motion/FadeSwap'
 import { VT_LOGO, VT_TICKER } from '@/lib/routeTransition'
@@ -243,7 +243,6 @@ export default function MobileResearch() {
   const rangeUp = prices && prices.length > 1 ? prices[prices.length - 1].close >= prices[0].close : isUp
   // Finger on the chart: the header price rolls to that bar (lib/chartScrub).
   const scrub = useScrubStore()
-  const rangeBase = prices && prices.length > 0 ? prices[0].close : null
   const live = !!priceInfo.dataSource && !priceInfo.stale && !!realtimeQuote
 
   const handleSync = async () => {
@@ -415,10 +414,13 @@ export default function MobileResearch() {
                 </span>
               }
               active={(pt) => {
-                const chg = scrubChange(pt.price, rangeBase)
+                // Change since the first bar on the chart, labelled (an unlabelled
+                // period change read like a one-day move), then the bar's date.
+                const r = scrubRead(pt, prices ?? [], priceRange.kind === 'intraday')
                 return (
-                  <span className="inline-flex items-center gap-1.5 text-[15px] font-medium" data-testid="mobile-research-scrub">
-                    {chg && <span className={toneText(chg.change >= 0 ? 'up' : 'down')}>{fmtChange(chg.change, chg.pct)}</span>}
+                  <span className="inline-flex flex-wrap items-center gap-x-1.5 text-[15px] font-medium" data-testid="mobile-research-scrub">
+                    {r.since && <span className={toneText(r.since.change >= 0 ? 'up' : 'down')}>{fmtChange(r.since.change, r.since.pct)}</span>}
+                    {r.since && <span className="text-[13px] font-normal text-fg-muted">{r.since.label} ·</span>}
                     <span className="text-[13px] font-normal text-fg-muted">{scrubDateLabel(pt.time, priceRange.kind === 'intraday')}</span>
                   </span>
                 )
