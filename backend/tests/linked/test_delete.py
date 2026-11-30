@@ -324,3 +324,77 @@ def test_sync_all_retries_pending_removals(db, monkeypatch):
     monkeypatch.setattr(d, "get_provider", lambda name: rec)
     s.sync_all(db)
     assert rec.removed == ["tok-9"] and _pending(db) == []
+
+
+def test_retry_success_logs_tombstone_id_not_item(db, monkeypatch, caplog):
+    from app.services.linked import delete as d
+    row = _tombstone(db, item="item-secretish")
+    row_id = row.id
+    monkeypatch.setattr(d, "get_provider", lambda name: Recorder())
+    with caplog.at_level("DEBUG"):
+        assert d.retry_pending_removals(db) == 1
+    assert "item-secretish" not in caplog.text
+    assert row_id in caplog.text
+
+
+def test_retry_prefers_fewest_attempts(db, monkeypatch):
+    from datetime import timedelta
+    from app.services.linked import delete as d
+    from app.services.linked.models import LinkedPendingRemoval
+    old = datetime(2026, 1, 1)
+    for i in range(5):
+        r = _tombstone(db, item=f"stuck{i}", attempts=20, token=f"bad{i}")
+        r.created_at = old + timedelta(minutes=i)
+    db.commit()
+    newer = _tombstone(db, item="fresh", attempts=1, token="good")
+    newer.created_at = old + timedelta(days=10)
+    db.commit()
+    tried = []
+
+    class P:
+        def remove(self, credential):
+            tried.append(credential)
+            if credential != "good":
+                raise TimeoutError("still down")
+
+    monkeypatch.setattr(d, "get_provider", lambda name: P())
+    assert d.retry_pending_removals(db) == 1
+    assert tried[0] == "good" and len(tried) == 5
+    assert db.execute(select(LinkedPendingRemoval).where(LinkedPendingRemoval.provider_item_id == "fresh")).first() is None
+
+
+def _placeholder(db, user_id=1):
+    from app.services.linked.models import LinkedConnection
+    c = LinkedConnection(user_id=user_id, provider="plaid", provider_item_id="pending:abc", credential_enc="",
+                         institution_id="ins_p", status="pending")
+    db.add(c)
+    db.commit()
+    return c
+
+
+def test_placeholder_removed_without_provider_call_or_tombstone(db, monkeypatch):
+    from app.services.linked import delete as d
+    from app.services.linked.models import LinkedConnection
+    _placeholder(db)
+    _conn(db)
+    rec = Recorder(TimeoutError("down"))
+    monkeypatch.setattr(d, "get_provider", lambda name: rec)
+    assert d.remove_all_for_user(db, 1) == 2
+    assert _count(db, LinkedConnection) == 0
+    assert rec.removed == ["tok-item-1"]  # only the real connection reached the provider
+    assert [r.provider_item_id for r in _pending(db)] == ["item-1"]
+
+
+def test_remove_connection_placeholder_records_nothing(db):
+    from app.services.linked.delete import remove_connection
+    c = _placeholder(db)
+    rec = Recorder(TimeoutError("down"))
+    assert remove_connection(db, c.id, 1, provider=rec) is True
+    assert rec.removed == [] and _pending(db) == []
+
+
+@pytest.mark.parametrize("item,cred", [("pending:x", "sealed"), ("item-1", ""), ("", "sealed")])
+def test_record_pending_removal_refuses_placeholders(db, item, cred):
+    from app.services.linked.delete import record_pending_removal
+    record_pending_removal(db, "plaid", item, cred, "X")
+    assert _pending(db) == []

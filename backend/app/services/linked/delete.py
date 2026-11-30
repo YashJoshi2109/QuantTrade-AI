@@ -35,10 +35,20 @@ def _item_gone(exc: Exception) -> bool:
     return isinstance(exc, SnapTradeError) and exc.status == 404
 
 
+def _is_placeholder(provider_item_id: str | None, credential_enc: str | None) -> bool:
+    """An in-flight exchange placeholder: no Item exists at the provider for it."""
+    return not credential_enc or not provider_item_id or provider_item_id.startswith("pending:")
+
+
 def record_pending_removal(
     db: Session, provider: str, provider_item_id: str, credential_enc: str, error_code: str | None,
 ) -> None:
-    """Keep an item whose removal failed so the daily job can retry it. Commits."""
+    """Keep an item whose removal failed so the daily job can retry it. Commits.
+
+    Never records a placeholder (empty credential or a ``pending:`` id).
+    """
+    if _is_placeholder(provider_item_id, credential_enc):
+        return
     db.add(LinkedPendingRemoval(
         provider=provider, provider_item_id=provider_item_id, credential_enc=credential_enc,
         attempts=1, last_error_code=(error_code or "")[:100] or None,
@@ -57,13 +67,14 @@ def remove_connection(
     """Remove at the provider, then delete the row and its data.
 
     ``call_provider=False`` (the provider already revoked the item) skips the
-    provider call and records nothing. Any other failed removal, including a
+    provider call and records nothing; so does a pending placeholder, for
+    which no Item exists. Any other failed removal, including a
     switched-off provider, leaves a pending-removal record first.
     """
     conn = db.get(LinkedConnection, connection_id)
     if conn is None or conn.user_id != user_id:
         return False
-    if call_provider:
+    if call_provider and not _is_placeholder(conn.provider_item_id, conn.credential_enc):
         credential = None
         try:
             # Assembled before the provider is chosen, so a switched-off provider
@@ -95,9 +106,10 @@ def retry_pending_removals(db: Session, *, limit: int = RETRY_BATCH) -> int:
     SnapTrade row waits while SnapTrade is off (nothing is sent to it).
     """
     query = select(LinkedPendingRemoval).where(LinkedPendingRemoval.attempts < GIVE_UP_ATTEMPTS)
+    # Fewest attempts first, so rows that keep failing never block newer ones.
     if not settings.SNAPTRADE_ENABLED:
         query = query.where(LinkedPendingRemoval.provider != "snaptrade")
-    rows = db.execute(query.order_by(LinkedPendingRemoval.created_at).limit(limit)).scalars().all()
+    rows = db.execute(query.order_by(LinkedPendingRemoval.attempts, LinkedPendingRemoval.created_at).limit(limit)).scalars().all()
     cleared = 0
     for row in rows:
         try:
@@ -114,7 +126,7 @@ def retry_pending_removals(db: Session, *, limit: int = RETRY_BATCH) -> int:
                     logger.warning("linked pending removal failed item=%s code=%s attempts=%s",
                                    row.provider_item_id, row.last_error_code, row.attempts)
                 continue
-        logger.info("linked pending removal cleared item=%s", row.provider_item_id)
+        logger.info("linked pending removal cleared id=%s", row.id)
         db.delete(row)
         db.commit()
         cleared += 1
