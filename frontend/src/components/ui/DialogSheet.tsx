@@ -11,7 +11,7 @@ import { BottomSheet } from '@/components/motion/BottomSheet'
 
 export { useDialogA11y } from '@/lib/dialogA11y'
 
-export function Sheet({ open, onClose, side, label, children, panelClassName = 'bg-white dark:bg-[#0f1520]', className, dismissible, backdropGuardKey }: {
+export function Sheet({ open, onClose, side, label, children, panelClassName = 'bg-white dark:bg-[#0f1520]', className, dismissible, escapable, backdropGuardKey }: {
   open: boolean
   onClose: () => void
   side: 'right' | 'bottom'
@@ -23,11 +23,13 @@ export function Sheet({ open, onClose, side, label, children, panelClassName = '
   className?: string
   /** See BottomSheet: false blocks backdrop, Escape and drag dismissal. */
   dismissible?: boolean
+  /** See BottomSheet: Escape still closes while dismissible is false. */
+  escapable?: boolean
   /** See BottomSheet: opt-in guarded backdrop for step-by-step content. */
   backdropGuardKey?: string | number
 }) {
   return (
-    <BottomSheet open={open} onClose={onClose} side={side} label={label} panelClassName={panelClassName} className={className} dismissible={dismissible} backdropGuardKey={backdropGuardKey}>
+    <BottomSheet open={open} onClose={onClose} side={side} label={label} panelClassName={panelClassName} className={className} dismissible={dismissible} escapable={escapable} backdropGuardKey={backdropGuardKey}>
       {children}
     </BottomSheet>
   )

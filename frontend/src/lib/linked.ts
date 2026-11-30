@@ -123,16 +123,34 @@ function errorMessage(data: unknown, status: number): string {
   return errorText(data, status)
 }
 
+/** A request that has not settled by then fails with code "timeout" instead of hanging the UI. */
+export const READ_TIMEOUT_MS = 20_000
+export const WRITE_TIMEOUT_MS = 30_000
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_URL}/api/v1/linked${path}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    credentials: 'include',
-  })
-  if (res.status === 204) return undefined as T
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new LinkedApiError(errorMessage(data, res.status), res.status, errorCode(data))
-  return data as T
+  const isRead = (init?.method ?? 'GET').toUpperCase() === 'GET'
+  const ms = isRead ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS
+  // AbortController + setTimeout is the fallback form of AbortSignal.timeout and works in every runtime we ship to.
+  const ctl = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; ctl.abort() }, ms)
+  try {
+    const res = await fetch(`${API_URL}/api/v1/linked${path}`, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+      credentials: 'include',
+      signal: ctl.signal,
+    })
+    if (res.status === 204) return undefined as T
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new LinkedApiError(errorMessage(data, res.status), res.status, errorCode(data))
+    return data as T
+  } catch (e) {
+    if (timedOut) throw new LinkedApiError(linkedErrorText('timeout'), 0, 'timeout')
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export const linkedApi = {
@@ -208,6 +226,7 @@ const ERROR_TEXT: Record<string, string> = {
   rate_limited: 'This was synced recently. Please try again in a few minutes.',
   unknown_broker: 'We do not support that brokerage.',
   persist_failed: 'We connected to your broker but could not save the connection. Please try again in a few minutes.',
+  timeout: 'This is taking longer than expected. Check your connection and try again.',
   user_limit: 'You have reached the limit of brokerage connections for your account.',
   beta_only: 'Brokerage connections are in a limited beta. Your account does not have access yet.',
   not_found: 'That connection no longer exists. Refresh the page to see your current connections.',

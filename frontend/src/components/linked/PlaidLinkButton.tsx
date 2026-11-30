@@ -24,6 +24,8 @@ export default function PlaidLinkButton({
   onDone,
   onError,
   onTokenExpired,
+  onNotice,
+  onSpent,
 }: {
   token: string
   brokerSlug: string
@@ -34,11 +36,15 @@ export default function PlaidLinkButton({
   onDone: (connectionId: string | null) => void
   onError: (message: string, action?: ErrorAction | null) => void
   onTokenExpired?: () => void
+  /** A neutral, non-error message (the person closed Plaid). Falls back to onError. */
+  onNotice?: (message: string) => void
+  /** The exchange failed, so this link token is spent: the caller must discard it. */
+  onSpent?: (action: ErrorAction | null) => void
 }) {
   const { exchange } = useLinkedMutations()
   // Latest callbacks without changing the memoised Plaid config.
-  const cb = useRef({ onDone, onError, onTokenExpired, exchange: exchange.mutateAsync, mode, brokerSlug })
-  cb.current = { onDone, onError, onTokenExpired, exchange: exchange.mutateAsync, mode, brokerSlug }
+  const cb = useRef({ onDone, onError, onTokenExpired, onNotice, onSpent, exchange: exchange.mutateAsync, mode, brokerSlug })
+  cb.current = { onDone, onError, onTokenExpired, onNotice, onSpent, exchange: exchange.mutateAsync, mode, brokerSlug }
 
   const onSuccess = useCallback<PlaidLinkOnSuccess>(async (publicToken, metadata) => {
     const c = cb.current
@@ -64,7 +70,9 @@ export default function PlaidLinkButton({
       })
       c.onDone(res.connection_id)
     } catch (e) {
-      c.onError(linkedErrorMessage(e), linkedErrorAction(e))
+      const action = linkedErrorAction(e)
+      c.onError(linkedErrorMessage(e), action)
+      c.onSpent?.(action)
     }
   }, [])
 
@@ -76,7 +84,8 @@ export default function PlaidLinkButton({
       return
     }
     // Plaid's own sentence when it has one; closing the window is not an error but needs a way back.
-    c.onError(err ? err.display_message || linkedErrorText('provider_error') : PLAID_CLOSED_TEXT)
+    if (err) c.onError(err.display_message || linkedErrorText('provider_error'))
+    else (c.onNotice ?? c.onError)(PLAID_CLOSED_TEXT)
     // The Plaid window took focus with it when it closed.
     button.current?.focus({ preventScroll: true })
   }, [])

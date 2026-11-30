@@ -18,6 +18,9 @@ function OAuthReturn() {
   const [saved, setSaved] = useState<Saved | null | undefined>(undefined)
   const [error, setError] = useState<{ message: string; action: ErrorAction | null } | null>(null)
   const [repairFailed, setRepairFailed] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+  // The exchange failed, so the saved link token is spent: never offer to open Link with it again.
+  const [spent, setSpent] = useState(false)
   useEffect(() => setSaved(readLinkSession()), [])
 
   /** Update mode: sync the repaired connection first, so its status is fresh; say so if that fails. */
@@ -60,19 +63,24 @@ function OAuthReturn() {
     <div className="mx-auto max-w-md p-6">
       <h1 className="text-lg font-semibold text-fg-primary">Finishing your connection</h1>
       <p className="mt-1 text-sm text-fg-secondary">Plaid will reopen to complete the link. Read-only. Informational only, not investment advice.</p>
-      <div className="mt-4">
-        <PlaidLinkButton
-          token={saved.token}
-          brokerSlug={saved.brokerSlug}
-          mode={saved.connectionId ? 'update' : 'new'}
-          receivedRedirectUri={window.location.href}
-          autoOpen
-          onDone={() => void finish(saved.connectionId)}
-          onError={(message, action) => setError({ message, action: action ?? null })}
-          onTokenExpired={() => { clearLinkSession(); setSaved(null) }}
-        />
-      </div>
-      {error && <ErrorNotice message={error.message} action={error.action} onStartAgain={startAgain} returnTo="/settings#brokerage" />}
+      {!spent && (
+        <div className="mt-4">
+          <PlaidLinkButton
+            token={saved.token}
+            brokerSlug={saved.brokerSlug}
+            mode={saved.connectionId ? 'update' : 'new'}
+            receivedRedirectUri={window.location.href}
+            autoOpen
+            onDone={() => void finish(saved.connectionId)}
+            onError={(message, action) => { setNote(null); setError({ message, action: action ?? null }) }}
+            onNotice={setNote}
+            onSpent={() => { clearLinkSession(); setSpent(true) }}
+            onTokenExpired={() => { clearLinkSession(); setSaved(null) }}
+          />
+        </div>
+      )}
+      <StatusRegion className="mt-3 text-sm text-fg-secondary">{note}</StatusRegion>
+      {error && <ErrorNotice message={error.message} action={spent ? (error.action ?? 'start_again') : error.action} onStartAgain={startAgain} returnTo="/settings#brokerage" />}
       {repairFailed && (
         <Link href="/settings#brokerage" className={linkCls}>
           Go to Settings

@@ -73,7 +73,8 @@ describe('/linked/oauth', () => {
     wrap()
     await screen.findByRole('button', { name: /Continue to Plaid/ })
     act(() => plaid.config!.onExit(null, {}))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Plaid closed before you finished.')
+    expect(await screen.findByText(/^Plaid closed before you finished\./)).toHaveAttribute('role', 'status')
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('a spent-token failure offers Start again, which clears the saved session', async () => {
@@ -84,6 +85,18 @@ describe('/linked/oauth', () => {
     vi.spyOn(linkedApi, 'exchange').mockRejectedValue(new LinkedApiError('x', 409, 'persist_failed'))
     await act(async () => { await plaid.config!.onSuccess('pt', { institution: { institution_id: 'i', name: 'F' } }) })
     fireEvent.click(await screen.findByRole('button', { name: 'Start again' }))
+    expect(window.sessionStorage.getItem('qt.linked.linkToken')).toBeNull()
+  })
+
+  it('after any exchange failure the spent token is dropped and only Start again remains', async () => {
+    window.sessionStorage.setItem('qt.linked.linkToken', 'link-1')
+    window.sessionStorage.setItem('qt.linked.brokerSlug', 'fidelity')
+    wrap()
+    await screen.findByRole('button', { name: /Continue to Plaid/ })
+    vi.spyOn(linkedApi, 'exchange').mockRejectedValue(new LinkedApiError('x', 502, 'provider_error'))
+    await act(async () => { await plaid.config!.onSuccess('pt', { institution: { institution_id: 'i', name: 'F' } }) })
+    expect(await screen.findByRole('button', { name: 'Start again' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Continue to Plaid/ })).toBeNull()
     expect(window.sessionStorage.getItem('qt.linked.linkToken')).toBeNull()
   })
 })

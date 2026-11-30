@@ -220,3 +220,34 @@ describe('link session', () => {
     expect(readLinkSession()).toBeNull()
   })
 })
+
+describe('request timeout', () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+  const hang = () =>
+    vi.stubGlobal('fetch', vi.fn((_u: string, init: RequestInit) => new Promise((_res, rej) => {
+      init.signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })))
+    })))
+
+  it('a write that never settles fails with code timeout after 30 s, not before', async () => {
+    vi.useFakeTimers()
+    hang()
+    const p = linkedApi.consent('plaid', 'v').then(() => null, (e) => e)
+    await vi.advanceTimersByTimeAsync(29_000)
+    let settled = false
+    void p.then(() => { settled = true })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(1_500)
+    const e = await p
+    expect(e).toMatchObject({ code: 'timeout' })
+    expect(linkedErrorText('timeout')).toBe('This is taking longer than expected. Check your connection and try again.')
+  })
+
+  it('a read times out after 20 s', async () => {
+    vi.useFakeTimers()
+    hang()
+    const p = linkedApi.holdings().then(() => null, (e) => e)
+    await vi.advanceTimersByTimeAsync(20_500)
+    expect(await p).toMatchObject({ code: 'timeout' })
+  })
+})

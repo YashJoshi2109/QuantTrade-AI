@@ -171,7 +171,8 @@ describe('B3 Plaid exits', () => {
   it('says so when the person closed Plaid, and keeps the button to open it again', async () => {
     await agreeToPlaid()
     act(() => plaid.config!.onExit(null, {}))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Plaid closed before you finished. Open it again when you are ready.')
+    expect(await screen.findByText(/^Plaid closed before you finished\./)).toHaveAttribute('role', 'status')
+    expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.getByRole('button', { name: 'Continue to Plaid' })).toHaveFocus()
   })
 

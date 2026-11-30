@@ -67,6 +67,8 @@ export interface BottomSheetProps {
    * (use while a request is in flight). Default true.
    */
   dismissible?: boolean
+  /** Opt-in. With dismissible false, true still lets Escape close the sheet (an escape hatch). Default false. */
+  escapable?: boolean
   /**
    * Opt-in guarded backdrop, for sheets whose content swaps in place under the
    * pointer (a wizard). Change the key on every step change. Then the backdrop
@@ -110,6 +112,7 @@ function SheetPanel({
   autoFocus,
   testId,
   dismissible = true,
+  escapable = false,
   backdropGuardKey,
 }: Omit<BottomSheetProps, 'open'>) {
   const ref = useRef<HTMLDivElement>(null)
@@ -123,11 +126,16 @@ function SheetPanel({
   const settled = () => performance.now() >= guardUntil.current
   const dismissibleRef = useRef(dismissible)
   dismissibleRef.current = dismissible
+  const escapableRef = useRef(escapable)
+  escapableRef.current = escapable
   const dismiss = () => {
     if (dismissibleRef.current) onClose()
   }
+  const dismissOnEscape = () => {
+    if (dismissibleRef.current || escapableRef.current) onClose()
+  }
   // Focus goes back to the opener as soon as the exit starts.
-  useDialogA11y(ref, isPresent, dismiss, { autoFocus })
+  useDialogA11y(ref, isPresent, dismissOnEscape, { autoFocus })
   // Phones: lock the page behind the sheet. The desktop drawer never did, and
   // hiding the scrollbar there would shift the whole layout sideways.
   useScrollLock(side === 'bottom')

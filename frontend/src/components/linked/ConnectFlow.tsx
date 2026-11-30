@@ -22,6 +22,9 @@ type Step = 'pick' | 'consent' | 'plaid' | 'snaptrade' | 'done' | 'unavailable'
 /** Fix connection (update mode). The stored slug may be null or "other"; only the id is required. */
 export interface FixTarget { connectionId: string; brokerSlug?: string | null }
 
+/** How long the sheet stays locked while a request runs before Close and Escape work again. */
+export const LOCK_RELEASE_MS = 10_000
+
 interface FlowError { message: string; action: ErrorAction | null }
 
 function Steps({
@@ -45,6 +48,8 @@ function Steps({
   const [token, setToken] = useState<string | null>(null)
   const [portalUrl, setPortalUrl] = useState<string | null>(null)
   const [error, setError] = useState<FlowError | null>(null)
+  // A neutral note (not an error): the person closed Plaid. Announced politely.
+  const [note, setNote] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [connectedId, setConnectedId] = useState<string | null>(null)
   const [doneAt, setDoneAt] = useState<number | null>(null)
@@ -58,7 +63,10 @@ function Steps({
   const holdings = useLinkedHoldings(step === 'done', doneAt)
   const connectionId = fix?.connectionId
 
-  const fail = (message: string, action: ErrorAction | null = null) => setError({ message, action })
+  const fail = (message: string, action: ErrorAction | null = null) => {
+    setNote(null)
+    setError({ message, action })
+  }
   const failFrom = (e: unknown) => fail(linkedErrorMessage(e), linkedErrorAction(e))
 
   // The sheet must not close from a backdrop press or Escape while a request is running,
@@ -70,8 +78,9 @@ function Steps({
   useEffect(() => onStepKey(`${step}:${consentRound}`), [step, consentRound, onStepKey])
 
   /** Ask the server for a Plaid Link token or a SnapTrade portal URL. Throws nothing; routes errors to the UI. */
-  const requestToken = useCallback(async (brokerSlug: string | null): Promise<boolean> => {
-    setError(null)
+  const requestToken = useCallback(async (brokerSlug: string | null, keepError = false): Promise<boolean> => {
+    if (!keepError) setError(null)
+    setNote(null)
     try {
       const res = await linkedApi.link(brokerSlug, connectionId)
       if (res.provider === 'snaptrade' && res.portal_url) {
@@ -100,10 +109,10 @@ function Steps({
     }
   }, [connectionId])
 
-  const fetchToken = useCallback(async (brokerSlug: string | null): Promise<boolean> => {
+  const fetchToken = useCallback(async (brokerSlug: string | null, keepError = false): Promise<boolean> => {
     setBusy(true)
     try {
-      return await requestToken(brokerSlug)
+      return await requestToken(brokerSlug, keepError)
     } finally {
       setBusy(false)
     }
@@ -163,6 +172,17 @@ function Steps({
     else setStep('pick')
   }
 
+  /**
+   * The exchange failed, so this link token is spent: forget it. Recoverable
+   * failures get a fresh token automatically (the message stays); the ones with
+   * their own next step (start again, sign in, settings) wait for that choice.
+   */
+  const tokenSpent = (action: ErrorAction | null) => {
+    clearLinkSession()
+    setToken(null)
+    if (!action) void fetchToken(slug, true)
+  }
+
   const done = (id: string | null) => {
     clearLinkSession()
     setConnectedId(id ?? connectionId ?? null)
@@ -194,7 +214,7 @@ function Steps({
 
   const notice = error ? <ErrorNotice message={error.message} action={error.action} onStartAgain={startAgain} /> : null
   const preparing = (step === 'plaid' || step === 'snaptrade') && !(step === 'plaid' ? token : portalUrl)
-  const tokenFailed = preparing && !busy && !!error
+  const tokenFailed = preparing && !busy && !!error && !error.action
   const retry = (
     <button type="button" className={secondaryBtn} onClick={() => void fetchToken(slug)}>Try again</button>
   )
@@ -243,6 +263,8 @@ function Steps({
             onDone={done}
             onError={fail}
             onTokenExpired={() => void fetchToken(slug)}
+            onNotice={setNote}
+            onSpent={tokenSpent}
           />
         )
       } else {
@@ -299,6 +321,7 @@ function Steps({
       <div className="flex flex-1 flex-col">
         <StepHeading key={`${step}:${consentRound}`}>{heading}</StepHeading>
         {content}
+        <StatusRegion className="mt-3 text-sm text-fg-secondary">{note}</StatusRegion>
         {notice}
         {actions && <StickyActions>{actions}</StickyActions>}
       </div>
@@ -313,6 +336,15 @@ function Steps({
 export default function ConnectFlow({ open, onClose, fix }: { open: boolean; onClose: () => void; fix?: FixTarget }) {
   const wide = useMediaQuery('(min-width: 768px)')
   const [locked, setLocked] = useState(false)
+  // A request that never settles must not trap the person: after a while Close and Escape work again.
+  const [released, setReleased] = useState(false)
+  useEffect(() => {
+    setReleased(false)
+    if (!locked) return
+    const t = setTimeout(() => setReleased(true), LOCK_RELEASE_MS)
+    return () => clearTimeout(t)
+  }, [locked])
+  const closeBlocked = locked && !released
   const [stepKey, setStepKey] = useState('start')
   const title = fix ? 'Fix connection' : 'Connect a brokerage'
   return (
@@ -324,14 +356,15 @@ export default function ConnectFlow({ open, onClose, fix }: { open: boolean; onC
       // Phones: one fixed height for every step, so a step change never moves the sheet edge under the pointer.
       className={wide ? undefined : 'h-[88dvh]'}
       dismissible={!locked}
+      escapable={released}
       backdropGuardKey={stepKey}
     >
       <div className="flex items-center justify-between gap-3 px-4 pb-2 pt-3">
         <h2 className="text-base font-semibold text-fg-primary">{title}</h2>
         <button
           type="button"
-          onClick={() => { if (!locked) onClose() }}
-          aria-disabled={locked || undefined}
+          onClick={() => { if (!closeBlocked) onClose() }}
+          aria-disabled={closeBlocked || undefined}
           aria-label="Close"
           className="flex h-11 w-11 items-center justify-center rounded-full text-fg-secondary hover:bg-surface-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 aria-disabled:opacity-50"
         >
