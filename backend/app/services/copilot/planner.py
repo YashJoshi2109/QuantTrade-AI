@@ -152,7 +152,7 @@ CAPABILITIES: Tuple[Capability, ...] = (
     Capability("portfolio", "Portfolio correlation / risk contribution",
                # "securities portfolio" (bank AFS/HTM) and "autocorrelation" are not portfolio questions
                r"(?<!securities )(?<!investment )\bportfolio\b|\bcorrelations?\b|diversif|marginal contribution|"
-               r"factor concentration",
+               r"factor concentration|\bmy (?:holdings|portfolio|account)\b|\bwhat do i own\b",
                ("portfolio", "correlation", "covariance", "diversification", "contribution", "factor"), QUANT,
                exclude=("factor_regression",)),                 # single-stock Fama-French, not portfolio risk
     Capability("macro_factors", "Rates / macro factor sensitivity",

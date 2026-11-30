@@ -128,6 +128,7 @@ from app.models.price_alert import PriceAlert as _PriceAlert  # noqa: F401  (pri
 from app.models.marketwatch import MarketwatchList as _MarketwatchList  # noqa: F401  (marketwatch tables)
 from app.models.screener_snapshot import ScreenerSnapshot as _ScreenerSnapshot  # noqa: F401  (screener_snapshots table)
 from app.models import admin as _admin_models  # noqa: F401  (admin console tables)
+from app.services.linked import models as _linked_models  # noqa: F401  (linked_* tables)
 
 
 def _create_db_tables():
@@ -334,6 +335,27 @@ def _start_scheduler():
             _eod_verification,
             CronTrigger(day_of_week="mon-fri", hour=22, minute=15),
             id="eod_verification",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        # Linked (read-only) investment accounts: daily holdings refresh, 22:30 UTC.
+        def _linked_daily_sync():
+            db = SessionLocal()
+            try:
+                from app.services.linked.sync import sync_all
+
+                n = sync_all(db)
+                print(f"🔗 Linked accounts synced: {n}")
+            except Exception as e:
+                print(f"⚠️ Linked daily sync error: {e}")
+            finally:
+                db.close()
+
+        sched.add_job(
+            _linked_daily_sync,
+            CronTrigger(hour=22, minute=30),
+            id="linked_daily_sync",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -812,6 +834,10 @@ app.include_router(research_api.router)
 # Portfolios — holdings tracking + simulated paper trading (never routes real orders)
 from app.api import portfolios as portfolios_api  # noqa: E402
 app.include_router(portfolios_api.router, prefix="/api/v1")
+
+# Linked investment accounts (read-only; Plaid live)
+from app.api import linked as linked_api  # noqa: E402
+app.include_router(linked_api.router, prefix="/api/v1")
 
 # Price / indicator alerts — user-defined, evaluated by the user_price_alerts job
 from app.api import alerts as alerts_api  # noqa: E402

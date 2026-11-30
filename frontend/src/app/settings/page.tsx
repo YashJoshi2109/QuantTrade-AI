@@ -14,9 +14,11 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { Palette,
   Brain, Bell, CheckCircle, LogIn, Camera, CreditCard, Shield, User,
   Trash2, AlertTriangle, Zap, Lock,
-  Settings, Fingerprint, Crown, Sparkles, X,
+  Settings, Fingerprint, Crown, Sparkles, X, Landmark,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import LinkedConnectionsList from '@/components/linked/LinkedConnectionsList'
+import LinkedFeatureGate from '@/components/linked/LinkedFeatureGate'
 import SignInPrompt from '@/components/ui/SignInPrompt'
 import { Skeleton } from '@/components/Skeleton'
 import { useAuth } from '@/contexts/AuthContext'
@@ -578,6 +580,13 @@ function SettingsPageContent() {
                 </div>
               </div>
             </SettingsCard>
+
+            {/* Linked brokerage (read-only); hidden entirely while the feature is off */}
+            <LinkedFeatureGate>
+              <SettingsCard icon={Landmark} title="Brokerage" id="brokerage" subtitle="See your holdings, read-only" accent="emerald">
+                <LinkedConnectionsList />
+              </SettingsCard>
+            </LinkedFeatureGate>
 
             {/* Notifications */}
             <SettingsCard icon={Bell} title="Notifications" id="notifications" subtitle="Configure alert preferences" accent="amber">

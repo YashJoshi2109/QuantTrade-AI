@@ -1,0 +1,34 @@
+{
+  "accounts": [
+    {"account_id": "acc_brk_1", "name": "Plaid IRA", "type": "investment", "subtype": "ira",
+     "balances": {"current": 24350.5, "iso_currency_code": "USD"}}
+  ],
+  "investment_transactions": [
+    {"investment_transaction_id": "txn_buy", "account_id": "acc_brk_1", "security_id": "sec_aapl", "date": "2026-11-03",
+     "name": "BUY AAPL", "quantity": 10, "amount": 1900.0, "price": 190.0, "fees": 0.0,
+     "type": "buy", "subtype": "buy", "iso_currency_code": "USD"},
+    {"investment_transaction_id": "txn_sell", "account_id": "acc_brk_1", "security_id": "sec_spy", "date": "2026-11-05",
+     "name": "SELL SPY", "quantity": -2, "amount": -1200.0, "price": 600.0, "fees": 1.0,
+     "type": "sell", "subtype": "sell", "iso_currency_code": "USD"},
+    {"investment_transaction_id": "txn_div", "account_id": "acc_brk_1", "security_id": "sec_spy", "date": "2026-11-10",
+     "name": "SPY DIVIDEND", "quantity": 0, "amount": -15.4, "price": 0, "fees": null,
+     "type": "cash", "subtype": "qualified dividend", "iso_currency_code": "USD"},
+    {"investment_transaction_id": "txn_fee", "account_id": "acc_brk_1", "security_id": null, "date": "2026-11-12",
+     "name": "ADVISORY FEE", "quantity": 0, "amount": 4.0, "price": 0, "fees": null,
+     "type": "fee", "subtype": "management fee", "iso_currency_code": "USD"},
+    {"investment_transaction_id": "txn_dep", "account_id": "acc_brk_1", "security_id": null, "date": "2026-11-15",
+     "name": "DEPOSIT", "quantity": 0, "amount": -500.0, "price": 0, "fees": null,
+     "type": "cash", "subtype": "deposit", "iso_currency_code": "USD"},
+    {"investment_transaction_id": "txn_cancel", "account_id": "acc_brk_1", "security_id": "sec_aapl", "date": "2026-11-16",
+     "name": "CANCELLED", "quantity": 1, "amount": 190.0, "price": 190.0, "fees": null,
+     "type": "cancel", "subtype": "buy", "iso_currency_code": "USD"},
+    {"investment_transaction_id": "txn_weird", "account_id": "acc_brk_1", "security_id": null, "date": "2026-11-17",
+     "name": "NEW THING", "quantity": null, "amount": 2.0, "price": null, "fees": null,
+     "type": "somethingnew", "subtype": "brand new subtype", "iso_currency_code": "USD"}
+  ],
+  "securities": [
+    {"security_id": "sec_aapl", "ticker_symbol": "AAPL", "name": "Apple Inc.", "type": "equity", "is_cash_equivalent": false},
+    {"security_id": "sec_spy", "ticker_symbol": "SPY", "name": "SPDR S&P 500 ETF Trust", "type": "etf", "is_cash_equivalent": false}
+  ],
+  "total_investment_transactions": 7
+}

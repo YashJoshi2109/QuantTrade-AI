@@ -52,6 +52,8 @@ if settings.DATABASE_URL:
         pool_timeout=int(os.environ.get("DB_POOL_TIMEOUT", "10")),
         connect_args=_connect_args,
         echo=settings.DEBUG,
+        # Bound parameters (which can include sealed credentials) never reach logs or errors.
+        hide_parameters=True,
     )
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

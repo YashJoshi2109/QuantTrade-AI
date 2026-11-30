@@ -41,6 +41,13 @@ export function useDialogA11y(
       }
       const a = items[0]
       const z = items[items.length - 1]
+      // Focus can end up outside the dialog (the focused control was removed
+      // when a step changed, or a third-party widget closed). Pull it back in.
+      if (!el.contains(document.activeElement)) {
+        e.preventDefault()
+        ;(e.shiftKey ? z : a).focus()
+        return
+      }
       if (e.shiftKey && (document.activeElement === a || document.activeElement === el)) {
         e.preventDefault()
         z.focus()

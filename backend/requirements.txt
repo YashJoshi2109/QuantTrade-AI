@@ -108,3 +108,8 @@ defusedxml>=0.7.1
 # Statistical forecasting (app/services/forecasting)
 statsmodels==0.15.0  # pinned: 0.14.5 and older break on pandas 3
 arch==9.0.0  # pinned: 7.x breaks on pandas 3
+
+# Linked accounts (read-only brokerage connect)
+cryptography>=43
+plaid-python==47.0.0
+snaptrade-python-sdk==13.4.13

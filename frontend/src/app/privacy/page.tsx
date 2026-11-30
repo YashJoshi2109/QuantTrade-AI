@@ -7,7 +7,7 @@ import { breadcrumbSchema } from '@/lib/schema'
 
 export const metadata: Metadata = routeMetadata('/privacy')
 
-const LAST_UPDATED = 'November 28, 2026'
+const LAST_UPDATED = 'November 30, 2026'
 const PRIVACY_EMAIL = 'privacy@quanttrade.us'
 
 function H2({ id, children }: { id: string; children: ReactNode }) {
@@ -93,6 +93,34 @@ export default function PrivacyPage() {
           </li>
         </UL>
         <P>These providers process data only to deliver their service to us.</P>
+
+        <H2 id="linked-accounts">Linked brokerage accounts</H2>
+        <P>
+          You can choose to connect a brokerage account so we can show your holdings. Connections are read-only: we
+          cannot place trades or move money, and we do not ask for permission to. Informational only, not investment
+          advice.
+        </P>
+        <UL>
+          <li>
+            <span className={strong}>Connection services:</span> we use Plaid, and SnapTrade if we enable it later, to
+            connect to your brokerage. You sign in on their screens, not ours. See the{' '}
+            <a href="https://plaid.com/legal/#end-user-privacy-policy" target="_blank" rel="noopener noreferrer" className="text-[#00D4FF] hover:underline">Plaid end user privacy policy</a>{' '}
+            and the{' '}
+            <a href="https://snaptrade.com/privacy-policy" target="_blank" rel="noopener noreferrer" className="text-[#00D4FF] hover:underline">SnapTrade privacy policy</a>.
+          </li>
+          <li><span className={strong}>What we store:</span> your holdings, balances and investment activity; the connection credentials, encrypted; and a record of your consent, which includes a hashed copy of your IP address.</li>
+          <li><span className={strong}>What we do not store:</span> your brokerage username or password, or full account numbers.</li>
+          <li>
+            <span className={strong}>AI processing:</span> when you ask the AI copilot about your holdings, the tickers,
+            quantities and values are sent to our AI model provider to answer your question. We do not sell this data and
+            we do not use it for advertising.
+          </li>
+          <li><span className={strong}>Retention:</span> we keep this data until you disconnect the account or delete your Platform account. We then delete it.</li>
+          <li>
+            <span className={strong}>How to disconnect:</span> go to Settings, then Brokerage, and choose Disconnect.
+            Disconnecting here does not close your brokerage account.
+          </li>
+        </UL>
 
         <H2 id="rights">Your choices and rights</H2>
         <P>

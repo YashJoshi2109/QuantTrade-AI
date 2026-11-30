@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { errorText, estimateOrder, fmtMoney, fmtPct, pnlClass, sliceColor } from './portfolio'
+import { errorText, estimateOrder, fmtDateTime, fmtMoney, fmtPct, pnlClass, sliceColor } from './portfolio'
 
 describe('portfolio helpers', () => {
   it('formats money with sign and compact options', () => {
@@ -8,6 +8,12 @@ describe('portfolio helpers', () => {
     expect(fmtMoney(5, { signed: true })).toBe('+$5.00')
     expect(fmtMoney(null)).toBe('—')
     expect(fmtMoney(2_500_000, { compact: true })).toBe('$2.5M')
+  })
+
+  it('formats a date with its time, and dashes for junk', () => {
+    expect(fmtDateTime('2026-11-30T14:15:00')).toMatch(/^Nov 30, 2026,? 2:15\s?PM$/)
+    expect(fmtDateTime(null)).toBe('—')
+    expect(fmtDateTime('nope')).toBe('—')
   })
 
   it('formats percentages', () => {

@@ -28,7 +28,7 @@ export const NAV_PATHS: ReadonlySet<string> = new Set([
   '/settings/profile', '/status', '/stocks', '/terms', '/watchlist',
 ])
 
-export const SETTINGS_SECTIONS: readonly string[] = ['appearance', 'profile', 'security', 'copilot', 'billing', 'notifications']
+export const SETTINGS_SECTIONS: readonly string[] = ['appearance', 'profile', 'security', 'copilot', 'billing', 'brokerage', 'notifications']
 
 const STOCK_PATH = /^\/stocks\/[A-Z][A-Z0-9.-]{0,9}$/
 

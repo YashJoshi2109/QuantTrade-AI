@@ -1,0 +1,18 @@
+{
+  "st-acct-1": [
+    {"id": "t1", "instrument": {"kind": "stock", "symbol": "AAPL"}, "price": 190.0, "units": 5, "amount": -950.0,
+     "currency": {"code": "USD"}, "type": "BUY", "trade_date": "2026-11-20T00:00:00Z", "settlement_date": "2026-11-22T00:00:00Z"},
+    {"id": "t2", "symbol": {"symbol": "SPY"}, "price": 600.0, "units": -1, "amount": 600.0,
+     "currency": {"code": "USD"}, "type": "SELL", "trade_date": "2026-11-21T00:00:00Z"},
+    {"id": "t3", "instrument": {"kind": "stock", "symbol": "AAPL"}, "price": 0, "units": 0, "amount": 12.34,
+     "currency": {"code": "USD"}, "type": "DIVIDEND", "trade_date": "2026-11-22T00:00:00Z"},
+    {"id": "t4", "price": 1, "units": 0, "amount": -2.5, "currency": {"code": "USD"}, "type": "FEE", "trade_date": "2026-11-23"},
+    {"id": "t5", "amount": 500.0, "currency": {"code": "USD"}, "type": "CONTRIBUTION", "trade_date": "2026-11-24T00:00:00Z"},
+    {"id": "t6", "amount": -100.0, "currency": {"code": "USD"}, "type": "WITHDRAWAL", "trade_date": "2026-11-24T00:00:00Z"},
+    {"id": "t7", "amount": 0.4, "currency": {"code": "USD"}, "type": "INTEREST", "trade_date": "2026-11-25T00:00:00Z"},
+    {"id": "t8", "instrument": {"kind": "stock", "symbol": "AAPL"}, "amount": 1.0, "units": 0.005, "type": "REI", "trade_date": "2026-11-25T00:00:00Z"},
+    {"id": "t9", "amount": 9.0, "type": "SPLIT", "trade_date": "2026-11-26T00:00:00Z"},
+    {"id": "t10", "amount": 9.0, "type": "BUY", "trade_date": null, "settlement_date": null},
+    {"id": "t11", "amount": 3.0, "type": "TRANSFER", "trade_date": null, "settlement_date": "2026-11-27T00:00:00Z"}
+  ]
+}

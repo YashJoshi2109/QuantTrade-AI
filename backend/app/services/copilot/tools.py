@@ -133,7 +133,7 @@ CORE_TOOLS = (
 )
 PORTFOLIO_TOOLS = CORE_TOOLS + (
     "analyze_portfolio_risk", "factor_regression", "analyze_price_behavior", "backtest_strategy",
-    "treasury_yield_curve",
+    "treasury_yield_curve", "get_my_linked_holdings",
 )
 # site: the site assistant lanes (router site_help / account); its tools
 # (site_help, account_status) are per-request plugins passed as ``extra``.
