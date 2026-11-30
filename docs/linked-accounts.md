@@ -1,0 +1,171 @@
+# Linked brokerage accounts: operator runbook
+
+This document is for the person who runs QuantTrade AI in production. It covers how the read-only brokerage connection feature works, how to switch it on, and what to do when something goes wrong.
+
+A "linked account" is a brokerage account a user connects so the app can read their holdings. The feature never trades and never moves money. Plaid is live on a free Trial plan with 10 lifetime connections. SnapTrade is built but switched off.
+
+## Architecture
+
+- Tables (`backend/app/services/linked/models.py`): `linked_connections`, `linked_accounts`, `linked_holdings`, `linked_transactions`, `link_consents`, `provider_slots`, and a SnapTrade user table.
+- Provider adapters: `plaid_adapter.py` and `snaptrade_adapter.py` implement one shared interface (`types.py`). `catalog.py` lists supported brokers and routes each to a provider.
+- Routes (`backend/app/api/linked.py`, prefix `/api/v1/linked`): `/brokers`, `/consent`, `/link`, `/plaid/exchange`, `/snaptrade/complete`, `/connections`, `/connections/{id}/sync`, `DELETE /connections/{id}`, `/holdings`, `/transactions`.
+- Daily job: `linked_daily_sync` runs at 22:30 UTC in the backend scheduler and refreshes every connection in status `active`, `error` or `pending_disconnect`. There is no separate container.
+- Webhooks: `POST /api/v1/linked/plaid/webhook` (verified with Plaid's signed JWT and a body hash) and `POST /api/v1/linked/snaptrade/webhook` (verified with the SnapTrade signature; returns 404 while SnapTrade is off).
+- Credentials: the provider access token is encrypted with Fernet (`crypto.py`) and stored in `linked_connections.credential_enc`. Brokerage passwords and account numbers are never stored.
+- Copilot tool: `get_my_linked_holdings` (`backend/app/services/copilot/linked_tools.py`) runs only when the model calls it for the signed-in user.
+- Frontend: the Connect flow is in `frontend/src/components/linked/`, used on Settings (section "Brokerage") and Portfolio.
+
+## Settings
+
+All settings are environment variables read by `backend/app/config.py`. The deploy workflow writes them to `/opt/quanttrade/.env`.
+
+| Setting | Code default | Meaning |
+| --- | --- | --- |
+| `LINKED_ENABLED` | `True` | Master switch. When false, every linked route returns 404, the daily job does nothing and the Copilot tool is not offered. |
+| `LINKED_TOKEN_KEYS` | empty | Comma-separated Fernet keys. The first key encrypts; all keys can decrypt. Required before any connection can be saved. |
+| `PLAID_CLIENT_ID` | empty | Plaid client id. |
+| `PLAID_SECRET` | empty | Plaid secret for the environment in `PLAID_ENV`. |
+| `PLAID_ENV` | `sandbox` | `sandbox` or `production`. Any other value fails to load. |
+| `PLAID_ITEM_LIMIT` | `10` | Lifetime Plaid connection budget. See "Slot accounting". |
+| `PLAID_WEBHOOK_URL` | empty | Sent to Plaid with each link token so Plaid knows where to post events. |
+| `PLAID_REDIRECT_URI` | empty | Sent with each link token for OAuth institutions. Must match the Plaid Dashboard exactly. |
+| `LINKED_TRANSACTIONS_ENABLED` | `False` | Also pull investment transactions. See "Transactions switch". |
+| `SNAPTRADE_ENABLED` | `False` | Turns on SnapTrade routing and its webhook. |
+| `SNAPTRADE_CLIENT_ID` | empty | SnapTrade client id. |
+| `SNAPTRADE_CONSUMER_KEY` | empty | SnapTrade consumer key. Also verifies SnapTrade webhooks. |
+
+### What the deploy workflow does
+
+`.github/workflows/deploy.yml` passes these through. A value is written to `.env` only when it is non-empty.
+
+- Secrets (GitHub Secrets of the same name): `LINKED_TOKEN_KEYS`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`, `PLAID_WEBHOOK_URL`, `PLAID_REDIRECT_URI`, `SNAPTRADE_ENABLED`, `SNAPTRADE_CLIENT_ID`, `SNAPTRADE_CONSUMER_KEY`.
+- Repository variables with literal fallbacks: `LINKED_ENABLED` (falls back to `0`), `PLAID_ITEM_LIMIT` (`10`), `LINKED_TRANSACTIONS_ENABLED` (`0`).
+
+The workflow falls back to `LINKED_ENABLED=0`, not the code default of true. This is deliberate. See the next section.
+
+## Default behavior and the half-configured state
+
+With none of the new secrets and variables set, the workflow writes `LINKED_ENABLED=0`. Every linked route returns 404, the daily job returns immediately, and the Copilot tool is absent. Production behaves as it did before this feature. Deploying the code changes nothing for users.
+
+The risky state is `LINKED_ENABLED=1` with `LINKED_TOKEN_KEYS` or the `PLAID_*` values empty. Read from the code, this is what happens:
+
+- `/brokers`, `/consent` and the Connect screens work, so users see the Connect button and can accept the consent step.
+- `POST /link` builds a Plaid client with an empty client id and secret. Plaid rejects the call and the API returns 502 `provider_error`. The user sees a "could not start the link" error. No slot is used, because the slot is taken later, at exchange.
+- If `PLAID_*` is set but `LINKED_TOKEN_KEYS` is empty, the link opens and the user can finish it. Then `POST /plaid/exchange` has already taken a slot and exchanged the token, and saving it fails because there is no key to encrypt with. The slot is spent and the Item is removed on a best-effort basis. See "Log codes" below. Always store `LINKED_TOKEN_KEYS` before setting `LINKED_ENABLED=1`.
+- With `LINKED_ENABLED=1` and `PLAID_ENV` left unset, the app talks to Plaid Sandbox.
+
+Set `LINKED_ENABLED=1` only after all of the launch checklist below is done.
+
+## Owner launch checklist
+
+Only the account owner can do these. Nobody else should handle the values.
+
+1. Create the Plaid team on the Trial plan.
+2. In the Plaid Dashboard, add the redirect URI `https://www.quanttrade.us/linked/oauth`.
+3. In the Plaid Dashboard, add the webhook `https://www.quanttrade.us/api/v1/linked/plaid/webhook`. The same URL goes into `PLAID_WEBHOOK_URL`.
+4. Check the Plaid OAuth institutions page to see whether Fidelity is listed and what registration it needs.
+5. Generate the encryption key on your own machine:
+
+   ```
+   python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+   ```
+
+6. Store the secrets in two places: GitHub Secrets (used by the deploy workflow) and the AWS Secrets Manager secret `quanttrade/backend`. Keys to store: `LINKED_TOKEN_KEYS`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`, `PLAID_WEBHOOK_URL`, `PLAID_REDIRECT_URI`.
+7. First run in Sandbox. Set `PLAID_ENV=sandbox` with the Sandbox secret, set the repository variable `LINKED_ENABLED=1`, and deploy. Connect "First Platypus Bank" with the test login `user_good` / `pass_good`. Check that holdings appear, then disconnect. Sandbox Items do not use production slots.
+8. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection.
+9. Send the written questions in "Open questions" before real users are invited.
+
+## Slot accounting
+
+The Trial plan allows 10 Plaid Items for the life of the account. An Item is one user's connection to one institution. Plaid counts an Item when the public token is exchanged, and disconnecting does not free it.
+
+How the app tracks this:
+
+- Table `provider_slots`, row `plaid`, column `used`. `PLAID_ITEM_LIMIT` is the cap; the stored `limit` column follows it.
+- `POST /plaid/exchange` reserves a slot and inserts a placeholder connection with status `pending` in one committed step, then calls Plaid. The placeholder has a 10-minute time to live. After that, a second attempt for the same institution removes it. The unique key on user, provider and institution stops a double submit from exchanging twice. Users never see `pending` rows.
+- The slot is refunded in one case only: Plaid answers the exchange with a 4xx and a real `error_code`. Then Plaid refused the call and no Item exists. A 5xx, a timeout or a non-JSON reply may arrive after Plaid acted, so the slot stays spent.
+- Disconnecting never touches `provider_slots`.
+- When no slots are left, `/link` returns 409 `slots_full` and the broker shows as waitlist.
+
+### Log codes
+
+- `linked_slot_spent_unbacked`: the slot was spent but the connection could not be saved (for example the database write failed or no encryption key). The user saw an error. What to do: nothing is lost beyond one slot, because the placeholder is removed. Find the cause from the exception class in the log line (`code=`) and fix it. If you are sure no Item exists at Plaid, you may refund the slot by hand.
+- `linked_orphan_item_not_removed`: the app also failed to remove the Item at Plaid after a failed save. An Item exists at Plaid that the app does not know about. What to do: remove it in the Plaid Dashboard if it is listed, or leave it. It still counts as a slot, and `used` already reflects that.
+
+### Correcting `provider_slots.used` by hand
+
+Compare `used` to the number of Items Plaid shows in the Dashboard. If `used` is too high because of a known refund that did not happen:
+
+```
+UPDATE provider_slots SET used = <correct number> WHERE provider = 'plaid';
+```
+
+Never set it below the number of Items that exist at Plaid, or the app will let users exceed the plan.
+
+### Raising `PLAID_ITEM_LIMIT` after an upgrade
+
+Upgrading from Trial to a paid plan is one-way and starts per-Item billing. After upgrading, set the repository variable `PLAID_ITEM_LIMIT` to the new cap and deploy. The stored limit updates at the next reservation. Do not edit `used`.
+
+## Transactions switch
+
+`LINKED_TRANSACTIONS_ENABLED` defaults to off. On paid Plaid plans the first call to the investments transactions endpoint adds a second subscription for that Item, and it is billed per Item. Holdings alone are enough for the current screens. Turn it on only after you have decided to pay for it. When it is on, the first sync reads a longer history and later syncs read a shorter window.
+
+## Key rotation
+
+1. Generate a new key (command in the checklist).
+2. Put it first in `LINKED_TOKEN_KEYS`, followed by the existing key, comma-separated: `NEWKEY,OLDKEY`.
+3. Update GitHub Secrets and the AWS secret, then deploy. New tokens are encrypted with the new key. Old tokens still open with the old key.
+4. Tokens are not re-encrypted automatically. The old key can be dropped only after every stored token has been re-saved under the new key, which today means disconnect and reconnect, or a one-off script. If you are unsure, keep the old key.
+
+Dropping a key that still protects a token makes that connection fail to open. The connection then shows as a sync problem.
+
+## Connection states
+
+| State | Meaning | What the user sees |
+| --- | --- | --- |
+| `active` | Syncing normally. | Connected |
+| `login_required` | The institution needs the user to sign in again. Set by webhook or a failed sync. The daily job skips it. | Sign-in needed, with a reconnect action |
+| `pending_disconnect` | Plaid warns the connection will expire soon. The daily job still syncs it. | Expiring soon, with a reconnect action |
+| `error` | A sync or webhook error. The daily job retries it. | Sync problem |
+| `revoked` | The user withdrew permission at the institution. The app deletes the connection and its data at once, so this state is not stored. | The connection disappears |
+| `pending` | Internal placeholder while an exchange is in flight. | Never shown |
+
+## Incident steps
+
+### Suspected credential exposure
+
+1. Rotate `PLAID_SECRET` in the Plaid Dashboard. Update GitHub Secrets and AWS Secrets Manager, then deploy.
+2. Rotate `LINKED_TOKEN_KEYS` as above, with the exposed key removed once tokens are replaced.
+3. Invalidate each Item's access token with Plaid's `/item/access_token/invalidate`. This issues a new token and kills the old one. Because the stored token is then stale, have the affected users reconnect.
+4. If the database may have been exposed, treat stored tokens as compromised. Without the key they cannot be read, but do steps 1 to 3 anyway.
+
+### SnapTrade breach notice
+
+If SnapTrade is enabled and you suspect a breach affecting SnapTrade data or credentials, notify SnapTrade within 24 hours. Keep their security contact on file before enabling.
+
+### Turning the feature off
+
+Set the repository variable `LINKED_ENABLED=0` and deploy. Routes return 404, the daily job stops, and the Copilot tool is not offered. Stored data and slot counts stay. Webhooks from Plaid continue to arrive and return 404; Plaid retries and then gives up, which is acceptable for a short pause.
+
+## Compliance guardrails in force
+
+- Read-only. No code path places an order or moves money.
+- Pull-based only. Nothing sends notifications built on linked data. SnapTrade's policy requires analysis to be user-requested. Do not add alerts, emails or digests that use linked holdings.
+- Consent first. The user must tick the consent checkbox, and the server stores a record (`link_consents`) with the copy version and a hashed IP. `/link` returns 428 without it.
+- The AI model receives only ticker, name, type, quantity, market value, weight and cost basis. It never receives account names, institution names, ids or tokens. The tool's description tells the model to describe and analyze, not to give trade instructions.
+- No "buy" or "sell" advice. Screen copy reads "Read-only. Informational only, not investment advice." The privacy page has a "Linked brokerage accounts" section.
+
+## Open questions to send in writing before production
+
+1. Plaid and SnapTrade: is it permitted for an LLM service provider to process the user's holdings (tickers, quantities, values) to answer that user's questions? Ask each in writing and keep the replies.
+2. Plaid: is Fidelity available on the Trial plan, and is OAuth registration needed first?
+3. SnapTrade: the broker slugs in `backend/app/services/linked/catalog.py` are unverified guesses. Confirm each against SnapTrade's brokerage list. SnapTrade's free plan is for personal use only, so enabling it for users needs the paid Launch plan.
+
+## Not yet verified
+
+These need Plaid Sandbox keys and have not been run against the real service:
+
+- The real Plaid SDK response shapes. The normalizers are tested against fixtures written from the documentation.
+- The browser Link flow end to end.
+- Whether the Content Security Policy in `frontend/next.config.js` allows everything Plaid Link loads. It allows `cdn.plaid.com` for scripts and frames, and `connect-src` has no Plaid host. Check the browser console during the Sandbox run.
+- The OAuth redirect round trip through `/linked/oauth`.
