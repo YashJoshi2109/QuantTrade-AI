@@ -93,6 +93,20 @@ class Settings(BaseSettings):
         # that is still not sandbox/production fails validation as before.
         return value.strip().lower() if isinstance(value, str) else value
 
+    @field_validator("LINKED_ENABLED", "LINKED_TRANSACTIONS_ENABLED", "SNAPTRADE_ENABLED", mode="before")
+    @classmethod
+    def _tolerant_flag(cls, value, info):
+        # A blank or misspelled flag must not stop the backend: fail closed (False).
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower() if value is not None else ""
+        if text in ("1", "true", "yes", "on", "t", "y"):
+            return True
+        if text in ("0", "false", "no", "off", "f", "n"):
+            return False
+        logging.getLogger(__name__).warning("invalid %s setting, using False", info.field_name)
+        return False
+
     @field_validator("PLAID_ITEM_LIMIT", "PLAID_USER_ITEM_LIMIT", mode="before")
     @classmethod
     def _tolerant_limit(cls, value, info):

@@ -39,6 +39,8 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 | `SNAPTRADE_CLIENT_ID` | empty | SnapTrade client id. |
 | `SNAPTRADE_CONSUMER_KEY` | empty | SnapTrade consumer key. Also verifies SnapTrade webhooks. |
 
+`LINKED_ENABLED`, `LINKED_TRANSACTIONS_ENABLED` and `SNAPTRADE_ENABLED` accept `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` (any case). A blank or unrecognised value is logged as a warning and treated as false, so it never stops the backend.
+
 ### Readiness
 
 The feature is live only when all of these hold: `LINKED_ENABLED` is true, `PLAID_CLIENT_ID` and `PLAID_SECRET` are non-empty, and `LINKED_TOKEN_KEYS` holds at least one key and every key in it is a valid Fernet key. The check is `linked_ready()` in `backend/app/services/linked/readiness.py`. It gates every linked route (404 with detail `Not found`), the daily job and the Copilot tool. The frontend treats that 404 as "feature off": it hides the Settings "Brokerage" card and the Portfolio "Linked accounts" section. A half-configured deployment therefore shows nothing and cannot spend a slot.
