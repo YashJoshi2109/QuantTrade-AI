@@ -200,13 +200,19 @@ def test_link_slots_full_409(env, monkeypatch):
     assert r.json()["detail"]["code"] == "slots_full"
 
 
-def test_link_snaptrade_route_unavailable_409(env, monkeypatch):
+def test_link_snaptrade_route_needs_its_own_consent(env, monkeypatch):
     from app.config import settings
-    _consent(env)
+    _consent(env)  # a Plaid consent does not cover SnapTrade
     monkeypatch.setattr(settings, "SNAPTRADE_ENABLED", True)
     r = env.post("/api/v1/linked/link", json={"broker_slug": "robinhood"}, headers=env.a)
-    assert r.status_code == 409
-    assert r.json()["detail"]["code"] == "provider_unavailable"
+    assert r.status_code == 428
+    assert r.json()["detail"]["code"] == "consent_required"
+
+
+def test_link_snaptrade_route_routes_to_plaid_while_off(env):
+    _consent(env)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "robinhood"}, headers=env.a)
+    assert r.status_code == 200 and r.json()["provider"] == "plaid"
 
 
 def test_update_mode_skips_slot_and_duplicate_checks(env, monkeypatch):

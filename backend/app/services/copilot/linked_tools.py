@@ -73,7 +73,8 @@ def _weights(market_values: List[float]) -> List[float]:
 def load_linked_holdings(db, user_id: int) -> tuple[List[LinkedHoldingsFact], Dict[str, Any]]:
     from app.services.linked.models import LinkedAccount, LinkedConnection, LinkedHolding
 
-    conns = db.query(LinkedConnection).filter(LinkedConnection.user_id == user_id).all()
+    conns = db.query(LinkedConnection).filter(
+        LinkedConnection.user_id == user_id, LinkedConnection.status != "pending").all()
     if not conns:
         return [], {"connected": False, "needs_reconnect": False, "as_of": None,
                     "totals": {"market_value": 0, "cash_value": 0, "positions": 0}, "holdings": []}

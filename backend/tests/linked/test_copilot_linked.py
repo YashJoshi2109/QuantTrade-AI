@@ -200,3 +200,13 @@ def test_existing_portfolio_phrase_still_routes():
             if __import__("re").search(c.pattern, "diversification of a portfolio", __import__("re").I)}
     assert "portfolio" in keys
     assert tools.select_tool_profile("what is AAPL beta", False) == "core"
+
+
+def test_pending_placeholder_is_not_connected(factory):
+    db = factory()
+    _conn(db, 1, status="pending")
+    db.commit()
+    db.close()
+    facts, payload = _call(factory, 1)
+    assert payload["connected"] is False and payload["holdings"] == []
+    assert facts == []

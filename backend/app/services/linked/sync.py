@@ -3,6 +3,7 @@
 The decrypted credential is passed straight to the provider and never logged;
 logs carry only the connection id and the provider error code.
 """
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ from app.services.linked.models import (
     LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
 from app.services.linked.plaid_adapter import PlaidError, PlaidProvider
+from app.services.linked.snaptrade_adapter import SnapTradeError, SnapTradeProvider
 from app.services.linked.types import LinkedProvider
 
 logger = logging.getLogger(__name__)
@@ -36,7 +38,26 @@ class SyncResult:
 def get_provider(name: str) -> LinkedProvider:
     if name == "plaid":
         return PlaidProvider()
+    if name == "snaptrade" and settings.SNAPTRADE_ENABLED:
+        return SnapTradeProvider()
     raise ValueError(f"unknown linked provider: {name}")
+
+
+def open_credential(db: Session, conn: LinkedConnection) -> str:
+    """The plaintext credential a provider adapter expects, never logged.
+
+    Plaid: the access token. SnapTrade: JSON of the SnapTrade user id, its
+    userSecret (from SnapTradeUser) and this connection's authorization id.
+    """
+    plain = crypto.open_(conn.credential_enc)
+    if conn.provider != "snaptrade":
+        return plain
+    from app.services.linked.snaptrade_adapter import get_user_secret
+
+    creds = get_user_secret(db, conn.user_id)
+    if creds is None:
+        raise SnapTradeError("NO_USER")
+    return json.dumps({"user_id": creds[0], "user_secret": creds[1], "authorization_id": conn.provider_item_id})
 
 
 def _mark(db: Session, connection_id: str, status: str, code: str | None) -> None:
@@ -74,7 +95,7 @@ def sync_connection(
         include_transactions = settings.LINKED_TRANSACTIONS_ENABLED
     try:
         prov = provider or get_provider(conn.provider)
-        credential = crypto.open_(conn.credential_enc)
+        credential = open_credential(db, conn)
         accounts, holdings = prov.fetch_holdings(credential)
         txns = []
         if include_transactions and (conn.provider != "plaid" or conn.history_ready):
@@ -86,6 +107,11 @@ def sync_connection(
                     raise
     except PlaidError as exc:
         status = "login_required" if exc.code == "ITEM_LOGIN_REQUIRED" else "error"
+        logger.warning("linked sync failed connection=%s code=%s", connection_id, exc.code)
+        _mark(db, connection_id, status, exc.code)
+        return SyncResult(0, 0, status)
+    except SnapTradeError as exc:
+        status = "login_required" if exc.code == "CONNECTION_DISABLED" else "error"
         logger.warning("linked sync failed connection=%s code=%s", connection_id, exc.code)
         _mark(db, connection_id, status, exc.code)
         return SyncResult(0, 0, status)
@@ -163,9 +189,10 @@ def sync_connection(
 def sync_all(db: Session) -> int:
     if not settings.LINKED_ENABLED:
         return 0
-    ids = db.execute(
-        select(LinkedConnection.id).where(LinkedConnection.status.in_(_SYNCABLE))
-    ).scalars().all()
+    query = select(LinkedConnection.id).where(LinkedConnection.status.in_(_SYNCABLE))
+    if not settings.SNAPTRADE_ENABLED:
+        query = query.where(LinkedConnection.provider != "snaptrade")
+    ids = db.execute(query).scalars().all()
     ok = 0
     for cid in ids:
         try:

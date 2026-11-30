@@ -1,0 +1,34 @@
+{
+  "accounts": [
+    {"kind": "investment", "id": "st-acct-1", "connection_id": "auth-1", "masked_account_number": "****9876",
+     "display_name": "Robinhood Individual", "raw_type": "individual", "sync_status": {},
+     "net_value": {"amount": 9000.5, "currency": "USD"}},
+    {"kind": "investment", "id": "st-acct-2", "connection_id": "auth-1", "masked_account_number": "****1111",
+     "display_name": null, "raw_type": null, "sync_status": {},
+     "net_value": {"amount": null, "currency": null}},
+    {"kind": "investment", "id": "st-acct-other", "connection_id": "auth-other", "masked_account_number": "****2222",
+     "display_name": "Other connection", "raw_type": "ira", "sync_status": {},
+     "net_value": {"amount": 1.0, "currency": "USD"}}
+  ],
+  "positions": {
+    "st-acct-1": [
+      {"instrument": {"kind": "stock", "id": "i1", "symbol": "AAPL", "raw_symbol": "AAPL", "description": "Apple Inc.", "currency": "USD"},
+       "units": 10, "price": 190.0, "cost_basis": 1500.0, "currency": "USD", "cash_equivalent": false, "as_of": "2026-11-27T21:00:00Z"},
+      {"instrument": {"kind": "etf", "id": "i2", "symbol": null, "raw_symbol": "SPY", "description": "SPDR S&P 500"},
+       "units": 5, "price": 600.0, "cost_basis": 2500.0, "currency": "USD", "cash_equivalent": false},
+      {"instrument": {"kind": "option", "id": "i3", "symbol": "AAPL  261218C00200000", "option_type": "CALL",
+                      "strike_price": "200", "expiration_date": "2026-12-18", "multiplier": "100",
+                      "underlying": {"kind": "stock", "symbol": "AAPL"}, "description": "AAPL Dec 18 2026 200 Call"},
+       "units": 2, "price": 7.5, "cost_basis": 1200.0, "currency": "USD", "cash_equivalent": false},
+      {"instrument": {"kind": "crypto", "id": "i4", "symbol": "BTC", "raw_symbol": "BTC", "description": "Bitcoin"},
+       "units": 0.02, "price": 60000.0, "cost_basis": 900.0, "currency": {"code": "USD"}, "cash_equivalent": false},
+      {"instrument": {"kind": "cash", "code": "USD"}, "units": 1000.0, "price": 1.0, "cost_basis": null,
+       "currency": "USD", "cash_equivalent": true},
+      {"instrument": {"kind": "stock", "id": "i5", "symbol": "SGOV", "raw_symbol": "SGOV", "description": "T-bill ETF"},
+       "units": 250.5, "price": 1.0, "cost_basis": null, "currency": "USD", "cash_equivalent": true},
+      {"instrument": {"kind": "stock", "id": "i6", "symbol": "UNPR", "raw_symbol": "UNPR"},
+       "units": 3, "price": null, "cost_basis": null, "currency": "USD", "cash_equivalent": false}
+    ],
+    "st-acct-2": []
+  }
+}

@@ -127,3 +127,13 @@ class ProviderSlot(Base):
     used = Column(Integer, nullable=False, default=0)
     # "limit" is a SQL reserved word, so the DB column is slot_limit.
     limit = Column("slot_limit", Integer, nullable=False)
+
+
+class SnapTradeUser(Base):
+    """One SnapTrade user per app user. The userSecret is sealed; the id carries no PII."""
+    __tablename__ = "snaptrade_users"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    snaptrade_user_id = Column(String(64), nullable=False, unique=True)
+    user_secret_enc = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())

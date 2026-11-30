@@ -34,6 +34,8 @@ from app.services.linked.plaid_adapter import PlaidError, PlaidProvider
 from app.services.linked.plaid_webhook import (
     WebhookAuthError, default_key_lookup, handle_plaid_event, verify_plaid_webhook,
 )
+from app.services.linked.snaptrade_adapter import SnapTradeProvider, ensure_user, get_user_secret
+from app.services.linked.snaptrade_webhook import handle_snaptrade_event, verify_snaptrade_webhook
 from app.services.linked.slots import SlotsFullError, refund_slot, reserve_slot, slots_left
 from app.services.linked.sync import sync_connection
 
@@ -50,6 +52,11 @@ def _require_enabled() -> None:
         raise HTTPException(status_code=404, detail="Not found")
 
 
+def _require_snaptrade() -> None:
+    if not settings.SNAPTRADE_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+
+
 router = APIRouter(prefix="/linked", tags=["linked"], dependencies=[Depends(_require_enabled)])
 
 
@@ -61,6 +68,10 @@ def _err(status: int, code: str, message: str) -> HTTPException:
 
 def get_plaid_provider() -> PlaidProvider:
     return PlaidProvider()
+
+
+def get_snaptrade_provider() -> SnapTradeProvider:
+    return SnapTradeProvider()
 
 
 def get_webhook_key_lookup() -> Callable[[str], dict]:
@@ -122,6 +133,15 @@ async def _within_limit(request: Request, key: str, limit: int, window: int) -> 
     return _local_count(key, window) <= limit
 
 
+def _provider_for(conn: LinkedConnection, plaid, snaptrade):
+    """Pick the adapter for a stored connection; SnapTrade rows are 404 while it is off."""
+    if conn.provider == "snaptrade":
+        if not settings.SNAPTRADE_ENABLED:
+            raise _err(404, "not_found", "Connection not found.")
+        return snaptrade
+    return plaid
+
+
 def _own_connection(db: Session, connection_id: str, user_id: int) -> LinkedConnection:
     conn = db.get(LinkedConnection, connection_id)
     if conn is None or conn.user_id != user_id or conn.status == "pending":
@@ -173,6 +193,11 @@ class ExchangeIn(BaseModel):
 
 class ExchangeOut(BaseModel):
     connection_id: str
+
+
+class SnapTradeCompleteIn(BaseModel):
+    authorization_id: str = Field(min_length=1, max_length=255)
+    broker_slug: str = Field(min_length=1, max_length=100)
 
 
 class ConnectionOut(BaseModel):
@@ -281,6 +306,7 @@ def create_link(
     user=Depends(require_auth),
     db: Session = Depends(get_db),
     plaid: PlaidProvider = Depends(get_plaid_provider),
+    snaptrade: SnapTradeProvider = Depends(get_snaptrade_provider),
 ):
     broker = get_broker(body.broker_slug)
     if broker is None:
@@ -297,27 +323,36 @@ def create_link(
         if provider is None:
             raise _err(409, "slots_full", "Connections for this brokerage are full right now.")
 
-    if provider != "plaid":
+    if provider == "snaptrade" and (not settings.SNAPTRADE_ENABLED or broker.snaptrade_slug is None):
+        raise _err(409, "provider_unavailable", "This brokerage cannot be linked yet.")
+    if provider not in ("plaid", "snaptrade"):
         raise _err(409, "provider_unavailable", "This brokerage cannot be linked yet.")
     if not _has_consent(db, user.id, provider):
         raise _err(428, "consent_required", "Please accept the connection terms first.")
 
     if update_for is None:
+        if provider == "snaptrade":
+            same_broker = LinkedConnection.institution_id == broker.snaptrade_slug
+        elif broker.plaid_institution_id:
+            same_broker = LinkedConnection.institution_id == broker.plaid_institution_id
+        else:
+            same_broker = LinkedConnection.broker_slug == broker.slug
         dup = db.execute(
             select(LinkedConnection.id).where(
-                LinkedConnection.user_id == user.id,
-                LinkedConnection.provider == provider,
-                (LinkedConnection.institution_id == broker.plaid_institution_id)
-                if broker.plaid_institution_id
-                else (LinkedConnection.broker_slug == broker.slug),
+                LinkedConnection.user_id == user.id, LinkedConnection.provider == provider, same_broker,
             ).limit(1)
         ).first()
         if dup is not None:
             raise _err(409, "already_linked", "You already linked this brokerage.")
 
     try:
-        result = plaid.create_link(user.id, broker=broker, update_for=update_for)
+        if provider == "snaptrade":
+            _, secret = ensure_user(db, snaptrade, user.id)
+            result = snaptrade.create_link(user.id, broker=broker, update_for=update_for, user_secret=secret)
+        else:
+            result = plaid.create_link(user.id, broker=broker, update_for=update_for)
     except Exception as exc:
+        db.rollback()
         logger.warning("linked create_link error code=%s", getattr(exc, "code", None) or type(exc).__name__)
         raise _err(502, "provider_error", "The provider could not start the link. Try again later.")
     return LinkOut(provider=provider, link_token=result.get("link_token"), portal_url=result.get("portal_url"))
@@ -464,6 +499,89 @@ def plaid_exchange(
     return ExchangeOut(connection_id=connection_id)
 
 
+@router.post("/snaptrade/complete", response_model=ExchangeOut, dependencies=[Depends(_require_snaptrade)])
+def snaptrade_complete(
+    body: SnapTradeCompleteIn,
+    background: BackgroundTasks,
+    user=Depends(require_auth),
+    db: Session = Depends(get_db),
+    snaptrade: SnapTradeProvider = Depends(get_snaptrade_provider),
+):
+    broker = get_broker(body.broker_slug)
+    if broker is None or broker.snaptrade_slug is None:
+        raise _err(404, "unknown_broker", "That brokerage is not supported.")
+    if not _has_consent(db, user.id, "snaptrade"):
+        raise _err(428, "consent_required", "Please accept the connection terms first.")
+    creds = get_user_secret(db, user.id)
+    if creds is None:
+        raise _err(404, "not_found", "No link was started.")
+
+    # Never trust the client: the authorization must be in this user's own
+    # SnapTrade connection list.
+    try:
+        owned = snaptrade.list_connection_ids(creds[0], creds[1])
+    except Exception as exc:
+        logger.warning("linked snaptrade verify error code=%s", getattr(exc, "code", None) or type(exc).__name__)
+        raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
+    if body.authorization_id not in owned:
+        raise _err(404, "not_found", "Connection not found.")
+
+    existing = db.execute(
+        select(LinkedConnection).where(
+            LinkedConnection.provider == "snaptrade",
+            LinkedConnection.provider_item_id == body.authorization_id,
+        )
+    ).scalars().first()
+    if existing is not None:
+        if existing.user_id != user.id:
+            raise _err(404, "not_found", "Connection not found.")
+        existing.status = "active"  # reconnect of a repaired connection
+        existing.last_error_code = None
+        db.commit()
+        background.add_task(_background_sync, existing.id, snaptrade)
+        return ExchangeOut(connection_id=existing.id)
+
+    same_broker = db.execute(
+        select(LinkedConnection.id).where(
+            LinkedConnection.user_id == user.id,
+            LinkedConnection.provider == "snaptrade",
+            LinkedConnection.institution_id == broker.snaptrade_slug,
+        ).limit(1)
+    ).first()
+    if same_broker is not None:
+        raise _err(409, "already_linked", "You already linked this brokerage.")
+
+    try:
+        reserve_slot(db, "snaptrade")  # usage counter only; SnapTrade has no lifetime cap
+        conn = LinkedConnection(
+            user_id=user.id,
+            provider="snaptrade",
+            provider_item_id=body.authorization_id,
+            credential_enc=crypto.seal(json.dumps({"user_id": creds[0]})),
+            institution_id=broker.snaptrade_slug,
+            institution_name=broker.name,
+            broker_slug=broker.slug,
+            status="active",
+        )
+        db.add(conn)
+        db.flush()
+        connection_id = conn.id
+        db.commit()
+    except SlotsFullError:
+        db.rollback()
+        raise _err(409, "slots_full", "Connections for this brokerage are full right now.")
+    except IntegrityError:
+        db.rollback()  # also undoes the slot reservation
+        raise _err(409, "already_linked", "You already linked this brokerage.")
+    except Exception as exc:
+        db.rollback()
+        logger.error("linked snaptrade persist failed code=%s", type(exc).__name__)
+        raise _err(500, "persist_failed", "The link could not be saved. Please contact support.")
+
+    background.add_task(_background_sync, connection_id, snaptrade)
+    return ExchangeOut(connection_id=connection_id)
+
+
 @router.get("/connections", response_model=list[ConnectionOut])
 def list_connections(user=Depends(require_auth), db: Session = Depends(get_db)):
     rows = db.execute(
@@ -487,11 +605,13 @@ async def sync_now(
     user=Depends(require_auth),
     db: Session = Depends(get_db),
     plaid: PlaidProvider = Depends(get_plaid_provider),
+    snaptrade: SnapTradeProvider = Depends(get_snaptrade_provider),
 ):
-    await run_in_threadpool(_own_connection, db, connection_id, user.id)
+    conn = await run_in_threadpool(_own_connection, db, connection_id, user.id)
+    provider = _provider_for(conn, plaid, snaptrade)
     if not await _set_once(request, f"linked:sync:{connection_id}", SYNC_COOLDOWN_SECONDS):
         raise _err(429, "rate_limited", "This connection was synced recently. Try again in a few minutes.")
-    result = await run_in_threadpool(sync_connection, db, connection_id, provider=plaid)
+    result = await run_in_threadpool(sync_connection, db, connection_id, provider=provider)
     return SyncOut(holdings=result.holdings, transactions=result.transactions, status=result.status)
 
 
@@ -501,9 +621,12 @@ def delete_connection(
     user=Depends(require_auth),
     db: Session = Depends(get_db),
     plaid: PlaidProvider = Depends(get_plaid_provider),
+    snaptrade: SnapTradeProvider = Depends(get_snaptrade_provider),
 ):
-    _own_connection(db, connection_id, user.id)  # 404 for others' and pending rows
-    if not remove_connection(db, connection_id, user.id, provider=plaid):
+    conn = _own_connection(db, connection_id, user.id)  # 404 for others' and pending rows
+    off = conn.provider == "snaptrade" and not settings.SNAPTRADE_ENABLED
+    provider = None if off else _provider_for(conn, plaid, snaptrade)
+    if not remove_connection(db, connection_id, user.id, provider=provider, call_provider=not off):
         raise _err(404, "not_found", "Connection not found.")
     return Response(status_code=204)
 
@@ -577,6 +700,14 @@ def _run_webhook_handler(payload: dict) -> str:
         db.close()
 
 
+def _run_snaptrade_handler(payload: dict) -> str:
+    db = _session_factory()
+    try:
+        return handle_snaptrade_event(db, payload)
+    finally:
+        db.close()
+
+
 @router.post("/plaid/webhook", include_in_schema=False)
 async def plaid_webhook(
     request: Request,
@@ -601,5 +732,25 @@ async def plaid_webhook(
         await asyncio.to_thread(_run_webhook_handler, payload)
     except Exception as exc:
         logger.error("linked webhook handler failed code=%s", type(exc).__name__)
+        raise _err(500, "webhook_failed", "Webhook could not be processed.")
+    return {"ok": True}
+
+
+@router.post("/snaptrade/webhook", include_in_schema=False, dependencies=[Depends(_require_snaptrade)])
+async def snaptrade_webhook(
+    request: Request,
+    signature: str | None = Header(default=None, alias="Signature"),
+):
+    if not await _within_limit(request, f"linked:wh:{_client_ip(request)}", WEBHOOK_LIMIT_PER_MINUTE, 60):
+        raise _err(429, "rate_limited", "Too many requests.")
+    raw = await request.body()  # read once; the same bytes are verified and parsed
+    try:
+        payload = verify_snaptrade_webhook(raw, signature, consumer_key=settings.SNAPTRADE_CONSUMER_KEY)
+    except WebhookAuthError:
+        raise _err(401, "unauthorized", "Webhook could not be verified.")
+    try:
+        await asyncio.to_thread(_run_snaptrade_handler, payload)
+    except Exception as exc:
+        logger.error("linked snaptrade webhook handler failed code=%s", type(exc).__name__)
         raise _err(500, "webhook_failed", "Webhook could not be processed.")
     return {"ok": True}
