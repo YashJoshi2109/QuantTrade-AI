@@ -71,3 +71,17 @@ def test_unknown_provider_rejected(db):
     from app.services.linked.slots import reserve_slot
     with pytest.raises(ValueError):
         reserve_slot(db, "bogus")
+
+
+def test_refund_slot_decrements_and_floors_at_zero(db, monkeypatch):
+    from app.services.linked.models import ProviderSlot
+    from app.services.linked.slots import refund_slot, reserve_slot
+    _set_limit(monkeypatch, 3)
+    refund_slot(db, "plaid")  # no row: no-op
+    reserve_slot(db, "plaid")
+    reserve_slot(db, "plaid")
+    refund_slot(db, "plaid")
+    assert db.get(ProviderSlot, "plaid").used == 1
+    refund_slot(db, "plaid")
+    refund_slot(db, "plaid")
+    assert db.get(ProviderSlot, "plaid").used == 0

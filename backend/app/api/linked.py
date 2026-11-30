@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.api.auth import require_auth
+from app.middleware.rate_limit import client_ip
 from app.config import settings
 from app.db.database import get_db
 from app.services.linked import crypto
@@ -28,11 +29,11 @@ from app.services.linked.delete import remove_connection
 from app.services.linked.models import (
     LinkConsent, LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
-from app.services.linked.plaid_adapter import PlaidProvider
+from app.services.linked.plaid_adapter import PlaidError, PlaidProvider
 from app.services.linked.plaid_webhook import (
     WebhookAuthError, default_key_lookup, handle_plaid_event, verify_plaid_webhook,
 )
-from app.services.linked.slots import SlotsFullError, reserve_slot, slots_left
+from app.services.linked.slots import SlotsFullError, refund_slot, reserve_slot, slots_left
 from app.services.linked.sync import sync_connection
 
 logger = logging.getLogger(__name__)
@@ -69,7 +70,8 @@ def _session_factory() -> Session:
 
 
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    # Trusted-proxy aware: behind nginx request.client is the proxy for everyone.
+    return client_ip(request)[0]
 
 
 # Process-local fallback when Redis is unavailable: key -> (expires_at, count).
@@ -341,18 +343,23 @@ def plaid_exchange(
     if not _has_consent(db, user.id, "plaid"):
         raise _err(428, "consent_required", "Please accept the connection terms first.")
 
-    # (a) duplicate check BEFORE the token exchange, which is irreversible and spends a slot
-    dup = db.execute(
-        select(LinkedConnection.id).where(
-            LinkedConnection.user_id == user.id,
-            LinkedConnection.provider == "plaid",
-            LinkedConnection.institution_id == body.institution_id,
-        ).limit(1)
-    ).first()
-    if dup is not None:
+    def _duplicate() -> bool:
+        return db.execute(
+            select(LinkedConnection.id).where(
+                LinkedConnection.user_id == user.id,
+                LinkedConnection.provider == "plaid",
+                LinkedConnection.institution_id == body.institution_id,
+            ).limit(1)
+        ).first() is not None
+
+    # (a) cheap duplicate check before touching the slot counter
+    if _duplicate():
         raise _err(409, "already_linked", "You already linked this brokerage.")
 
-    # (b) reserve the slot, (c) exchange, (d) persist: one transaction
+    # (b) Plaid counts an Item at exchange and never frees it, so the committed
+    # slot count must never be lower than the Items that exist. Reserve and
+    # commit the slot first; re-check duplicates under the row lock so a
+    # concurrent double-submit cannot exchange twice.
     try:
         reserve_slot(db, "plaid")
     except SlotsFullError:
@@ -361,14 +368,29 @@ def plaid_exchange(
     except IntegrityError:
         db.rollback()
         raise _err(409, "slots_full_retry", "Please try again.")
+    if _duplicate():
+        db.rollback()
+        raise _err(409, "already_linked", "You already linked this brokerage.")
+    db.commit()
 
+    # (c) exchange. Only a definitive provider rejection refunds the slot; any
+    # other failure (timeout, reset) may have created an Item, so the slot stays.
     try:
         access_token, item_id = plaid.exchange(body.public_token)
+    except PlaidError as exc:
+        logger.warning("linked exchange rejected code=%s", exc.code)
+        try:
+            refund_slot(db, "plaid")
+            db.commit()
+        except Exception as refund_exc:
+            db.rollback()
+            logger.error("linked slot refund failed code=%s", type(refund_exc).__name__)
+        raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
     except Exception as exc:
-        db.rollback()
-        logger.warning("linked exchange failed code=%s", getattr(exc, "code", None) or type(exc).__name__)
+        logger.warning("linked exchange failed code=%s slot_kept=1", type(exc).__name__)
         raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
 
+    # (d) persist. The slot is already committed; on failure only the insert is undone.
     try:
         conn = LinkedConnection(
             user_id=user.id,
@@ -384,7 +406,16 @@ def plaid_exchange(
         connection_id = conn.id
     except Exception as exc:
         db.rollback()
-        logger.error("linked exchange persist failed code=%s", type(exc).__name__)
+        try:
+            plaid.remove(access_token)
+        except Exception:
+            pass
+        logger.error("linked_slot_spent_unbacked code=%s", type(exc).__name__)
+        detail = str(getattr(exc, "orig", exc))
+        if isinstance(exc, IntegrityError) and (
+            "institution_id" in detail or "uq_linked_conn_user_provider_inst" in detail
+        ):
+            raise _err(409, "already_linked", "You already linked this brokerage.")
         raise _err(500, "persist_failed", "The link could not be saved. Please contact support.")
 
     background.add_task(_background_sync, connection_id, plaid)

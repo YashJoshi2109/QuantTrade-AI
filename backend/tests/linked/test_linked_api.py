@@ -311,7 +311,7 @@ def test_exchange_failure_spends_no_slot(env):
     assert _slot_used(env) == 0
 
 
-def test_exchange_commit_failure_500_no_token_logged(env, monkeypatch, caplog):
+def test_exchange_commit_failure_keeps_slot_removes_item_no_token_logged(env, monkeypatch, caplog):
     from sqlalchemy.orm import Session
     _consent(env)
     real = Session.commit
@@ -328,7 +328,114 @@ def test_exchange_commit_failure_500_no_token_logged(env, monkeypatch, caplog):
     assert r.status_code == 500
     assert RAW_TOKEN not in r.text
     assert RAW_TOKEN not in caplog.text
+    assert "linked_slot_spent_unbacked" in caplog.text
+    assert _slot_used(env) == 1
+    assert env.fake.removed == [RAW_TOKEN]
+
+
+def test_exchange_persist_unique_violation_409_keeps_slot(env, monkeypatch):
+    _consent(env)
+    real_exchange = env.fake.exchange
+
+    def exchange_then_dup(public_token):
+        out = real_exchange(public_token)
+        _seed_conn(env)  # same user + institution lands after the pre-checks
+        return out
+
+    monkeypatch.setattr(env.fake, "exchange", exchange_then_dup)
+    r = _exchange(env)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "already_linked"
+    assert _slot_used(env) == 1
+    assert env.fake.removed == [RAW_TOKEN]
+
+
+def test_exchange_plaid_rejection_refunds_slot(env):
+    _consent(env)
+    assert _exchange(env).status_code == 200
+    assert _slot_used(env) == 1
+    env.fake.exchange_error = PlaidError("INVALID_PUBLIC_TOKEN", "bad")
+    r = _exchange(env, institution_id="ins_11", broker_slug="schwab")
+    assert r.status_code == 502
+    assert r.json()["detail"]["code"] == "provider_error"
+    assert _slot_used(env) == 1
+
+
+def test_exchange_transport_error_keeps_slot(env):
+    _consent(env)
+    env.fake.exchange_error = TimeoutError("read timed out")
+    r = _exchange(env)
+    assert r.status_code == 502
+    assert r.json()["detail"]["code"] == "provider_error"
+    assert _slot_used(env) == 1
+
+
+def test_exchange_duplicate_appearing_under_slot_lock_409(env, monkeypatch):
+    _consent(env)
+    real_reserve = env.api.reserve_slot
+
+    def reserve_then_dup(db, provider):
+        from app.services.linked.models import LinkedConnection
+        real_reserve(db, provider)
+        # concurrent request's row becomes visible once we hold the slot lock
+        db.add(LinkedConnection(user_id=1, provider="plaid", provider_item_id="item-race",
+                                credential_enc=crypto.seal("t"), institution_id="ins_12"))
+        db.flush()
+
+    monkeypatch.setattr(env.api, "reserve_slot", reserve_then_dup)
+    r = _exchange(env)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "already_linked"
+    assert env.fake.exchanged == []
     assert _slot_used(env) == 0
+
+
+def test_exchange_reservation_committed_before_exchange(env):
+    _consent(env)
+    seen = {}
+    real = env.fake.exchange
+
+    def spy(public_token):
+        seen["used"] = _slot_used(env)  # read through a separate session
+        return real(public_token)
+
+    env.fake.exchange = spy
+    assert _exchange(env).status_code == 200
+    assert seen["used"] == 1
+
+
+def test_webhook_buckets_and_ip_hash_use_forwarded_client(env, keypair):
+    from app.config import settings
+    from app.services.linked.models import LinkConsent
+    _, jwk = keypair
+    env.app_.dependency_overrides[env.api.get_webhook_key_lookup] = lambda: (lambda kid: jwk)
+    inner = env.app_
+
+    async def from_loopback(scope, receive, send):  # peer is a trusted proxy
+        if scope["type"] == "http":
+            scope = {**scope, "client": ("127.0.0.1", 5000)}
+        await inner(scope, receive, send)
+
+    proxy = TestClient(from_loopback)
+    h = {"Plaid-Verification": "junk"}
+    for _ in range(60):
+        r = proxy.post("/api/v1/linked/plaid/webhook", content=b"{}",
+                       headers={**h, "X-Forwarded-For": "203.0.113.7"})
+        assert r.status_code == 401
+    assert proxy.post("/api/v1/linked/plaid/webhook", content=b"{}",
+                      headers={**h, "X-Forwarded-For": "203.0.113.7"}).status_code == 429
+    assert proxy.post("/api/v1/linked/plaid/webhook", content=b"{}",
+                      headers={**h, "X-Forwarded-For": "198.51.100.9"}).status_code == 401
+
+    for xff in ("203.0.113.7", "198.51.100.9"):
+        r = proxy.post("/api/v1/linked/consent", json={"provider": "plaid", "copy_version": "v1"},
+                       headers={**env.a, "X-Forwarded-For": xff})
+        assert r.status_code == 204
+    s = env.SL()
+    hashes = [c.ip_hash for c in s.execute(select(LinkConsent).order_by(LinkConsent.accepted_at)).scalars()]
+    s.close()
+    assert len(set(hashes)) == 2
+    assert hashlib.sha256(("203.0.113.7" + settings.SECRET_KEY).encode()).hexdigest() in hashes
 
 
 def test_exchange_first_use_race_returns_retry(env, monkeypatch):
