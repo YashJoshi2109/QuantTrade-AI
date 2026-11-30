@@ -57,6 +57,8 @@ export interface LinkedAccount {
 
 export interface LinkedHolding {
   account_id: string
+  /** Display name of the institution this holding is at (tells two connections apart). */
+  institution_name: string | null
   symbol: string | null
   display_name: string | null
   security_type: string
@@ -135,10 +137,14 @@ export const linkedApi = {
   brokers: () => req<Broker[]>('/brokers'),
   consent: (provider: LinkProvider, copyVersion: string) =>
     req<void>('/consent', { method: 'POST', body: JSON.stringify({ provider, copy_version: copyVersion }) }),
-  link: (brokerSlug: string, connectionId?: string) =>
+  /** New link: brokerSlug. Fix connection (update mode): connectionId alone is enough. */
+  link: (brokerSlug: string | null, connectionId?: string) =>
     req<LinkResult>('/link', {
       method: 'POST',
-      body: JSON.stringify({ broker_slug: brokerSlug, ...(connectionId ? { connection_id: connectionId } : {}) }),
+      body: JSON.stringify({
+        ...(brokerSlug ? { broker_slug: brokerSlug } : {}),
+        ...(connectionId ? { connection_id: connectionId } : {}),
+      }),
     }),
   /** Only these four fields are ever sent. Credentials stay on the server. */
   exchange: (body: ExchangeBody) =>
@@ -199,6 +205,8 @@ const ERROR_TEXT: Record<string, string> = {
   provider_error: 'The connection service could not finish that. Please try again in a few minutes.',
   rate_limited: 'This was synced recently. Please try again in a few minutes.',
   unknown_broker: 'We do not support that brokerage.',
+  persist_failed: 'We connected to your broker but could not save the connection. Please try again in a few minutes.',
+  not_found: 'That connection no longer exists. Refresh the page to see your current connections.',
 }
 
 export function linkedErrorText(code: string | undefined | null): string {
@@ -213,6 +221,30 @@ export function linkedErrorMessage(e: unknown): string {
   }
   if (e instanceof ApiError && e.status === 401) return 'Please sign in to connect a brokerage.'
   return linkedErrorText(null)
+}
+
+/**
+ * After Fix connection: null when the repaired connection synced, else a
+ * plain sentence (the broker still wants a sign-in, or the sync failed).
+ */
+export function repairSyncMessage(result: SyncResult | unknown): string | null {
+  const status = (result as SyncResult | null)?.status
+  if (status === 'active') return null
+  if (status === 'login_required') return 'Your broker still needs you to sign in. Use Fix connection to try again.'
+  return 'We reconnected but could not refresh your holdings yet. Use Sync now in Settings in a few minutes.'
+}
+
+// ── connection status (Settings list and Portfolio panel) ───────────────────
+
+export const CONNECTION_STATUS: Record<string, { label: string; tone: string }> = {
+  active: { label: 'Connected', tone: 'text-emerald-700 dark:text-emerald-400' },
+  login_required: { label: 'Sign-in needed', tone: 'text-amber-700 dark:text-amber-400' },
+  pending_disconnect: { label: 'Expiring soon', tone: 'text-amber-700 dark:text-amber-400' },
+  error: { label: 'Sync problem', tone: 'text-red-600 dark:text-red-400' },
+}
+
+export function connectionStatus(status: string): { label: string; tone: string } {
+  return CONNECTION_STATUS[status] ?? { label: status, tone: 'text-fg-secondary' }
 }
 
 /** True when the backend feature flag is off (every linked route 404s). */
@@ -263,6 +295,26 @@ export function optionLabel(h: LinkedHolding): string | null {
   return [h.option_underlying + ' ' + strike + side, h.option_expiry].filter(Boolean).join(' ')
 }
 
+const SECURITY_TYPE_LABEL: Record<string, string> = {
+  equity: 'Equity',
+  etf: 'ETF',
+  mutual_fund: 'Mutual fund',
+  option: 'Option',
+  crypto: 'Crypto',
+  fixed_income: 'Fixed income',
+  cash: 'Cash',
+  other: 'Other',
+}
+
+/** Human label for a backend security_type enum; never shows the raw enum. */
+export function securityTypeLabel(type: string | null | undefined): string {
+  if (!type) return 'Other'
+  const known = SECURITY_TYPE_LABEL[type]
+  if (known) return known
+  const words = type.replace(/[_\s]+/g, ' ').trim().toLowerCase()
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Other'
+}
+
 export function holdingTitle(h: LinkedHolding): string {
   return optionLabel(h) ?? h.symbol ?? h.display_name ?? 'Unknown holding'
 }
@@ -277,10 +329,11 @@ export const LINK_TOKEN_KEY = 'qt.linked.linkToken'
 export const LINK_BROKER_KEY = 'qt.linked.brokerSlug'
 export const LINK_CONNECTION_KEY = 'qt.linked.connectionId'
 
-export function saveLinkSession(token: string, brokerSlug: string, connectionId?: string): void {
+/** brokerSlug may be null in update mode (Fix connection needs only the connection id). */
+export function saveLinkSession(token: string, brokerSlug: string | null, connectionId?: string): void {
   try {
     window.sessionStorage.setItem(LINK_TOKEN_KEY, token)
-    window.sessionStorage.setItem(LINK_BROKER_KEY, brokerSlug)
+    window.sessionStorage.setItem(LINK_BROKER_KEY, brokerSlug ?? '')
     if (connectionId) window.sessionStorage.setItem(LINK_CONNECTION_KEY, connectionId)
     else window.sessionStorage.removeItem(LINK_CONNECTION_KEY)
   } catch {
@@ -291,9 +344,11 @@ export function saveLinkSession(token: string, brokerSlug: string, connectionId?
 export function readLinkSession(): { token: string; brokerSlug: string; connectionId?: string } | null {
   try {
     const token = window.sessionStorage.getItem(LINK_TOKEN_KEY)
-    const brokerSlug = window.sessionStorage.getItem(LINK_BROKER_KEY)
-    if (!token || !brokerSlug) return null
-    return { token, brokerSlug, connectionId: window.sessionStorage.getItem(LINK_CONNECTION_KEY) ?? undefined }
+    const brokerSlug = window.sessionStorage.getItem(LINK_BROKER_KEY) ?? ''
+    const connectionId = window.sessionStorage.getItem(LINK_CONNECTION_KEY) ?? undefined
+    // A new link needs the picked broker for the exchange; update mode only the connection.
+    if (!token || (!brokerSlug && !connectionId)) return null
+    return { token, brokerSlug, connectionId }
   } catch {
     return null
   }

@@ -1,7 +1,7 @@
 'use client'
 
 import { fmtMoney, fmtQty } from '@/lib/portfolio'
-import { READ_ONLY_CAPTION, holdingTitle, sortHoldings, type LinkedHolding } from '@/lib/linked'
+import { READ_ONLY_CAPTION, holdingTitle, securityTypeLabel, sortHoldings, type LinkedHolding } from '@/lib/linked'
 
 /**
  * Read-only holdings from linked brokerage accounts, sorted by value.
@@ -34,8 +34,11 @@ export default function LinkedHoldingsTable({
             <tbody>
               {rows.map((h, i) => (
                 <tr key={key(h, i)} className="border-b border-line-subtle last:border-0">
-                  <td className="px-3 py-2.5 font-medium text-fg-primary">{holdingTitle(h)}</td>
-                  <td className="px-3 py-2.5 capitalize text-fg-secondary">{h.security_type}</td>
+                  <td className="px-3 py-2.5">
+                    <span className="block font-medium text-fg-primary">{holdingTitle(h)}</span>
+                    {h.institution_name && <span className="block text-xs text-fg-muted">{h.institution_name}</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-fg-secondary">{securityTypeLabel(h.security_type)}</td>
                   <td className="px-3 py-2.5 text-right tabular-nums text-fg-secondary">{fmtQty(h.quantity)}</td>
                   <td className="px-3 py-2.5 text-right tabular-nums text-fg-secondary">{fmtMoney(h.price)}</td>
                   <td className="px-3 py-2.5 text-right tabular-nums text-fg-primary">{fmtMoney(h.market_value)}</td>
@@ -53,7 +56,10 @@ export default function LinkedHoldingsTable({
                 <span className="min-w-0 break-words text-sm font-semibold text-fg-primary">{holdingTitle(h)}</span>
                 <span className="shrink-0 text-sm tabular-nums text-fg-primary">{fmtMoney(h.market_value)}</span>
               </div>
-              <p className="mt-0.5 text-xs capitalize text-fg-muted">{h.security_type}</p>
+              <p className="mt-0.5 break-words text-xs text-fg-muted">
+                {securityTypeLabel(h.security_type)}
+                {h.institution_name && <> · {h.institution_name}</>}
+              </p>
               <dl className="mt-1.5 grid grid-cols-3 gap-2 text-xs">
                 <div><dt className="text-fg-muted">Quantity</dt><dd className="tabular-nums text-fg-secondary">{fmtQty(h.quantity)}</dd></div>
                 <div><dt className="text-fg-muted">Price</dt><dd className="tabular-nums text-fg-secondary">{fmtMoney(h.price)}</dd></div>

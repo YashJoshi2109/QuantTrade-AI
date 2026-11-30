@@ -2,8 +2,14 @@
 
 import { useId, useState } from 'react'
 import { consentCopy, type LinkProvider } from '@/lib/linked'
+import { usePressGuard } from '@/lib/pressGuard'
 
-/** Consent before any provider widget loads. Unchecked by default. */
+/**
+ * Consent before any provider widget loads. Unchecked by default, and only a
+ * deliberate action counts: a click carried over from the picker (the second
+ * click of a double click lands here) is ignored. Mount it fresh (new key)
+ * each time the step is shown.
+ */
 export default function ConsentStep({
   provider,
   busy,
@@ -17,8 +23,9 @@ export default function ConsentStep({
 }) {
   const [checked, setChecked] = useState(false)
   const id = useId()
+  const guard = usePressGuard()
   return (
-    <div>
+    <div {...guard}>
       <p className="text-sm leading-relaxed text-fg-secondary">{consentCopy(provider)}</p>
       <label htmlFor={id} className="mt-4 flex min-h-11 cursor-pointer items-start gap-3 text-sm text-fg-primary">
         <input

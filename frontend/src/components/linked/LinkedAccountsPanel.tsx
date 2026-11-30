@@ -1,9 +1,10 @@
 'use client'
 
 import { useState } from 'react'
+import Link from 'next/link'
 import { Landmark } from 'lucide-react'
-import { isLinkedDisabled } from '@/lib/linked'
-import { useLinkedHoldings } from '@/lib/useLinked'
+import { connectionStatus, isLinkedDisabled } from '@/lib/linked'
+import { useConnections, useLinkedHoldings } from '@/lib/useLinked'
 import ConnectFlow from './ConnectFlow'
 import LinkedHoldingsTable from './LinkedHoldingsTable'
 
@@ -17,10 +18,12 @@ const primaryBtn =
  */
 export default function LinkedAccountsPanel({ layout = 'table' }: { layout?: 'table' | 'stacked' }) {
   const holdings = useLinkedHoldings()
+  const connections = useConnections()
   const [open, setOpen] = useState(false)
   if (isLinkedDisabled(holdings.error)) return null
 
   const rows = holdings.data?.holdings ?? []
+  const conns = connections.data ?? []
   return (
     <section id="linked" aria-label="Linked accounts" aria-busy={holdings.isLoading} className="hud-card scroll-mt-24 p-4 sm:p-5">
       <div className="mb-3 flex items-center justify-between gap-3">
@@ -42,6 +45,26 @@ export default function LinkedAccountsPanel({ layout = 'table' }: { layout?: 'ta
         <p role="alert" className="text-sm text-red-600 dark:text-red-400">Could not load linked accounts. Try again in a moment.</p>
       ) : rows.length > 0 ? (
         <LinkedHoldingsTable holdings={rows} layout={layout} />
+      ) : conns.length > 0 ? (
+        <div>
+          <ul className="divide-y divide-line-subtle">
+            {conns.map((c) => {
+              const st = connectionStatus(c.status)
+              return (
+                <li key={c.id} className="flex flex-wrap items-baseline justify-between gap-2 py-2">
+                  <span className="min-w-0 break-words text-sm font-semibold text-fg-primary">{c.institution_name ?? 'Brokerage'}</span>
+                  <span className={`text-xs font-medium ${st.tone}`}>{st.label}</span>
+                </li>
+              )
+            })}
+          </ul>
+          <p className="mt-2 text-sm text-fg-secondary">
+            No holdings to show yet.{' '}
+            <Link href="/settings#brokerage" className="font-medium text-indigo-600 underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-indigo-400">
+              Manage in Settings
+            </Link>
+          </p>
+        </div>
       ) : (
         <div>
           <p className="text-sm text-fg-secondary">

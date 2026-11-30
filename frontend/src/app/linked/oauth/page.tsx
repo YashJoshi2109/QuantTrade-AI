@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import PlaidLinkButton from '@/components/linked/PlaidLinkButton'
-import { clearLinkSession, readLinkSession } from '@/lib/linked'
+import { LinkedApiError, clearLinkSession, linkedApi, linkedErrorMessage, readLinkSession, repairSyncMessage } from '@/lib/linked'
 
 type Saved = NonNullable<ReturnType<typeof readLinkSession>>
 
@@ -16,7 +16,27 @@ function OAuthReturn() {
   const router = useRouter()
   const [saved, setSaved] = useState<Saved | null | undefined>(undefined)
   const [error, setError] = useState<string | null>(null)
+  const [repairFailed, setRepairFailed] = useState(false)
   useEffect(() => setSaved(readLinkSession()), [])
+
+  /** Update mode: sync the repaired connection first, so its status is fresh; say so if that fails. */
+  const finish = async (connectionId: string | undefined) => {
+    clearLinkSession()
+    if (connectionId) {
+      let message: string | null
+      try {
+        message = repairSyncMessage(await linkedApi.sync(connectionId))
+      } catch (e) {
+        message = e instanceof LinkedApiError && e.code ? linkedErrorMessage(e) : repairSyncMessage(e)
+      }
+      if (message) {
+        setError(message)
+        setRepairFailed(true)
+        return
+      }
+    }
+    router.replace('/portfolio#linked')
+  }
 
   if (saved === undefined) return <p className="p-6 text-sm text-fg-muted">Finishing your connection…</p>
   if (!saved) {
@@ -41,12 +61,17 @@ function OAuthReturn() {
           mode={saved.connectionId ? 'update' : 'new'}
           receivedRedirectUri={window.location.href}
           autoOpen
-          onDone={() => { clearLinkSession(); router.replace('/portfolio#linked') }}
+          onDone={() => void finish(saved.connectionId)}
           onError={setError}
           onTokenExpired={() => { clearLinkSession(); setSaved(null) }}
         />
       </div>
       {error && <p role="alert" className="mt-3 text-sm text-red-600 dark:text-red-400">{error}</p>}
+      {repairFailed && (
+        <Link href="/settings#brokerage" className="mt-3 inline-flex min-h-11 items-center text-sm font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+          Go to Settings
+        </Link>
+      )}
     </div>
   )
 }

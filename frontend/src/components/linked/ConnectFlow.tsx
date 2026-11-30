@@ -6,8 +6,8 @@ import { X } from 'lucide-react'
 import { Sheet } from '@/components/ui/DialogSheet'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import {
-  CONSENT_COPY_VERSION, LinkedApiError, clearLinkSession, linkedApi, linkedErrorMessage, saveLinkSession,
-  type Broker, type LinkProvider,
+  CONSENT_COPY_VERSION, LinkedApiError, clearLinkSession, linkedApi, linkedErrorMessage, repairSyncMessage,
+  saveLinkSession, type Broker, type LinkProvider,
 } from '@/lib/linked'
 import { useBrokers, useLinkedHoldings, useLinkedMutations } from '@/lib/useLinked'
 import BrokerPicker from './BrokerPicker'
@@ -17,7 +17,8 @@ import PlaidLinkButton from './PlaidLinkButton'
 import SnapTradePortal from './SnapTradePortal'
 
 type Step = 'pick' | 'consent' | 'plaid' | 'snaptrade' | 'done' | 'unavailable'
-export interface FixTarget { brokerSlug: string; connectionId: string }
+/** Fix connection (update mode). The stored slug may be null or "other"; only the id is required. */
+export interface FixTarget { connectionId: string; brokerSlug?: string | null }
 
 const secondaryBtn =
   'inline-flex min-h-11 items-center justify-center rounded-xl border border-line-default px-4 text-sm font-medium text-fg-secondary hover:bg-surface-raised focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500'
@@ -25,6 +26,7 @@ const secondaryBtn =
 function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const brokers = useBrokers()
   const { sync } = useLinkedMutations()
+  const [repairing, setRepairing] = useState(false)
   const [step, setStep] = useState<Step>(fix ? 'plaid' : 'pick')
   const [slug, setSlug] = useState<string | null>(fix?.brokerSlug ?? null)
   const [provider, setProvider] = useState<LinkProvider>('plaid')
@@ -34,11 +36,17 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const [busy, setBusy] = useState(false)
   const [connectedId, setConnectedId] = useState<string | null>(null)
   const [doneAt, setDoneAt] = useState<number | null>(null)
+  // Bumped on every entry to the consent step so it always mounts fresh: unchecked, guard re-armed.
+  const [consentRound, setConsentRound] = useState(0)
+  const showConsent = () => {
+    setConsentRound((n) => n + 1)
+    setStep('consent')
+  }
   const holdings = useLinkedHoldings(step === 'done', doneAt)
   const connectionId = fix?.connectionId
 
   /** Ask the server for a Plaid Link token or a SnapTrade portal URL. Throws nothing; routes errors to the UI. */
-  const fetchToken = useCallback(async (brokerSlug: string): Promise<boolean> => {
+  const fetchToken = useCallback(async (brokerSlug: string | null): Promise<boolean> => {
     setBusy(true)
     setError(null)
     try {
@@ -60,7 +68,7 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
       return true
     } catch (e) {
       if (e instanceof LinkedApiError && e.code === 'consent_required') {
-        setStep('consent')
+        showConsent()
         return false
       }
       setError(linkedErrorMessage(e))
@@ -75,7 +83,7 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   useEffect(() => {
     if (fix && !started.current) {
       started.current = true
-      void fetchToken(fix.brokerSlug)
+      void fetchToken(fix.brokerSlug ?? null)
     }
   }, [fix, fetchToken])
 
@@ -87,11 +95,11 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
       return
     }
     setProvider(b.provider)
-    setStep('consent')
+    showConsent()
   }
 
   const agree = async () => {
-    if (!slug) return
+    if (!slug && !fix) return
     setBusy(true)
     setError(null)
     try {
@@ -109,7 +117,15 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
     clearLinkSession()
     setConnectedId(id ?? connectionId ?? null)
     const target = id ?? connectionId
-    if (target && fix) sync.mutate(target)
+    if (target && fix) {
+      // A repair is only done when the connection syncs again; say so if it does not.
+      setRepairing(true)
+      sync.mutate(target, {
+        onSuccess: (res) => setError(repairSyncMessage(res)),
+        onError: (e) => setError(e instanceof LinkedApiError && e.code ? linkedErrorMessage(e) : repairSyncMessage(e)),
+        onSettled: () => setRepairing(false),
+      })
+    }
     setDoneAt(Date.now())
     setStep('done')
   }
@@ -124,16 +140,16 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
       <p role="alert" className="text-sm text-red-600 dark:text-red-400">{linkedErrorMessage(brokers.error)}</p>
     )
   } else if (step === 'consent') {
-    body = <ConsentStep provider={provider} busy={busy} onAgree={agree} onBack={fix ? onClose : () => setStep('pick')} />
+    body = <ConsentStep key={consentRound} provider={provider} busy={busy} onAgree={agree} onBack={fix ? onClose : () => setStep('pick')} />
   } else if (step === 'plaid') {
-    body = token && slug ? (
+    body = token && (slug || fix) ? (
       <div>
         <p className="mb-4 text-sm text-fg-secondary">
           {fix ? 'Sign in again to restore this connection.' : 'Plaid opens in a secure window where you sign in to your brokerage. We never see your password.'}
         </p>
         <PlaidLinkButton
           token={token}
-          brokerSlug={slug}
+          brokerSlug={slug ?? ''}
           mode={fix ? 'update' : 'new'}
           onDone={done}
           onError={setError}
@@ -144,14 +160,14 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
       <p className="text-sm text-fg-muted">{busy || !error ? 'Preparing secure connection…' : null}</p>
     )
   } else if (step === 'snaptrade') {
-    body = portalUrl && slug ? (
+    body = portalUrl && (slug || fix) ? (
       <div>
         <p className="mb-4 text-sm text-fg-secondary">
           {fix ? 'Sign in again to restore this connection.' : 'SnapTrade opens in a secure window where you sign in to your brokerage. We never see your password.'}
         </p>
         <SnapTradePortal
           portalUrl={portalUrl}
-          brokerSlug={slug}
+          brokerSlug={slug ?? ''}
           onDone={done}
           onError={setError}
           onRetry={() => { setError(null); void fetchToken(slug) }}
@@ -170,7 +186,9 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   } else {
     body = (
       <div>
-        <p className="text-sm font-medium text-fg-primary">{fix ? 'Connection restored.' : 'Connected.'}</p>
+        <p className="text-sm font-medium text-fg-primary">
+          {!fix ? 'Connected.' : repairing ? 'Checking the connection…' : error ? 'Signed in again.' : 'Connection restored.'}
+        </p>
         {holdings.data && holdings.data.holdings.length > 0 ? (
           <div className="mt-3"><LinkedHoldingsTable holdings={holdings.data.holdings} layout="stacked" /></div>
         ) : (

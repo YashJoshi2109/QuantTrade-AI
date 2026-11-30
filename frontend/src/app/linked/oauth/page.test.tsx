@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -9,15 +9,23 @@ vi.mock('react-plaid-link', () => ({
     return { open: plaid.open, ready: true, error: null }
   },
 }))
-vi.mock('next/navigation', () => ({ useRouter: () => ({ replace: vi.fn() }) }))
+const nav = vi.hoisted(() => ({ replace: vi.fn() }))
+vi.mock('next/navigation', () => ({ useRouter: () => nav }))
 
 import LinkedOAuthPage from './page'
+import { linkedApi } from '@/lib/linked'
 
 const wrap = () =>
   render(<QueryClientProvider client={new QueryClient()}><LinkedOAuthPage /></QueryClientProvider>)
 
-beforeEach(() => plaid.open.mockReset())
-afterEach(() => { cleanup(); window.sessionStorage.clear() })
+beforeEach(() => { plaid.open.mockReset(); nav.replace.mockReset() })
+afterEach(() => { cleanup(); window.sessionStorage.clear(); vi.restoreAllMocks() })
+
+function savedUpdate(slug = 'other') {
+  window.sessionStorage.setItem('qt.linked.linkToken', 'link-u')
+  window.sessionStorage.setItem('qt.linked.brokerSlug', slug)
+  window.sessionStorage.setItem('qt.linked.connectionId', 'c1')
+}
 
 describe('/linked/oauth', () => {
   it('opens Link exactly once with the saved token and redirect uri', async () => {
@@ -28,6 +36,28 @@ describe('/linked/oauth', () => {
     expect(plaid.open).toHaveBeenCalledTimes(1)
     expect(plaid.config?.token).toBe('link-1')
     expect(plaid.config?.receivedRedirectUri).toBe(window.location.href)
+  })
+
+  it('update mode syncs the repaired connection before redirecting', async () => {
+    const sync = vi.spyOn(linkedApi, 'sync').mockResolvedValue({ holdings: 3, transactions: 0, status: 'active' })
+    savedUpdate('')
+    wrap()
+    await screen.findByRole('button', { name: /Open Plaid/ })
+    await act(async () => { await plaid.config!.onSuccess('public-x', {}) })
+    await waitFor(() => expect(nav.replace).toHaveBeenCalledWith('/portfolio#linked'))
+    expect(sync).toHaveBeenCalledWith('c1')
+    expect(sync.mock.invocationCallOrder[0]).toBeLessThan(nav.replace.mock.invocationCallOrder[0])
+  })
+
+  it('update mode shows a failed sync instead of redirecting', async () => {
+    vi.spyOn(linkedApi, 'sync').mockResolvedValue({ holdings: 0, transactions: 0, status: 'login_required' })
+    savedUpdate()
+    wrap()
+    await screen.findByRole('button', { name: /Open Plaid/ })
+    await act(async () => { await plaid.config!.onSuccess('public-x', {}) })
+    expect(await screen.findByRole('alert')).toHaveTextContent(/sign in/i)
+    expect(nav.replace).not.toHaveBeenCalled()
+    expect(screen.getByRole('link', { name: /Settings/ })).toHaveAttribute('href', '/settings#brokerage')
   })
 
   it('offers Start again when the token is gone', async () => {

@@ -1,17 +1,11 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { DISCONNECT_CONFIRM, isLinkedDisabled, linkedErrorMessage, type LinkedConnection } from '@/lib/linked'
+import { DISCONNECT_CONFIRM, connectionStatus, isLinkedDisabled, linkedErrorMessage, type LinkedConnection } from '@/lib/linked'
 import { fmtDate } from '@/lib/portfolio'
 import { useConnections, useLinkedMutations } from '@/lib/useLinked'
 import ConnectFlow, { type FixTarget } from './ConnectFlow'
 
-const STATUS_TEXT: Record<string, { label: string; tone: string }> = {
-  active: { label: 'Connected', tone: 'text-emerald-700 dark:text-emerald-400' },
-  login_required: { label: 'Sign-in needed', tone: 'text-amber-700 dark:text-amber-400' },
-  pending_disconnect: { label: 'Expiring soon', tone: 'text-amber-700 dark:text-amber-400' },
-  error: { label: 'Sync problem', tone: 'text-red-600 dark:text-red-400' },
-}
 const NEEDS_FIX = new Set(['login_required', 'pending_disconnect'])
 
 const btn =
@@ -70,7 +64,7 @@ export default function LinkedConnectionsList() {
       ) : (
         <ul className="mb-4 divide-y divide-line-subtle">
           {rows.map((c) => {
-            const st = STATUS_TEXT[c.status] ?? { label: c.status, tone: 'text-fg-secondary' }
+            const st = connectionStatus(c.status)
             const name = c.institution_name ?? c.broker_slug ?? 'Brokerage'
             const syncing = sync.isPending && sync.variables === c.id
             return (
@@ -86,8 +80,8 @@ export default function LinkedConnectionsList() {
                   <button type="button" className={btn} disabled={syncing} onClick={() => doSync(c)} aria-label={`Sync ${name} now`}>
                     {syncing ? 'Syncing…' : 'Sync now'}
                   </button>
-                  {NEEDS_FIX.has(c.status) && c.broker_slug && (
-                    <button type="button" className={btn} onClick={() => openFlow({ brokerSlug: c.broker_slug as string, connectionId: c.id })} aria-label={`Fix connection for ${name}`}>
+                  {NEEDS_FIX.has(c.status) && (
+                    <button type="button" className={btn} onClick={() => openFlow({ brokerSlug: c.broker_slug, connectionId: c.id })} aria-label={`Fix connection for ${name}`}>
                       Fix connection
                     </button>
                   )}

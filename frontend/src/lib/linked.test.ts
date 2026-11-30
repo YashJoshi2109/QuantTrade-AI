@@ -8,6 +8,10 @@ import {
   linkedApi,
   linkedErrorText,
   optionLabel,
+  readLinkSession,
+  repairSyncMessage,
+  saveLinkSession,
+  securityTypeLabel,
   sortBrokers,
   sortHoldings,
   type Broker,
@@ -60,7 +64,7 @@ describe('filterBrokers', () => {
 })
 
 const holding = (over: Partial<LinkedHolding>): LinkedHolding => ({
-  account_id: 'a', symbol: 'AAPL', display_name: null, security_type: 'equity', quantity: 1, price: 1,
+  account_id: 'a', institution_name: null, symbol: 'AAPL', display_name: null, security_type: 'equity', quantity: 1, price: 1,
   market_value: 1, cost_basis: null, currency: 'USD', option_underlying: null, option_type: null,
   option_strike: null, option_expiry: null, as_of: null, ...over,
 })
@@ -99,6 +103,12 @@ describe('linkedErrorText', () => {
       expect(linkedErrorText(c).length).toBeGreaterThan(10)
     }
   })
+  it('explains persist_failed and not_found', () => {
+    expect(linkedErrorText('persist_failed')).toBe(
+      'We connected to your broker but could not save the connection. Please try again in a few minutes.',
+    )
+    expect(linkedErrorText('not_found')).not.toMatch(/something went wrong/i)
+  })
   it('falls back for unknown codes', () => {
     expect(linkedErrorText('???')).toMatch(/something went wrong/i)
     expect(linkedErrorText(undefined)).toMatch(/something went wrong/i)
@@ -130,6 +140,12 @@ describe('linkedApi', () => {
     expect(JSON.parse(String((spy.mock.calls[1][1] as RequestInit).body))).toEqual({ broker_slug: 'fidelity', connection_id: 'conn1' })
   })
 
+  it('link in update mode works without a broker slug', async () => {
+    const spy = ok({ provider: 'plaid', link_token: 't' })
+    await linkedApi.link(null, 'conn1')
+    expect(JSON.parse(String((spy.mock.calls[0][1] as RequestInit).body))).toEqual({ connection_id: 'conn1' })
+  })
+
   it('surfaces the error code from detail', async () => {
     ok({ detail: { code: 'slots_full', message: 'full' } }, 409)
     await expect(linkedApi.brokers()).rejects.toMatchObject({ status: 409, code: 'slots_full' })
@@ -143,5 +159,40 @@ describe('holdingsPollInterval', () => {
     expect(holdingsPollInterval(1000, undefined, 60_999)).toBe(3000)
     expect(holdingsPollInterval(1000, 0, 61_000)).toBe(false)
     expect(holdingsPollInterval(1000, 4, 2000)).toBe(false)
+  })
+})
+
+
+describe('securityTypeLabel', () => {
+  it('maps every backend type enum to a label', () => {
+    expect(['equity', 'etf', 'mutual_fund', 'option', 'crypto', 'fixed_income', 'cash', 'other'].map(securityTypeLabel))
+      .toEqual(['Equity', 'ETF', 'Mutual fund', 'Option', 'Crypto', 'Fixed income', 'Cash', 'Other'])
+  })
+  it('never shows a raw enum for an unknown value', () => {
+    expect(securityTypeLabel('closed_end_fund')).toBe('Closed end fund')
+    expect(securityTypeLabel('')).toBe('Other')
+  })
+})
+
+describe('repairSyncMessage', () => {
+  it('is null when the repaired connection synced', () => {
+    expect(repairSyncMessage({ holdings: 1, transactions: 0, status: 'active' })).toBeNull()
+  })
+  it('explains a connection that still needs sign-in, or a failed sync', () => {
+    expect(repairSyncMessage({ holdings: 0, transactions: 0, status: 'login_required' })).toMatch(/sign in/i)
+    expect(repairSyncMessage({ holdings: 0, transactions: 0, status: 'error' })).toMatch(/could not refresh/i)
+    expect(repairSyncMessage(new Error('x'))).toMatch(/could not refresh/i)
+  })
+})
+
+describe('link session', () => {
+  afterEach(() => window.sessionStorage.clear())
+  it('keeps an update-mode session that has no broker slug', () => {
+    saveLinkSession('tok', null, 'c1')
+    expect(readLinkSession()).toEqual({ token: 'tok', brokerSlug: '', connectionId: 'c1' })
+  })
+  it('drops a new-link session without a broker slug', () => {
+    saveLinkSession('tok', null)
+    expect(readLinkSession()).toBeNull()
   })
 })
