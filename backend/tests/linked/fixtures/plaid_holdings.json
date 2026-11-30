@@ -1,0 +1,47 @@
+{
+  "accounts": [
+    {"account_id": "acc_brk_1", "name": "Plaid IRA", "mask": "3333", "type": "investment", "subtype": "ira",
+     "balances": {"current": 24350.5, "iso_currency_code": "USD", "unofficial_currency_code": null}},
+    {"account_id": "acc_crypto_1", "name": "Plaid Crypto", "mask": "4444", "type": "investment", "subtype": "crypto exchange",
+     "balances": {"current": 1200.0, "iso_currency_code": null, "unofficial_currency_code": "BTC"}},
+    {"account_id": "acc_empty_1", "name": "Plaid Empty", "mask": "5555", "type": "investment", "subtype": "brokerage",
+     "balances": {"current": 77.25, "iso_currency_code": "USD", "unofficial_currency_code": null}}
+  ],
+  "holdings": [
+    {"account_id": "acc_brk_1", "security_id": "sec_aapl", "quantity": 10, "institution_price": 190.0, "institution_value": 1900.0,
+     "cost_basis": 1500.0, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": "2026-11-27"},
+    {"account_id": "acc_brk_1", "security_id": "sec_spy", "quantity": 5, "institution_price": 600.0, "institution_value": 3000.0,
+     "cost_basis": 2500.0, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": null},
+    {"account_id": "acc_brk_1", "security_id": "sec_cash", "quantity": 1000.0, "institution_price": 1.0, "institution_value": 1000.0,
+     "cost_basis": null, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": null},
+    {"account_id": "acc_brk_1", "security_id": "sec_mmf", "quantity": 250.5, "institution_price": 1.0, "institution_value": 250.5,
+     "cost_basis": null, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": null},
+    {"account_id": "acc_brk_1", "security_id": "sec_opt", "quantity": 2, "institution_price": 7.5, "institution_value": 1500.0,
+     "cost_basis": 1200.0, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": null},
+    {"account_id": "acc_brk_1", "security_id": "sec_mf", "quantity": 100, "institution_price": 123.0, "institution_value": null,
+     "cost_basis": 11000.0, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": null},
+    {"account_id": "acc_brk_1", "security_id": "sec_unpriced", "quantity": 3, "institution_price": null, "institution_value": null,
+     "cost_basis": null, "iso_currency_code": "USD", "unofficial_currency_code": null, "institution_price_as_of": null},
+    {"account_id": "acc_crypto_1", "security_id": "sec_btc", "quantity": 0.02, "institution_price": 60000.0, "institution_value": 1200.0,
+     "cost_basis": 900.0, "iso_currency_code": null, "unofficial_currency_code": "BTC", "institution_price_as_of": null}
+  ],
+  "securities": [
+    {"security_id": "sec_aapl", "ticker_symbol": "AAPL", "name": "Apple Inc.", "type": "equity", "is_cash_equivalent": false,
+     "close_price": 190.0, "cusip": "037833100", "option_contract": null},
+    {"security_id": "sec_spy", "ticker_symbol": "SPY", "name": "SPDR S&P 500 ETF Trust", "type": "etf", "is_cash_equivalent": false,
+     "close_price": 600.0, "cusip": "78462F103", "option_contract": null},
+    {"security_id": "sec_cash", "ticker_symbol": null, "name": "U.S. Dollar", "type": "cash", "is_cash_equivalent": true,
+     "close_price": 1.0, "cusip": null, "option_contract": null},
+    {"security_id": "sec_mmf", "ticker_symbol": "VMFXX", "name": "Vanguard Federal Money Market", "type": "mutual fund", "is_cash_equivalent": true,
+     "close_price": 1.0, "cusip": "922906300", "option_contract": null},
+    {"security_id": "sec_opt", "ticker_symbol": "TSLA251219C00300000", "name": "TSLA Dec 19 2025 300.00 Call", "type": "derivative", "is_cash_equivalent": false,
+     "close_price": 7.5, "cusip": null,
+     "option_contract": {"contract_type": "call", "expiration_date": "2025-12-19", "strike_price": 300.0, "underlying_security_ticker": "TSLA"}},
+    {"security_id": "sec_mf", "ticker_symbol": null, "name": "Acme Growth Fund", "type": "mutual fund", "is_cash_equivalent": false,
+     "close_price": 123.0, "cusip": "004000104", "option_contract": null},
+    {"security_id": "sec_unpriced", "ticker_symbol": null, "name": "Mystery Note", "type": null, "is_cash_equivalent": null,
+     "close_price": null, "cusip": null, "option_contract": null},
+    {"security_id": "sec_btc", "ticker_symbol": "BTC", "name": "Bitcoin", "type": "cryptocurrency", "is_cash_equivalent": false,
+     "close_price": 60000.0, "cusip": null, "option_contract": null}
+  ]
+}
