@@ -128,9 +128,81 @@ def tick(f=2400):
     return np.sin(2 * np.pi * f * t) * np.exp(-t * 90) * 0.5
 
 
-def main(out_dir):
+def main_cues(out, seg, script_segments):
+    """Cue-driven score for story reels: each script segment has a `cue`
+    (dark | tension | riser | impact | product | resolve | end)."""
+    cue = {s["id"]: s.get("cue", "product") for s in script_segments}
+    segs = seg["segments"]
+    total = seg["durationMs"] / 1000 + TAIL_S
+    n = int(total * SR)
+    music, sfx = np.zeros(n), np.zeros(n)
+    beat = 60 / BPM
+    sub_n = int(0.5 * SR)
+    sub = np.sin(2 * np.pi * 45 * t_axis(sub_n)) * np.exp(-t_axis(sub_n) * 6)
+    first = lambda c: next(s for s in segs if cue[s["id"]] == c)        # noqa: E731
+    start_of = lambda c: first(c)["startMs"] / 1000                      # noqa: E731
+    has = lambda c: any(cue[s["id"]] == c for s in segs)                 # noqa: E731
+    impact_t = start_of("impact") if has("impact") else start_of("product")
+
+    # Act 1: dark drone (A minor) under dark/tension/riser, sub pulse quickens in tension
+    drone = sum(note(midi(m), impact_t + 0.6, "pad") for m in (33, 40, 45)) * 0.5
+    place(music, drone, 0)
+    for s in segs:
+        c = cue[s["id"]]
+        a, b = s["startMs"] / 1000, s["endMs"] / 1000
+        if c in ("dark",):
+            for k in np.arange(a, b, beat): place(music, sub, k, 0.5)
+        if c == "tension":                                   # double-time pulse + ticking clock + dissonant pad
+            for k in np.arange(a, b, beat / 2): place(music, sub, k, 0.45)
+            for k in np.arange(a, b, beat / 2): place(sfx, tick(1800), k, 0.18)
+            place(music, note(midi(46), b - a + 0.8, "pad") * 0.25, a)  # Bb over A: tension
+    if has("riser"):
+        r0 = start_of("riser")
+        place(music, riser(max(1.5, impact_t - r0)), r0, 0.7)
+    place(sfx, impact(), impact_t - 0.02, 1.0)
+    if has("impact"):                                     # glow chord bridges the reveal into Act 2
+        a = impact_t
+        b = start_of("product") if has("product") else a + 3
+        place(music, sum(note(midi(m - 12), b - a + 1.2, "pad") for m in (57, 64, 69, 72)) * 0.34, a + 0.1)
+
+    # Act 2: progression + arpeggio from the first product beat to the end
+    prog = [(57, 60, 64), (53, 57, 60), (48, 52, 55), (55, 59, 62)]       # Am F C G
+    t0 = (start_of("product") if has("product") else impact_t + 1) - 0.25
+    t_end = total - 0.2
+    bar = 4 * beat
+    ci, t = 0, t0
+    resolve_t = start_of("resolve") if has("resolve") else t_end
+    while t < t_end - 0.5:
+        chord = prog[ci % len(prog)] if t < resolve_t else (48, 52, 55)  # resolve home to C
+        dur = min(2 * bar, t_end - t)
+        place(music, sum(note(midi(m - 12), dur + 1.0, "pad") for m in chord) * 0.32, t)
+        place(music, note(midi(chord[0] - 24), dur + 0.6, "pad") * 0.45, t)
+        for i, step in enumerate(np.arange(t, t + dur - 0.05, beat / 2)):
+            m = chord[[0, 1, 2, 1][i % 4]] + (12 if i % 8 >= 4 else 0)
+            place(music, note(midi(m), 0.45, "pluck"), step, 0.2)
+        for k in np.arange(t, t + dur - 0.05, beat):
+            place(music, sub, k, 0.3)
+        t += dur
+        ci += 1
+    if has("end"):
+        place(sfx, impact(2.6), start_of("end") - 0.05, 0.8)
+
+    # whooshes into every beat after the first, UI ticks on product beats
+    for s in segs[1:]:
+        place(sfx, whoosh(0.5, up=True), s["startMs"] / 1000 - 0.35, 0.45)
+    for s in segs:
+        if cue[s["id"]] == "product":
+            for j in range(3):
+                place(sfx, tick(2200 + 300 * j), s["startMs"] / 1000 + 0.9 + 0.35 * j, 0.3)
+    return music, sfx, n, total
+
+
+def main(out_dir, script_path=None):
     out = Path(out_dir)
     seg = json.loads((out / "segments.json").read_text())
+    if script_path:
+        music, sfx, n, total = main_cues(out, seg, json.loads(Path(script_path).read_text())["segments"])
+        return finish(out, seg, music, sfx, n, total)
     segs = {s["id"]: s for s in seg["segments"]}
     total = seg["durationMs"] / 1000 + TAIL_S
     n = int(total * SR)
@@ -178,6 +250,10 @@ def main(out_dir):
         for j in range(3):
             place(sfx, tick(2200 + 300 * j), s(k) + 0.9 + 0.35 * j, 0.35)
 
+    return finish(out, seg, music, sfx, n, total)
+
+
+def finish(out, seg, music, sfx, n, total):
     # ── Duck the music under the narration (-9 dB, 120 ms attack / 350 ms release)
     gain = np.ones(n)
     for sg in seg["segments"]:
@@ -199,4 +275,4 @@ def main(out_dir):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)

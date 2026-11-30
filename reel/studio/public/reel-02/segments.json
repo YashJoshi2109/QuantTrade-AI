@@ -1,0 +1,124 @@
+{
+ "durationMs": 90375,
+ "segments": [
+  {
+   "id": "s1",
+   "scene": "intro",
+   "text": "This is Sam. Ten thousand dollars saved, and one question.",
+   "startMs": 120,
+   "endMs": 4820
+  },
+  {
+   "id": "s2",
+   "scene": "question",
+   "text": "Where do I even start?",
+   "startMs": 5080,
+   "endMs": 7280
+  },
+  {
+   "id": "s3",
+   "scene": "grind",
+   "text": "He works long shifts. Every dollar in that account took months to save.",
+   "startMs": 7840,
+   "endMs": 13090
+  },
+  {
+   "id": "s4",
+   "scene": "noise",
+   "text": "His feed says buy. His group chat says sell. Everyone is certain, and nobody shows their work.",
+   "startMs": 13470,
+   "endMs": 20095
+  },
+  {
+   "id": "s5",
+   "scene": "tip",
+   "text": "Once, he followed a hot tip at two in the morning. By Friday, he wished he hadn't.",
+   "startMs": 20455,
+   "endMs": 26155
+  },
+  {
+   "id": "s6",
+   "scene": "pros",
+   "text": "Then he noticed what the pros do differently. They don't guess. They read the filings, check the numbers, and test every idea.",
+   "startMs": 26755,
+   "endMs": 34830
+  },
+  {
+   "id": "s7",
+   "scene": "turn",
+   "text": "So Sam tried QuantTrade AI.",
+   "startMs": 35430,
+   "endMs": 38530
+  },
+  {
+   "id": "s8",
+   "scene": "copilot",
+   "text": "He asked about a company, and got an answer that shows its sources.",
+   "startMs": 39090,
+   "endMs": 44190
+  },
+  {
+   "id": "s9",
+   "scene": "research",
+   "text": "He read the earnings and the filings, explained in plain English.",
+   "startMs": 44510,
+   "endMs": 49360
+  },
+  {
+   "id": "s10",
+   "scene": "compare",
+   "text": "He put two companies side by side, and compared growth, margins, and debt.",
+   "startMs": 49680,
+   "endMs": 55405
+  },
+  {
+   "id": "s11",
+   "scene": "markets",
+   "text": "He saw rates, risk, and the whole market in one place.",
+   "startMs": 55725,
+   "endMs": 59975
+  },
+  {
+   "id": "s12",
+   "scene": "calendar",
+   "text": "He knew when earnings and dividends were coming, before the headlines.",
+   "startMs": 60295,
+   "endMs": 65295
+  },
+  {
+   "id": "s13",
+   "scene": "alerts",
+   "text": "He set alerts, so the market comes to him.",
+   "startMs": 65615,
+   "endMs": 69040
+  },
+  {
+   "id": "s14",
+   "scene": "backtest",
+   "text": "And before risking a dollar, he tested his idea on years of history.",
+   "startMs": 69360,
+   "endMs": 74735
+  },
+  {
+   "id": "s15",
+   "scene": "calm",
+   "text": "No hype. No hot tips. Just research he can check.",
+   "startMs": 75215,
+   "endMs": 79440
+  },
+  {
+   "id": "s16",
+   "scene": "resolve",
+   "text": "Sam still makes his own decisions. Now he makes them like a pro.",
+   "startMs": 79860,
+   "endMs": 84860
+  },
+  {
+   "id": "s17",
+   "scene": "endcard",
+   "text": "QuantTrade AI. Hedge-fund-grade research, in your pocket.",
+   "startMs": 85380,
+   "endMs": 90055
+  }
+ ]
+}

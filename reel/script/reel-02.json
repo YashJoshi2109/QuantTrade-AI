@@ -1,0 +1,141 @@
+{
+  "id": "reel-02-sams-first-move",
+  "title": "Sam's first move: a story about researching like a pro",
+  "voice": {
+    "engine": "kokoro",
+    "voice": {
+      "am_michael": 0.7,
+      "am_onyx": 0.3
+    },
+    "speed": 0.95,
+    "licence": "Kokoro-82M, Apache-2.0 (commercial use allowed); generated locally"
+  },
+  "claims_review": {
+    "character": "Sam is fictional and illustrative; no outcome or return is claimed for him.",
+    "pros": "Generic description of professional process (filings, numbers, testing); no performance claim.",
+    "copilot": "App copy: 'Ask about any US stock'; 'Answers cite their sources'.",
+    "research": "Research page: SEC filings, earnings, fundamentals; AI summaries in plain language.",
+    "markets": "Market intelligence: macro, risk radar, rates on one dashboard, refreshed continuously.",
+    "backtest": "Backtester on historical prices; shown as hypothetical.",
+    "free": "Free plan exists.",
+    "disclaimer": "End card + caption: Not investment advice. For research and education only.",
+    "compare": "Compare page: companies side by side (growth, margins, debt).",
+    "calendar": "Earnings and dividends calendars.",
+    "alerts": "Price alerts (in app; email on Pro).",
+    "tip_story": "Fictional cautionary beat; no real security, no figures."
+  },
+  "segments": [
+    {
+      "id": "s1",
+      "cue": "dark",
+      "scene": "intro",
+      "text": "This is Sam. Ten thousand dollars saved, and one question.",
+      "pauseMs": 260
+    },
+    {
+      "id": "s2",
+      "cue": "dark",
+      "scene": "question",
+      "text": "Where do I even start?",
+      "pauseMs": 560
+    },
+    {
+      "id": "s3",
+      "cue": "dark",
+      "scene": "grind",
+      "text": "He works long shifts. Every dollar in that account took months to save.",
+      "pauseMs": 380
+    },
+    {
+      "id": "s4",
+      "cue": "tension",
+      "scene": "noise",
+      "text": "His feed says buy. His group chat says sell. Everyone is certain, and nobody shows their work.",
+      "pauseMs": 360
+    },
+    {
+      "id": "s5",
+      "cue": "tension",
+      "scene": "tip",
+      "text": "Once, he followed a hot tip at two in the morning. By Friday, he wished he hadn't.",
+      "pauseMs": 600
+    },
+    {
+      "id": "s6",
+      "cue": "riser",
+      "scene": "pros",
+      "text": "Then he noticed what the pros do differently. They don't guess. They read the filings, check the numbers, and test every idea.",
+      "pauseMs": 600
+    },
+    {
+      "id": "s7",
+      "cue": "impact",
+      "scene": "turn",
+      "text": "So Sam tried QuantTrade AI.",
+      "pauseMs": 560
+    },
+    {
+      "id": "s8",
+      "cue": "product",
+      "scene": "copilot",
+      "text": "He asked about a company, and got an answer that shows its sources."
+    },
+    {
+      "id": "s9",
+      "cue": "product",
+      "scene": "research",
+      "text": "He read the earnings and the filings, explained in plain English."
+    },
+    {
+      "id": "s10",
+      "cue": "product",
+      "scene": "compare",
+      "text": "He put two companies side by side, and compared growth, margins, and debt."
+    },
+    {
+      "id": "s11",
+      "cue": "product",
+      "scene": "markets",
+      "text": "He saw rates, risk, and the whole market in one place."
+    },
+    {
+      "id": "s12",
+      "cue": "product",
+      "scene": "calendar",
+      "text": "He knew when earnings and dividends were coming, before the headlines."
+    },
+    {
+      "id": "s13",
+      "cue": "product",
+      "scene": "alerts",
+      "text": "He set alerts, so the market comes to him."
+    },
+    {
+      "id": "s14",
+      "cue": "product",
+      "scene": "backtest",
+      "text": "And before risking a dollar, he tested his idea on years of history.",
+      "pauseMs": 480
+    },
+    {
+      "id": "s15",
+      "cue": "resolve",
+      "scene": "calm",
+      "text": "No hype. No hot tips. Just research he can check.",
+      "pauseMs": 420
+    },
+    {
+      "id": "s16",
+      "cue": "resolve",
+      "scene": "resolve",
+      "text": "Sam still makes his own decisions. Now he makes them like a pro.",
+      "pauseMs": 520
+    },
+    {
+      "id": "s17",
+      "cue": "end",
+      "scene": "endcard",
+      "text": "QuantTrade AI. Hedge-fund-grade research, in your pocket."
+    }
+  ]
+}

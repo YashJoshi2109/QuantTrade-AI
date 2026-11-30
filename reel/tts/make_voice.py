@@ -59,7 +59,7 @@ def main(script_path: str, out_dir: str) -> None:
             t_ms += len(audio) / SR * 1000
         segments.append({"id": seg["id"], "scene": seg["scene"], "text": seg["text"],
                          "startMs": round(seg_start), "endMs": round(t_ms)})
-        gap = GAP_MS.get(seg["id"], DEFAULT_GAP_MS)
+        gap = seg.get("pauseMs", GAP_MS.get(seg["id"], DEFAULT_GAP_MS))
         chunks.append(np.zeros(int(SR * gap / 1000), dtype=np.float32))
         t_ms += gap
 

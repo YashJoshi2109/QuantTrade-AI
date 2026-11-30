@@ -10,7 +10,8 @@ reel/
   capture/capture.mjs     product screens from the live site (dark, 390x844 @3x)
   tts/make_voice.py       voiceover + word timestamps (Kokoro-82M, local)
   tts/make_score.py       original score + SFX, synthesised, ducked under the voice
-  studio/                 Remotion project (src/reel/*), assets in public/reel-01/
+  studio/                 Remotion project: src/reel (Reel 01, product screenshots),
+                          src/reel2 (Reel 02, fully illustrated: story scenes + animated mock UI)
   build.sh                voice -> score -> render -> -14 LUFS master
 ```
 
@@ -18,12 +19,21 @@ reel/
 
 ```bash
 node reel/capture/capture.mjs            # optional: refresh product screens (needs frontend deps)
-reel/build.sh reel-01                    # -> reel/studio/out/reel-01-final.mp4
+reel/build.sh reel-01                    # Reel 01, vertical 1080x1920
+reel/build.sh reel-02                    # Reel 02, vertical 1080x1920 + wide 1920x1080
 cd reel/studio && npx remotion studio    # live preview / tweak timing
 ```
 
 Requirements: Node 20+, ffmpeg, uv (Python 3.11 venv is created on first run), espeak-ng
 (`brew install espeak-ng`). First run downloads the Kokoro model from Hugging Face (~330 MB).
+
+## Reels
+
+- **Reel 01 · AI in your pocket** (39 s, vertical): manifesto cut with real product screens.
+- **Reel 02 · Sam's first move** (93 s, vertical + wide): three-act story. Sam (fictional)
+  has $10,000 and no idea where to start, drowns in tips, learns how pros research, then uses
+  QuantTrade (Copilot, research, compare, markets, calendars, alerts, backtester). Everything is
+  illustrated in code; the company in the UI ("Nova Robotics", NOVA) is fictional.
 
 ## Output spec
 
