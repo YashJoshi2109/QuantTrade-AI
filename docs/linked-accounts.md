@@ -25,7 +25,7 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 | `LINKED_TOKEN_KEYS` | empty | Comma-separated Fernet keys. The first key encrypts; all keys can decrypt. Required before any connection can be saved. |
 | `PLAID_CLIENT_ID` | empty | Plaid client id. |
 | `PLAID_SECRET` | empty | Plaid secret for the environment in `PLAID_ENV`. |
-| `PLAID_ENV` | `sandbox` | `sandbox` or `production`. Any other value fails to load. |
+| `PLAID_ENV` | `sandbox` | Must be exactly `sandbox` or `production`, lowercase. Any other value fails settings validation and stops the entire backend at startup, not just this feature. |
 | `PLAID_ITEM_LIMIT` | `10` | Lifetime Plaid connection budget. See "Slot accounting". |
 | `PLAID_WEBHOOK_URL` | empty | Sent to Plaid with each link token so Plaid knows where to post events. |
 | `PLAID_REDIRECT_URI` | empty | Sent with each link token for OAuth institutions. Must match the Plaid Dashboard exactly. |
@@ -33,6 +33,10 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 | `SNAPTRADE_ENABLED` | `False` | Turns on SnapTrade routing and its webhook. |
 | `SNAPTRADE_CLIENT_ID` | empty | SnapTrade client id. |
 | `SNAPTRADE_CONSUMER_KEY` | empty | SnapTrade consumer key. Also verifies SnapTrade webhooks. |
+
+### Readiness
+
+Turn the feature on only when `PLAID_CLIENT_ID`, `PLAID_SECRET` and `LINKED_TOKEN_KEYS` are all set. Today nothing in the code checks this. A code-level readiness gate is planned so that a half-configured deployment hides the feature, but it does not exist yet.
 
 ### What the deploy workflow does
 
@@ -71,9 +75,11 @@ Only the account owner can do these. Nobody else should handle the values.
    ```
 
 6. Store the secrets in two places: GitHub Secrets (used by the deploy workflow) and the AWS Secrets Manager secret `quanttrade/backend`. Keys to store: `LINKED_TOKEN_KEYS`, `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`, `PLAID_WEBHOOK_URL`, `PLAID_REDIRECT_URI`.
-7. First run in Sandbox. Set `PLAID_ENV=sandbox` with the Sandbox secret, set the repository variable `LINKED_ENABLED=1`, and deploy. Connect "First Platypus Bank" with the test login `user_good` / `pass_good`. Check that holdings appear, then disconnect. Sandbox Items do not use production slots.
-8. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection.
-9. Send the written questions in "Open questions" before real users are invited.
+7. First run in Sandbox. Set `PLAID_ENV=sandbox` with the Sandbox secret, set the repository variable `LINKED_ENABLED=1`, and deploy. Connect "First Platypus Bank" with the test login `user_good` / `pass_good`. Check that holdings appear, then disconnect.
+   Sandbox connections do not count against the plan at Plaid, but the app counts them in `provider_slots` in whatever database the backend is using. Disconnecting never lowers the count. A Sandbox run against the production database therefore leaves `provider_slots.used` at 1 or more. A local development database is separate from production, so local Sandbox testing does not change the production count.
+8. Before switching to production, delete any remaining Sandbox test connections and reset the counter in the production database (the UPDATE is in "Correcting `provider_slots.used` by hand", with `used` set to 0 for provider `plaid`).
+9. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection.
+10. Send the written questions in "Open questions" before real users are invited.
 
 ## Slot accounting
 
@@ -115,9 +121,10 @@ Upgrading from Trial to a paid plan is one-way and starts per-Item billing. Afte
 1. Generate a new key (command in the checklist).
 2. Put it first in `LINKED_TOKEN_KEYS`, followed by the existing key, comma-separated: `NEWKEY,OLDKEY`.
 3. Update GitHub Secrets and the AWS secret, then deploy. New tokens are encrypted with the new key. Old tokens still open with the old key.
-4. Tokens are not re-encrypted automatically. The old key can be dropped only after every stored token has been re-saved under the new key, which today means disconnect and reconnect, or a one-off script. If you are unsure, keep the old key.
+4. Tokens are not re-encrypted automatically. The preferred path is a one-off script that opens each `credential_enc` with the old key and seals it with the new key. The app has no such command yet, so it must be written. The old key can be dropped only after every stored token has been re-sealed.
+5. Asking users to disconnect and reconnect also works, but each reconnect is a new Plaid exchange and spends one lifetime slot per connection. Treat it as a last resort.
 
-Dropping a key that still protects a token makes that connection fail to open. The connection then shows as a sync problem.
+Dropping a key that still protects a token makes that connection fail to open. The connection then shows as a sync problem. If you are unsure, keep the old key.
 
 ## Connection states
 
@@ -136,7 +143,7 @@ Dropping a key that still protects a token makes that connection fail to open. T
 
 1. Rotate `PLAID_SECRET` in the Plaid Dashboard. Update GitHub Secrets and AWS Secrets Manager, then deploy.
 2. Rotate `LINKED_TOKEN_KEYS` as above, with the exposed key removed once tokens are replaced.
-3. Invalidate each Item's access token with Plaid's `/item/access_token/invalidate`. This issues a new token and kills the old one. Because the stored token is then stale, have the affected users reconnect.
+3. Call Plaid's `/item/access_token/invalidate` for each Item. Per Plaid's documentation, it rotates the access token for the same Item: it returns a new token, the old one stops working, and the Item and its slot are kept. Verify this against the Plaid API reference before relying on it. Seal the returned token and store it in `credential_enc` for that connection. No user action and no new slot are needed. The app has no built-in command for this yet, so it needs a one-off script. Until the new token is stored, the connection fails to sync. Do not ask users to disconnect and reconnect unless there is no other way, because each reconnect spends a lifetime slot.
 4. If the database may have been exposed, treat stored tokens as compromised. Without the key they cannot be read, but do steps 1 to 3 anyway.
 
 ### SnapTrade breach notice
@@ -145,14 +152,14 @@ If SnapTrade is enabled and you suspect a breach affecting SnapTrade data or cre
 
 ### Turning the feature off
 
-Set the repository variable `LINKED_ENABLED=0` and deploy. Routes return 404, the daily job stops, and the Copilot tool is not offered. Stored data and slot counts stay. Webhooks from Plaid continue to arrive and return 404; Plaid retries and then gives up, which is acceptable for a short pause.
+Set the repository variable `LINKED_ENABLED=0` and deploy. Routes return 404, the daily job stops, and the Copilot tool is not offered. Stored data and slot counts stay. While the flag is 0 the Plaid webhook returns 404. Plaid retries and then gives up, so status changes in that window are missed. That includes revocation events that would have deleted stored data. After turning the feature back on, run a manual sync for each connection and check the Plaid Dashboard for revoked Items.
 
 ## Compliance guardrails in force
 
 - Read-only. No code path places an order or moves money.
 - Pull-based only. Nothing sends notifications built on linked data. SnapTrade's policy requires analysis to be user-requested. Do not add alerts, emails or digests that use linked holdings.
 - Consent first. The user must tick the consent checkbox, and the server stores a record (`link_consents`) with the copy version and a hashed IP. `/link` returns 428 without it.
-- The AI model receives only ticker, name, type, quantity, market value, weight and cost basis. It never receives account names, institution names, ids or tokens. The tool's description tells the model to describe and analyze, not to give trade instructions.
+- The AI model receives only ticker, name, type, quantity, market value, weight and cost basis per holding, plus portfolio totals, an as-of time and a `needs_reconnect` flag. It never receives account names, institution names, ids or tokens. The tool's description tells the model to describe and analyze, not to give trade instructions.
 - No "buy" or "sell" advice. Screen copy reads "Read-only. Informational only, not investment advice." The privacy page has a "Linked brokerage accounts" section.
 
 ## Open questions to send in writing before production
