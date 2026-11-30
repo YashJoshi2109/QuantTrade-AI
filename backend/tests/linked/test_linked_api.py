@@ -1,0 +1,523 @@
+import hashlib
+import json
+import time
+from datetime import date, datetime
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from jose import jwt
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.services.linked import crypto
+from app.services.linked.plaid_adapter import PlaidError
+
+RAW_TOKEN = "access-sandbox-RAWSECRET"
+
+
+class FakePlaid:
+    name = "plaid"
+
+    def __init__(self):
+        self.exchanged = []
+        self.link_calls = []
+        self.removed = []
+        self.exchange_error = None
+
+    def create_link(self, user_id, *, broker, update_for=None):
+        self.link_calls.append((user_id, broker.slug, update_for))
+        return {"link_token": "link-sandbox-abc"}
+
+    def exchange(self, public_token):
+        self.exchanged.append(public_token)
+        if self.exchange_error:
+            raise self.exchange_error
+        return RAW_TOKEN, f"item-{len(self.exchanged)}"
+
+    def fetch_holdings(self, credential):
+        return [], []
+
+    def fetch_transactions(self, credential, start, end):
+        return []
+
+    def remove(self, credential):
+        self.removed.append(credential)
+
+
+@pytest.fixture
+def env(monkeypatch):
+    from cryptography.fernet import Fernet
+    from app.api import linked as api
+    from app.api.auth import create_access_token
+    from app.config import settings
+    from app.db.database import Base, get_db
+    from app.models.user import User
+
+    monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "LINKED_ENABLED", True)
+
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+
+    @event.listens_for(eng, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+    import app.main  # noqa: F401  registers all tables
+    Base.metadata.create_all(bind=eng)
+    SL = sessionmaker(bind=eng)
+    s = SL()
+    for uid in (1, 2):
+        s.add(User(id=uid, email=f"u{uid}@example.com", username=f"u{uid}", is_verified=True,
+                   created_at=datetime(2026, 1, 1), updated_at=datetime(2026, 1, 1)))
+    s.commit()
+    s.close()
+
+    fake = FakePlaid()
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/v1")
+
+    def _db():
+        d = SL()
+        try:
+            yield d
+        finally:
+            d.close()
+
+    app.dependency_overrides[get_db] = _db
+    app.dependency_overrides[api.get_plaid_provider] = lambda: fake
+    monkeypatch.setattr(api, "_session_factory", SL)
+    api._local_hits.clear()
+
+    c = TestClient(app)
+    c.a = {"Authorization": f"Bearer {create_access_token(1)}"}
+    c.b = {"Authorization": f"Bearer {create_access_token(2)}"}
+    c.fake = fake
+    c.SL = SL
+    c.app_ = app
+    c.api = api
+    return c
+
+
+def _consent(c, headers=None):
+    r = c.post("/api/v1/linked/consent", json={"provider": "plaid", "copy_version": "v1"},
+               headers=headers or c.a)
+    assert r.status_code == 204, r.text
+
+
+EXCH = {"public_token": "public-sandbox-x", "institution_id": "ins_12",
+        "institution_name": "Fidelity", "broker_slug": "fidelity"}
+
+
+def _exchange(c, headers=None, **over):
+    return c.post("/api/v1/linked/plaid/exchange", json={**EXCH, **over}, headers=headers or c.a)
+
+
+def _seed_conn(c, user_id=1, inst="ins_12", item="item-seed", slug="fidelity"):
+    from app.services.linked.models import (
+        LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
+    )
+    s = c.SL()
+    conn = LinkedConnection(user_id=user_id, provider="plaid", provider_item_id=item,
+                            credential_enc=crypto.seal("tok-secret"), institution_id=inst,
+                            institution_name="Fidelity", broker_slug=slug)
+    conn.accounts.append(LinkedAccount(
+        provider_account_id="acct-secret-1", name="Brokerage", type="investment", currency="USD",
+        cash_value=100.0, total_value=1100.0,
+        holdings=[
+            LinkedHolding(symbol="AAPL", security_type="equity", quantity=5, market_value=1000.0),
+            LinkedHolding(symbol="CUR:USD", security_type="cash", market_value=100.0),
+        ],
+        transactions=[LinkedTransaction(provider_txn_id="txn-secret", date=date.today(),
+                                        type="buy", symbol="AAPL", amount=-1000.0)],
+    ))
+    s.add(conn)
+    s.commit()
+    cid = conn.id
+    s.close()
+    return cid
+
+
+def _slot_used(c):
+    from app.services.linked.models import ProviderSlot
+    s = c.SL()
+    row = s.get(ProviderSlot, "plaid")
+    used = row.used if row else 0
+    s.close()
+    return used
+
+
+# ---- consent / link -------------------------------------------------------
+
+def test_link_requires_consent(env):
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a)
+    assert r.status_code == 428
+    assert r.json()["detail"]["code"] == "consent_required"
+
+
+def test_consent_stores_hashed_ip(env):
+    from app.config import settings
+    from app.services.linked.models import LinkConsent
+    _consent(env)
+    s = env.SL()
+    row = s.execute(select(LinkConsent)).scalar_one()
+    assert row.user_id == 1 and row.copy_version == "v1"
+    assert row.ip_hash == hashlib.sha256(("testclient" + settings.SECRET_KEY).encode()).hexdigest()
+    s.close()
+
+
+def test_link_returns_token(env):
+    _consent(env)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"provider": "plaid", "link_token": "link-sandbox-abc", "portal_url": None}
+
+
+def test_link_unknown_broker_404(env):
+    _consent(env)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "nope"}, headers=env.a)
+    assert r.status_code == 404
+    assert r.json()["detail"]["code"] == "unknown_broker"
+
+
+def test_link_duplicate_institution_409(env):
+    _consent(env)
+    _seed_conn(env)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "already_linked"
+
+
+def test_link_slots_full_409(env, monkeypatch):
+    from app.config import settings
+    _consent(env)
+    monkeypatch.setattr(settings, "PLAID_ITEM_LIMIT", 0)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity"}, headers=env.a)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "slots_full"
+
+
+def test_link_snaptrade_route_unavailable_409(env, monkeypatch):
+    from app.config import settings
+    _consent(env)
+    monkeypatch.setattr(settings, "SNAPTRADE_ENABLED", True)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "robinhood"}, headers=env.a)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "provider_unavailable"
+
+
+def test_update_mode_skips_slot_and_duplicate_checks(env, monkeypatch):
+    from app.config import settings
+    _consent(env)
+    cid = _seed_conn(env)
+    monkeypatch.setattr(settings, "PLAID_ITEM_LIMIT", 0)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity", "connection_id": cid},
+                 headers=env.a)
+    assert r.status_code == 200, r.text
+    assert env.fake.link_calls[-1][2] is not None
+    assert env.fake.link_calls[-1][2].id == cid
+
+
+def test_update_mode_other_users_connection_404(env):
+    _consent(env)
+    cid = _seed_conn(env, user_id=2)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity", "connection_id": cid},
+                 headers=env.a)
+    assert r.status_code == 404
+    assert env.fake.link_calls == []
+
+
+# ---- brokers --------------------------------------------------------------
+
+def test_brokers_statuses(env, monkeypatch):
+    from app.config import settings
+    _seed_conn(env)
+    r = env.get("/api/v1/linked/brokers", headers=env.a)
+    assert r.status_code == 200
+    by = {b["slug"]: b for b in r.json()}
+    assert by["fidelity"]["status"] == "linked"
+    assert by["schwab"]["status"] == "available" and by["schwab"]["provider"] == "plaid"
+    monkeypatch.setattr(settings, "PLAID_ITEM_LIMIT", 0)
+    by = {b["slug"]: b for b in env.get("/api/v1/linked/brokers", headers=env.a).json()}
+    assert by["schwab"]["status"] == "waitlist" and by["schwab"]["provider"] is None
+    assert by["fidelity"]["status"] == "linked"
+
+
+# ---- exchange -------------------------------------------------------------
+
+def test_exchange_requires_consent(env):
+    r = _exchange(env)
+    assert r.status_code == 428
+    assert r.json()["detail"]["code"] == "consent_required"
+    assert env.fake.exchanged == []
+
+
+def test_exchange_unknown_broker_404(env):
+    _consent(env)
+    r = _exchange(env, broker_slug="nope")
+    assert r.status_code == 404
+    assert r.json()["detail"]["code"] == "unknown_broker"
+    assert env.fake.exchanged == []
+    assert _slot_used(env) == 0
+
+
+def test_exchange_reserves_slot_and_stores_sealed_token(env):
+    from app.services.linked.models import LinkedConnection
+    _consent(env)
+    r = _exchange(env)
+    assert r.status_code == 200, r.text
+    assert set(r.json()) == {"connection_id"}
+    assert RAW_TOKEN not in r.text
+    assert _slot_used(env) == 1
+    s = env.SL()
+    conn = s.execute(select(LinkedConnection)).scalar_one()
+    assert conn.credential_enc != RAW_TOKEN and RAW_TOKEN not in conn.credential_enc
+    assert crypto.open_(conn.credential_enc) == RAW_TOKEN
+    assert conn.provider_item_id == "item-1" and conn.user_id == 1
+    assert conn.institution_id == "ins_12" and conn.broker_slug == "fidelity"
+    s.close()
+
+
+def test_duplicate_institution_409_and_exchange_not_called(env):
+    _consent(env)
+    _seed_conn(env)
+    r = _exchange(env)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "already_linked"
+    assert env.fake.exchanged == []
+    assert _slot_used(env) == 0
+
+
+def test_slots_full_at_exchange_409(env, monkeypatch):
+    from app.config import settings
+    _consent(env)
+    monkeypatch.setattr(settings, "PLAID_ITEM_LIMIT", 0)
+    r = _exchange(env)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "slots_full"
+    assert env.fake.exchanged == []
+
+
+def test_exchange_failure_spends_no_slot(env):
+    _consent(env)
+    env.fake.exchange_error = PlaidError("INVALID_PUBLIC_TOKEN", "bad token " + "public-sandbox-x")
+    r = _exchange(env)
+    assert r.status_code == 502
+    assert r.json()["detail"]["code"] == "provider_error"
+    assert "public-sandbox-x" not in r.text
+    assert _slot_used(env) == 0
+
+
+def test_exchange_commit_failure_500_no_token_logged(env, monkeypatch, caplog):
+    from sqlalchemy.orm import Session
+    _consent(env)
+    real = Session.commit
+
+    def boom(self):
+        if any(type(o).__name__ == "LinkedConnection" for o in self.new):
+            raise RuntimeError("db down " + RAW_TOKEN)
+        return real(self)
+
+    monkeypatch.setattr(Session, "commit", boom)
+    with caplog.at_level("DEBUG"):
+        r = _exchange(env)
+    monkeypatch.setattr(Session, "commit", real)
+    assert r.status_code == 500
+    assert RAW_TOKEN not in r.text
+    assert RAW_TOKEN not in caplog.text
+    assert _slot_used(env) == 0
+
+
+def test_exchange_first_use_race_returns_retry(env, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+    _consent(env)
+
+    def racing(db, provider):
+        raise IntegrityError("insert", {}, Exception("dup"))
+
+    monkeypatch.setattr(env.api, "reserve_slot", racing)
+    r = _exchange(env)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "slots_full_retry"
+    assert env.fake.exchanged == []
+
+
+# ---- connections / sync / delete -----------------------------------------
+
+def test_connections_listing_has_no_credentials(env):
+    _seed_conn(env)
+    _seed_conn(env, user_id=2, inst="ins_11", item="item-other", slug="schwab")
+    r = env.get("/api/v1/linked/connections", headers=env.a)
+    assert r.status_code == 200
+    rows = r.json()
+    assert len(rows) == 1
+    assert set(rows[0]) == {"id", "provider", "broker_slug", "institution_name", "status",
+                            "last_synced_at", "history_ready"}
+
+
+def test_other_user_cannot_delete(env):
+    cid = _seed_conn(env, user_id=1)
+    r = env.delete(f"/api/v1/linked/connections/{cid}", headers=env.b)
+    assert r.status_code == 404
+    assert len(env.get("/api/v1/linked/connections", headers=env.a).json()) == 1
+
+
+def test_owner_delete_204(env):
+    cid = _seed_conn(env)
+    r = env.delete(f"/api/v1/linked/connections/{cid}", headers=env.a)
+    assert r.status_code == 204
+    assert env.get("/api/v1/linked/connections", headers=env.a).json() == []
+    assert env.fake.removed == ["tok-secret"]
+
+
+def test_sync_rate_limited(env):
+    cid = _seed_conn(env)
+    r1 = env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    assert r1.status_code == 200, r1.text
+    assert set(r1.json()) == {"holdings", "transactions", "status"}
+    r2 = env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a)
+    assert r2.status_code == 429
+    assert r2.json()["detail"]["code"] == "rate_limited"
+
+
+def test_sync_other_users_connection_404(env):
+    cid = _seed_conn(env, user_id=1)
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.b).status_code == 404
+
+
+def test_sync_uses_redis_when_present(env):
+    class R:
+        def __init__(self):
+            self.calls = []
+            self.seen = set()
+
+        async def set(self, key, val, nx=False, ex=None):
+            self.calls.append((key, nx, ex))
+            if key in self.seen:
+                return None
+            self.seen.add(key)
+            return True
+
+    r = R()
+    env.app_.state.redis = r
+    cid = _seed_conn(env)
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 200
+    assert env.post(f"/api/v1/linked/connections/{cid}/sync", headers=env.a).status_code == 429
+    assert r.calls[0] == (f"linked:sync:{cid}", True, 600)
+
+
+# ---- holdings / transactions ---------------------------------------------
+
+def test_holdings_response_has_no_credentials(env):
+    _seed_conn(env)
+    _seed_conn(env, user_id=2, inst="ins_11", item="item-other", slug="schwab")
+    r = env.get("/api/v1/linked/holdings", headers=env.a)
+    assert r.status_code == 200
+    body = r.json()
+    text = r.text.lower()
+    for bad in ("access", "secret", "item_id", "credential", "provider_account_id", "user_id", "token"):
+        assert bad not in text, bad
+    assert len(body["accounts"]) == 1 and len(body["holdings"]) == 2
+    assert body["totals"]["market_value"] == pytest.approx(1100.0)
+    assert body["totals"]["cash_value"] == pytest.approx(100.0)
+    assert body["totals"]["by_type"] == {"equity": 1000.0, "cash": 100.0}
+
+
+def test_transactions_clamped_and_clean(env):
+    _seed_conn(env)
+    r = env.get("/api/v1/linked/transactions?days=99999", headers=env.a)
+    assert r.status_code == 200
+    rows = r.json()
+    assert len(rows) == 1
+    assert "txn-secret" not in r.text and "provider_txn_id" not in r.text
+    assert env.get("/api/v1/linked/transactions?days=0", headers=env.a).status_code == 200
+
+
+# ---- flag / auth ----------------------------------------------------------
+
+def test_disabled_flag_404(env, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "LINKED_ENABLED", False)
+    assert env.get("/api/v1/linked/brokers", headers=env.a).status_code == 404
+    assert env.get("/api/v1/linked/holdings", headers=env.a).status_code == 404
+    assert env.post("/api/v1/linked/plaid/webhook", content=b"{}").status_code == 404
+
+
+def test_requires_auth(env):
+    assert env.get("/api/v1/linked/brokers").status_code in (401, 403)
+
+
+# ---- webhook --------------------------------------------------------------
+
+def _b64(n):
+    import base64
+    return base64.urlsafe_b64encode(n.to_bytes(32, "big")).rstrip(b"=").decode()
+
+
+@pytest.fixture
+def keypair():
+    priv = ec.generate_private_key(ec.SECP256R1())
+    nums = priv.public_key().public_numbers()
+    pem = priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()
+    jwk = {"kty": "EC", "crv": "P-256", "x": _b64(nums.x), "y": _b64(nums.y),
+           "alg": "ES256", "use": "sig", "kid": "k1", "created_at": 1, "expired_at": None}
+    return pem, jwk
+
+
+def _signed(pem, body):
+    return jwt.encode({"iat": int(time.time()), "request_body_sha256": hashlib.sha256(body).hexdigest()},
+                      pem, algorithm="ES256", headers={"kid": "k1"})
+
+
+def test_webhook_bad_signature_401(env, keypair):
+    _, jwk = keypair
+    env.app_.dependency_overrides[env.api.get_webhook_key_lookup] = lambda: (lambda kid: jwk)
+    r = env.post("/api/v1/linked/plaid/webhook", content=b"{}", headers={"Plaid-Verification": "junk"})
+    assert r.status_code == 401
+    assert r.json() == {"detail": {"code": "unauthorized", "message": "Webhook could not be verified."}}
+    assert env.post("/api/v1/linked/plaid/webhook", content=b"{}").status_code == 401
+
+
+def test_webhook_valid_signature_runs_handler_on_raw_bytes(env, keypair, monkeypatch):
+    pem, jwk = keypair
+    env.app_.dependency_overrides[env.api.get_webhook_key_lookup] = lambda: (lambda kid: jwk)
+    seen = {}
+
+    def fake_handle(db, payload):
+        seen["payload"] = payload
+        return "ignored"
+
+    monkeypatch.setattr(env.api, "handle_plaid_event", fake_handle)
+    body = b'{ "webhook_type" :"ITEM",  "item_id":"i-1" }'  # odd spacing: must not be re-serialised
+    r = env.post("/api/v1/linked/plaid/webhook", content=body,
+                 headers={"Plaid-Verification": _signed(pem, body)})
+    assert r.status_code == 200
+    assert r.json() == {"ok": True}
+    assert seen["payload"] == json.loads(body)
+
+
+def test_webhook_handler_error_returns_500(env, keypair, monkeypatch):
+    pem, jwk = keypair
+    env.app_.dependency_overrides[env.api.get_webhook_key_lookup] = lambda: (lambda kid: jwk)
+
+    def boom(db, payload):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(env.api, "handle_plaid_event", boom)
+    body = b'{"item_id":"i-1"}'
+    r = env.post("/api/v1/linked/plaid/webhook", content=body,
+                 headers={"Plaid-Verification": _signed(pem, body)})
+    assert r.status_code == 500
+
+
+def test_webhook_per_ip_rate_limit_429(env, keypair):
+    _, jwk = keypair
+    env.app_.dependency_overrides[env.api.get_webhook_key_lookup] = lambda: (lambda kid: jwk)
+    codes = [env.post("/api/v1/linked/plaid/webhook", content=b"{}",
+                      headers={"Plaid-Verification": "junk"}).status_code for _ in range(61)]
+    assert codes[:60] == [401] * 60
+    assert codes[60] == 429

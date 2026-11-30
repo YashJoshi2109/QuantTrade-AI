@@ -1,0 +1,527 @@
+"""Linked investment accounts API (read-only), provider neutral.
+
+Credentials never leave this layer: responses are built from explicit schemas
+and nothing here logs a token, a public token or a webhook header/body.
+"""
+import asyncio
+import hashlib
+import inspect
+import json
+import logging
+import time
+from datetime import date, datetime, timedelta
+from typing import Callable, Literal
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from app.api.auth import require_auth
+from app.config import settings
+from app.db.database import get_db
+from app.services.linked import crypto
+from app.services.linked.catalog import BROKERS, get_broker, route_broker
+from app.services.linked.delete import remove_connection
+from app.services.linked.models import (
+    LinkConsent, LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
+)
+from app.services.linked.plaid_adapter import PlaidProvider
+from app.services.linked.plaid_webhook import (
+    WebhookAuthError, default_key_lookup, handle_plaid_event, verify_plaid_webhook,
+)
+from app.services.linked.slots import SlotsFullError, reserve_slot, slots_left
+from app.services.linked.sync import sync_connection
+
+logger = logging.getLogger(__name__)
+
+SYNC_COOLDOWN_SECONDS = 600
+WEBHOOK_LIMIT_PER_MINUTE = 60
+
+
+def _require_enabled() -> None:
+    if not settings.LINKED_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+router = APIRouter(prefix="/linked", tags=["linked"], dependencies=[Depends(_require_enabled)])
+
+
+# ---- helpers ---------------------------------------------------------------
+
+def _err(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+def get_plaid_provider() -> PlaidProvider:
+    return PlaidProvider()
+
+
+def get_webhook_key_lookup() -> Callable[[str], dict]:
+    return default_key_lookup()
+
+
+def _session_factory() -> Session:
+    from app.db import database
+    return database.SessionLocal()
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+# Process-local fallback when Redis is unavailable: key -> (expires_at, count).
+_local_hits: dict[str, tuple[float, int]] = {}
+
+
+def _local_count(key: str, window: int) -> int:
+    now = time.monotonic()
+    if len(_local_hits) > 10_000:
+        for k in [k for k, (exp, _) in _local_hits.items() if exp <= now]:
+            _local_hits.pop(k, None)
+    exp, count = _local_hits.get(key, (0.0, 0))
+    if exp <= now:
+        exp, count = now + window, 0
+    count += 1
+    _local_hits[key] = (exp, count)
+    return count
+
+
+async def _redis_call(result):
+    return await result if inspect.isawaitable(result) else result
+
+
+async def _set_once(request: Request, key: str, ttl: int) -> bool:
+    """True when this call took the key (SET NX EX); False when it was already held."""
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            return bool(await _redis_call(redis.set(key, 1, nx=True, ex=ttl)))
+        except Exception as exc:
+            logger.warning("linked rate-limit redis error code=%s", type(exc).__name__)
+    return _local_count(key, ttl) == 1
+
+
+async def _within_limit(request: Request, key: str, limit: int, window: int) -> bool:
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            n = await _redis_call(redis.incr(key))
+            if n == 1:
+                await _redis_call(redis.expire(key, window))
+            return n <= limit
+        except Exception as exc:
+            logger.warning("linked rate-limit redis error code=%s", type(exc).__name__)
+    return _local_count(key, window) <= limit
+
+
+def _own_connection(db: Session, connection_id: str, user_id: int) -> LinkedConnection:
+    conn = db.get(LinkedConnection, connection_id)
+    if conn is None or conn.user_id != user_id:
+        raise _err(404, "not_found", "Connection not found.")
+    return conn
+
+
+def _has_consent(db: Session, user_id: int, provider: str) -> bool:
+    return db.execute(
+        select(LinkConsent.id).where(LinkConsent.user_id == user_id, LinkConsent.provider == provider).limit(1)
+    ).first() is not None
+
+
+def _all_slots_left(db: Session) -> dict[str, int]:
+    return {"plaid": slots_left(db, "plaid"), "snaptrade": slots_left(db, "snaptrade")}
+
+
+# ---- schemas ---------------------------------------------------------------
+
+class BrokerOut(BaseModel):
+    slug: str
+    name: str
+    provider: Literal["plaid", "snaptrade"] | None
+    status: Literal["available", "linked", "waitlist"]
+
+
+class ConsentIn(BaseModel):
+    provider: Literal["plaid", "snaptrade"]
+    copy_version: str = Field(min_length=1, max_length=50)
+
+
+class LinkIn(BaseModel):
+    broker_slug: str = Field(min_length=1, max_length=100)
+    connection_id: str | None = None
+
+
+class LinkOut(BaseModel):
+    provider: Literal["plaid", "snaptrade"]
+    link_token: str | None = None
+    portal_url: str | None = None
+
+
+class ExchangeIn(BaseModel):
+    public_token: str = Field(min_length=1, max_length=500)
+    institution_id: str = Field(min_length=1, max_length=255)
+    institution_name: str | None = Field(default=None, max_length=255)
+    broker_slug: str = Field(min_length=1, max_length=100)
+
+
+class ExchangeOut(BaseModel):
+    connection_id: str
+
+
+class ConnectionOut(BaseModel):
+    id: str
+    provider: str
+    broker_slug: str | None
+    institution_name: str | None
+    status: str
+    last_synced_at: datetime | None
+    history_ready: bool
+
+
+class SyncOut(BaseModel):
+    holdings: int
+    transactions: int
+    status: str
+
+
+class AccountOut(BaseModel):
+    id: str
+    connection_id: str
+    name: str | None
+    type: str | None
+    subtype: str | None
+    currency: str | None
+    cash_value: float | None
+    total_value: float | None
+
+
+class HoldingOut(BaseModel):
+    account_id: str
+    symbol: str | None
+    display_name: str | None
+    security_type: str
+    quantity: float | None
+    price: float | None
+    market_value: float | None
+    cost_basis: float | None
+    currency: str | None
+    option_underlying: str | None
+    option_type: str | None
+    option_strike: float | None
+    option_expiry: date | None
+    as_of: datetime | None
+
+
+class TotalsOut(BaseModel):
+    market_value: float
+    cash_value: float
+    by_type: dict[str, float]
+
+
+class HoldingsOut(BaseModel):
+    accounts: list[AccountOut]
+    holdings: list[HoldingOut]
+    totals: TotalsOut
+
+
+class TransactionOut(BaseModel):
+    id: str
+    account_id: str
+    date: date
+    type: str
+    subtype: str | None
+    symbol: str | None
+    quantity: float | None
+    price: float | None
+    amount: float | None
+    currency: str | None
+
+
+# ---- routes ----------------------------------------------------------------
+
+@router.get("/brokers", response_model=list[BrokerOut])
+def list_brokers(user=Depends(require_auth), db: Session = Depends(get_db)):
+    left = _all_slots_left(db)
+    linked = {
+        slug: prov for slug, prov in db.execute(
+            select(LinkedConnection.broker_slug, LinkedConnection.provider)
+            .where(LinkedConnection.user_id == user.id)
+        ).all() if slug
+    }
+    out = []
+    for b in BROKERS:
+        routed = route_broker(b.slug, snaptrade_enabled=settings.SNAPTRADE_ENABLED, slots_left=left)
+        if b.slug in linked:
+            out.append(BrokerOut(slug=b.slug, name=b.name, provider=linked[b.slug], status="linked"))
+        elif routed is None:
+            out.append(BrokerOut(slug=b.slug, name=b.name, provider=None, status="waitlist"))
+        else:
+            out.append(BrokerOut(slug=b.slug, name=b.name, provider=routed, status="available"))
+    return out
+
+
+@router.post("/consent", status_code=204)
+def record_consent(body: ConsentIn, request: Request, user=Depends(require_auth), db: Session = Depends(get_db)):
+    ip_hash = hashlib.sha256((_client_ip(request) + settings.SECRET_KEY).encode()).hexdigest()
+    db.add(LinkConsent(user_id=user.id, provider=body.provider, copy_version=body.copy_version, ip_hash=ip_hash))
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/link", response_model=LinkOut)
+def create_link(
+    body: LinkIn,
+    user=Depends(require_auth),
+    db: Session = Depends(get_db),
+    plaid: PlaidProvider = Depends(get_plaid_provider),
+):
+    broker = get_broker(body.broker_slug)
+    if broker is None:
+        raise _err(404, "unknown_broker", "That brokerage is not supported.")
+
+    update_for = None
+    if body.connection_id is not None:
+        update_for = _own_connection(db, body.connection_id, user.id)
+        provider = update_for.provider
+    else:
+        provider = route_broker(
+            broker.slug, snaptrade_enabled=settings.SNAPTRADE_ENABLED, slots_left=_all_slots_left(db)
+        )
+        if provider is None:
+            raise _err(409, "slots_full", "Connections for this brokerage are full right now.")
+
+    if provider != "plaid":
+        raise _err(409, "provider_unavailable", "This brokerage cannot be linked yet.")
+    if not _has_consent(db, user.id, provider):
+        raise _err(428, "consent_required", "Please accept the connection terms first.")
+
+    if update_for is None:
+        dup = db.execute(
+            select(LinkedConnection.id).where(
+                LinkedConnection.user_id == user.id,
+                LinkedConnection.provider == provider,
+                (LinkedConnection.institution_id == broker.plaid_institution_id)
+                if broker.plaid_institution_id
+                else (LinkedConnection.broker_slug == broker.slug),
+            ).limit(1)
+        ).first()
+        if dup is not None:
+            raise _err(409, "already_linked", "You already linked this brokerage.")
+
+    try:
+        result = plaid.create_link(user.id, broker=broker, update_for=update_for)
+    except Exception as exc:
+        logger.warning("linked create_link error code=%s", getattr(exc, "code", None) or type(exc).__name__)
+        raise _err(502, "provider_error", "The provider could not start the link. Try again later.")
+    return LinkOut(provider=provider, link_token=result.get("link_token"), portal_url=result.get("portal_url"))
+
+
+def _background_sync(connection_id: str, provider) -> None:
+    db = _session_factory()
+    try:
+        sync_connection(db, connection_id, provider=provider)
+    except Exception as exc:
+        logger.warning("linked initial sync failed connection=%s code=%s", connection_id, type(exc).__name__)
+    finally:
+        db.close()
+
+
+@router.post("/plaid/exchange", response_model=ExchangeOut)
+def plaid_exchange(
+    body: ExchangeIn,
+    background: BackgroundTasks,
+    user=Depends(require_auth),
+    db: Session = Depends(get_db),
+    plaid: PlaidProvider = Depends(get_plaid_provider),
+):
+    if get_broker(body.broker_slug) is None:
+        raise _err(404, "unknown_broker", "That brokerage is not supported.")
+    if not _has_consent(db, user.id, "plaid"):
+        raise _err(428, "consent_required", "Please accept the connection terms first.")
+
+    # (a) duplicate check BEFORE the token exchange, which is irreversible and spends a slot
+    dup = db.execute(
+        select(LinkedConnection.id).where(
+            LinkedConnection.user_id == user.id,
+            LinkedConnection.provider == "plaid",
+            LinkedConnection.institution_id == body.institution_id,
+        ).limit(1)
+    ).first()
+    if dup is not None:
+        raise _err(409, "already_linked", "You already linked this brokerage.")
+
+    # (b) reserve the slot, (c) exchange, (d) persist: one transaction
+    try:
+        reserve_slot(db, "plaid")
+    except SlotsFullError:
+        db.rollback()
+        raise _err(409, "slots_full", "Connections for this brokerage are full right now.")
+    except IntegrityError:
+        db.rollback()
+        raise _err(409, "slots_full_retry", "Please try again.")
+
+    try:
+        access_token, item_id = plaid.exchange(body.public_token)
+    except Exception as exc:
+        db.rollback()
+        logger.warning("linked exchange failed code=%s", getattr(exc, "code", None) or type(exc).__name__)
+        raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
+
+    try:
+        conn = LinkedConnection(
+            user_id=user.id,
+            provider="plaid",
+            provider_item_id=item_id,
+            credential_enc=crypto.seal(access_token),
+            institution_id=body.institution_id,
+            institution_name=body.institution_name,
+            broker_slug=body.broker_slug,
+        )
+        db.add(conn)
+        db.commit()
+        connection_id = conn.id
+    except Exception as exc:
+        db.rollback()
+        logger.error("linked exchange persist failed code=%s", type(exc).__name__)
+        raise _err(500, "persist_failed", "The link could not be saved. Please contact support.")
+
+    background.add_task(_background_sync, connection_id, plaid)
+    return ExchangeOut(connection_id=connection_id)
+
+
+@router.get("/connections", response_model=list[ConnectionOut])
+def list_connections(user=Depends(require_auth), db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(LinkedConnection).where(LinkedConnection.user_id == user.id).order_by(LinkedConnection.created_at)
+    ).scalars().all()
+    return [
+        ConnectionOut(
+            id=c.id, provider=c.provider, broker_slug=c.broker_slug, institution_name=c.institution_name,
+            status=c.status, last_synced_at=c.last_synced_at, history_ready=bool(c.history_ready),
+        )
+        for c in rows
+    ]
+
+
+@router.post("/connections/{connection_id}/sync", response_model=SyncOut)
+async def sync_now(
+    connection_id: str,
+    request: Request,
+    user=Depends(require_auth),
+    db: Session = Depends(get_db),
+    plaid: PlaidProvider = Depends(get_plaid_provider),
+):
+    await run_in_threadpool(_own_connection, db, connection_id, user.id)
+    if not await _set_once(request, f"linked:sync:{connection_id}", SYNC_COOLDOWN_SECONDS):
+        raise _err(429, "rate_limited", "This connection was synced recently. Try again in a few minutes.")
+    result = await run_in_threadpool(sync_connection, db, connection_id, provider=plaid)
+    return SyncOut(holdings=result.holdings, transactions=result.transactions, status=result.status)
+
+
+@router.delete("/connections/{connection_id}", status_code=204)
+def delete_connection(
+    connection_id: str,
+    user=Depends(require_auth),
+    db: Session = Depends(get_db),
+    plaid: PlaidProvider = Depends(get_plaid_provider),
+):
+    if not remove_connection(db, connection_id, user.id, provider=plaid):
+        raise _err(404, "not_found", "Connection not found.")
+    return Response(status_code=204)
+
+
+@router.get("/holdings", response_model=HoldingsOut)
+def get_holdings(user=Depends(require_auth), db: Session = Depends(get_db)):
+    accounts = db.execute(
+        select(LinkedAccount).join(LinkedConnection, LinkedConnection.id == LinkedAccount.connection_id)
+        .where(LinkedConnection.user_id == user.id).order_by(LinkedAccount.name)
+    ).scalars().all()
+    ids = [a.id for a in accounts]
+    holdings = db.execute(
+        select(LinkedHolding).where(LinkedHolding.account_id.in_(ids)).order_by(LinkedHolding.market_value.desc())
+    ).scalars().all() if ids else []
+
+    by_type: dict[str, float] = {}
+    for h in holdings:
+        if h.market_value is not None:
+            by_type[h.security_type] = by_type.get(h.security_type, 0.0) + h.market_value
+    return HoldingsOut(
+        accounts=[
+            AccountOut(id=a.id, connection_id=a.connection_id, name=a.name, type=a.type, subtype=a.subtype,
+                       currency=a.currency, cash_value=a.cash_value, total_value=a.total_value)
+            for a in accounts
+        ],
+        holdings=[
+            HoldingOut(
+                account_id=h.account_id, symbol=h.symbol, display_name=h.display_name,
+                security_type=h.security_type, quantity=h.quantity, price=h.price,
+                market_value=h.market_value, cost_basis=h.cost_basis, currency=h.currency,
+                option_underlying=h.option_underlying, option_type=h.option_type,
+                option_strike=h.option_strike, option_expiry=h.option_expiry, as_of=h.as_of,
+            )
+            for h in holdings
+        ],
+        totals=TotalsOut(
+            market_value=sum(h.market_value or 0.0 for h in holdings),
+            cash_value=sum(a.cash_value or 0.0 for a in accounts),
+            by_type=by_type,
+        ),
+    )
+
+
+@router.get("/transactions", response_model=list[TransactionOut])
+def get_transactions(days: int = Query(90), user=Depends(require_auth), db: Session = Depends(get_db)):
+    days = max(1, min(730, days))
+    since = date.today() - timedelta(days=days)
+    rows = db.execute(
+        select(LinkedTransaction)
+        .join(LinkedAccount, LinkedAccount.id == LinkedTransaction.account_id)
+        .join(LinkedConnection, LinkedConnection.id == LinkedAccount.connection_id)
+        .where(LinkedConnection.user_id == user.id, LinkedTransaction.date >= since)
+        .order_by(LinkedTransaction.date.desc())
+    ).scalars().all()
+    return [
+        TransactionOut(
+            id=t.id, account_id=t.account_id, date=t.date, type=t.type, subtype=t.subtype, symbol=t.symbol,
+            quantity=t.quantity, price=t.price, amount=t.amount, currency=t.currency,
+        )
+        for t in rows
+    ]
+
+
+def _run_webhook_handler(payload: dict) -> str:
+    db = _session_factory()
+    try:
+        return handle_plaid_event(db, payload)
+    finally:
+        db.close()
+
+
+@router.post("/plaid/webhook", include_in_schema=False)
+async def plaid_webhook(
+    request: Request,
+    plaid_verification: str | None = Header(default=None, alias="Plaid-Verification"),
+    key_lookup: Callable[[str], dict] = Depends(get_webhook_key_lookup),
+):
+    # Each forged kid costs a Plaid API call, so cap requests per IP before verifying.
+    if not await _within_limit(request, f"linked:wh:{_client_ip(request)}", WEBHOOK_LIMIT_PER_MINUTE, 60):
+        raise _err(429, "rate_limited", "Too many requests.")
+    raw = await request.body()  # read once; the same bytes are verified and parsed
+    try:
+        await run_in_threadpool(verify_plaid_webhook, raw, plaid_verification, key_lookup=key_lookup)
+    except WebhookAuthError:
+        raise _err(401, "unauthorized", "Webhook could not be verified.")
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise _err(400, "bad_request", "Webhook body is not valid JSON.")
+    if not isinstance(payload, dict):
+        raise _err(400, "bad_request", "Webhook body is not valid JSON.")
+    try:
+        await asyncio.to_thread(_run_webhook_handler, payload)
+    except Exception as exc:
+        logger.error("linked webhook handler failed code=%s", type(exc).__name__)
+        raise _err(500, "webhook_failed", "Webhook could not be processed.")
+    return {"ok": True}

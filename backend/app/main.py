@@ -835,6 +835,10 @@ app.include_router(research_api.router)
 from app.api import portfolios as portfolios_api  # noqa: E402
 app.include_router(portfolios_api.router, prefix="/api/v1")
 
+# Linked investment accounts (read-only; Plaid live)
+from app.api import linked as linked_api  # noqa: E402
+app.include_router(linked_api.router, prefix="/api/v1")
+
 # Price / indicator alerts — user-defined, evaluated by the user_price_alerts job
 from app.api import alerts as alerts_api  # noqa: E402
 app.include_router(alerts_api.router, prefix="/api/v1")
