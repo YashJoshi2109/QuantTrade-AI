@@ -213,3 +213,25 @@ def test_api_exception_maps_to_plaid_error_without_token():
         PlaidProvider(client=Boom()).fetch_holdings("access-sandbox-secret")
     assert ei.value.code == "ITEM_LOGIN_REQUIRED"
     assert "access-sandbox-secret" not in str(ei.value)
+
+
+def _api_error(status, body):
+    import plaid
+    e = plaid.ApiException(status=status, reason="r")
+    e.body = body
+    return e
+
+
+@pytest.mark.parametrize("status,body,definitive", [
+    (400, json.dumps({"error_code": "INVALID_PUBLIC_TOKEN", "error_message": "m"}), True),
+    (429, json.dumps({"error_code": "RATE_LIMIT", "error_message": "m"}), True),
+    (500, json.dumps({"error_code": "INTERNAL_SERVER_ERROR", "error_message": "m"}), False),
+    (502, "<html>bad gateway</html>", False),
+    (400, "<html>no code</html>", False),
+    (None, json.dumps({"error_code": "INVALID_PUBLIC_TOKEN"}), False),
+])
+def test_wrap_definitive_rejection(status, body, definitive):
+    from app.services.linked.plaid_adapter import _wrap
+    err = _wrap(_api_error(status, body))
+    assert err.is_definitive_rejection is definitive
+    assert PlaidError("X", "y").is_definitive_rejection is False

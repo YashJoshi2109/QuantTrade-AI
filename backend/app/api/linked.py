@@ -9,7 +9,8 @@ import inspect
 import json
 import logging
 import time
-from datetime import date, datetime, timedelta
+import uuid
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response
@@ -39,6 +40,8 @@ from app.services.linked.sync import sync_connection
 logger = logging.getLogger(__name__)
 
 SYNC_COOLDOWN_SECONDS = 600
+PENDING_TTL = timedelta(minutes=10)
+INSTITUTION_UNIQUE = "uq_linked_conn_user_provider_inst"
 WEBHOOK_LIMIT_PER_MINUTE = 60
 
 
@@ -121,7 +124,7 @@ async def _within_limit(request: Request, key: str, limit: int, window: int) -> 
 
 def _own_connection(db: Session, connection_id: str, user_id: int) -> LinkedConnection:
     conn = db.get(LinkedConnection, connection_id)
-    if conn is None or conn.user_id != user_id:
+    if conn is None or conn.user_id != user_id or conn.status == "pending":
         raise _err(404, "not_found", "Connection not found.")
     return conn
 
@@ -249,7 +252,7 @@ def list_brokers(user=Depends(require_auth), db: Session = Depends(get_db)):
     linked = {
         slug: prov for slug, prov in db.execute(
             select(LinkedConnection.broker_slug, LinkedConnection.provider)
-            .where(LinkedConnection.user_id == user.id)
+            .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending")
         ).all() if slug
     }
     out = []
@@ -320,6 +323,25 @@ def create_link(
     return LinkOut(provider=provider, link_token=result.get("link_token"), portal_url=result.get("portal_url"))
 
 
+def _is_stale(created_at: datetime | None) -> bool:
+    if created_at is None:
+        return False
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - created_at > PENDING_TTL
+
+
+def _is_institution_unique(exc: Exception) -> bool:
+    if not isinstance(exc, IntegrityError):
+        return False
+    orig = getattr(exc, "orig", None)
+    name = getattr(getattr(orig, "diag", None), "constraint_name", None)
+    if name:
+        return name == INSTITUTION_UNIQUE
+    detail = str(orig or exc)
+    return INSTITUTION_UNIQUE in detail or "linked_connections.institution_id" in detail
+
+
 def _background_sync(connection_id: str, provider) -> None:
     db = _session_factory()
     try:
@@ -343,23 +365,28 @@ def plaid_exchange(
     if not _has_consent(db, user.id, "plaid"):
         raise _err(428, "consent_required", "Please accept the connection terms first.")
 
-    def _duplicate() -> bool:
-        return db.execute(
-            select(LinkedConnection.id).where(
-                LinkedConnection.user_id == user.id,
-                LinkedConnection.provider == "plaid",
-                LinkedConnection.institution_id == body.institution_id,
-            ).limit(1)
-        ).first() is not None
-
-    # (a) cheap duplicate check before touching the slot counter
-    if _duplicate():
-        raise _err(409, "already_linked", "You already linked this brokerage.")
+    # (a) pre-check: an in-flight marker younger than the TTL, or a finished
+    # connection, means this institution is taken. A stale marker is abandoned.
+    existing = db.execute(
+        select(LinkedConnection).where(
+            LinkedConnection.user_id == user.id,
+            LinkedConnection.provider == "plaid",
+            LinkedConnection.institution_id == body.institution_id,
+        )
+    ).scalars().first()
+    if existing is not None:
+        if existing.status == "pending" and _is_stale(existing.created_at):
+            db.delete(existing)
+            db.commit()
+        elif existing.status == "pending":
+            raise _err(409, "already_linked", "A connection to this broker is already in progress.")
+        else:
+            raise _err(409, "already_linked", "You already linked this brokerage.")
 
     # (b) Plaid counts an Item at exchange and never frees it, so the committed
-    # slot count must never be lower than the Items that exist. Reserve and
-    # commit the slot first; re-check duplicates under the row lock so a
-    # concurrent double-submit cannot exchange twice.
+    # slot count must never be lower than the Items that exist. Reserve the slot
+    # and insert an in-flight placeholder (guarded by the per-institution unique
+    # key) in one transaction, so a concurrent double-submit cannot also exchange.
     try:
         reserve_slot(db, "plaid")
     except SlotsFullError:
@@ -368,53 +395,68 @@ def plaid_exchange(
     except IntegrityError:
         db.rollback()
         raise _err(409, "slots_full_retry", "Please try again.")
-    if _duplicate():
-        db.rollback()
-        raise _err(409, "already_linked", "You already linked this brokerage.")
-    db.commit()
-
-    # (c) exchange. Only a definitive provider rejection refunds the slot; any
-    # other failure (timeout, reset) may have created an Item, so the slot stays.
+    placeholder_id = str(uuid.uuid4())
     try:
-        access_token, item_id = plaid.exchange(body.public_token)
-    except PlaidError as exc:
-        logger.warning("linked exchange rejected code=%s", exc.code)
-        try:
-            refund_slot(db, "plaid")
-            db.commit()
-        except Exception as refund_exc:
-            db.rollback()
-            logger.error("linked slot refund failed code=%s", type(refund_exc).__name__)
-        raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
-    except Exception as exc:
-        logger.warning("linked exchange failed code=%s slot_kept=1", type(exc).__name__)
-        raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
-
-    # (d) persist. The slot is already committed; on failure only the insert is undone.
-    try:
-        conn = LinkedConnection(
+        db.add(LinkedConnection(
+            id=placeholder_id,
             user_id=user.id,
             provider="plaid",
-            provider_item_id=item_id,
-            credential_enc=crypto.seal(access_token),
+            provider_item_id=f"pending:{uuid.uuid4().hex}",
+            credential_enc="",
             institution_id=body.institution_id,
             institution_name=body.institution_name,
             broker_slug=body.broker_slug,
-        )
-        db.add(conn)
+            status="pending",
+        ))
+        db.flush()
         db.commit()
-        connection_id = conn.id
+    except IntegrityError:
+        db.rollback()  # also undoes the slot reservation
+        raise _err(409, "already_linked", "A connection to this broker is already in progress.")
+
+    def _drop_placeholder(refund: bool) -> None:
+        try:
+            db.query(LinkedConnection).filter(
+                LinkedConnection.id == placeholder_id, LinkedConnection.status == "pending"
+            ).delete(synchronize_session=False)
+            if refund:
+                refund_slot(db, "plaid")
+            db.commit()
+        except Exception as cleanup_exc:
+            db.rollback()
+            logger.error("linked placeholder cleanup failed code=%s", type(cleanup_exc).__name__)
+
+    # (c) exchange. Refund only on a definitive Plaid rejection (4xx with a real
+    # error_code); any other failure may have created an Item, so the slot stays.
+    try:
+        access_token, item_id = plaid.exchange(body.public_token)
+    except Exception as exc:
+        definitive = isinstance(exc, PlaidError) and exc.is_definitive_rejection
+        logger.warning(
+            "linked exchange failed code=%s refunded=%s",
+            getattr(exc, "code", None) or type(exc).__name__, int(definitive),
+        )
+        _drop_placeholder(refund=definitive)
+        raise _err(502, "provider_error", "The provider could not complete the link. Try again later.")
+
+    # (d) activate the placeholder. The slot is already committed; on failure
+    # only the placeholder is undone.
+    try:
+        conn = db.get(LinkedConnection, placeholder_id)
+        conn.credential_enc = crypto.seal(access_token)
+        conn.provider_item_id = item_id
+        conn.status = "active"
+        db.commit()
+        connection_id = placeholder_id
     except Exception as exc:
         db.rollback()
         try:
             plaid.remove(access_token)
-        except Exception:
-            pass
+        except Exception as rm_exc:
+            logger.error("linked_orphan_item_not_removed code=%s", type(rm_exc).__name__)
+        _drop_placeholder(refund=False)
         logger.error("linked_slot_spent_unbacked code=%s", type(exc).__name__)
-        detail = str(getattr(exc, "orig", exc))
-        if isinstance(exc, IntegrityError) and (
-            "institution_id" in detail or "uq_linked_conn_user_provider_inst" in detail
-        ):
+        if _is_institution_unique(exc):
             raise _err(409, "already_linked", "You already linked this brokerage.")
         raise _err(500, "persist_failed", "The link could not be saved. Please contact support.")
 
@@ -425,7 +467,9 @@ def plaid_exchange(
 @router.get("/connections", response_model=list[ConnectionOut])
 def list_connections(user=Depends(require_auth), db: Session = Depends(get_db)):
     rows = db.execute(
-        select(LinkedConnection).where(LinkedConnection.user_id == user.id).order_by(LinkedConnection.created_at)
+        select(LinkedConnection)
+        .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending")
+        .order_by(LinkedConnection.created_at)
     ).scalars().all()
     return [
         ConnectionOut(
@@ -458,6 +502,7 @@ def delete_connection(
     db: Session = Depends(get_db),
     plaid: PlaidProvider = Depends(get_plaid_provider),
 ):
+    _own_connection(db, connection_id, user.id)  # 404 for others' and pending rows
     if not remove_connection(db, connection_id, user.id, provider=plaid):
         raise _err(404, "not_found", "Connection not found.")
     return Response(status_code=204)
@@ -467,7 +512,8 @@ def delete_connection(
 def get_holdings(user=Depends(require_auth), db: Session = Depends(get_db)):
     accounts = db.execute(
         select(LinkedAccount).join(LinkedConnection, LinkedConnection.id == LinkedAccount.connection_id)
-        .where(LinkedConnection.user_id == user.id).order_by(LinkedAccount.name)
+        .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending")
+        .order_by(LinkedAccount.name)
     ).scalars().all()
     ids = [a.id for a in accounts]
     holdings = db.execute(
@@ -510,7 +556,8 @@ def get_transactions(days: int = Query(90), user=Depends(require_auth), db: Sess
         select(LinkedTransaction)
         .join(LinkedAccount, LinkedAccount.id == LinkedTransaction.account_id)
         .join(LinkedConnection, LinkedConnection.id == LinkedAccount.connection_id)
-        .where(LinkedConnection.user_id == user.id, LinkedTransaction.date >= since)
+        .where(LinkedConnection.user_id == user.id, LinkedConnection.status != "pending",
+               LinkedTransaction.date >= since)
         .order_by(LinkedTransaction.date.desc())
     ).scalars().all()
     return [

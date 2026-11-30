@@ -303,7 +303,7 @@ def test_slots_full_at_exchange_409(env, monkeypatch):
 
 def test_exchange_failure_spends_no_slot(env):
     _consent(env)
-    env.fake.exchange_error = PlaidError("INVALID_PUBLIC_TOKEN", "bad token " + "public-sandbox-x")
+    env.fake.exchange_error = PlaidError("INVALID_PUBLIC_TOKEN", "bad token " + "public-sandbox-x", status=400)
     r = _exchange(env)
     assert r.status_code == 502
     assert r.json()["detail"]["code"] == "provider_error"
@@ -317,7 +317,7 @@ def test_exchange_commit_failure_keeps_slot_removes_item_no_token_logged(env, mo
     real = Session.commit
 
     def boom(self):
-        if any(type(o).__name__ == "LinkedConnection" for o in self.new):
+        if any(type(o).__name__ == "LinkedConnection" for o in self.dirty):
             raise RuntimeError("db down " + RAW_TOKEN)
         return real(self)
 
@@ -331,34 +331,164 @@ def test_exchange_commit_failure_keeps_slot_removes_item_no_token_logged(env, mo
     assert "linked_slot_spent_unbacked" in caplog.text
     assert _slot_used(env) == 1
     assert env.fake.removed == [RAW_TOKEN]
+    assert _conn_rows(env) == []
+
+
+def _conn_rows(c):
+    from app.services.linked.models import LinkedConnection
+    s = c.SL()
+    rows = s.execute(select(LinkedConnection)).scalars().all()
+    s.expunge_all()
+    s.close()
+    return rows
 
 
 def test_exchange_persist_unique_violation_409_keeps_slot(env, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session
     _consent(env)
-    real_exchange = env.fake.exchange
+    real = Session.commit
 
-    def exchange_then_dup(public_token):
-        out = real_exchange(public_token)
-        _seed_conn(env)  # same user + institution lands after the pre-checks
-        return out
+    class Diag:
+        constraint_name = "uq_linked_conn_user_provider_inst"
 
-    monkeypatch.setattr(env.fake, "exchange", exchange_then_dup)
+    class Orig(Exception):
+        diag = Diag()
+
+    def boom(self):
+        if any(type(o).__name__ == "LinkedConnection" for o in self.dirty):
+            raise IntegrityError("update", {}, Orig("dup"))
+        return real(self)
+
+    monkeypatch.setattr(Session, "commit", boom)
     r = _exchange(env)
+    monkeypatch.setattr(Session, "commit", real)
     assert r.status_code == 409
     assert r.json()["detail"]["code"] == "already_linked"
     assert _slot_used(env) == 1
     assert env.fake.removed == [RAW_TOKEN]
 
 
-def test_exchange_plaid_rejection_refunds_slot(env):
+def test_orphan_remove_failure_logged(env, monkeypatch, caplog):
+    from sqlalchemy.orm import Session
+    _consent(env)
+    real = Session.commit
+
+    def boom(self):
+        if any(type(o).__name__ == "LinkedConnection" for o in self.dirty):
+            raise RuntimeError("db down")
+        return real(self)
+
+    def bad_remove(cred):
+        raise TimeoutError("x")
+
+    monkeypatch.setattr(env.fake, "remove", bad_remove)
+    monkeypatch.setattr(Session, "commit", boom)
+    with caplog.at_level("DEBUG"):
+        r = _exchange(env)
+    monkeypatch.setattr(Session, "commit", real)
+    assert r.status_code == 500
+    assert "linked_orphan_item_not_removed code=TimeoutError" in caplog.text
+    assert RAW_TOKEN not in caplog.text
+
+
+def test_concurrent_double_submit_exchanges_once(env):
+    _consent(env)
+    inner = {}
+    real = env.fake.exchange
+
+    def exchange_with_second_request(public_token):
+        inner["r"] = _exchange(env)  # second submit while the first is in flight
+        return real(public_token)
+
+    env.fake.exchange = exchange_with_second_request
+    r = _exchange(env)
+    assert r.status_code == 200, r.text
+    assert inner["r"].status_code == 409
+    assert inner["r"].json()["detail"]["code"] == "already_linked"
+    assert env.fake.exchanged == ["public-sandbox-x"]
+    assert _slot_used(env) == 1
+
+
+def test_placeholder_becomes_active_with_sealed_credential(env):
+    _consent(env)
+    seen = {}
+    real = env.fake.exchange
+
+    def spy(public_token):
+        seen["rows"] = [(r.status, r.credential_enc, r.provider_item_id) for r in _conn_rows(env)]
+        return real(public_token)
+
+    env.fake.exchange = spy
+    r = _exchange(env)
+    assert seen["rows"][0][0] == "pending" and seen["rows"][0][1] == ""
+    assert seen["rows"][0][2].startswith("pending:")
+    rows = _conn_rows(env)
+    assert len(rows) == 1 and rows[0].id == r.json()["connection_id"]
+    assert rows[0].status == "active" and rows[0].provider_item_id == "item-1"
+    assert crypto.open_(rows[0].credential_enc) == RAW_TOKEN
+
+
+def test_pending_rows_invisible_and_not_addressable(env):
+    from app.services.linked.models import LinkedConnection
+    s = env.SL()
+    s.add(LinkedConnection(id="pend-1", user_id=1, provider="plaid", provider_item_id="pending:x",
+                           credential_enc="", institution_id="ins_12", broker_slug="fidelity",
+                           status="pending"))
+    s.commit()
+    s.close()
+    assert env.get("/api/v1/linked/connections", headers=env.a).json() == []
+    by = {b["slug"]: b for b in env.get("/api/v1/linked/brokers", headers=env.a).json()}
+    assert by["fidelity"]["status"] == "available"
+    assert env.post("/api/v1/linked/connections/pend-1/sync", headers=env.a).status_code == 404
+    assert env.delete("/api/v1/linked/connections/pend-1", headers=env.a).status_code == 404
+    _consent(env)
+    r = env.post("/api/v1/linked/link", json={"broker_slug": "fidelity", "connection_id": "pend-1"},
+                 headers=env.a)
+    assert r.status_code == 404
+    assert env.get("/api/v1/linked/holdings", headers=env.a).json()["accounts"] == []
+    r = _exchange(env)  # a young marker blocks a new exchange
+    assert r.status_code == 409
+    assert "in progress" in r.json()["detail"]["message"]
+    assert env.fake.exchanged == []
+    assert _slot_used(env) == 0
+
+
+def test_stale_pending_placeholder_cleaned_and_link_proceeds(env):
+    from datetime import timedelta
+    from app.services.linked.models import LinkedConnection
+    _consent(env)
+    s = env.SL()
+    s.add(LinkedConnection(id="stale-1", user_id=1, provider="plaid", provider_item_id="pending:old",
+                           credential_enc="", institution_id="ins_12", broker_slug="fidelity",
+                           status="pending", created_at=datetime.utcnow() - timedelta(minutes=11)))
+    s.commit()
+    s.close()
+    r = _exchange(env)
+    assert r.status_code == 200, r.text
+    rows = _conn_rows(env)
+    assert [x.status for x in rows] == ["active"] and rows[0].id != "stale-1"
+
+
+def test_exchange_plaid_rejection_refunds_slot_and_drops_placeholder(env):
     _consent(env)
     assert _exchange(env).status_code == 200
     assert _slot_used(env) == 1
-    env.fake.exchange_error = PlaidError("INVALID_PUBLIC_TOKEN", "bad")
+    env.fake.exchange_error = PlaidError("INVALID_PUBLIC_TOKEN", "bad", status=400)
     r = _exchange(env, institution_id="ins_11", broker_slug="schwab")
     assert r.status_code == 502
     assert r.json()["detail"]["code"] == "provider_error"
     assert _slot_used(env) == 1
+    assert [x.institution_id for x in _conn_rows(env)] == ["ins_12"]
+
+
+def test_exchange_non_definitive_plaid_error_keeps_slot(env):
+    _consent(env)
+    env.fake.exchange_error = PlaidError("PLAID_ERROR", "Plaid request failed", status=502)
+    r = _exchange(env)
+    assert r.status_code == 502
+    assert _slot_used(env) == 1
+    assert _conn_rows(env) == []
 
 
 def test_exchange_transport_error_keeps_slot(env):
@@ -368,6 +498,7 @@ def test_exchange_transport_error_keeps_slot(env):
     assert r.status_code == 502
     assert r.json()["detail"]["code"] == "provider_error"
     assert _slot_used(env) == 1
+    assert _conn_rows(env) == []
 
 
 def test_exchange_duplicate_appearing_under_slot_lock_409(env, monkeypatch):

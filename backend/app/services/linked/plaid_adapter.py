@@ -38,11 +38,27 @@ _SECURITY_TYPES = {
 }
 
 
+_FALLBACK_CODE = "PLAID_ERROR"
+
+
 class PlaidError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, status: int | None = None):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+        self.status = status
+
+    @property
+    def is_definitive_rejection(self) -> bool:
+        """True only for a 4xx carrying a real Plaid error_code: Plaid refused
+        the call, so no Item was created. 5xx, gateway errors and non-JSON
+        bodies may arrive after Plaid acted, so they are not definitive."""
+        return (
+            isinstance(self.status, int)
+            and 400 <= self.status < 500
+            and bool(self.code)
+            and self.code != _FALLBACK_CODE
+        )
 
 
 def _to_date(value) -> date | None:
@@ -174,7 +190,14 @@ def _wrap(exc: "plaid.ApiException") -> PlaidError:
         body = json.loads(exc.body or "{}")
     except (TypeError, ValueError):
         body = {}
-    return PlaidError(body.get("error_code") or "PLAID_ERROR", body.get("error_message") or "Plaid request failed")
+    if not isinstance(body, dict):
+        body = {}
+    status = getattr(exc, "status", None)
+    return PlaidError(
+        body.get("error_code") or _FALLBACK_CODE,
+        body.get("error_message") or "Plaid request failed",
+        status if isinstance(status, int) else None,
+    )
 
 
 class PlaidProvider:
