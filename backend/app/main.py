@@ -128,6 +128,7 @@ from app.models.price_alert import PriceAlert as _PriceAlert  # noqa: F401  (pri
 from app.models.marketwatch import MarketwatchList as _MarketwatchList  # noqa: F401  (marketwatch tables)
 from app.models.screener_snapshot import ScreenerSnapshot as _ScreenerSnapshot  # noqa: F401  (screener_snapshots table)
 from app.models import admin as _admin_models  # noqa: F401  (admin console tables)
+from app.services.linked import models as _linked_models  # noqa: F401  (linked_* tables)
 
 
 def _create_db_tables():
