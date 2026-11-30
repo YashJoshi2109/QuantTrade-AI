@@ -4,7 +4,7 @@ Application configuration
 import os
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional
+from typing import Literal, Optional
 
 # Always load backend/.env (not cwd) so `uvicorn` from repo root still picks up keys
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +64,20 @@ class Settings(BaseSettings):
     ROBINHOOD_USERNAME: Optional[str] = None
     ROBINHOOD_PASSWORD: Optional[str] = None
     ROBINHOOD_MFA_CODE: Optional[str] = None  # Optional: TOTP or SMS code
+
+    # Linked accounts (read-only brokerage/bank connections: Plaid live, SnapTrade later)
+    LINKED_ENABLED: bool = True
+    LINKED_TOKEN_KEYS: str = ""  # comma-separated Fernet keys; first encrypts, all decrypt
+    PLAID_CLIENT_ID: str = ""
+    PLAID_SECRET: str = ""
+    PLAID_ENV: Literal["sandbox", "production"] = "sandbox"
+    PLAID_ITEM_LIMIT: int = 10
+    PLAID_WEBHOOK_URL: str = ""
+    PLAID_REDIRECT_URI: str = ""
+    LINKED_TRANSACTIONS_ENABLED: bool = False
+    SNAPTRADE_ENABLED: bool = False
+    SNAPTRADE_CLIENT_ID: str = ""
+    SNAPTRADE_CONSUMER_KEY: str = ""
 
     # Public.com — real-time quotes, option chains, batch pricing
     PUBLIC_API_SECRET_KEY: Optional[str] = None
