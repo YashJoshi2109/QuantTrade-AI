@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pytest
 from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +25,8 @@ def db():
         m.LinkConsent.__table__, m.ProviderSlot.__table__,
     ])
     s = sessionmaker(bind=eng)()
-    s.add(User(id=1, email="a@example.com", username="a", is_verified=True))
+    s.add(User(id=1, email="a@example.com", username="a", is_verified=True,
+               created_at=datetime(2026, 1, 1), updated_at=datetime(2026, 1, 1)))
     s.commit()
     yield s
     s.close()
