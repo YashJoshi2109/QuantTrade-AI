@@ -7,6 +7,7 @@ import {
 import { ImportTradesForm, PerformancePanel } from './PortfolioHistoryParts'
 import AppLayout from '@/components/AppLayout'
 import PortfolioForecastCard from '@/components/forecast/PortfolioForecastCard'
+import LinkedAccountsPanel from '@/components/linked/LinkedAccountsPanel'
 import TickerLogo from '@/components/TickerLogo'
 import { fmtDate, fmtMoney, fmtPct, fmtQty, pnlClass } from '@/lib/portfolio'
 import {
@@ -251,6 +252,9 @@ export default function PortfolioDesktop() {
               </div>
             )}
           </>
+        )}
+        {c.isAuthenticated && !c.authLoading && (
+          <div className="mt-5"><LinkedAccountsPanel layout="table" /></div>
         )}
       </div>
 

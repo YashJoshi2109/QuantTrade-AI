@@ -1,0 +1,96 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { usePlaidLink, type PlaidLinkOnSuccess, type PlaidLinkOnExit } from 'react-plaid-link'
+import { useLinkedMutations } from '@/lib/useLinked'
+import { linkedErrorMessage } from '@/lib/linked'
+
+/**
+ * Plaid Link launcher. Mount it only when the flow reaches the Plaid step:
+ * usePlaidLink loads Plaid's script on mount, so no other page pays for it.
+ *
+ * mode "new": exchange the public token (server keeps the access token).
+ * mode "update": Fix connection; Plaid re-authenticates the existing item, no exchange.
+ */
+export default function PlaidLinkButton({
+  token,
+  brokerSlug,
+  mode = 'new',
+  receivedRedirectUri,
+  autoOpen,
+  onDone,
+  onError,
+  onTokenExpired,
+}: {
+  token: string
+  brokerSlug: string
+  mode?: 'new' | 'update'
+  /** Set on the OAuth return page. */
+  receivedRedirectUri?: string
+  autoOpen?: boolean
+  onDone: (connectionId: string | null) => void
+  onError: (message: string) => void
+  onTokenExpired?: () => void
+}) {
+  const { exchange } = useLinkedMutations()
+  // Latest callbacks without changing the memoised Plaid config.
+  const cb = useRef({ onDone, onError, onTokenExpired, exchange: exchange.mutateAsync, mode, brokerSlug })
+  cb.current = { onDone, onError, onTokenExpired, exchange: exchange.mutateAsync, mode, brokerSlug }
+
+  const onSuccess = useCallback<PlaidLinkOnSuccess>(async (publicToken, metadata) => {
+    const c = cb.current
+    if (c.mode === 'update') {
+      c.onDone(null)
+      return
+    }
+    if (!publicToken) {
+      c.onError('The connection service did not return a token. Please try again.')
+      return
+    }
+    const inst = metadata?.institution
+    if (!inst?.institution_id) {
+      c.onError('The connection service did not say which institution you chose. Please try again.')
+      return
+    }
+    try {
+      const res = await c.exchange({
+        public_token: publicToken,
+        institution_id: inst.institution_id,
+        institution_name: inst.name ?? null,
+        broker_slug: c.brokerSlug,
+      })
+      c.onDone(res.connection_id)
+    } catch (e) {
+      c.onError(linkedErrorMessage(e))
+    }
+  }, [])
+
+  const onExit = useCallback<PlaidLinkOnExit>((err) => {
+    if (err?.error_code === 'INVALID_LINK_TOKEN') cb.current.onTokenExpired?.()
+  }, [])
+
+  const config = useMemo(
+    () => ({ token, onSuccess, onExit, ...(receivedRedirectUri ? { receivedRedirectUri } : {}) }),
+    [token, onSuccess, onExit, receivedRedirectUri],
+  )
+  const { open, ready } = usePlaidLink(config)
+
+  const opened = useRef(false)
+  useEffect(() => {
+    if (autoOpen && ready && !opened.current) {
+      opened.current = true
+      open()
+    }
+  }, [autoOpen, ready, open])
+
+  return (
+    <button
+      type="button"
+      onClick={() => open()}
+      disabled={!ready || exchange.isPending}
+      className="inline-flex min-h-11 items-center justify-center rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-[#fff] transition-colors duration-base ease-standard hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50"
+    >
+      {exchange.isPending ? 'Connecting…' : 'Open Plaid'}
+    </button>
+  )
+}

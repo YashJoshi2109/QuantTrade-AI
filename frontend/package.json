@@ -52,6 +52,7 @@
     "react-fast-marquee": "^1.6.5",
     "react-is": "^19.2.5",
     "react-markdown": "^10.1.0",
+    "react-plaid-link": "5.0.0",
     "react-resizable-panels": "^4.10.0",
     "react-textarea-autosize": "^8.5.9",
     "recharts": "^3.8.1",

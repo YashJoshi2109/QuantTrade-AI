@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { ImportTradesForm, PerformancePanel } from './PortfolioHistoryParts'
 import PortfolioForecastCard from '@/components/forecast/PortfolioForecastCard'
+import LinkedAccountsPanel from '@/components/linked/LinkedAccountsPanel'
 import TickerLogo from '@/components/TickerLogo'
 import { fmtDate, fmtMoney, fmtPct, fmtQty, pnlClass } from '@/lib/portfolio'
 import {
@@ -231,6 +232,8 @@ export default function PortfolioMobile() {
           )}
         </>
       )}
+
+      {c.isAuthenticated && !c.authLoading && <LinkedAccountsPanel layout="stacked" />}
 
       <Overlay open={c.createOpen} onClose={() => c.setCreateOpen(false)} title="New portfolio" variant="sheet">
         <CreatePortfolioForm onDone={(id) => { c.setCreateOpen(false); c.select(id) }} />
