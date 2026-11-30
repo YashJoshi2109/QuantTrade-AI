@@ -11,6 +11,8 @@ A "linked account" is a brokerage account a user connects so the app can read th
 - Routes (`backend/app/api/linked.py`, prefix `/api/v1/linked`): `/brokers`, `/consent`, `/link`, `/plaid/exchange`, `/snaptrade/complete`, `/connections`, `/connections/{id}/sync`, `DELETE /connections/{id}`, `/holdings`, `/transactions`.
 - Daily job: `linked_daily_sync` runs at 22:30 UTC in the backend scheduler and refreshes every connection in status `active`, `error` or `pending_disconnect`. There is no separate container.
 - Webhooks: `POST /api/v1/linked/plaid/webhook` (verified with Plaid's signed JWT and a body hash) and `POST /api/v1/linked/snaptrade/webhook` (verified with the SnapTrade signature; returns 404 while SnapTrade is off).
+- Accounts: only Plaid accounts of type `investment` or `brokerage` are stored. Checking, savings, credit and loan accounts that come with the same Item are dropped, and rows stored for them earlier are deleted at the next sync.
+- Which broker a connection is: Link opens on the picked broker when the catalog knows its Plaid institution id, but the user can still choose another institution inside Plaid. At exchange the app stores the broker that matches the institution Plaid returns. When no catalog broker matches, `broker_slug` is `other`. The broker list marks a broker "Linked" by institution id. A stored slug counts only for a broker that has no catalog institution id, and `other` never counts. Brokers without a catalog id therefore show "Linked" only for connections made before this rule. Duplicates are still blocked by institution id at exchange.
 - Credentials: the provider access token is encrypted with Fernet (`crypto.py`) and stored in `linked_connections.credential_enc`. Brokerage passwords and account numbers are never stored.
 - Copilot tool: `get_my_linked_holdings` (`backend/app/services/copilot/linked_tools.py`) runs only when the model calls it for the signed-in user.
 - Frontend: the Connect flow is in `frontend/src/components/linked/`, used on Settings (section "Brokerage") and Portfolio.
@@ -21,11 +23,11 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 
 | Setting | Code default | Meaning |
 | --- | --- | --- |
-| `LINKED_ENABLED` | `True` | Master switch. When false, every linked route returns 404, the daily job does nothing and the Copilot tool is not offered. |
+| `LINKED_ENABLED` | `True` | Master switch. When false, or when the feature is not ready (see "Readiness"), every linked route returns 404, the daily job does nothing and the Copilot tool is not offered. |
 | `LINKED_TOKEN_KEYS` | empty | Comma-separated Fernet keys. The first key encrypts; all keys can decrypt. Required before any connection can be saved. |
 | `PLAID_CLIENT_ID` | empty | Plaid client id. |
 | `PLAID_SECRET` | empty | Plaid secret for the environment in `PLAID_ENV`. |
-| `PLAID_ENV` | `sandbox` | Must be exactly `sandbox` or `production`, lowercase. Any other value fails settings validation and stops the entire backend at startup, not just this feature. |
+| `PLAID_ENV` | `sandbox` | `sandbox` or `production`. Surrounding spaces and letter case are ignored (`Production ` works). Any other value fails settings validation and stops the entire backend at startup, not just this feature. |
 | `PLAID_ITEM_LIMIT` | `10` | Lifetime Plaid connection budget. See "Slot accounting". |
 | `PLAID_WEBHOOK_URL` | empty | Sent to Plaid with each link token so Plaid knows where to post events. |
 | `PLAID_REDIRECT_URI` | empty | Sent with each link token for OAuth institutions. Must match the Plaid Dashboard exactly. |
@@ -36,7 +38,7 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 
 ### Readiness
 
-Turn the feature on only when `PLAID_CLIENT_ID`, `PLAID_SECRET` and `LINKED_TOKEN_KEYS` are all set. Today nothing in the code checks this. A code-level readiness gate is planned so that a half-configured deployment hides the feature, but it does not exist yet.
+The feature is live only when all of these hold: `LINKED_ENABLED` is true, `PLAID_CLIENT_ID` and `PLAID_SECRET` are non-empty, and `LINKED_TOKEN_KEYS` holds at least one key and every key in it is a valid Fernet key. The check is `linked_ready()` in `backend/app/services/linked/readiness.py`. It gates every linked route (404 with detail `Not found`), the daily job and the Copilot tool. The frontend treats that 404 as "feature off": it hides the Settings "Brokerage" card and the Portfolio "Linked accounts" section. A half-configured deployment therefore shows nothing and cannot spend a slot.
 
 ### What the deploy workflow does
 
@@ -51,11 +53,11 @@ The workflow falls back to `LINKED_ENABLED=0`, not the code default of true. Thi
 
 With none of the new secrets and variables set, the workflow writes `LINKED_ENABLED=0`. Every linked route returns 404, the daily job returns immediately, and the Copilot tool is absent. Production behaves as it did before this feature. Deploying the code changes nothing for users.
 
-The risky state is `LINKED_ENABLED=1` with `LINKED_TOKEN_KEYS` or the `PLAID_*` values empty. Read from the code, this is what happens:
+With `LINKED_ENABLED=1` but `LINKED_TOKEN_KEYS` or a `PLAID_*` value empty (or a key that does not parse), the readiness gate keeps the feature off exactly as if the flag were 0: every route returns 404, nothing is shown to users, and no slot can be spent. Fix the missing value and deploy again.
 
-- `/brokers`, `/consent` and the Connect screens work, so users see the Connect button and can accept the consent step.
-- `POST /link` builds a Plaid client with an empty client id and secret. Plaid rejects the call and the API returns 502 `provider_error`. The user sees a "could not start the link" error. No slot is used, because the slot is taken later, at exchange.
-- If `PLAID_*` is set but `LINKED_TOKEN_KEYS` is empty, the link opens and the user can finish it. Then `POST /plaid/exchange` has already taken a slot and exchanged the token, and saving it fails because there is no key to encrypt with. The slot is spent and the Item is removed on a best-effort basis. See "Log codes" below. Always store `LINKED_TOKEN_KEYS` before setting `LINKED_ENABLED=1`.
+Two cases the gate does not catch:
+
+- A `PLAID_CLIENT_ID` or `PLAID_SECRET` that is set but wrong. `POST /link` then fails at Plaid with 502 `provider_error` and the user sees a "could not start the link" error. No slot is used, because the slot is taken later, at exchange.
 - With `LINKED_ENABLED=1` and `PLAID_ENV` left unset, the app talks to Plaid Sandbox.
 
 Set `LINKED_ENABLED=1` only after all of the launch checklist below is done.
@@ -95,7 +97,7 @@ How the app tracks this:
 
 ### Log codes
 
-- `linked_slot_spent_unbacked`: the slot was spent but the connection could not be saved (for example the database write failed or no encryption key). The user saw an error. What to do: nothing is lost beyond one slot, because the placeholder is removed. Find the cause from the exception class in the log line (`code=`) and fix it. If you are sure no Item exists at Plaid, you may refund the slot by hand.
+- `linked_slot_spent_unbacked`: the slot was spent but the connection could not be saved (for example the database write failed; a missing or invalid encryption key cannot cause it, because the readiness gate keeps the feature off). The user saw an error. What to do: nothing is lost beyond one slot, because the placeholder is removed. Find the cause from the exception class in the log line (`code=`) and fix it. If you are sure no Item exists at Plaid, you may refund the slot by hand.
 - `linked_orphan_item_not_removed`: the app also failed to remove the Item at Plaid after a failed save. An Item exists at Plaid that the app does not know about. What to do: remove it in the Plaid Dashboard if it is listed, or leave it. It still counts as a slot, and `used` already reflects that.
 
 ### Correcting `provider_slots.used` by hand
@@ -131,11 +133,13 @@ Dropping a key that still protects a token makes that connection fail to open. T
 | State | Meaning | What the user sees |
 | --- | --- | --- |
 | `active` | Syncing normally. | Connected |
-| `login_required` | The institution needs the user to sign in again. Set by webhook or a failed sync. The daily job skips it. | Sign-in needed, with a reconnect action |
+| `login_required` | The institution needs the user to sign in again. Set by webhook or a failed sync. The daily job skips it. After "Fix connection" the app syncs at once, which sets it back to `active`. | Sign-in needed, with a reconnect action |
 | `pending_disconnect` | Plaid warns the connection will expire soon. The daily job still syncs it. | Expiring soon, with a reconnect action |
 | `error` | A sync or webhook error. The daily job retries it. | Sync problem |
 | `revoked` | The user withdrew permission at the institution. The app deletes the connection and its data at once, so this state is not stored. | The connection disappears |
 | `pending` | Internal placeholder while an exchange is in flight. | Never shown |
+
+"Sync now" (`POST /connections/{id}/sync`) has a 10-minute cooldown per connection. The cooldown is kept only after a successful sync of an active connection. A failed sync releases it, and issuing a "Fix connection" link token clears it, so a user who has just repaired a connection can sync straight away.
 
 ## Incident steps
 
@@ -152,14 +156,14 @@ If SnapTrade is enabled and you suspect a breach affecting SnapTrade data or cre
 
 ### Turning the feature off
 
-Set the repository variable `LINKED_ENABLED=0` and deploy. Routes return 404, the daily job stops, and the Copilot tool is not offered. Stored data and slot counts stay. While the flag is 0 the Plaid webhook returns 404. Plaid retries and then gives up, so status changes in that window are missed. That includes revocation events that would have deleted stored data. After turning the feature back on, run a manual sync for each connection and check the Plaid Dashboard for revoked Items.
+Set the repository variable `LINKED_ENABLED=0` and deploy. (Removing a required secret has the same effect through the readiness gate, but use the flag.) Routes return 404, the daily job stops, and the Copilot tool is not offered. Stored data and slot counts stay. While the flag is 0 the Plaid webhook returns 404. Plaid retries and then gives up, so status changes in that window are missed. That includes revocation events that would have deleted stored data. After turning the feature back on, run a manual sync for each connection and check the Plaid Dashboard for revoked Items.
 
 ## Compliance guardrails in force
 
 - Read-only. No code path places an order or moves money.
 - Pull-based only. Nothing sends notifications built on linked data. SnapTrade's policy requires analysis to be user-requested. Do not add alerts, emails or digests that use linked holdings.
-- Consent first. The user must tick the consent checkbox, and the server stores a record (`link_consents`) with the copy version and a hashed IP. `/link` returns 428 without it.
-- The AI model receives only ticker, name, type, quantity, market value, weight and cost basis per holding, plus portfolio totals, an as-of time and a `needs_reconnect` flag. It never receives account names, institution names, ids or tokens. The tool's description tells the model to describe and analyze, not to give trade instructions.
+- Consent first. The user must tick the consent checkbox (unchecked every time the step is shown) and press "Agree and Continue". A click carried over from the previous screen, such as the second click of a double click on a broker, is ignored. The server stores a record (`link_consents`) with the copy version and a hashed IP. `/link` returns 428 without it.
+- The AI model receives only ticker, name, type, quantity, market value, weight and cost basis per holding, plus portfolio totals (also registered as the `linked:totals` fact so a quoted total is not marked unverified), an as-of time (the broker's price date, else the last successful sync) and a `needs_reconnect` flag. It never receives account names, institution names, ids or tokens. The tool's description tells the model to describe and analyze, not to give trade instructions.
 - No "buy" or "sell" advice. Screen copy reads "Read-only. Informational only, not investment advice." The privacy page has a "Linked brokerage accounts" section.
 
 ## Open questions to send in writing before production
@@ -176,3 +180,4 @@ These need Plaid Sandbox keys and have not been run against the real service:
 - The browser Link flow end to end.
 - Whether the Content Security Policy in `frontend/next.config.js` allows everything Plaid Link loads. It allows `cdn.plaid.com` for scripts and frames, and `connect-src` has no Plaid host. Check the browser console during the Sandbox run.
 - The OAuth redirect round trip through `/linked/oauth`.
+- Whether Plaid accepts `institution_id` on `/link/token/create` for US institutions (used to open Link on the picked broker). If Plaid rejects it with a 4xx, the app logs `plaid link preselect rejected` and retries once without it, so Link opens on the normal institution search.
