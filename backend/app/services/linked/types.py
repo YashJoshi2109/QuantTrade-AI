@@ -10,10 +10,15 @@ from typing import TYPE_CHECKING, Protocol
 # Lengths of the bounded string columns in models.py. Every normalized row is
 # clipped to them on construction, so a long provider value cannot fail a sync.
 CURRENCY_LEN = 16  # Plaid unofficial codes can be 4+ letters (USDT, DOGE)
-_ACCOUNT_LENGTHS = {"provider_account_id": 255, "name": 255, "type": 50, "subtype": 50, "currency": CURRENCY_LEN}
-_HOLDING_LENGTHS = {"security_type": 20, "symbol": 32, "display_name": 255, "currency": CURRENCY_LEN,
-                    "option_underlying": 32, "option_type": 10}
-_TXN_LENGTHS = {"provider_txn_id": 255, "type": 20, "subtype": 50, "symbol": 32, "currency": CURRENCY_LEN}
+# The join key is clipped identically on all three rows, so a holding or a
+# transaction still finds its (clipped) account.
+ACCOUNT_ID_LEN = 255
+_ACCOUNT_LENGTHS = {"provider_account_id": ACCOUNT_ID_LEN, "name": 255, "type": 50, "subtype": 50,
+                    "currency": CURRENCY_LEN}
+_HOLDING_LENGTHS = {"provider_account_id": ACCOUNT_ID_LEN, "security_type": 20, "symbol": 32,
+                    "display_name": 255, "currency": CURRENCY_LEN, "option_underlying": 32, "option_type": 10}
+_TXN_LENGTHS = {"provider_account_id": ACCOUNT_ID_LEN, "provider_txn_id": 255, "type": 20, "subtype": 50,
+                "symbol": 32, "currency": CURRENCY_LEN}
 
 
 def _clip(row, lengths: dict[str, int]) -> None:

@@ -1,6 +1,7 @@
 """
 Application configuration
 """
+import logging
 import os
 from pathlib import Path
 from pydantic import field_validator
@@ -67,12 +68,17 @@ class Settings(BaseSettings):
     ROBINHOOD_MFA_CODE: Optional[str] = None  # Optional: TOTP or SMS code
 
     # Linked accounts (read-only brokerage/bank connections: Plaid live, SnapTrade later)
-    LINKED_ENABLED: bool = True
+    # Off unless set: a deploy without the keys must never expose the feature.
+    LINKED_ENABLED: bool = False
     LINKED_TOKEN_KEYS: str = ""  # comma-separated Fernet keys; first encrypts, all decrypt
     PLAID_CLIENT_ID: str = ""
     PLAID_SECRET: str = ""
     PLAID_ENV: Literal["sandbox", "production"] = "sandbox"
-    PLAID_ITEM_LIMIT: int = 10
+    PLAID_ITEM_LIMIT: int = 10  # lifetime Items for the whole Plaid account
+    PLAID_USER_ITEM_LIMIT: int = 2  # lifetime Items one user may spend
+    # Production only: comma-separated user ids allowed to create new links
+    # (empty = admins only). Ignored in sandbox.
+    LINKED_BETA_USER_IDS: str = ""
     PLAID_WEBHOOK_URL: str = ""
     PLAID_REDIRECT_URI: str = ""
     LINKED_TRANSACTIONS_ENABLED: bool = False
@@ -86,6 +92,22 @@ class Settings(BaseSettings):
         # "Sandbox" or "production " must not stop the whole backend; anything
         # that is still not sandbox/production fails validation as before.
         return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("PLAID_ITEM_LIMIT", "PLAID_USER_ITEM_LIMIT", mode="before")
+    @classmethod
+    def _tolerant_limit(cls, value, info):
+        # A typo in a limit must not stop the backend: fall back to the default.
+        default = cls.model_fields[info.field_name].default
+        try:
+            number = int(str(value).strip()) if not isinstance(value, bool) else -1
+        except (TypeError, ValueError):
+            number = -1
+        if number < 0:
+            logging.getLogger(__name__).warning(
+                "invalid %s setting, using default %s", info.field_name, default
+            )
+            return default
+        return number
 
     # Public.com — real-time quotes, option chains, batch pricing
     PUBLIC_API_SECRET_KEY: Optional[str] = None

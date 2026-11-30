@@ -18,6 +18,7 @@ from app.services.linked.types import NormalizedAccount, NormalizedHolding, Norm
 logger = logging.getLogger(__name__)
 
 _PAGE_SIZE = 500
+_MAX_PAGES = 50  # a provider that never stops paging cannot hold a sync forever
 
 _SECURITY_TYPES = {
     "equity": "equity",
@@ -186,6 +187,14 @@ def normalize_transactions(resp: dict) -> list[NormalizedTransaction]:
     return out
 
 
+def pin_sdk_loggers(*names: str) -> None:
+    """Keep SDK loggers (and their .rest children) at WARNING or above, so a
+    DEBUG root logger never prints request bodies carrying credentials."""
+    for name in names:
+        for logger_name in (name, f"{name}.rest"):
+            logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+
 def _wrap(exc) -> PlaidError:
     """Map a plaid.ApiException to PlaidError (never carries the token)."""
     try:
@@ -219,6 +228,7 @@ class PlaidProvider:
                 host=host,
                 api_key={"clientId": settings.PLAID_CLIENT_ID, "secret": settings.PLAID_SECRET},
             )
+            pin_sdk_loggers("plaid")
             self._client = plaid_api.PlaidApi(plaid.ApiClient(cfg))
         return self._client
 
@@ -285,7 +295,7 @@ class PlaidProvider:
 
         out: list[NormalizedTransaction] = []
         offset = 0
-        while True:
+        for _ in range(_MAX_PAGES):
             req = InvestmentsTransactionsGetRequest(
                 access_token=credential, start_date=start, end_date=end,
                 options=InvestmentsTransactionsGetRequestOptions(count=_PAGE_SIZE, offset=offset),
@@ -296,6 +306,16 @@ class PlaidProvider:
             offset += len(page)
             if not page or offset >= (resp.get("total_investment_transactions") or 0):
                 return out
+        logger.warning("linked_pagination_capped provider=plaid pages=%s", _MAX_PAGES)
+        return out
+
+    def item_institution(self, access_token: str) -> tuple[str | None, str | None]:
+        """(institution_id, institution_name) Plaid has for this Item (/item/get)."""
+        from plaid.model.item_get_request import ItemGetRequest
+
+        resp = self._call("item_get", ItemGetRequest(access_token=access_token))
+        item = resp.get("item") or {}
+        return item.get("institution_id") or None, item.get("institution_name") or None
 
     def remove(self, credential: str) -> None:
         from plaid.model.item_remove_request import ItemRemoveRequest

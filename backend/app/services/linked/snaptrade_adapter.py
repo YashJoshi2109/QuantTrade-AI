@@ -19,6 +19,7 @@ from app.services.linked.types import (
 logger = logging.getLogger(__name__)
 
 _PAGE_SIZE = 1000  # SnapTrade's maximum for /transactions
+_MAX_PAGES = 50  # per account; a provider that never stops paging cannot hold a sync forever
 
 _SECURITY_TYPES = {
     "stock": "equity", "adr": "equity", "preferred_stock": "equity", "cef": "equity",
@@ -234,6 +235,9 @@ class SnapTradeProvider:
         if self._client is None:
             from snaptrade_client import SnapTrade, SnapTradeAuth
 
+            from app.services.linked.plaid_adapter import pin_sdk_loggers
+
+            pin_sdk_loggers("snaptrade_client")
             self._client = SnapTrade(auth=SnapTradeAuth.commercial_api_key(
                 consumer_key=settings.SNAPTRADE_CONSUMER_KEY, client_id=settings.SNAPTRADE_CLIENT_ID,
             ))
@@ -327,7 +331,7 @@ class SnapTradeProvider:
         out: list[NormalizedTransaction] = []
         for acct in self._scoped_accounts(uid, secret, auth_id):
             offset = 0
-            while True:
+            for _ in range(_MAX_PAGES):
                 page = self._transactions_page(uid, secret, acct["id"], start, end, offset)
                 rows = page.get("data") or []
                 out.extend(normalize_transactions(acct["id"], rows))
@@ -335,6 +339,8 @@ class SnapTradeProvider:
                 total = (page.get("pagination") or {}).get("total")
                 if not rows or (offset >= total if total is not None else len(rows) < _PAGE_SIZE):
                     break
+            else:
+                logger.warning("linked_pagination_capped provider=snaptrade pages=%s", _MAX_PAGES)
         return out
 
     def remove(self, credential: str) -> None:

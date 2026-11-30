@@ -265,3 +265,46 @@ def test_wrap_definitive_rejection(status, body, definitive):
     err = _wrap(_api_error(status, body))
     assert err.is_definitive_rejection is definitive
     assert PlaidError("X", "y").is_definitive_rejection is False
+
+
+class EndlessClient(PagedClient):
+    """Claims a huge total and always returns a full page."""
+
+    def __init__(self):
+        super().__init__(total=10**9, page=2)
+
+
+def test_fetch_transactions_stops_at_page_cap(caplog):
+    from app.services.linked import plaid_adapter as pa
+    client = EndlessClient()
+    with caplog.at_level("WARNING"):
+        out = PlaidProvider(client=client).fetch_transactions("tok", date(2026, 1, 1), date(2026, 11, 30))
+    assert len(client.offsets) == pa._MAX_PAGES == 50
+    assert len(out) == 100
+    assert "linked_pagination_capped provider=plaid" in caplog.text
+
+
+class ItemClient:
+    def __init__(self, item):
+        self.item, self.reqs = item, []
+
+    def item_get(self, req):
+        self.reqs.append(req.to_dict())
+        return SimpleNamespace(to_dict=lambda: {"item": self.item, "request_id": "r"})
+
+
+def test_item_institution_reads_item_get():
+    client = ItemClient({"item_id": "i", "institution_id": "ins_12", "institution_name": "Fidelity"})
+    assert PlaidProvider(client=client).item_institution("access-x") == ("ins_12", "Fidelity")
+    assert client.reqs == [{"access_token": "access-x"}]
+    client = ItemClient({"item_id": "i", "institution_id": None})
+    assert PlaidProvider(client=client).item_institution("access-x") == (None, None)
+
+
+def test_plaid_client_pins_sdk_loggers(monkeypatch):
+    import logging
+    for name in ("plaid", "plaid.rest"):
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    PlaidProvider().client  # builds the real SDK client; no network call
+    for name in ("plaid", "plaid.rest"):
+        assert logging.getLogger(name).level == logging.WARNING, name

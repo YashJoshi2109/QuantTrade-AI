@@ -95,3 +95,45 @@ def test_plaid_keeps_only_investment_accounts():
     assert sorted(h.provider_account_id for h in holdings) == ["brk", "inv"]
     assert all(a.cash_value is None for a in accounts)
 
+
+
+def _string_fields(cls):
+    return [f.name for f in fields(cls) if "str" in str(f.type)]
+
+
+def _column_for(model, name):
+    # Holdings and transactions join to their account by provider_account_id,
+    # which is stored on linked_accounts.
+    cols = model.__table__.c
+    return cols[name] if name in cols else m.LinkedAccount.__table__.c[name]
+
+
+def test_every_bounded_string_field_is_clipped_to_its_column():
+    from app.services.linked.types import NormalizedAccount, NormalizedHolding, NormalizedTransaction
+    huge = "Z" * 5000
+    cases = [
+        (NormalizedAccount, m.LinkedAccount, {}),
+        (NormalizedHolding, m.LinkedHolding, {}),
+        (NormalizedTransaction, m.LinkedTransaction, {"date": date(2026, 11, 1)}),
+    ]
+    for cls, model, extra in cases:
+        names = _string_fields(cls)
+        assert names, cls
+        row = cls(**{n: huge for n in names}, **extra)
+        for n in names:
+            col = _column_for(model, n)
+            length = getattr(col.type, "length", None)
+            assert length, (cls.__name__, n, "unbounded column")
+            assert len(getattr(row, n)) == length, (cls.__name__, n)
+
+
+def test_join_key_clipped_identically_so_holdings_never_orphan():
+    from app.services.linked.types import NormalizedAccount, NormalizedHolding, NormalizedTransaction
+    long_id = "acct-" + "9" * 600
+    keys = {
+        NormalizedAccount(provider_account_id=long_id).provider_account_id,
+        NormalizedHolding(provider_account_id=long_id).provider_account_id,
+        NormalizedTransaction(provider_account_id=long_id, provider_txn_id="t", date=date(2026, 11, 1))
+        .provider_account_id,
+    }
+    assert len(keys) == 1 and len(keys.pop()) == m.LinkedAccount.__table__.c["provider_account_id"].type.length
