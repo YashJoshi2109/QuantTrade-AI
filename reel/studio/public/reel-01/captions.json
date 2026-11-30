@@ -1,0 +1,492 @@
+[
+ {
+  "text": " Wall",
+  "startMs": 495,
+  "endMs": 770,
+  "timestampMs": 632,
+  "confidence": 1
+ },
+ {
+  "text": " Street",
+  "startMs": 770,
+  "endMs": 1120,
+  "timestampMs": 945,
+  "confidence": 1
+ },
+ {
+  "text": " runs",
+  "startMs": 1120,
+  "endMs": 1382,
+  "timestampMs": 1251,
+  "confidence": 1
+ },
+ {
+  "text": " on",
+  "startMs": 1382,
+  "endMs": 1582,
+  "timestampMs": 1482,
+  "confidence": 1
+ },
+ {
+  "text": " terminals",
+  "startMs": 1582,
+  "endMs": 2395,
+  "timestampMs": 1989,
+  "confidence": 1
+ },
+ {
+  "text": " that",
+  "startMs": 2395,
+  "endMs": 2608,
+  "timestampMs": 2501,
+  "confidence": 1
+ },
+ {
+  "text": " cost",
+  "startMs": 2608,
+  "endMs": 3032,
+  "timestampMs": 2820,
+  "confidence": 1
+ },
+ {
+  "text": " tens",
+  "startMs": 3032,
+  "endMs": 3408,
+  "timestampMs": 3220,
+  "confidence": 1
+ },
+ {
+  "text": " of",
+  "startMs": 3408,
+  "endMs": 3532,
+  "timestampMs": 3470,
+  "confidence": 1
+ },
+ {
+  "text": " thousands",
+  "startMs": 3532,
+  "endMs": 4070,
+  "timestampMs": 3801,
+  "confidence": 1
+ },
+ {
+  "text": " a",
+  "startMs": 4070,
+  "endMs": 4182,
+  "timestampMs": 4126,
+  "confidence": 1
+ },
+ {
+  "text": " year.",
+  "startMs": 4182,
+  "endMs": 4995,
+  "timestampMs": 4589,
+  "confidence": 1
+ },
+ {
+  "text": " You",
+  "startMs": 5905,
+  "endMs": 6055,
+  "timestampMs": 5980,
+  "confidence": 1
+ },
+ {
+  "text": " were",
+  "startMs": 6055,
+  "endMs": 6255,
+  "timestampMs": 6155,
+  "confidence": 1
+ },
+ {
+  "text": " never",
+  "startMs": 6255,
+  "endMs": 6642,
+  "timestampMs": 6449,
+  "confidence": 1
+ },
+ {
+  "text": " meant",
+  "startMs": 6642,
+  "endMs": 6930,
+  "timestampMs": 6786,
+  "confidence": 1
+ },
+ {
+  "text": " to",
+  "startMs": 6930,
+  "endMs": 7055,
+  "timestampMs": 6992,
+  "confidence": 1
+ },
+ {
+  "text": " have",
+  "startMs": 7055,
+  "endMs": 7380,
+  "timestampMs": 7218,
+  "confidence": 1
+ },
+ {
+  "text": " one.",
+  "startMs": 7380,
+  "endMs": 8080,
+  "timestampMs": 7730,
+  "confidence": 1
+ },
+ {
+  "text": " Until",
+  "startMs": 8910,
+  "endMs": 9348,
+  "timestampMs": 9129,
+  "confidence": 1
+ },
+ {
+  "text": " now.",
+  "startMs": 9348,
+  "endMs": 10110,
+  "timestampMs": 9729,
+  "confidence": 1
+ },
+ {
+  "text": " Ask",
+  "startMs": 11330,
+  "endMs": 11605,
+  "timestampMs": 11468,
+  "confidence": 1
+ },
+ {
+  "text": " anything",
+  "startMs": 11605,
+  "endMs": 11955,
+  "timestampMs": 11780,
+  "confidence": 1
+ },
+ {
+  "text": " about",
+  "startMs": 11955,
+  "endMs": 12255,
+  "timestampMs": 12105,
+  "confidence": 1
+ },
+ {
+  "text": " any",
+  "startMs": 12255,
+  "endMs": 12542,
+  "timestampMs": 12399,
+  "confidence": 1
+ },
+ {
+  "text": " US",
+  "startMs": 12542,
+  "endMs": 12992,
+  "timestampMs": 12768,
+  "confidence": 1
+ },
+ {
+  "text": " stock,",
+  "startMs": 12992,
+  "endMs": 13730,
+  "timestampMs": 13361,
+  "confidence": 1
+ },
+ {
+  "text": " and",
+  "startMs": 13830,
+  "endMs": 13968,
+  "timestampMs": 13899,
+  "confidence": 1
+ },
+ {
+  "text": " every",
+  "startMs": 13968,
+  "endMs": 14318,
+  "timestampMs": 14142,
+  "confidence": 1
+ },
+ {
+  "text": " answer",
+  "startMs": 14318,
+  "endMs": 14742,
+  "timestampMs": 14530,
+  "confidence": 1
+ },
+ {
+  "text": " cites",
+  "startMs": 14742,
+  "endMs": 15042,
+  "timestampMs": 14892,
+  "confidence": 1
+ },
+ {
+  "text": " its",
+  "startMs": 15042,
+  "endMs": 15218,
+  "timestampMs": 15130,
+  "confidence": 1
+ },
+ {
+  "text": " source.",
+  "startMs": 15218,
+  "endMs": 16130,
+  "timestampMs": 15674,
+  "confidence": 1
+ },
+ {
+  "text": " Filings.",
+  "startMs": 17125,
+  "endMs": 17625,
+  "timestampMs": 17375,
+  "confidence": 1
+ },
+ {
+  "text": " Earnings.",
+  "startMs": 17675,
+  "endMs": 18175,
+  "timestampMs": 17925,
+  "confidence": 1
+ },
+ {
+  "text": " The",
+  "startMs": 18250,
+  "endMs": 18375,
+  "timestampMs": 18312,
+  "confidence": 1
+ },
+ {
+  "text": " real",
+  "startMs": 18375,
+  "endMs": 18675,
+  "timestampMs": 18525,
+  "confidence": 1
+ },
+ {
+  "text": " numbers.",
+  "startMs": 18675,
+  "endMs": 19225,
+  "timestampMs": 18950,
+  "confidence": 1
+ },
+ {
+  "text": " In",
+  "startMs": 19275,
+  "endMs": 19450,
+  "timestampMs": 19362,
+  "confidence": 1
+ },
+ {
+  "text": " seconds.",
+  "startMs": 19450,
+  "endMs": 20425,
+  "timestampMs": 19938,
+  "confidence": 1
+ },
+ {
+  "text": " Watch",
+  "startMs": 21395,
+  "endMs": 21695,
+  "timestampMs": 21545,
+  "confidence": 1
+ },
+ {
+  "text": " the",
+  "startMs": 21695,
+  "endMs": 21795,
+  "timestampMs": 21745,
+  "confidence": 1
+ },
+ {
+  "text": " whole",
+  "startMs": 21795,
+  "endMs": 22020,
+  "timestampMs": 21908,
+  "confidence": 1
+ },
+ {
+  "text": " market",
+  "startMs": 22020,
+  "endMs": 22420,
+  "timestampMs": 22220,
+  "confidence": 1
+ },
+ {
+  "text": " move.",
+  "startMs": 22420,
+  "endMs": 23045,
+  "timestampMs": 22732,
+  "confidence": 1
+ },
+ {
+  "text": " Macro,",
+  "startMs": 23182,
+  "endMs": 23695,
+  "timestampMs": 23439,
+  "confidence": 1
+ },
+ {
+  "text": " risk,",
+  "startMs": 23782,
+  "endMs": 24120,
+  "timestampMs": 23951,
+  "confidence": 1
+ },
+ {
+  "text": " and",
+  "startMs": 24158,
+  "endMs": 24270,
+  "timestampMs": 24214,
+  "confidence": 1
+ },
+ {
+  "text": " rates,",
+  "startMs": 24270,
+  "endMs": 24670,
+  "timestampMs": 24470,
+  "confidence": 1
+ },
+ {
+  "text": " live.",
+  "startMs": 24732,
+  "endMs": 25620,
+  "timestampMs": 25176,
+  "confidence": 1
+ },
+ {
+  "text": " Test",
+  "startMs": 26590,
+  "endMs": 26852,
+  "timestampMs": 26721,
+  "confidence": 1
+ },
+ {
+  "text": " a",
+  "startMs": 26852,
+  "endMs": 26952,
+  "timestampMs": 26902,
+  "confidence": 1
+ },
+ {
+  "text": " strategy",
+  "startMs": 26952,
+  "endMs": 27665,
+  "timestampMs": 27309,
+  "confidence": 1
+ },
+ {
+  "text": " on",
+  "startMs": 27665,
+  "endMs": 27878,
+  "timestampMs": 27771,
+  "confidence": 1
+ },
+ {
+  "text": " years",
+  "startMs": 27878,
+  "endMs": 28228,
+  "timestampMs": 28052,
+  "confidence": 1
+ },
+ {
+  "text": " of",
+  "startMs": 28228,
+  "endMs": 28340,
+  "timestampMs": 28284,
+  "confidence": 1
+ },
+ {
+  "text": " history",
+  "startMs": 28340,
+  "endMs": 29140,
+  "timestampMs": 28740,
+  "confidence": 1
+ },
+ {
+  "text": " before",
+  "startMs": 29140,
+  "endMs": 29565,
+  "timestampMs": 29352,
+  "confidence": 1
+ },
+ {
+  "text": " you",
+  "startMs": 29565,
+  "endMs": 29728,
+  "timestampMs": 29646,
+  "confidence": 1
+ },
+ {
+  "text": " risk",
+  "startMs": 29728,
+  "endMs": 30040,
+  "timestampMs": 29884,
+  "confidence": 1
+ },
+ {
+  "text": " a",
+  "startMs": 30040,
+  "endMs": 30152,
+  "timestampMs": 30096,
+  "confidence": 1
+ },
+ {
+  "text": " dollar.",
+  "startMs": 30152,
+  "endMs": 31115,
+  "timestampMs": 30634,
+  "confidence": 1
+ },
+ {
+  "text": " Institutional-grade",
+  "startMs": 32085,
+  "endMs": 33060,
+  "timestampMs": 32572,
+  "confidence": 1
+ },
+ {
+  "text": " research.",
+  "startMs": 33060,
+  "endMs": 33685,
+  "timestampMs": 33372,
+  "confidence": 1
+ },
+ {
+  "text": " AI",
+  "startMs": 33822,
+  "endMs": 34222,
+  "timestampMs": 34022,
+  "confidence": 1
+ },
+ {
+  "text": " in",
+  "startMs": 34222,
+  "endMs": 34298,
+  "timestampMs": 34260,
+  "confidence": 1
+ },
+ {
+  "text": " your",
+  "startMs": 34298,
+  "endMs": 34410,
+  "timestampMs": 34354,
+  "confidence": 1
+ },
+ {
+  "text": " pocket.",
+  "startMs": 34410,
+  "endMs": 34935,
+  "timestampMs": 34672,
+  "confidence": 1
+ },
+ {
+  "text": " QuantTrade",
+  "startMs": 35022,
+  "endMs": 35710,
+  "timestampMs": 35366,
+  "confidence": 1
+ },
+ {
+  "text": " AI.",
+  "startMs": 35710,
+  "endMs": 36710,
+  "timestampMs": 36210,
+  "confidence": 1
+ }
+]

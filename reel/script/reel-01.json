@@ -1,0 +1,64 @@
+{
+  "id": "reel-01-ai-in-your-pocket",
+  "title": "Hedge-fund-grade research. AI in your pocket.",
+  "voice": {
+    "engine": "kokoro",
+    "voice": {
+      "am_michael": 0.7,
+      "am_onyx": 0.3
+    },
+    "speed": 0.93,
+    "licence": "Kokoro-82M, Apache-2.0 (commercial use allowed); generated locally"
+  },
+  "claims_review": {
+    "terminals_cost": "Institutional market-data terminals are widely reported at roughly $30k per seat per year (tens of thousands).",
+    "copilot": "App copy: 'Ask about any US stock' and 'Answers cite their sources'.",
+    "filings": "Research page: SEC filings, earnings, fundamentals.",
+    "markets": "Dashboard Market intelligence: macro, risk and rates, refreshed continuously.",
+    "backtest": "Backtester on historical prices; results shown as hypothetical.",
+    "free": "Free plan exists (pricing page).",
+    "disclaimer": "On screen at the end: Not investment advice."
+  },
+  "segments": [
+    {
+      "id": "hook",
+      "scene": "terminal",
+      "text": "Wall Street runs on terminals that cost tens of thousands a year."
+    },
+    {
+      "id": "gate",
+      "scene": "locked",
+      "text": "You were never meant to have one."
+    },
+    {
+      "id": "turn",
+      "scene": "reveal",
+      "text": "Until now."
+    },
+    {
+      "id": "copilot",
+      "scene": "copilot",
+      "text": "Ask anything about any US stock, and every answer cites its source."
+    },
+    {
+      "id": "research",
+      "scene": "research",
+      "text": "Filings. Earnings. The real numbers. In seconds."
+    },
+    {
+      "id": "markets",
+      "scene": "markets",
+      "text": "Watch the whole market move. Macro, risk, and rates, live."
+    },
+    {
+      "id": "backtest",
+      "scene": "backtest",
+      "text": "Test a strategy on years of history before you risk a dollar."
+    },
+    {
+      "id": "close",
+      "scene": "endcard",
+      "text": "Institutional-grade research. AI in your pocket. QuantTrade AI."
+    }
+  ]
+}

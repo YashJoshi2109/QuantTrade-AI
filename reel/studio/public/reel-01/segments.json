@@ -1,0 +1,61 @@
+{
+ "durationMs": 37305,
+ "segments": [
+  {
+   "id": "hook",
+   "scene": "terminal",
+   "text": "Wall Street runs on terminals that cost tens of thousands a year.",
+   "startMs": 120,
+   "endMs": 5270
+  },
+  {
+   "id": "gate",
+   "scene": "locked",
+   "text": "You were never meant to have one.",
+   "startMs": 5530,
+   "endMs": 8380
+  },
+  {
+   "id": "turn",
+   "scene": "reveal",
+   "text": "Until now.",
+   "startMs": 8560,
+   "endMs": 10435
+  },
+  {
+   "id": "copilot",
+   "scene": "copilot",
+   "text": "Ask anything about any US stock, and every answer cites its source.",
+   "startMs": 10955,
+   "endMs": 16430
+  },
+  {
+   "id": "research",
+   "scene": "research",
+   "text": "Filings. Earnings. The real numbers. In seconds.",
+   "startMs": 16750,
+   "endMs": 20700
+  },
+  {
+   "id": "markets",
+   "scene": "markets",
+   "text": "Watch the whole market move. Macro, risk, and rates, live.",
+   "startMs": 21020,
+   "endMs": 25920
+  },
+  {
+   "id": "backtest",
+   "scene": "backtest",
+   "text": "Test a strategy on years of history before you risk a dollar.",
+   "startMs": 26240,
+   "endMs": 31415
+  },
+  {
+   "id": "close",
+   "scene": "endcard",
+   "text": "Institutional-grade research. AI in your pocket. QuantTrade AI.",
+   "startMs": 31735,
+   "endMs": 36985
+  }
+ ]
+}

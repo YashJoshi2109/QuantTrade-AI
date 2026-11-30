@@ -1,0 +1,30 @@
+{
+  "name": "quanttrade-reel-studio",
+  "private": true,
+  "version": "1.0.0",
+  "description": "QuantTrade AI reel studio: Remotion compositions, local TTS voiceover, synthesized score, ffmpeg mastering.",
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts Reel01 out/reel-01-raw.mp4 --codec=h264 --crf=16 --audio-bitrate=320k",
+    "still": "remotion still src/index.ts Reel01 out/still.png",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@remotion/captions": "4.0.547",
+    "@remotion/cli": "4.0.547",
+    "@remotion/google-fonts": "4.0.547",
+    "@remotion/media": "4.0.547",
+    "@remotion/media-utils": "4.0.547",
+    "@remotion/noise": "4.0.547",
+    "@remotion/paths": "4.0.547",
+    "@remotion/transitions": "4.0.547",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.547"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "typescript": "5.9.3"
+  }
+}
