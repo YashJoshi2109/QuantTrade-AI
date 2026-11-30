@@ -63,7 +63,17 @@ function Steps({
   const holdings = useLinkedHoldings(step === 'done', doneAt)
   const connectionId = fix?.connectionId
 
+  // False once this flow has closed. A late callback (an exchange that fails or
+  // succeeds after the sheet was closed) must not touch state, the saved link
+  // session or the network: a newer flow may own them now.
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+
   const fail = (message: string, action: ErrorAction | null = null) => {
+    if (!alive.current) return
     setNote(null)
     setError({ message, action })
   }
@@ -79,10 +89,12 @@ function Steps({
 
   /** Ask the server for a Plaid Link token or a SnapTrade portal URL. Throws nothing; routes errors to the UI. */
   const requestToken = useCallback(async (brokerSlug: string | null, keepError = false): Promise<boolean> => {
+    if (!alive.current) return false
     if (!keepError) setError(null)
     setNote(null)
     try {
       const res = await linkedApi.link(brokerSlug, connectionId)
+      if (!alive.current) return false
       if (res.provider === 'snaptrade' && res.portal_url) {
         // The portal URL embeds a session token: keep it in memory, never in storage.
         setProvider('snaptrade')
@@ -99,6 +111,7 @@ function Steps({
       setStep('plaid')
       return true
     } catch (e) {
+      if (!alive.current) return false
       if (e instanceof LinkedApiError && e.code === 'consent_required') {
         setConsentRound((n) => n + 1)
         setStep('consent')
@@ -178,12 +191,14 @@ function Steps({
    * their own next step (start again, sign in, settings) wait for that choice.
    */
   const tokenSpent = (action: ErrorAction | null) => {
+    if (!alive.current) return
     clearLinkSession()
     setToken(null)
     if (!action) void fetchToken(slug, true)
   }
 
   const done = (id: string | null) => {
+    if (!alive.current) return // the connection saved server-side; the query invalidation shows it
     clearLinkSession()
     setConnectedId(id ?? connectionId ?? null)
     setError(null)
@@ -263,7 +278,7 @@ function Steps({
             onDone={done}
             onError={fail}
             onTokenExpired={() => void fetchToken(slug)}
-            onNotice={setNote}
+            onNotice={(m) => { if (alive.current) setNote(m) }}
             onSpent={tokenSpent}
           />
         )

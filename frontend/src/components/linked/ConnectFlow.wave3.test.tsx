@@ -139,3 +139,54 @@ describe('a spent link token is never reused', () => {
     expect(screen.queryByRole('button', { name: 'Continue to Plaid' })).toBeNull()
   })
 })
+
+describe('a closed flow ignores late results', () => {
+  async function pendingExchange() {
+    vi.spyOn(linkedApi, 'consent').mockResolvedValue(undefined)
+    const link = vi.spyOn(linkedApi, 'link').mockResolvedValue({ provider: 'plaid', link_token: 'tok-1', portal_url: null })
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = render(<QueryClientProvider client={qc}><ConnectFlow open onClose={() => {}} /></QueryClientProvider>)
+    fireEvent.click(await screen.findByRole('button', { name: /Fidelity/ }))
+    fireEvent.click(await screen.findByRole('checkbox'))
+    fireEvent.click(screen.getByRole('button', { name: 'Agree and Continue' }))
+    await screen.findByRole('button', { name: 'Continue to Plaid' })
+    let settle: { resolve: (v: any) => void; reject: (e: unknown) => void } = { resolve: () => {}, reject: () => {} }
+    vi.spyOn(linkedApi, 'exchange').mockReturnValue(new Promise((resolve, reject) => { settle = { resolve, reject } }))
+    const onSuccess = plaid.config!.onSuccess
+    let flight: Promise<void> | undefined
+    act(() => { flight = onSuccess('pt', { institution: { institution_id: 'i', name: 'F' } }) })
+    return { link, qc, view, settle, flight: flight! }
+  }
+
+  it('a late exchange failure after close makes no /link call, writes no session, warns about nothing', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { link, view, settle, flight } = await pendingExchange()
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await act(async () => { await vi.advanceTimersByTimeAsync(LOCK_RELEASE_MS + 1_000) })
+    fireEvent.click(screen.getByRole('button', { name: 'Close' })) // escape hatch
+    view.unmount()
+    window.sessionStorage.setItem('qt.linked.linkToken', 'new-flow-token') // a newer flow's session
+    window.sessionStorage.setItem('qt.linked.brokerSlug', 'schwab')
+    await act(async () => { settle.reject(new LinkedApiError('x', 502, 'provider_error')); await flight })
+    expect(link).toHaveBeenCalledTimes(1)
+    expect(window.sessionStorage.getItem('qt.linked.linkToken')).toBe('new-flow-token')
+    expect(window.sessionStorage.getItem('qt.linked.brokerSlug')).toBe('schwab')
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it('a late exchange success after close only invalidates the linked queries', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const sync = vi.spyOn(linkedApi, 'sync')
+    const { link, qc, view, settle, flight } = await pendingExchange()
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    view.unmount()
+    window.sessionStorage.setItem('qt.linked.linkToken', 'new-flow-token')
+    window.sessionStorage.setItem('qt.linked.brokerSlug', 'schwab')
+    await act(async () => { settle.resolve({ connection_id: 'c9' }); await flight })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['linked'] })
+    expect(link).toHaveBeenCalledTimes(1)
+    expect(sync).not.toHaveBeenCalled()
+    expect(window.sessionStorage.getItem('qt.linked.linkToken')).toBe('new-flow-token')
+    expect(errors).not.toHaveBeenCalled()
+  })
+})
