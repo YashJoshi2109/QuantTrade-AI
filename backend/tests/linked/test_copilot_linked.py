@@ -16,7 +16,11 @@ AS_OF = datetime(2026, 11, 29, 21, 0, tzinfo=timezone.utc)
 
 @pytest.fixture(autouse=True)
 def _enabled(monkeypatch):
+    from cryptography.fernet import Fernet
     monkeypatch.setattr(settings, "LINKED_ENABLED", True)
+    monkeypatch.setattr(settings, "PLAID_CLIENT_ID", "client-id")
+    monkeypatch.setattr(settings, "PLAID_SECRET", "secret")
+    monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", Fernet.generate_key().decode())
 
 
 @pytest.fixture
@@ -112,6 +116,12 @@ def test_not_connected_returns_connected_false(factory):
 def test_anonymous_or_disabled_gets_no_plugin(factory, monkeypatch):
     assert linked_tools.linked_plugins(None, factory) == {}
     monkeypatch.setattr(settings, "LINKED_ENABLED", False)
+    assert linked_tools.linked_plugins(1, factory) == {}
+
+
+def test_not_ready_gets_no_plugin(factory, monkeypatch):
+    assert linked_tools.linked_plugins(1, factory) != {}
+    monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", "")
     assert linked_tools.linked_plugins(1, factory) == {}
 
 

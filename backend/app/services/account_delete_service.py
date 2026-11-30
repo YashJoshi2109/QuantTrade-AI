@@ -46,6 +46,9 @@ def delete_user_account(db: Session, user: User) -> None:
 
         remove_all_for_user(db, user_id)
     except Exception as exc:
+        # Nothing of ours is pending here; a failed statement would otherwise
+        # leave the session (on Postgres, the transaction) unusable.
+        db.rollback()
         logger.warning("Linked cleanup failed user_id=%s: %s", user_id, type(exc).__name__)
 
     db.query(Subscription).filter(Subscription.user_id == user_id).delete()

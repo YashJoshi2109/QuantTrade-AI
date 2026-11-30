@@ -31,6 +31,7 @@ from app.services.linked.models import (
     LinkConsent, LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
 from app.services.linked.plaid_adapter import PlaidError, PlaidProvider
+from app.services.linked.readiness import linked_ready
 from app.services.linked.plaid_webhook import (
     WebhookAuthError, default_key_lookup, handle_plaid_event, verify_plaid_webhook,
 )
@@ -48,7 +49,8 @@ WEBHOOK_LIMIT_PER_MINUTE = 60
 
 
 def _require_enabled() -> None:
-    if not settings.LINKED_ENABLED:
+    # Plain-string detail: the frontend's isLinkedDisabled matches on it.
+    if not linked_ready():
         raise HTTPException(status_code=404, detail="Not found")
 
 

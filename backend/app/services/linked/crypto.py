@@ -32,3 +32,12 @@ def open_(token: str) -> str:
         return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
     except (InvalidToken, UnicodeError) as exc:
         raise LinkedCryptoError("could not decrypt token") from exc
+
+
+def keys_valid() -> bool:
+    """True when LINKED_TOKEN_KEYS holds at least one key and every key parses."""
+    try:
+        _fernet()
+    except LinkedCryptoError:
+        return False
+    return True

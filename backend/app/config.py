@@ -3,6 +3,7 @@ Application configuration
 """
 import os
 from pathlib import Path
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Literal, Optional
 
@@ -78,6 +79,13 @@ class Settings(BaseSettings):
     SNAPTRADE_ENABLED: bool = False
     SNAPTRADE_CLIENT_ID: str = ""
     SNAPTRADE_CONSUMER_KEY: str = ""
+
+    @field_validator("PLAID_ENV", mode="before")
+    @classmethod
+    def _normalize_plaid_env(cls, value):
+        # "Sandbox" or "production " must not stop the whole backend; anything
+        # that is still not sandbox/production fails validation as before.
+        return value.strip().lower() if isinstance(value, str) else value
 
     # Public.com — real-time quotes, option chains, batch pricing
     PUBLIC_API_SECRET_KEY: Optional[str] = None

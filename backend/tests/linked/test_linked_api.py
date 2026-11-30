@@ -59,6 +59,8 @@ def env(monkeypatch):
 
     monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "LINKED_ENABLED", True)
+    monkeypatch.setattr(settings, "PLAID_CLIENT_ID", "client-id")
+    monkeypatch.setattr(settings, "PLAID_SECRET", "secret")
 
     eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
 
@@ -688,6 +690,23 @@ def test_disabled_flag_404(env, monkeypatch):
     assert env.get("/api/v1/linked/brokers", headers=env.a).status_code == 404
     assert env.get("/api/v1/linked/holdings", headers=env.a).status_code == 404
     assert env.post("/api/v1/linked/plaid/webhook", content=b"{}").status_code == 404
+
+
+@pytest.mark.parametrize("name,value", [
+    ("LINKED_TOKEN_KEYS", ""), ("LINKED_TOKEN_KEYS", "not-a-key"), ("PLAID_CLIENT_ID", ""), ("PLAID_SECRET", ""),
+])
+def test_not_ready_404_and_never_exchanges(env, monkeypatch, name, value):
+    from app.config import settings
+    _consent(env)
+    monkeypatch.setattr(settings, name, value)
+    r = env.get("/api/v1/linked/brokers", headers=env.a)
+    assert r.status_code == 404 and r.json()["detail"] == "Not found"
+    assert _exchange(env).status_code == 404
+    assert env.fake.exchanged == []
+
+
+def test_ready_brokers_200(env):
+    assert env.get("/api/v1/linked/brokers", headers=env.a).status_code == 200
 
 
 def test_requires_auth(env):

@@ -17,6 +17,7 @@ from app.services.linked.models import (
     LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
 from app.services.linked.plaid_adapter import PlaidError, PlaidProvider
+from app.services.linked.readiness import linked_ready
 from app.services.linked.snaptrade_adapter import SnapTradeError, SnapTradeProvider
 from app.services.linked.types import LinkedProvider
 
@@ -187,7 +188,7 @@ def sync_connection(
 
 
 def sync_all(db: Session) -> int:
-    if not settings.LINKED_ENABLED:
+    if not linked_ready():
         return 0
     query = select(LinkedConnection.id).where(LinkedConnection.status.in_(_SYNCABLE))
     if not settings.SNAPTRADE_ENABLED:

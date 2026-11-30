@@ -2,22 +2,14 @@
 
 SDK calls are blocking; callers run them via ``run_in_threadpool``. Neither
 the access token nor Plaid secrets are ever logged or placed in error text.
+
+The Plaid SDK (tens of MB) is imported lazily, only when a request is built or
+sent, so importing this module (and the router) stays cheap while the feature
+is off.
 """
 import json
 import logging
 from datetime import date, datetime, timezone
-
-import plaid
-from plaid.api import plaid_api
-from plaid.model.country_code import CountryCode
-from plaid.model.investments_holdings_get_request import InvestmentsHoldingsGetRequest
-from plaid.model.investments_transactions_get_request import InvestmentsTransactionsGetRequest
-from plaid.model.investments_transactions_get_request_options import InvestmentsTransactionsGetRequestOptions
-from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
-from plaid.model.item_remove_request import ItemRemoveRequest
-from plaid.model.link_token_create_request import LinkTokenCreateRequest
-from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
-from plaid.model.products import Products
 
 from app.config import settings
 from app.services.linked import crypto
@@ -185,7 +177,8 @@ def normalize_transactions(resp: dict) -> list[NormalizedTransaction]:
     return out
 
 
-def _wrap(exc: "plaid.ApiException") -> PlaidError:
+def _wrap(exc) -> PlaidError:
+    """Map a plaid.ApiException to PlaidError (never carries the token)."""
     try:
         body = json.loads(exc.body or "{}")
     except (TypeError, ValueError):
@@ -209,6 +202,9 @@ class PlaidProvider:
     @property
     def client(self):
         if self._client is None:
+            import plaid
+            from plaid.api import plaid_api
+
             host = plaid.Environment.Production if settings.PLAID_ENV == "production" else plaid.Environment.Sandbox
             cfg = plaid.Configuration(
                 host=host,
@@ -218,12 +214,19 @@ class PlaidProvider:
         return self._client
 
     def _call(self, method: str, request) -> dict:
+        import plaid
+
         try:
             return getattr(self.client, method)(request).to_dict()
         except plaid.ApiException as exc:
             raise _wrap(exc) from None
 
     def create_link(self, user_id, *, broker, update_for=None) -> dict:
+        from plaid.model.country_code import CountryCode
+        from plaid.model.link_token_create_request import LinkTokenCreateRequest
+        from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
+        from plaid.model.products import Products
+
         kwargs = {
             "client_name": "QuantTrade AI",
             "language": "en",
@@ -242,14 +245,23 @@ class PlaidProvider:
         return {"link_token": resp["link_token"]}
 
     def exchange(self, public_token: str) -> tuple[str, str]:
+        from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
+
         resp = self._call("item_public_token_exchange", ItemPublicTokenExchangeRequest(public_token=public_token))
         return resp["access_token"], resp["item_id"]
 
     def fetch_holdings(self, credential: str):
+        from plaid.model.investments_holdings_get_request import InvestmentsHoldingsGetRequest
+
         resp = self._call("investments_holdings_get", InvestmentsHoldingsGetRequest(access_token=credential))
         return normalize_holdings(resp)
 
     def fetch_transactions(self, credential: str, start: date, end: date):
+        from plaid.model.investments_transactions_get_request import InvestmentsTransactionsGetRequest
+        from plaid.model.investments_transactions_get_request_options import (
+            InvestmentsTransactionsGetRequestOptions,
+        )
+
         out: list[NormalizedTransaction] = []
         offset = 0
         while True:
@@ -265,4 +277,6 @@ class PlaidProvider:
                 return out
 
     def remove(self, credential: str) -> None:
+        from plaid.model.item_remove_request import ItemRemoveRequest
+
         self._call("item_remove", ItemRemoveRequest(access_token=credential))

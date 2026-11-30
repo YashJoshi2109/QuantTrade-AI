@@ -345,6 +345,8 @@ def env(monkeypatch):
 
     monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "LINKED_ENABLED", True)
+    monkeypatch.setattr(settings, "PLAID_CLIENT_ID", "client-id")
+    monkeypatch.setattr(settings, "PLAID_SECRET", "secret")
     monkeypatch.setattr(settings, "SNAPTRADE_ENABLED", True)
     monkeypatch.setattr(settings, "SNAPTRADE_CONSUMER_KEY", KEY)
     monkeypatch.setattr(settings, "SNAPTRADE_CLIENT_ID", "client-id")

@@ -16,6 +16,8 @@ def _keys(monkeypatch):
     from app.config import settings
     monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "LINKED_ENABLED", True)
+    monkeypatch.setattr(settings, "PLAID_CLIENT_ID", "client-id")
+    monkeypatch.setattr(settings, "PLAID_SECRET", "secret")
     monkeypatch.setattr(settings, "LINKED_TRANSACTIONS_ENABLED", False)
 
 
@@ -196,6 +198,15 @@ def test_sync_all_disabled(db, monkeypatch):
     from app.services.linked import sync as s
     _conn(db)
     monkeypatch.setattr(settings, "LINKED_ENABLED", False)
+    monkeypatch.setattr(s, "sync_connection", lambda *a, **k: pytest.fail("called"))
+    assert s.sync_all(db) == 0
+
+
+def test_sync_all_not_ready_when_keys_missing(db, monkeypatch):
+    from app.config import settings
+    from app.services.linked import sync as s
+    _conn(db)
+    monkeypatch.setattr(settings, "LINKED_TOKEN_KEYS", "")
     monkeypatch.setattr(s, "sync_connection", lambda *a, **k: pytest.fail("called"))
     assert s.sync_all(db) == 0
 

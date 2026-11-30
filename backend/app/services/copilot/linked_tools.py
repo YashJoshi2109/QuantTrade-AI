@@ -14,8 +14,8 @@ import asyncio
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from app.config import settings
 from app.services.copilot.models import Fact, utcnow_iso
+from app.services.linked.readiness import linked_ready
 
 logger = logging.getLogger(__name__)
 
@@ -128,8 +128,8 @@ def _load_with_own_session(user_id: int, db_factory: Callable[[], Any]):
 
 def linked_plugins(user_id: Optional[int], db_factory: Callable[[], Any]) -> Dict[str, Dict[str, Any]]:
     """Per-request plugin entries for ToolExecutor(extra=...); empty for an
-    anonymous request or when linked accounts are disabled."""
-    if user_id is None or not settings.LINKED_ENABLED:
+    anonymous request or when linked accounts are disabled or not configured."""
+    if user_id is None or not linked_ready():
         return {}
 
     async def _holdings(executor, args):

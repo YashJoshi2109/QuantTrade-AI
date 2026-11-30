@@ -144,3 +144,21 @@ def test_account_delete_survives_linked_failure(db, monkeypatch):
     ads.delete_user_account(db, db.get(User, 1))
     assert db.get(User, 1) is None
     assert _count(db, BillingCustomer) == 0
+
+
+def test_account_delete_survives_linked_db_error(db, monkeypatch):
+    """A cleanup whose statement failed leaves the session needing a rollback
+    (on Postgres the whole transaction is aborted); the delete must still finish."""
+    from app.models.user import User
+    from app.services import account_delete_service as ads
+    from app.services.linked import delete as d
+    from app.services.linked.models import LinkedConnection
+
+    def failing_statement(db_, user_id):
+        db_.add(LinkedConnection(user_id=user_id, provider="plaid", provider_item_id=None,
+                                 credential_enc="", institution_id="x"))
+        db_.flush()  # NOT NULL violation: IntegrityError, session now needs rollback
+
+    monkeypatch.setattr(d, "remove_all_for_user", failing_statement)
+    ads.delete_user_account(db, db.get(User, 1))
+    assert db.get(User, 1) is None
