@@ -14,8 +14,9 @@ import BrokerPicker from './BrokerPicker'
 import ConsentStep from './ConsentStep'
 import LinkedHoldingsTable from './LinkedHoldingsTable'
 import PlaidLinkButton from './PlaidLinkButton'
+import SnapTradePortal from './SnapTradePortal'
 
-type Step = 'pick' | 'consent' | 'plaid' | 'done' | 'unavailable'
+type Step = 'pick' | 'consent' | 'plaid' | 'snaptrade' | 'done' | 'unavailable'
 export interface FixTarget { brokerSlug: string; connectionId: string }
 
 const secondaryBtn =
@@ -28,6 +29,7 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const [slug, setSlug] = useState<string | null>(fix?.brokerSlug ?? null)
   const [provider, setProvider] = useState<LinkProvider>('plaid')
   const [token, setToken] = useState<string | null>(null)
+  const [portalUrl, setPortalUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [connectedId, setConnectedId] = useState<string | null>(null)
@@ -35,12 +37,19 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const holdings = useLinkedHoldings(step === 'done', doneAt)
   const connectionId = fix?.connectionId
 
-  /** Ask the server for a Link token. Throws nothing; routes errors to the UI. */
+  /** Ask the server for a Plaid Link token or a SnapTrade portal URL. Throws nothing; routes errors to the UI. */
   const fetchToken = useCallback(async (brokerSlug: string): Promise<boolean> => {
     setBusy(true)
     setError(null)
     try {
       const res = await linkedApi.link(brokerSlug, connectionId)
+      if (res.provider === 'snaptrade' && res.portal_url) {
+        // The portal URL embeds a session token: keep it in memory, never in storage.
+        setProvider('snaptrade')
+        setPortalUrl(res.portal_url)
+        setStep('snaptrade')
+        return true
+      }
       if (res.provider !== 'plaid' || !res.link_token) {
         setStep('unavailable')
         return false
@@ -73,7 +82,7 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
   const pick = (b: Broker) => {
     setSlug(b.slug)
     setError(null)
-    if (b.provider !== 'plaid') {
+    if (b.provider !== 'plaid' && b.provider !== 'snaptrade') {
       setStep('unavailable')
       return
     }
@@ -129,6 +138,23 @@ function Steps({ onClose, fix }: { onClose: () => void; fix?: FixTarget }) {
           onDone={done}
           onError={setError}
           onTokenExpired={() => void fetchToken(slug)}
+        />
+      </div>
+    ) : (
+      <p className="text-sm text-fg-muted">{busy || !error ? 'Preparing secure connection…' : null}</p>
+    )
+  } else if (step === 'snaptrade') {
+    body = portalUrl && slug ? (
+      <div>
+        <p className="mb-4 text-sm text-fg-secondary">
+          {fix ? 'Sign in again to restore this connection.' : 'SnapTrade opens in a secure window where you sign in to your brokerage. We never see your password.'}
+        </p>
+        <SnapTradePortal
+          portalUrl={portalUrl}
+          brokerSlug={slug}
+          onDone={done}
+          onError={setError}
+          onRetry={() => { setError(null); void fetchToken(slug) }}
         />
       </div>
     ) : (

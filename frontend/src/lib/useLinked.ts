@@ -35,6 +35,7 @@ export function useLinkedMutations() {
   const invalidate = () => qc.invalidateQueries({ queryKey: linkedKeys.all })
   return {
     exchange: useMutation({ mutationFn: (body: ExchangeBody) => linkedApi.exchange(body), onSuccess: invalidate }),
+    snaptradeComplete: useMutation({ mutationFn: (body: { authorization_id: string; broker_slug: string }) => linkedApi.snaptradeComplete(body), onSuccess: invalidate }),
     sync: useMutation({ mutationFn: (id: string) => linkedApi.sync(id), onSuccess: invalidate }),
     remove: useMutation({ mutationFn: (id: string) => linkedApi.remove(id), onSuccess: invalidate }),
     invalidate,

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 
@@ -8,6 +8,15 @@ vi.mock('react-plaid-link', () => ({
   usePlaidLink: (config: Record<string, any>) => {
     plaid.config = config
     return { open: plaid.open, ready: true, error: null }
+  },
+}))
+
+const st = vi.hoisted(() => ({ props: null as null | Record<string, any>, renders: 0 }))
+vi.mock('snaptrade-react', () => ({
+  SnapTradeReact: (props: Record<string, any>) => {
+    st.props = props
+    st.renders += 1
+    return props.isOpen ? <div data-testid="snaptrade-portal" data-link={props.loginLink} /> : null
   },
 }))
 
@@ -26,6 +35,8 @@ function wrap(ui: ReactNode) {
 }
 
 beforeEach(() => {
+  st.props = null
+  st.renders = 0
   plaid.config = null
   plaid.open.mockReset()
   window.matchMedia = ((q: string) => ({
@@ -118,8 +129,8 @@ describe('ConnectFlow', () => {
     expect(screen.queryByRole('checkbox')).toBeNull()
   })
 
-  it('says a non-Plaid broker is not available yet, before asking for consent', async () => {
-    vi.spyOn(linkedApi, 'brokers').mockResolvedValue([{ slug: 'ibkr', name: 'Interactive Brokers', provider: 'snaptrade', status: 'available' }])
+  it('says an unknown-provider broker is not available yet, before asking for consent', async () => {
+    vi.spyOn(linkedApi, 'brokers').mockResolvedValue([{ slug: 'ibkr', name: 'Interactive Brokers', provider: 'other' as never, status: 'available' }])
     const consent = vi.spyOn(linkedApi, 'consent')
     wrap(<ConnectFlow open onClose={() => {}} />)
     fireEvent.click(await screen.findByRole('button', { name: /Interactive Brokers/ }))
@@ -127,3 +138,98 @@ describe('ConnectFlow', () => {
     expect(consent).not.toHaveBeenCalled()
   })
 })
+
+const PORTAL = 'https://app.snaptrade.com/snapTrade/redeemToken?token=SESSION-SECRET'
+const stBrokers: Broker[] = [{ slug: 'robinhood', name: 'Robinhood', provider: 'snaptrade', status: 'available' }]
+
+async function toPortalStep() {
+  vi.spyOn(linkedApi, 'brokers').mockResolvedValue(stBrokers)
+  const consent = vi.spyOn(linkedApi, 'consent').mockResolvedValue(undefined)
+  const link = vi.spyOn(linkedApi, 'link').mockResolvedValue({ provider: 'snaptrade', link_token: null, portal_url: PORTAL })
+  wrap(<ConnectFlow open onClose={() => {}} />)
+  fireEvent.click(await screen.findByRole('button', { name: /Robinhood/ }))
+  const agree = await screen.findByRole('button', { name: 'Agree and Continue' })
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(agree)
+  await screen.findByTestId('snaptrade-portal')
+  return { consent, link }
+}
+
+describe('ConnectFlow with SnapTrade', () => {
+  it('names SnapTrade in the consent copy and records a snaptrade consent', async () => {
+    vi.spyOn(linkedApi, 'brokers').mockResolvedValue(stBrokers)
+    wrap(<ConnectFlow open onClose={() => {}} />)
+    fireEvent.click(await screen.findByRole('button', { name: /Robinhood/ }))
+    expect(await screen.findByText(/uses SnapTrade, a third-party service/)).toBeInTheDocument()
+    const { consent } = await toPortalStepFrom()
+    expect(consent).toHaveBeenCalledWith('snaptrade', '2026-11-30')
+  })
+
+  it('opens the portal with the server URL and keeps it out of storage', async () => {
+    const { link } = await toPortalStep()
+    expect(link).toHaveBeenCalledWith('robinhood', undefined)
+    expect(st.props?.loginLink).toBe(PORTAL)
+    expect(st.props?.isOpen).toBe(true)
+    expect(JSON.stringify({ ...window.sessionStorage })).not.toContain('SESSION-SECRET')
+    expect(JSON.stringify({ ...window.localStorage })).not.toContain('SESSION-SECRET')
+  })
+
+  it('completes with only the authorization id and broker on SUCCESS, then shows done', async () => {
+    await toPortalStep()
+    const complete = vi.spyOn(linkedApi, 'snaptradeComplete').mockResolvedValue({ connection_id: 'c9' })
+    await act(async () => { await st.props!.onSuccess('auth-123') })
+    expect(complete).toHaveBeenCalledWith({ authorization_id: 'auth-123', broker_slug: 'robinhood' })
+    expect(await screen.findByText(/Connected/)).toBeInTheDocument()
+  })
+
+  it('ignores the exit event that follows a success', async () => {
+    await toPortalStep()
+    vi.spyOn(linkedApi, 'snaptradeComplete').mockResolvedValue({ connection_id: 'c9' })
+    await act(async () => { await st.props!.onSuccess('auth-123') })
+    act(() => st.props!.onExit())
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('does not complete when the portal reports no authorization id', async () => {
+    await toPortalStep()
+    const complete = vi.spyOn(linkedApi, 'snaptradeComplete')
+    await act(async () => { await st.props!.onSuccess('SUCCESS') })
+    expect(complete).not.toHaveBeenCalled()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not connect/i)
+  })
+
+  it('maps a complete error code to a plain sentence', async () => {
+    await toPortalStep()
+    vi.spyOn(linkedApi, 'snaptradeComplete').mockRejectedValue(Object.assign(new ApiError('x', 409), { code: 'already_linked' }))
+    await act(async () => { await st.props!.onSuccess('auth-123') })
+    expect(await screen.findByRole('alert')).toHaveTextContent('This broker is already linked.')
+  })
+
+  it('shows a retry message on ERROR and fetches a fresh portal URL on Try again', async () => {
+    const { link } = await toPortalStep()
+    act(() => st.props!.onError({ statusCode: '500', detail: 'x' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not connect/i)
+    link.mockResolvedValue({ provider: 'snaptrade', link_token: null, portal_url: PORTAL + '2' })
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(link).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(st.props?.loginLink).toBe(PORTAL + '2'))
+    expect(screen.getByTestId('snaptrade-portal')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows a retry message when the portal is closed or abandoned', async () => {
+    await toPortalStep()
+    act(() => st.props!.onExit())
+    expect(await screen.findByRole('alert')).toHaveTextContent(/closed before the connection finished/i)
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  })
+})
+
+async function toPortalStepFrom() {
+  const consent = vi.spyOn(linkedApi, 'consent').mockResolvedValue(undefined)
+  vi.spyOn(linkedApi, 'link').mockResolvedValue({ provider: 'snaptrade', link_token: null, portal_url: PORTAL })
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(screen.getByRole('button', { name: 'Agree and Continue' }))
+  await screen.findByTestId('snaptrade-portal')
+  return { consent }
+}

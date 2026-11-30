@@ -151,6 +151,12 @@ export const linkedApi = {
         broker_slug: body.broker_slug,
       }),
     }),
+  /** SnapTrade: the portal reports an authorization id; the server verifies it belongs to this user. */
+  snaptradeComplete: (body: { authorization_id: string; broker_slug: string }) =>
+    req<{ connection_id: string }>('/snaptrade/complete', {
+      method: 'POST',
+      body: JSON.stringify({ authorization_id: body.authorization_id, broker_slug: body.broker_slug }),
+    }),
   connections: () => req<LinkedConnection[]>('/connections'),
   sync: (id: string) => req<SyncResult>(`/connections/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
   remove: (id: string) => req<void>(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
