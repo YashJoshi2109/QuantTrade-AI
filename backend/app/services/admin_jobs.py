@@ -70,12 +70,20 @@ def _run_briefs_collect(_session: Optional[date]) -> Dict[str, Any]:
     return job_collect()
 
 
+def _run_statement_refresh(_session: Optional[date]) -> Dict[str, Any]:
+    # one company at a time, bounded (statement_refresh.ADMIN_MAX_CHECKS / ADMIN_MAX_SYNCS / time budget);
+    # press again to continue: the job picks up where its recorded state left off
+    from app.services.statement_refresh import job_backfill
+    return job_backfill()
+
+
 #: job id (same as the APScheduler id, so the lock is shared) -> runner(session)
 RUNNERS: Dict[str, Callable[[Optional[date]], Dict[str, Any]]] = {
     "eod_bar_ingest": _run_ingest,
     "eod_verification": _run_verification,
     "stock_briefs_submit": _run_briefs_submit,
     "stock_briefs_collect": _run_briefs_collect,
+    "statement_refresh": _run_statement_refresh,
 }
 SESSION_JOBS = {"eod_bar_ingest", "eod_verification"}
 LABELS = {
@@ -83,6 +91,7 @@ LABELS = {
     "eod_verification": "Verify bars and portfolio P&L",
     "stock_briefs_submit": "Submit the AI summary batch",
     "stock_briefs_collect": "Collect finished AI summaries",
+    "statement_refresh": "Refresh SEC financial statements (backfill, bounded)",
 }
 
 

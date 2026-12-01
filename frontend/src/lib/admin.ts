@@ -216,3 +216,11 @@ export const ADMIN_PAGES: { href: string; label: string; section: string }[] = [
   { href: '/admin/security', label: 'Security & Audit', section: 'Platform operations' },
   { href: '/admin/brokerage', label: 'Brokerage', section: 'Platform operations' },
 ]
+
+/** "no quote 412 · unchanged 3" from an AI brief run's skip_reasons counts. */
+export function skipSummary(reasons?: Record<string, number> | null): string {
+  return Object.entries(reasons || {})
+    .filter(([, n]) => n > 0)
+    .map(([k, n]) => `${k.replace(/_/g, ' ')} ${n}`)
+    .join(' · ')
+}

@@ -422,6 +422,19 @@ def data_freshness(db: Session = Depends(get_db)):
     return {"datasets": svc.freshness(explorer_engine(db.get_bind()))}
 
 
+@router.get("/data/statements")
+def data_statements(db: Session = Depends(get_db)):
+    """Age of the newest stored SEC filing across the stock-page universe, the worst
+    tickers with the refresh job's reason, and the last AI-brief run's skip reasons."""
+    from app.services import statement_refresh
+    try:
+        return statement_refresh.freshness_summary(db)
+    except Exception as e:  # noqa: BLE001  (tables not created yet)
+        logger.warning("admin statement freshness failed: %s", e)
+        return {"universe": 0, "buckets": {}, "worst": [], "worst_total": 0, "refresh_states": {},
+                "never_checked": 0, "briefs": None, "error": type(e).__name__}
+
+
 class JobRunBody(BaseModel):
     job: str = Field(..., min_length=3, max_length=64)
     session_date: Optional[str] = Field(None, description="YYYY-MM-DD; NYSE trading day, default: last session")

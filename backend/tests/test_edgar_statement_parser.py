@@ -76,7 +76,7 @@ def test_quarter_is_derived_from_months_since_year_end(end, fye, want):
 def test_a_metric_the_company_does_not_report_stays_null():
     rs = {r["period_end_date"]: r for r in rows("bxp")}
     q = rs["2026-03-31"]
-    for field in ("gross_profit", "rd_expense"):
+    for field in ("rd_expense", "ebitda"):
         assert q[field] is None
 
 

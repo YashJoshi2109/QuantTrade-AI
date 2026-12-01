@@ -404,6 +404,13 @@ def _start_scheduler():
             _schedule_stock_briefs(sched)
         except Exception as e:
             print(f"⚠️ Stock brief jobs not scheduled: {e}")
+        # SEC financial statements: hourly bounded refresh of the stock-page
+        # universe (new 10-K/10-Q filings, never-loaded tickers), one company at a time.
+        try:
+            from app.services.statement_refresh import schedule as _schedule_statement_refresh
+            _schedule_statement_refresh(sched)
+        except Exception as e:
+            print(f"⚠️ Statement refresh job not scheduled: {e}")
 
         sched.start()
         _scheduler = sched
