@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.linked import crypto
+from app.services.linked.events import record_event
 from app.services.linked.models import LinkedConnection, LinkedPendingRemoval, SnapTradeUser
 from app.services.linked.sync import get_provider, open_credential
 from app.services.linked.types import LinkedProvider
@@ -63,6 +64,7 @@ def remove_connection(
     *,
     provider: LinkedProvider | None = None,
     call_provider: bool = True,
+    actor_user_id: int | None = None,
 ) -> bool:
     """Remove at the provider, then delete the row and its data.
 
@@ -70,6 +72,7 @@ def remove_connection(
     provider call and records nothing; so does a pending placeholder, for
     which no Item exists. Any other failed removal, including a
     switched-off provider, leaves a pending-removal record first.
+    ``actor_user_id`` is set when an admin disconnects for the user.
     """
     conn = db.get(LinkedConnection, connection_id)
     if conn is None or conn.user_id != user_id:
@@ -94,6 +97,9 @@ def remove_connection(
                     credential_enc=sealed, attempts=1, last_error_code=code,
                 ))
                 db.flush()  # the record is committed with the delete below, never after it
+    record_event(db, "disconnected", user_id=conn.user_id, actor_user_id=actor_user_id,
+                 connection_id=conn.id, provider=conn.provider, institution_name=conn.institution_name,
+                 detail="admin" if actor_user_id else ("user" if call_provider else "provider_revoked"))
     db.delete(conn)
     db.commit()
     return True
@@ -112,25 +118,34 @@ def retry_pending_removals(db: Session, *, limit: int = RETRY_BATCH) -> int:
     rows = db.execute(query.order_by(LinkedPendingRemoval.attempts, LinkedPendingRemoval.created_at).limit(limit)).scalars().all()
     cleared = 0
     for row in rows:
-        try:
-            get_provider(row.provider).remove(crypto.open_(row.credential_enc))
-        except Exception as exc:
-            if not _item_gone(exc):
-                row.attempts += 1
-                row.last_error_code = _error_code(exc)
-                db.commit()
-                if row.attempts >= GIVE_UP_ATTEMPTS:
-                    logger.error("linked_pending_removal_gave_up item=%s code=%s attempts=%s",
-                                 row.provider_item_id, row.last_error_code, row.attempts)
-                else:
-                    logger.warning("linked pending removal failed item=%s code=%s attempts=%s",
-                                   row.provider_item_id, row.last_error_code, row.attempts)
-                continue
-        logger.info("linked pending removal cleared id=%s", row.id)
-        db.delete(row)
-        db.commit()
-        cleared += 1
+        if try_remove_row(db, row):
+            cleared += 1
     return cleared
+
+
+def try_remove_row(db: Session, row: LinkedPendingRemoval, *, provider: LinkedProvider | None = None) -> bool:
+    """One removal attempt for a pending row. True when the row was cleared.
+
+    A failure raises the attempt count and records the error code. Commits.
+    """
+    try:
+        (provider or get_provider(row.provider)).remove(crypto.open_(row.credential_enc))
+    except Exception as exc:
+        if not _item_gone(exc):
+            row.attempts += 1
+            row.last_error_code = _error_code(exc)
+            db.commit()
+            if row.attempts >= GIVE_UP_ATTEMPTS:
+                logger.error("linked_pending_removal_gave_up item=%s code=%s attempts=%s",
+                             row.provider_item_id, row.last_error_code, row.attempts)
+            else:
+                logger.warning("linked pending removal failed item=%s code=%s attempts=%s",
+                               row.provider_item_id, row.last_error_code, row.attempts)
+            return False
+    logger.info("linked pending removal cleared id=%s", row.id)
+    db.delete(row)
+    db.commit()
+    return True
 
 
 def _remove_snaptrade_user(db: Session, user_id: int, snaptrade: LinkedProvider | None) -> None:

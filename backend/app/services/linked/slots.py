@@ -69,23 +69,26 @@ def refund_slot(db: Session, provider: str) -> None:
     db.flush()
 
 
-def _user_limit_for(provider: str) -> int:
+def user_limit_for(db: Session, user_id: int, provider: str) -> int:
+    """The lifetime cap for one user: an admin's per-user override, else the env default."""
     if provider == "plaid":
-        return settings.PLAID_USER_ITEM_LIMIT
+        from app.services.linked.access import user_limit_override  # access imports models only
+        override = user_limit_override(db, user_id)
+        return override if override is not None else settings.PLAID_USER_ITEM_LIMIT
     if provider == "snaptrade":
         return _SNAPTRADE_LIMIT
     raise ValueError(f"unknown provider: {provider}")
 
 
 def user_slots_left(db: Session, user_id: int, provider: str) -> int:
-    limit = _user_limit_for(provider)
+    limit = user_limit_for(db, user_id, provider)
     row = db.get(LinkedUserBudget, (user_id, provider))
     return max(0, limit - (row.used if row is not None else 0))
 
 
 def reserve_user_slot(db: Session, user_id: int, provider: str) -> None:
     """Take one of the user's lifetime slots. Caller owns the transaction."""
-    limit = _user_limit_for(provider)
+    limit = user_limit_for(db, user_id, provider)
     row = db.execute(
         select(LinkedUserBudget)
         .where(LinkedUserBudget.user_id == user_id, LinkedUserBudget.provider == provider)

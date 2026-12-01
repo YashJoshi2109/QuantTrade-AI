@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.linked import crypto
+from app.services.linked.events import record_status_change
 from app.services.linked.models import (
     LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
@@ -66,6 +67,7 @@ def _mark(db: Session, connection_id: str, status: str, code: str | None) -> Non
     conn = db.get(LinkedConnection, connection_id)
     if conn is None:
         return
+    record_status_change(db, conn, status, code)
     conn.status = status
     conn.last_error_code = code
     db.commit()
@@ -176,6 +178,7 @@ def sync_connection(
             existing.amount, existing.currency = t.amount, t.currency
             n_txns += 1
 
+        record_status_change(db, conn, "active")
         conn.status = "active"
         conn.last_error_code = None
         conn.last_synced_at = datetime.now(timezone.utc)

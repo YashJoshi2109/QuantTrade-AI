@@ -6,7 +6,7 @@ A "linked account" is a brokerage account a user connects so the app can read th
 
 ## Architecture
 
-- Tables (`backend/app/services/linked/models.py`): `linked_connections`, `linked_accounts`, `linked_holdings`, `linked_transactions`, `link_consents`, `provider_slots`, `linked_user_budgets` (per-user lifetime count), `linked_pending_removals` (provider removals still to retry), and a SnapTrade user table.
+- Tables (`backend/app/services/linked/models.py`): `linked_connections`, `linked_accounts`, `linked_holdings`, `linked_transactions`, `link_consents`, `provider_slots`, `linked_user_budgets` (per-user lifetime count), `linked_pending_removals` (provider removals still to retry), `linked_settings` (the admin-set access mode), `linked_access_grants` (allowlist), `linked_events` (append-only lifecycle trail), and a SnapTrade user table. The three newest tables are created by `create_all` at startup; nothing existing was altered.
 - Provider adapters: `plaid_adapter.py` and `snaptrade_adapter.py` implement one shared interface (`types.py`). `catalog.py` lists supported brokers and routes each to a provider.
 - Routes (`backend/app/api/linked.py`, prefix `/api/v1/linked`): `/brokers`, `/consent`, `/link`, `/plaid/exchange`, `/snaptrade/complete`, `/connections`, `/connections/{id}/sync`, `DELETE /connections/{id}`, `/holdings`, `/transactions`.
 - Daily job: `linked_daily_sync` runs at 22:30 UTC in the backend scheduler and refreshes every connection in status `active`, `error` or `pending_disconnect`, then retries up to 5 pending removals (see "Pending removals"). There is no separate container.
@@ -31,7 +31,7 @@ All settings are environment variables read by `backend/app/config.py`. The depl
 | `PLAID_ENV` | `sandbox` | `sandbox` or `production`. Surrounding spaces and letter case are ignored (`Production ` works). Any other value fails settings validation and stops the entire backend at startup, not just this feature. |
 | `PLAID_ITEM_LIMIT` | `10` | Lifetime Plaid connection budget. See "Slot accounting". A value that is not a whole number of 0 or more is ignored with a warning in the log and the default is used. |
 | `PLAID_USER_ITEM_LIMIT` | `2` | Lifetime Plaid connections one user may spend. Same fallback rule as `PLAID_ITEM_LIMIT`. See "Per-user limit". |
-| `LINKED_BETA_USER_IDS` | empty | Production only. Comma-separated user ids allowed to make new connections. Empty means admins only. See "Production beta". |
+| `LINKED_BETA_USER_IDS` | empty | Production only. Comma-separated user ids allowed to make new connections. Empty means admins only. Since the admin page exists it is only the fallback and an extra allowlist; see "Production beta" and "Admin page and access modes". |
 | `PLAID_WEBHOOK_URL` | empty | Sent to Plaid with each link token so Plaid knows where to post events. |
 | `PLAID_REDIRECT_URI` | empty | Sent with each link token for OAuth institutions. Must match the Plaid Dashboard exactly. |
 | `LINKED_TRANSACTIONS_ENABLED` | `False` | Also pull investment transactions. See "Transactions switch". |
@@ -85,7 +85,7 @@ Only the account owner can do these. Nobody else should handle the values.
 7. First run in Sandbox. Set `PLAID_ENV=sandbox` with the Sandbox secret, set the repository variable `LINKED_ENABLED=1`, and deploy. Connect "First Platypus Bank" with the test login `user_good` / `pass_good`. Check that holdings appear, then disconnect.
    Sandbox connections do not count against the plan at Plaid, but the app counts them in `provider_slots` in whatever database the backend is using. Disconnecting never lowers the count. A Sandbox run against the production database therefore leaves `provider_slots.used` at 1 or more. A local development database is separate from production, so local Sandbox testing does not change the production count.
 8. Before switching to production, delete any remaining Sandbox test connections and reset the counter in the production database (the UPDATE is in "Correcting `provider_slots.used` by hand", with `used` set to 0 for provider `plaid`).
-9. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection. In production only admins (or the users in `LINKED_BETA_USER_IDS`) can start a new connection; see "Production beta".
+9. Switch to production: store the production `PLAID_SECRET`, set `PLAID_ENV=production`, deploy, and make one real connection. In production only admins (or the users in `LINKED_BETA_USER_IDS`) can start a new connection until an admin sets an access mode; see "Production beta" and "Admin page and access modes".
 10. Send the written questions in "Open questions" before real users are invited.
 
 ## Slot accounting
@@ -105,17 +105,48 @@ How the app tracks this:
 
 Table `linked_user_budgets` (one row per user and provider) counts the lifetime Plaid connections each user has spent. It moves in lock-step with `provider_slots`: it is incremented in the same transaction as the slot reservation and decremented only in the same refund (a definitive Plaid rejection). Disconnecting never lowers it, so disconnecting and reconnecting counts again. When `used` reaches `PLAID_USER_ITEM_LIMIT`, `/link` (new links) and `/plaid/exchange` return 409 `user_limit` with "You have reached the limit of brokerage connections for your account." Fixing an existing connection (update mode) is never limited.
 
-To give one user one more connection, lower their count by hand (this does not change the global slot count, which still caps the whole plan):
-
-```
-UPDATE linked_user_budgets SET used = used - 1 WHERE user_id = <id> AND provider = 'plaid' AND used > 0;
-```
-
-To change the allowance for everyone, set the repository variable `PLAID_USER_ITEM_LIMIT` and deploy.
+To give one user a different allowance, set a limit (1 to 5) on their allowlist row on the admin Brokerage page; no deploy is needed and their counter is not changed. To change the allowance for everyone, set the repository variable `PLAID_USER_ITEM_LIMIT` and deploy. Lowering a user's count by hand (`UPDATE linked_user_budgets SET used = used - 1 ...`) is still possible but is no longer the way to do it; it does not change the global slot count, which caps the whole plan.
 
 ### Production beta
 
-When `PLAID_ENV=production`, only some users may start a new connection (`/link` without a connection id, `/plaid/exchange`, and a new SnapTrade connection). If `LINKED_BETA_USER_IDS` lists ids, only those users may; admins not on the list may not. If it is empty, only admins (`ADMIN_EMAILS`) may. Everyone else gets 403 `beta_only`, and `GET /brokers` shows every broker as `waitlist` for them. Existing connections of any user keep working: list, holdings, sync, "Fix connection" and disconnect. In sandbox everyone may connect. To admit a user, add their id to the repository variable and deploy.
+When `PLAID_ENV=production`, only some users may start a new connection (`/link` without a connection id, `/plaid/exchange`, and a new SnapTrade connection). Everyone else gets 403 `beta_only`, and `GET /brokers` shows every broker as `waitlist` for them. Existing connections of any user keep working, whatever the rule: list, holdings, sync, "Fix connection" and disconnect. In sandbox everyone may connect.
+
+Who may is decided by the access mode an admin sets on the Brokerage admin page (see "Admin page and access modes"). **Until an admin sets a mode, nothing has changed:** a non-empty `LINKED_BETA_USER_IDS` admits exactly the users listed (admins not on the list may not), and an empty one admits admins only (`ADMIN_EMAILS`).
+
+### Admin page and access modes
+
+Admins open **Brokerage** in the admin console (`/admin/brokerage`; non-admins get a 404 as for the rest of the console). The backend is `backend/app/api/admin_linked.py`, mounted at `/api/v1/admin/linked/*`. The page loads even when linked accounts are not ready and says which requirement is missing (the switch, the Plaid keys or the encryption key; yes or no only, never a value).
+
+Access mode (table `linked_settings`, key `access_mode`), applied to creating NEW connections in production:
+
+| Mode | Who may create a new connection |
+| --- | --- |
+| no mode set (default) | Exactly the old rule: users in `LINKED_BETA_USER_IDS` if it lists any (admins not on it may not), otherwise admins only. |
+| `admins_only` | Admins only. The env list and the allowlist are ignored. |
+| `allowlist` | Admins (all of them, unlike the default rule), users with an allowlist row, and users in `LINKED_BETA_USER_IDS`. The env list and the allowlist add up. |
+| `everyone` | Any signed-in user whose email is verified, and admins. |
+
+Opening to `everyone` needs an explicit confirmation: the page shows how many Plaid slots remain and the API refuses unless the request carries that same number (`confirm_slots_remaining`), so a stale page cannot open the beta by accident. Changing a mode never touches existing connections, and no mode changes the global slot limit, the per-user cap, consent, duplicate checks or the rate limits: `everyone` only lets more people reach those checks.
+
+**Per-user limit.** An allowlist row can carry a lifetime limit of 1 to 5 that replaces `PLAID_USER_ITEM_LIMIT` for that user. It changes the cap only; the user's counter (`linked_user_budgets.used`) is never lowered, and the shared 10 slots still run out for everyone. Removing the row clears the override. The override applies in every mode while the row exists. This replaces the hand-written `UPDATE linked_user_budgets` shown above.
+
+**Emails are masked** on this page (`a•••@e•••.com`), as everywhere in the console. A typed email still works in the add form and the search box matches real addresses on the server; to see a real address use the console's reveal flow, which asks for a reason and is audited.
+
+**What an admin sees.** Overview (feature state, provider environment, slots used and left, users and connections, connections by status, pending removals, the newest successful sync of any kind, the transactions switch), connections (user id, email and username, institution, broker, provider, status, created, last synced, last error code, number of accounts and holdings, the user's lifetime count against their limit), the allowlist, pending removals (including the provider item id, which is needed to clean up in the provider's dashboard) and the latest 100 events. Connection detail also shows the provider item id and is audited.
+
+**What an admin does not see, on purpose.** No holding, quantity, cost basis, account name, balance or market value, not even a total per connection. An operator does not need users' wealth to run the feature, and the privacy policy says holdings are used to answer the user's own questions. No credential, access token or sealed value is ever returned or logged. In-progress (`pending`) placeholders are not listed; they are counted on the overview.
+
+**Actions.** Sync now (shares the users' cooldown), disconnect (the same removal as a user's own: provider first or a pending-removal record, then the stored data; it never frees a slot or lowers the user's count), change mode, add, change or remove an allowlist user, retry a pending removal. Every action writes one row to `admin_audit_log` (actor, action, target, reason, no secrets; actions named `linked.*`; adding or changing an allowlist user needs a reason of at least 5 characters like the other changes) and one row to `linked_events`. The audit row is committed just after the change, in a separate commit, as elsewhere in the console. An event is written in a savepoint or after the change is committed, so a failure to record an event can never undo or block the change it describes (it is logged as `linked_event_not_recorded`). If the access mode cannot be read in production the app admits admins only. Nothing emails or notifies users.
+
+**Activity trail.** `linked_events` records connected, disconnected (by the user, by an admin, or because the provider revoked it), status changes and the admin actions above. It holds the event, user, connection id, provider, institution display name and one short detail (a status change, an error code, a mode); no credential and no portfolio data. Events start with this release. When a user deletes their account, the event rows keep only the event type, provider and time: the institution name and connection id are cleared and the user link is removed. Admin audit rows for a disconnect hold ids only.
+
+#### Opening the beta: checklist
+
+1. Open Brokerage in the admin console. Check the overview says ready, `plaid_env` is `production`, and read "Plaid slots left". Every connection spends one slot for good, so decide how many people to admit before you start.
+2. Check "Pending provider removals" is empty or understood. Retry any row; for one that keeps failing, remove the item id in the Plaid Dashboard by hand.
+3. Choose `allowlist` and add the first users by email or id. Raise one user's limit only when there is a reason; leave the default otherwise.
+4. Choose `everyone` only if you accept that anyone verified can use the remaining slots. The page asks you to confirm the number of slots left.
+5. Watch the overview and the activity list. When the slots left reach 0, new links return 409 `slots_full` and users see the waitlist. Switch back to `admins_only` to stop admitting people sooner.
 
 ### Request limits per user
 
@@ -153,7 +184,7 @@ Disconnecting asks the provider to remove the Item. If that fails for any reason
 
 The daily job retries up to 5 rows per run, fewest attempts first and then oldest, so rows that keep failing never block newer ones (SnapTrade rows wait while SnapTrade is off). Pending placeholders (no Item exists) are deleted without a provider call and never recorded. A row is deleted when the removal succeeds or the provider says the item no longer exists (`ITEM_NOT_FOUND`). Each failure logs `linked pending removal failed item=<id> code=<code>`; a cleared row logs only its own row id. After 30 attempts the job logs `linked_pending_removal_gave_up` once and stops retrying, but keeps the row.
 
-To clear rows by hand: remove the Item in the Plaid Dashboard (search by item id), then delete the row:
+The admin Brokerage page lists these rows (provider, provider item id, attempts, last error code, created) and has a Retry now action, which makes one removal attempt even for a row that gave up. To clear rows by hand: remove the Item in the Plaid Dashboard (search by item id), then delete the row:
 
 ```
 SELECT id, provider, provider_item_id, attempts, last_error_code, created_at FROM linked_pending_removals;

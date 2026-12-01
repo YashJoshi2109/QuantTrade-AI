@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.services.linked.delete import remove_connection
+from app.services.linked.events import record_status_change
 from app.services.linked.models import LinkedConnection, SnapTradeUser
 from app.services.linked.plaid_webhook import WebhookAuthError
 from app.services.linked.sync import sync_connection
@@ -69,6 +70,7 @@ def verify_snaptrade_webhook(
 
 
 def _set_status(db: Session, conn: LinkedConnection, status: str, code: str | None) -> None:
+    record_status_change(db, conn, status, code)
     conn.status = status
     conn.last_error_code = code
     db.commit()

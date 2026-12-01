@@ -398,3 +398,26 @@ def test_record_pending_removal_refuses_placeholders(db, item, cred):
     from app.services.linked.delete import record_pending_removal
     record_pending_removal(db, "plaid", item, cred, "X")
     assert _pending(db) == []
+
+
+def test_account_delete_scrubs_identifying_event_fields(db, monkeypatch):
+    from sqlalchemy import select
+    from app.models.user import User
+    from app.services import account_delete_service as ads
+    from app.services.linked import delete as d
+    from app.services.linked.models import LinkedEvent
+    _conn(db)
+    db.add(LinkedEvent(event_type="connected", user_id=1, connection_id="conn-1", provider="plaid",
+                       institution_name="Fidelity"))
+    db.add(LinkedEvent(event_type="connected", user_id=2, connection_id="conn-2", provider="plaid",
+                       institution_name="Schwab"))
+    db.commit()
+    monkeypatch.setattr(d, "get_provider", lambda name: Recorder())
+    ads.delete_user_account(db, db.get(User, 1))
+    rows = {e.connection_id: e for e in db.execute(select(LinkedEvent)).scalars()}
+    assert "conn-1" not in rows and "conn-2" in rows and rows["conn-2"].institution_name == "Schwab"
+    gone = [e for e in db.execute(select(LinkedEvent)).scalars() if e.connection_id is None]
+    types = sorted(e.event_type for e in gone)
+    assert "connected" in types  # the user's rows stay, with only type, provider and time
+    assert all(e.institution_name is None for e in gone)
+    assert all(e.provider == "plaid" for e in gone if e.event_type == "connected")

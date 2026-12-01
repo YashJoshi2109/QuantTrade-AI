@@ -788,10 +788,12 @@ def test_sync_exception_keeps_short_cooldown(env, clock, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(env.api, "sync_connection", boom)
-    with pytest.raises(RuntimeError):
-        env.post(url, headers=env.a)
-    monkeypatch.undo()
+    # A context, not monkeypatch.undo(): undo would also revert the fixture's settings
+    # patches (LINKED_ENABLED, keys), making every route 404.
+    with monkeypatch.context() as m:
+        m.setattr(env.api, "sync_connection", boom)
+        with pytest.raises(RuntimeError):
+            env.post(url, headers=env.a)
     monkeypatch.setattr(env.api, "_now", clock)
     assert env.post(url, headers=env.a).status_code == 429
     clock.t += 61

@@ -298,7 +298,7 @@ def db():
 
     Base.metadata.create_all(bind=eng, tables=[
         User.__table__, m.LinkedConnection.__table__, m.LinkedAccount.__table__,
-        m.LinkedHolding.__table__, m.LinkedTransaction.__table__,
+        m.LinkedHolding.__table__, m.LinkedTransaction.__table__, m.LinkedEvent.__table__,
     ])
     s = sessionmaker(bind=eng)()
     s.add(User(id=1, email="a@example.com", username="a", is_verified=True,

@@ -894,6 +894,8 @@ app.include_router(system_status_api.router, prefix="/api/v1", tags=["system"])
 # Admin console (every route enforces admin server-side; non-admins get 404)
 from app.api import admin as admin_api
 app.include_router(admin_api.router, prefix="/api/v1/admin", tags=["admin"])
+from app.api import admin_linked as admin_linked_api  # noqa: E402
+app.include_router(admin_linked_api.router, prefix="/api/v1/admin/linked", tags=["admin"])
 
 # Static files — serve locally-uploaded community media (fallback when R2 is not configured)
 import pathlib as _pathlib

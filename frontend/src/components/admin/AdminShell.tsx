@@ -10,7 +10,7 @@ import IntentLink from '@/components/nav/IntentLink'
 import { usePathname, useRouter } from 'next/navigation'
 import {
   Activity, ArrowLeft, Bell, BrainCircuit, CreditCard, Database, Gauge, Globe2, LayoutDashboard, Menu, Search,
-  ShieldCheck, Users, X, BarChart3,
+  ShieldCheck, Users, X, BarChart3, Landmark,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { ADMIN_PAGES, degradedCount, fmtAgo } from '@/lib/admin'
@@ -20,7 +20,7 @@ import { BB8ThemeToggle } from '@/components/ui/star-wars-toggle-switch'
 const ICONS: Record<string, any> = {
   '/admin': LayoutDashboard, '/admin/users': Users, '/admin/ai': BrainCircuit, '/admin/revenue': CreditCard,
   '/admin/product': BarChart3, '/admin/traffic': Globe2, '/admin/health': Activity, '/admin/data': Database,
-  '/admin/security': ShieldCheck,
+  '/admin/security': ShieldCheck, '/admin/brokerage': Landmark,
 }
 
 const SECTIONS = ['Overview', 'Business intelligence', 'Platform operations']
