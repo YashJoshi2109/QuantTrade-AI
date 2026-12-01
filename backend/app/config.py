@@ -268,3 +268,160 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+# ─── LLM provider layer (app/services/llm) ────────────────────────────────────
+# Read from os.environ at call time, not at import: AWS Secrets Manager values
+# are injected into os.environ by app.main before most modules run, and an
+# operator can flip a kill switch without a code change.  Every value is
+# tolerant: blank or invalid input falls back to the default and logs once.
+# Nothing here is required; with no new configuration the layer uses the
+# defaults below (documented in docs/llm-provider.md).
+
+from dataclasses import dataclass as _dataclass, field as _field  # noqa: E402
+
+_LLM_WARNED: set = set()
+
+
+def _llm_warn(name: str, raw: str, default) -> None:
+    if name not in _LLM_WARNED:
+        _LLM_WARNED.add(name)
+        logging.getLogger("llm").warning("invalid %s setting, using default %s", name, default)
+
+
+def _llm_str(name: str, default: str) -> str:
+    raw = os.environ.get(name, "")
+    return raw.strip() or default
+
+
+def _llm_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        _llm_warn(name, raw, default)
+        return default
+    if not (lo <= value <= hi):
+        _llm_warn(name, raw, default)
+        return default
+    return value
+
+
+def _llm_int(name: str, default: int, lo: int, hi: int) -> int:
+    return int(_llm_float(name, float(default), float(lo), float(hi)))
+
+
+def _llm_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on", "t", "y"):
+        return True
+    if raw in ("0", "false", "no", "off", "f", "n"):
+        return False
+    _llm_warn(name, raw, default)
+    return default
+
+
+def _llm_list(name: str, default: tuple) -> tuple:
+    raw = os.environ.get(name, "")
+    items = tuple(dict.fromkeys(p.strip() for p in raw.split(",") if p.strip()))
+    return items or default
+
+
+def _llm_budgets(name: str) -> dict:
+    """``feature:usd,feature:usd`` -> {feature: usd}.  Bad entries are skipped."""
+    out: dict = {}
+    for part in os.environ.get(name, "").split(","):
+        key, _, val = part.partition(":")
+        key = key.strip().lower()
+        if not key:
+            continue
+        try:
+            usd = float(val)
+        except ValueError:
+            _llm_warn(f"{name}[{key}]", val, "no budget")
+            continue
+        if usd >= 0:
+            out[key] = usd
+    return out
+
+
+# Defaults (evidence and dates: docs/llm-provider.md).  The 5.5 models are
+# listed first because they are cheaper and newer; on account 208638972407
+# they currently answer AccessDenied ("not available for this account"), so
+# the circuit breaker skips them until access is granted and the 4.x models
+# (authorized, quota pending) serve.  Geographic ``us.`` profiles keep data in
+# US Regions; ``global.`` profiles are the throttle fallback (10% cheaper,
+# any commercial Region) and can be switched off with LLM_BEDROCK_GLOBAL_FALLBACK=0.
+LLM_DEFAULT_TIER_MODELS = {
+    "fast": ("us.anthropic.claude-haiku-5-5", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+    "standard": ("us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-4-6"),
+    "deep": ("us.anthropic.claude-opus-5-5", "us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-4-6"),
+}
+LLM_DEFAULT_ANTHROPIC_MODELS = {"fast": "claude-haiku-5-5", "standard": "claude-sonnet-5-5", "deep": "claude-opus-5-5"}
+
+
+@_dataclass(frozen=True)
+class LLMSettings:
+    bedrock_enabled: bool = True
+    region: str = "us-east-2"
+    tier_models: dict = _field(default_factory=lambda: dict(LLM_DEFAULT_TIER_MODELS))
+    global_fallback: bool = True
+    tier_fallback: bool = True
+    anthropic_fallback: bool = True
+    anthropic_models: dict = _field(default_factory=lambda: dict(LLM_DEFAULT_ANTHROPIC_MODELS))
+    connect_timeout_s: float = 3.0
+    read_timeout_s: float = 30.0
+    deadline_s: float = 45.0
+    max_retries: int = 1
+    backoff_base_s: float = 0.25
+    backoff_max_s: float = 2.0
+    breaker_failures: int = 3
+    breaker_cooldown_s: float = 60.0
+    breaker_not_enabled_s: float = 600.0
+    thinking_min_tokens: int = 1024
+    prompt_cache: bool = True
+    cache_min_chars: int = 4000
+    disabled_features: tuple = ()
+    feature_budgets_usd: dict = _field(default_factory=dict)
+    max_pool_connections: int = 20
+
+
+def llm_settings() -> LLMSettings:
+    """Current LLM provider settings (cheap; read on every call)."""
+    tiers = {
+        tier: _llm_list(f"LLM_{tier.upper()}_MODELS", models)
+        for tier, models in LLM_DEFAULT_TIER_MODELS.items()
+    }
+    anth = {
+        tier: _llm_str(f"LLM_ANTHROPIC_{tier.upper()}_MODEL", model)
+        for tier, model in LLM_DEFAULT_ANTHROPIC_MODELS.items()
+    }
+    read_timeout = _llm_float("LLM_READ_TIMEOUT_S", 30.0, 1.0, 300.0)
+    return LLMSettings(
+        bedrock_enabled=_llm_flag("LLM_BEDROCK_ENABLED", True) and not _llm_flag("PREFER_OPENAI", False),
+        region=_llm_str("LLM_BEDROCK_REGION", _llm_str("AWS_REGION", "us-east-2")),
+        tier_models=tiers,
+        global_fallback=_llm_flag("LLM_BEDROCK_GLOBAL_FALLBACK", True),
+        tier_fallback=_llm_flag("LLM_TIER_FALLBACK", True),
+        anthropic_fallback=_llm_flag("LLM_ANTHROPIC_FALLBACK", True),
+        anthropic_models=anth,
+        connect_timeout_s=_llm_float("LLM_CONNECT_TIMEOUT_S", 3.0, 0.5, 30.0),
+        read_timeout_s=read_timeout,
+        deadline_s=_llm_float("LLM_DEADLINE_S", 45.0, 1.0, 600.0),
+        max_retries=_llm_int("LLM_MAX_RETRIES", 1, 0, 5),
+        backoff_base_s=_llm_float("LLM_BACKOFF_BASE_S", 0.25, 0.0, 10.0),
+        backoff_max_s=_llm_float("LLM_BACKOFF_MAX_S", 2.0, 0.0, 30.0),
+        breaker_failures=_llm_int("LLM_BREAKER_FAILURES", 3, 1, 100),
+        breaker_cooldown_s=_llm_float("LLM_BREAKER_COOLDOWN_S", 60.0, 1.0, 3600.0),
+        breaker_not_enabled_s=_llm_float("BEDROCK_BREAKER_TTL_S", 600.0, 10.0, 86400.0),
+        thinking_min_tokens=_llm_int("LLM_THINKING_MIN_TOKENS", 1024, 0, 32000),
+        prompt_cache=_llm_flag("LLM_PROMPT_CACHE", True),
+        cache_min_chars=_llm_int("LLM_CACHE_MIN_CHARS", 4000, 0, 10_000_000),
+        disabled_features=tuple(f.lower() for f in _llm_list("LLM_DISABLED_FEATURES", ())),
+        feature_budgets_usd=_llm_budgets("LLM_FEATURE_BUDGETS_USD"),
+        max_pool_connections=_llm_int("LLM_MAX_POOL_CONNECTIONS", 20, 1, 200),
+    )

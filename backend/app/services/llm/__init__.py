@@ -1,0 +1,25 @@
+"""LLM provider layer: the one place model calls are built, routed, retried,
+budgeted and measured.  Design, model choices and fallback order:
+docs/llm-provider.md.
+
+Importing this package is cheap: boto3 / botocore / anthropic are imported on
+the first call, not here.
+"""
+from app.services.llm.service import (  # noqa: F401
+    TIERS,
+    UNAVAILABLE_MESSAGE,
+    Candidate,
+    LLMResult,
+    LLMStream,
+    LLMUnavailable,
+    acomplete,
+    complete,
+    plan,
+    stream,
+)
+
+
+def health():
+    """Health snapshot (no model call)."""
+    from app.services.llm import health as _h
+    return _h.snapshot()

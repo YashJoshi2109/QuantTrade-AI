@@ -35,6 +35,8 @@ ALLOWED_BACKEND = {
     "scripts/eval_faithfulness.py": "opt-in judge: ai_guard.reserve/commit per call inside eval_context (eval budget only)",
     "app/services/stock_briefs.py": "Message Batches submit reserved up front on the system bucket (ai_guard.reserve), "
                                     "reconciled on collect",
+    "app/services/llm/service.py": "every attempt is ai_guard.reserve'd before the call and commit'd with real tokens",
+    "app/services/llm/anthropic_direct.py": "client factory only; called from llm/service.py under ai_guard.reserve",
     "app/services/nl_screener.py": "call_model → ai_guard.reserve / commit; admit_feature per-user cap",
 }
 # Another agent owns this package (PR #72); it must use reserve_system / the factories.
