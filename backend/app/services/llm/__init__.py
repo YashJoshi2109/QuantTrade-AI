@@ -19,7 +19,8 @@ from app.services.llm.service import (  # noqa: F401
 )
 
 
-def health():
-    """Health snapshot (no model call)."""
+def health_snapshot():
+    """Health snapshot (no model call).  Named so it does not shadow the
+    ``health`` submodule."""
     from app.services.llm import health as _h
     return _h.snapshot()

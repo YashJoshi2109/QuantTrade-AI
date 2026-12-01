@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from app.services.llm import anthropic_direct, bedrock, health
+from app.services.llm import anthropic_direct, bedrock, budget, health
 from app.services.llm.breaker import breaker
 
 logger = logging.getLogger("llm")
@@ -122,6 +122,39 @@ def _guard_ctx(feature: str, ctx):
     c = base.snapshot()
     c.feature = feature
     return c
+
+
+
+class _Spend:
+    """ai_guard reservation + the feature's own daily budget hold, settled together."""
+
+    def __init__(self, res, hold) -> None:
+        self.res, self.hold = res, hold
+
+    def commit(self, *args: Any, **kwargs: Any) -> float:
+        cost = self.res.commit(*args, **kwargs)
+        if self.hold:
+            self.hold.settle(cost)
+        return cost
+
+    def release(self) -> None:
+        self.res.release()
+        if self.hold:
+            self.hold.refund()
+
+
+def _reserve(feature: str, cand: "Candidate", est_in: int, out_cap: int, gctx, s) -> _Spend:
+    """Raises ai_guard.AIQuotaError when any budget or limit refuses the call."""
+    from app.services import ai_guard
+    hold = budget.hold(feature, ai_guard.estimate_cost(cand.model, est_in, out_cap), s)
+    try:
+        res = ai_guard.reserve(cand.provider, cand.model, est_input_tokens=est_in,
+                               est_output_tokens=out_cap, ctx=gctx)
+    except Exception:
+        if hold:
+            hold.refund()
+        raise
+    return _Spend(res, hold)
 
 
 def _estimate_in(system: Optional[str], messages: Sequence[Dict[str, Any]]) -> int:
@@ -223,15 +256,14 @@ def complete(
             attempts.append((cand.model, "skipped_open"))
             continue
         strip_cache = False
-        for attempt in range(s.max_retries + 1):
+        for attempt in range(s.max_retries + 2):   # +1: one extra try without cache points
             remaining = deadline - _clock()
             bucket = bedrock.timeout_bucket(s.read_timeout_s, remaining)
             if bucket is None:
                 attempts.append((cand.model, "deadline"))
                 return _unavailable("deadline", attempts, raise_on_unavailable, tier)
             out_cap = bedrock.effective_max_tokens(cand.model, max_tokens, s.thinking_min_tokens)
-            res = ai_guard.reserve(cand.provider, cand.model, est_input_tokens=est_in,
-                                   est_output_tokens=out_cap, ctx=gctx)
+            res = _reserve(feature, cand, est_in, out_cap, gctx, s)
             t0 = _clock()
             try:
                 parsed = _call(cand, msgs, system, max_tokens, effort, output_format,
@@ -250,7 +282,7 @@ def complete(
                 if kind == "bad_request" and cand.provider == "bedrock":
                     skip_bedrock = True
                     break
-                if kind in bedrock.RETRYABLE and attempt < s.max_retries \
+                if kind in bedrock.RETRYABLE and attempt - int(strip_cache) < s.max_retries \
                         and _backoff(attempt, s, deadline - _clock(), _sleep):
                     continue
                 break
@@ -371,8 +403,7 @@ def stream(
                 last_kind = "deadline"
                 break
             out_cap = bedrock.effective_max_tokens(cand.model, max_tokens, s.thinking_min_tokens)
-            res = ai_guard.reserve("bedrock", cand.model, est_input_tokens=est_in, est_output_tokens=out_cap,
-                                   ctx=gctx)
+            res = _reserve(feature, cand, est_in, out_cap, gctx, s)
             t0 = _clock()
             chars = 0
             state: Dict[str, Any] = {}
@@ -395,6 +426,10 @@ def stream(
                             close()
                         except Exception:  # noqa: BLE001
                             pass
+            except GeneratorExit:
+                # consumer stopped early (client disconnect): bill what was streamed
+                res.commit(est_in, ai_guard.estimate_tokens(chars) or 1, status_="partial")
+                raise
             except Exception as exc:  # noqa: BLE001
                 kind = bedrock.classify(exc) if not isinstance(exc, bedrock.StreamEventError) else \
                     bedrock.classify(type("E", (Exception,), {})(exc.code))

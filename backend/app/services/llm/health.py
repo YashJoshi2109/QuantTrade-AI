@@ -80,7 +80,7 @@ def status() -> Tuple[str, str, Dict[str, Any]]:
     if not snap["aws_credentials"]:
         return "not_configured", "No AWS credentials resolvable for Bedrock", snap
     rows = [r for t in snap["tiers"].values() for r in t]
-    open_ = [r["model"] for r in rows if r["breaker"] == "open"]
+    open_ = sorted({r["model"] for r in rows if r["breaker"] == "open"})
     outcomes = snap["recent_bedrock_outcomes"]
     if rows and len(open_) == len({r["model"] for r in rows}):
         return "down", "Every configured Bedrock model is skipped by the circuit breaker", snap
