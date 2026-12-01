@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { degradedCount, fmtDelta, fmtInt, fmtMs, fmtPct, fmtUsd, flatten, statusTone, toCsv, ADMIN_PAGES } from './admin'
+import { degradedCount, fmtDelta, fmtInt, fmtMs, fmtPct, fmtUsd, flatten, statusTone, toCsv, ADMIN_PAGES, skipSummary } from './admin'
 
 describe('admin formatting', () => {
   it('renders missing values as a dash, never a fake number', () => {
@@ -50,5 +50,13 @@ describe('admin export', () => {
     const hrefs = ADMIN_PAGES.map((p) => p.href)
     expect(new Set(hrefs).size).toBe(hrefs.length)
     expect(hrefs).toContain('/admin/traffic')
+  })
+})
+
+describe('skipSummary', () => {
+  it('lists non-zero skip reasons in words', () => {
+    expect(skipSummary({ no_quote: 412, unchanged: 3, budget_reached: 0 })).toBe('no quote 412 · unchanged 3')
+    expect(skipSummary(undefined)).toBe('')
+    expect(skipSummary({})).toBe('')
   })
 })

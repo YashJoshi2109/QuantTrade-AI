@@ -5,7 +5,7 @@ import {
   Bar, Card, CardSkeleton, Donut, ErrorBox, KpiCard, KpiSkeletonRow, LineSeries, Note, PageHeader, StatusPill, TableWrap, td, th,
   useAdminQuery, useAdminRange, Val,
 } from '@/components/admin/AdminUI'
-import { fmtCompact, fmtDate, fmtInt, fmtMs, fmtPct, fmtUsd } from '@/lib/admin'
+import { fmtCompact, fmtDate, fmtInt, fmtMs, fmtPct, fmtUsd, skipSummary } from '@/lib/admin'
 
 const NOT_INSTR = 'Not instrumented yet: Copilot request metrics start with this release'
 
@@ -149,14 +149,15 @@ function BriefsCard() {
               <span>Cost (30d) <b>{fmtUsd(data.cost_30d_usd, 4)}</b></span>
             </div>
             <TableWrap>
-              <thead><tr>{['Started', 'Status', 'Batch', 'Submitted', 'Unchanged', 'Published', 'Rejected', 'Errored', 'Reserved', 'Cost', 'Note'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+              <thead><tr>{['Started', 'Status', 'Batch', 'Considered', 'Submitted', 'Unchanged', 'Published', 'Rejected', 'Errored', 'Reserved', 'Cost', 'Note'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {data.runs.length === 0 && <tr><td className={td} colSpan={11}>No runs yet</td></tr>}
+                {data.runs.length === 0 && <tr><td className={td} colSpan={12}>No runs yet</td></tr>}
                 {data.runs.map((r: any) => (
                   <tr key={r.id}>
                     <td className={td}>{fmtDate(r.started_at)}</td>
                     <td className={td}><StatusPill status={r.status === 'ended' ? 'ok' : r.status === 'failed' ? 'down' : 'degraded'} label={r.status} /></td>
                     <td className={`${td} font-mono text-[11px]`}>{r.batch_id || '—'}</td>
+                    <td className={td}>{fmtInt(r.considered)}</td>
                     <td className={td}>{fmtInt(r.submitted)}</td>
                     <td className={td}>{fmtInt(r.unchanged)}</td>
                     <td className={td}>{fmtInt(r.published)}</td>
@@ -164,7 +165,10 @@ function BriefsCard() {
                     <td className={td}>{fmtInt(r.errored)}</td>
                     <td className={td}>{fmtUsd(r.reserved_usd, 4)}</td>
                     <td className={td}>{fmtUsd(r.cost_usd, 4)}</td>
-                    <td className={`${td} whitespace-normal text-slate-500`}>{r.note || ''}</td>
+                    <td className={`${td} whitespace-normal text-slate-500`}>
+                      {r.note || ''}
+                      {skipSummary(r.skip_reasons) && <span className="block text-[11px]">Skipped: {skipSummary(r.skip_reasons)}</span>}
+                    </td>
                   </tr>
                 ))}
               </tbody>

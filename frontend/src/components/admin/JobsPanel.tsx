@@ -9,7 +9,7 @@
 import { useState } from 'react'
 import { Play } from 'lucide-react'
 import { Card, CardSkeleton, ErrorBox, Note, TableWrap, td, th, useAdminQuery } from '@/components/admin/AdminUI'
-import { adminPost, fmtAgo, fmtInt } from '@/lib/admin'
+import { adminPost, fmtAgo, fmtInt, skipSummary } from '@/lib/admin'
 import { cn } from '@/lib/utils'
 
 const STATE_TONE: Record<string, string> = {
@@ -136,6 +136,71 @@ export function VerificationCard() {
             </tbody>
           </TableWrap>
           <p className="mt-2 text-xs text-slate-500">{fmtInt(v.data.total)} issue{v.data.total === 1 ? '' : 's'} in this run{severity ? ` (${severity})` : ''}.</p>
+        </>
+      )}
+    </Card>
+  )
+}
+
+const BUCKET_TONE: Record<string, string> = {
+  '<=45d': 'text-emerald-700 dark:text-emerald-400',
+  '46-100d': 'text-slate-700 dark:text-slate-200',
+  '101-135d': 'text-amber-700 dark:text-amber-400',
+  '>135d': 'text-red-600 dark:text-red-400',
+  none: 'text-red-600 dark:text-red-400',
+}
+
+/** How old the newest stored SEC filing is across the stock-page universe, the worst
+ *  tickers with the refresh job's reason (GET /admin/data/statements), and the last
+ *  AI brief run's skip reasons. Read from the database only. */
+export function StatementFreshnessCard() {
+  const q = useAdminQuery<any>('/data/statements', { refetchMs: 30000 })
+  const d = q.data
+  const b = d?.briefs
+  return (
+    <Card title="Financial statement freshness"
+      subtitle={d ? `${fmtInt(d.universe)} tickers · age of the newest stored 10-K/10-Q filing · refresh job runs hourly, or use Run jobs now` : 'Loading…'}>
+      {q.error && <ErrorBox error={q.error} />}
+      {!d ? <CardSkeleton rows={4} className="border-0 p-0" /> : (
+        <>
+          <dl className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {Object.entries(d.buckets || {}).map(([k, n]) => (
+              <div key={k} className="rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700">
+                <dt className="text-[11px] uppercase text-slate-500">{k === 'none' ? 'No filings' : k}</dt>
+                <dd className={cn('text-lg font-semibold tabular-nums', BUCKET_TONE[k])}>{fmtInt(n as number)}</dd>
+              </div>
+            ))}
+          </dl>
+          {Object.keys(d.refresh_states || {}).length > 0 && (
+            <p className="mb-3 text-xs text-slate-600 dark:text-slate-300">
+              Refresh job: {Object.entries(d.refresh_states).map(([k, n]) => `${k.replace(/_/g, ' ')} ${n}`).join(' · ')} · never checked {fmtInt(d.never_checked)}
+            </p>
+          )}
+          <TableWrap>
+            <thead><tr>{['Ticker', 'Newest filing', 'Age', 'Refresh', 'Reason'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+              {d.worst.length === 0 && <tr><td className={td} colSpan={5}>Nothing older than 100 days.</td></tr>}
+              {d.worst.map((w: any) => (
+                <tr key={w.symbol}>
+                  <td className={`${td} font-mono`}>{w.symbol}</td>
+                  <td className={td}>{w.newest_filed ?? '—'}</td>
+                  <td className={cn(td, 'tabular-nums', BUCKET_TONE[w.bucket])}>{w.age_days == null ? 'none' : `${w.age_days} d`}</td>
+                  <td className={td}>{w.refresh_status ? w.refresh_status.replace(/_/g, ' ') : 'not checked'}</td>
+                  <td className={`${td} max-w-[420px] whitespace-normal text-[11px] text-slate-500`}>{w.reason || ''}</td>
+                </tr>
+              ))}
+            </tbody>
+          </TableWrap>
+          <p className="mt-2 text-xs text-slate-500">
+            Showing {fmtInt(d.worst.length)} of {fmtInt(d.worst_total)} tickers older than 100 days or without filings. Foreign filers (20-F / 40-F) are listed with their reason and are not retried for 90 days.
+          </p>
+          {b && (
+            <p className="mt-3 text-xs text-slate-600 dark:text-slate-300">
+              Last AI brief run #{b.id} <b>{b.status}</b> {fmtAgo(b.finished_at || b.started_at)}: {fmtInt(b.considered)} considered, {fmtInt(b.submitted)} submitted
+              {skipSummary(b.skip_reasons) ? ` · skipped: ${skipSummary(b.skip_reasons)}` : ''}{b.note ? ` · ${b.note}` : ''}
+            </p>
+          )}
+          <Note>Read from the database only (no SEC calls). Companies SEC lists a newer filing for are synced by the refresh job; &quot;sec lag&quot; means SEC&apos;s API has not published that filing&apos;s facts yet.</Note>
         </>
       )}
     </Card>

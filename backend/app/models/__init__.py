@@ -54,7 +54,7 @@ from app.models.exchange_ranked_symbol import ExchangeRankedSymbol
 from app.models.model_index import ModelIndexSnapshot, BasketHolding, FactorScoreHistory
 
 # SEC EDGAR financial data
-from app.models.edgar import CompanyEDGAR, FinancialStatement
+from app.models.edgar import CompanyEDGAR, FinancialStatement, StatementRefreshState
 
 # Paid-AI usage accounting + deterministic result cache (app.services.ai_guard)
 from app.models.ai_usage import AIUsageEvent, AIResultCache

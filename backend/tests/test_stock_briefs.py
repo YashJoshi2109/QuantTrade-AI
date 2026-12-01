@@ -7,7 +7,7 @@ submitted requests and returns recorded outputs.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +18,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.database import Base
+from app.models.quote_snapshot import QuoteSnapshot
 from app.models.stock_brief import StockBrief, StockBriefRun
 from app.services import ai_guard, stock_briefs as sb
 from app.services.copilot.models import (FilingChunkFact, FundamentalsFact, NewsFact, QuoteFact,
@@ -115,7 +116,7 @@ def registry(t: str = "AAPL") -> FactRegistry:
 @pytest.fixture
 def db():
     eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    Base.metadata.create_all(eng, tables=[StockBrief.__table__, StockBriefRun.__table__])
+    Base.metadata.create_all(eng, tables=[StockBrief.__table__, StockBriefRun.__table__, QuoteSnapshot.__table__])
     s = sessionmaker(bind=eng)()
     yield s
     s.close()
@@ -435,3 +436,410 @@ def test_pipeline_status_says_when_the_next_run_is(monkeypatch):
     assert mon_before["next_run_at"] == "2026-11-30T22:30:00+00:00"
     fri_after = sb.pipeline_status(now=datetime(2026, 12, 4, 23, 0, tzinfo=timezone.utc))
     assert fri_after["next_run_at"] == "2026-12-07T22:30:00+00:00"
+
+
+# ── resilience: a run never stays "building", quotes fall back, skips are counted ──
+
+def _run(db, **kw):
+    r = StockBriefRun(model="claude-haiku-5-5", budget_usd=1.0, **kw)
+    db.add(r)
+    db.commit()
+    return r
+
+
+@pytest.mark.asyncio
+async def test_exception_in_build_marks_run_failed_with_note(db, on, monkeypatch):
+    def boom(params):
+        raise RuntimeError("estimator exploded")
+    monkeypatch.setattr(sb, "estimate_request", boom)
+    res = await submit(db, client_with({}), ["AAPL"])
+    assert res["status"] == "failed"
+    run = db.query(StockBriefRun).one()
+    assert run.status == "failed" and run.finished_at is not None
+    assert "RuntimeError" in run.note and "estimator exploded" in run.note and len(run.note) <= 600
+
+
+@pytest.mark.asyncio
+async def test_exception_after_reservation_releases_it(db, on, monkeypatch):
+    def boom(f):
+        raise ValueError("cannot serialise")
+    monkeypatch.setattr(sb, "fact_to_json", boom)
+    res = await submit(db, client_with({}), ["AAPL"])
+    assert res["status"] == "failed"
+    assert ai_guard.global_summary()["system_spent_usd"] == 0
+    assert db.query(StockBriefRun).one().status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_progress_is_committed_per_chunk(db, on, monkeypatch):
+    seen = []
+    real_commit = db.commit
+
+    def commit():
+        run = db.query(StockBriefRun).first()
+        seen.append(run.symbols_considered if run is not None else None)
+        real_commit()
+    monkeypatch.setattr(db, "commit", commit)
+    syms = [f"S{i}" for i in range(20)]
+    await submit(db, client_with({}), syms)
+    assert any(n and 0 < n < 20 for n in seen), seen        # a mid-build commit saw partial progress
+    assert db.query(StockBriefRun).one().symbols_considered == 20
+
+
+def _building(db, heartbeat_ago=None, started_ago=timedelta(minutes=1)):
+    run = _run(db, status="building")
+    run.started_at = datetime.now(timezone.utc) - started_ago
+    run.note = sb._compose_note("building", {}, datetime.now(timezone.utc) - heartbeat_ago if heartbeat_ago else None)
+    db.commit()
+    return run
+
+
+def test_only_runs_without_a_recent_heartbeat_are_reaped(db):
+    dead = _building(db, heartbeat_ago=sb.BUILD_HEARTBEAT_STALE + timedelta(minutes=5), started_ago=timedelta(hours=1))
+    never = _building(db, heartbeat_ago=None, started_ago=timedelta(hours=1))        # no heartbeat: started_at counts
+    live = _building(db, heartbeat_ago=timedelta(minutes=1), started_ago=timedelta(hours=3))   # long build, fresh heartbeat
+    assert sb.reap_abandoned_runs(db) == 2
+    for r in (dead, never, live):
+        db.refresh(r)
+    assert dead.status == never.status == "failed" and dead.finished_at is not None and "abandoned" in dead.note
+    assert live.status == "building"           # a live build in another process is left alone
+
+
+def test_reaping_errors_queued_rows_and_names_the_possible_batch(db):
+    dead = _building(db, heartbeat_ago=timedelta(hours=1), started_ago=timedelta(hours=2))
+    db.add(StockBrief(symbol="AAPL", run_id=dead.id, status="pending", as_of=datetime.now(timezone.utc),
+                      model="m", input_hash="h", facts_json=[{"id": "x"}]))
+    db.commit()
+    sb.reap_abandoned_runs(db)
+    db.refresh(dead)
+    assert "may exist at Anthropic" in dead.note and "brief-" in dead.note
+    assert db.query(StockBrief).one().status == "errored"
+
+
+@pytest.mark.asyncio
+async def test_submit_and_collect_reap_stuck_runs_and_do_not_overlap_live_build(db, on):
+    stuck = _building(db, heartbeat_ago=timedelta(hours=3), started_ago=timedelta(hours=3))
+    cli = client_with({})
+    res = await submit(db, cli, ["AAPL"])
+    assert res["status"] == "submitted"
+    db.refresh(stuck)
+    assert stuck.status == "failed"
+    stuck2 = _building(db, heartbeat_ago=timedelta(hours=3), started_ago=timedelta(hours=3))
+    await sb.collect_results(db, client=cli)
+    db.refresh(stuck2)
+    assert stuck2.status == "failed"
+    _building(db, heartbeat_ago=timedelta(minutes=2), started_ago=timedelta(hours=3))
+    assert (await submit(db, client_with({}), ["MSFT"]))["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_a_reaped_build_stops_and_submits_nothing(db, on):
+    class Reaper(FakeSources):
+        async def quote(self, t):
+            run = db.query(StockBriefRun).one()
+            run.status, run.finished_at = "failed", datetime.now(timezone.utc)      # reaped by another process
+            db.commit()
+            return await super().quote(t)
+    cli = client_with({})
+    res = await submit(db, cli, ["AAPL", "MSFT"], sources=Reaper())
+    assert res["status"] == "aborted"
+    assert cli.messages.batches.created == []
+    assert db.query(StockBriefRun).one().status == "failed"        # not overwritten
+    assert db.query(StockBrief).count() == 0
+    assert ai_guard.global_summary()["system_spent_usd"] == 0
+
+
+def test_heartbeat_is_written_at_each_chunk_and_survives_in_the_note(db):
+    run = _run(db, status="building")
+    run.note = sb._compose_note("building: 8 of 20", {"no_quote": 2}, datetime(2026, 12, 1, 22, 31, tzinfo=timezone.utc))
+    assert sb.heartbeat_of(run.note) == datetime(2026, 12, 1, 22, 31, tzinfo=timezone.utc)
+    assert sb.skip_reasons(run.note) == {"no_quote": 2} and sb.note_text(run.note) == "building: 8 of 20"
+
+
+class _NoQuoteSources(FakeSources):
+    def __init__(self, missing=(), flaky=()):
+        super().__init__()
+        self.missing, self.flaky, self.calls = set(missing), set(flaky), {}
+
+    async def quote(self, t):
+        self.calls[t] = self.calls.get(t, 0) + 1
+        if t in self.missing or (t in self.flaky and self.calls[t] == 1):
+            return None
+        return await super().quote(t)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    async def instant(_):
+        return None
+    monkeypatch.setattr(sb.asyncio, "sleep", instant)
+
+
+def _snapshot(db, sym, fetched_ago_h=2.0, price=234.56):
+    now = datetime.now(timezone.utc)
+    db.add(QuoteSnapshot(symbol=sym, fetched_at=now - timedelta(hours=fetched_ago_h), ttl_seconds=600,
+                         data_source="yfinance",
+                         payload={"price": price, "change_percent": 1.25, "previous_close": 231.66,
+                                  "market_time": (now - timedelta(hours=fetched_ago_h)).isoformat(),
+                                  "data_source": "yfinance"}))
+    db.commit()
+
+
+@pytest.mark.asyncio
+async def test_missing_quote_is_retried_once_before_giving_up(db, on, no_sleep):
+    src = _NoQuoteSources(flaky={"AAPL"})
+    res = await submit(db, client_with({}), ["AAPL"], sources=src, quote_fallback=lambda s: None)
+    assert res["status"] == "submitted" and src.calls["AAPL"] == 2
+
+
+@pytest.mark.asyncio
+async def test_stored_quote_fallback_keeps_the_stock_with_its_real_time(db, on, no_sleep):
+    _snapshot(db, "AAPL", fetched_ago_h=3.0)
+    src = _NoQuoteSources(missing={"AAPL"})
+    res = await submit(db, client_with({}), ["AAPL"], sources=src,
+                       quote_fallback=lambda s: sb.stored_quote_fact(s, db=db))
+    assert res["status"] == "submitted"
+    row = db.query(StockBrief).one()
+    q = next(f for f in row.facts_json if f.get("kind") == "quote")
+    assert q["id"] == "quote:AAPL" and q["price"] == 234.56
+    as_of = datetime.fromisoformat(q["as_of"])
+    assert abs((datetime.now(timezone.utc) - as_of).total_seconds() - 3 * 3600) < 120      # real time, not "now"
+    assert "stored" in q["freshness_note"].lower()
+
+
+@pytest.mark.asyncio
+async def test_stale_stored_quote_is_not_used(db, on, no_sleep):
+    _snapshot(db, "AAPL", fetched_ago_h=sb.QUOTE_FALLBACK_MAX_AGE_H + 2)
+    assert sb.stored_quote_fact("AAPL", db=db) is None
+    res = await submit(db, client_with({}), ["AAPL"], sources=_NoQuoteSources(missing={"AAPL"}),
+                       quote_fallback=lambda s: sb.stored_quote_fact(s, db=db))
+    assert res["status"] == "skipped"
+    run = db.query(StockBriefRun).one()
+    assert sb.skip_reasons(run.note) == {"no_quote": 1}
+
+
+@pytest.mark.asyncio
+async def test_brief_built_on_fallback_quote_validates_and_publishes(db, on, no_sleep):
+    _snapshot(db, "AAPL", fetched_ago_h=1.0, price=234.56)
+    cli = client_with({"AAPL": good_output("AAPL")})
+    res = await submit(db, cli, ["AAPL"], sources=_NoQuoteSources(missing={"AAPL"}),
+                       quote_fallback=lambda s: sb.stored_quote_fact(s, db=db))
+    assert res["status"] == "submitted"
+    await sb.collect_results(db, client=cli)
+    row = db.query(StockBrief).one()
+    assert row.status == "published", row.reject_reason
+    assert "quote:AAPL" in row.citations_json
+
+
+@pytest.mark.asyncio
+async def test_skip_reasons_are_counted_and_shown_in_admin_status(db, on, no_sleep):
+    def resolve2(sym):
+        if sym == "GONE":
+            return None
+        rt = resolve(sym)
+        if sym == "SWAP":
+            rt.identity.status = "mismatch"
+        return rt
+
+    class Sources(_NoQuoteSources):
+        async def fundamentals(self, t):
+            return None if t == "THIN" else await super().fundamentals(t)
+
+        async def statements(self, t):
+            return [] if t == "THIN" else await super().statements(t)
+
+        async def technicals(self, t):
+            return None if t == "THIN" else await super().technicals(t)
+
+        async def news(self, t):
+            if t == "BOOM":
+                raise RuntimeError("x")
+            return [] if t == "THIN" else await super().news(t)
+
+    res = await sb.submit_nightly(db, client=client_with({}), sources=Sources(missing={"NOQ", "THIN"}),
+                                  resolve=resolve2, symbols=["NOQ", "GONE", "SWAP", "THIN", "AAPL"],
+                                  public_loader=public_loader, use_pack_cache=False,
+                                  quote_fallback=lambda s: None)
+    assert res["status"] == "submitted"
+    run = db.query(StockBriefRun).one()
+    reasons = sb.skip_reasons(run.note)
+    assert reasons == {"no_quote": 2, "unresolved": 1, "identity_mismatch": 1}
+    st = sb.admin_status(db)
+    assert st["runs"][0]["skip_reasons"] == reasons
+    json.dumps(st)
+
+
+@pytest.mark.asyncio
+async def test_budget_is_counted(db, on, monkeypatch):
+    monkeypatch.setenv("STOCK_BRIEF_NIGHTLY_BUDGET_USD", "0.015")
+    monkeypatch.setattr(sb, "estimate_request", lambda params: (1000, 500, 0.01))
+    await submit(db, client_with({}), ["AAPL", "MSFT", "NVDA"])
+    reasons = sb.skip_reasons(db.query(StockBriefRun).one().note)
+    assert reasons == {"budget_reached": 2}
+
+
+# ── catch-up: a deploy during the build must not lose the night ──────────────
+
+TUE = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def _at(h, m=0, day=TUE):
+    return day.replace(hour=h, minute=m)
+
+
+def test_catchup_due_rules(db, on, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert sb.catchup_due(db, _at(21))[0] is False                      # before the slot
+    assert sb.catchup_due(db, _at(22, 35))[0] is False                  # inside the grace window
+    assert sb.catchup_due(db, _at(23, 0))[0] is True                    # slot missed
+    assert sb.catchup_due(db, datetime(2026, 12, 5, 23, 0, tzinfo=timezone.utc))[0] is False   # Saturday
+    r = _run(db, status="failed")
+    r.started_at = _at(22, 30)
+    db.commit()
+    assert sb.catchup_due(db, _at(23, 0))[0] is True                    # one failed attempt: retry
+    for st in ("failed", "failed"):
+        x = _run(db, status=st)
+        x.started_at = _at(22, 40)
+    db.commit()
+    assert sb.catchup_due(db, _at(23, 30))[0] is False                  # attempts used up
+    for x in db.query(StockBriefRun):
+        x.status = "failed"
+    db.commit()
+    done = _run(db, status="submitted")
+    done.started_at = _at(22, 30)
+    db.commit()
+    assert sb.catchup_due(db, _at(23, 0))[0] is False                   # the night was delivered
+
+
+def test_catchup_not_due_while_a_build_runs_or_when_disabled(db, on, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    b = _run(db, status="building")
+    b.started_at = _at(22, 30)
+    db.commit()
+    assert sb.catchup_due(db, _at(23, 0))[0] is False
+    monkeypatch.delenv("STOCK_BRIEFS_ENABLED")
+    assert sb.catchup_due(db, _at(23, 0))[0] is False
+
+
+def test_catchup_is_disabled_without_an_api_key(db, on, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    from app.config import settings
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", None, raising=False)
+    assert sb.catchup_due(db, _at(23, 0)) == (False, "disabled")
+
+
+class _Redis:
+    def __init__(self):
+        self.d = {}
+
+    def set(self, k, v, nx=False, px=None, ex=None):
+        if nx and k in self.d:
+            return None
+        self.d[k] = v
+        return True
+
+    def get(self, k):
+        return self.d.get(k)
+
+    def delete(self, k):
+        self.d.pop(k, None)
+
+
+def _catchup_env(db, on, monkeypatch, redis):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(sb, "_session", lambda: db)
+    monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(sb, "_now", lambda: _at(23, 0))
+    from app.services import scheduler_guard
+    monkeypatch.setattr(scheduler_guard, "sync_redis_from_env", lambda: redis)
+    calls = []
+
+    async def fake_submit(*a, **k):
+        calls.append(redis.d.get("qt:job:stock_briefs_submit"))
+        r = _run(db, status="skipped")
+        r.started_at = _at(23, 0)
+        db.commit()
+        return {"status": "skipped"}
+    monkeypatch.setattr(sb, "submit_nightly", fake_submit)
+    return calls
+
+
+def test_catchup_job_runs_once_holding_the_submit_lock(db, on, monkeypatch):
+    r = _Redis()
+    calls = _catchup_env(db, on, monkeypatch, r)
+    sb.job_catch_up()
+    sb.job_catch_up()
+    assert len(calls) == 1 and calls[0] is not None            # the submit lock was held during the build
+    assert "qt:job:stock_briefs_submit" not in r.d            # and released
+
+
+def test_catchup_cannot_overlap_the_scheduled_or_admin_submit(db, on, monkeypatch):
+    r = _Redis()
+    calls = _catchup_env(db, on, monkeypatch, r)
+    r.d["qt:job:stock_briefs_submit"] = "someone-else"         # the scheduled / admin submit is running
+    assert sb.job_catch_up()["status"] == "skipped"
+    assert calls == [] and r.d["qt:job:stock_briefs_submit"] == "someone-else"
+
+
+def test_collect_job_never_starts_a_build(db, on, monkeypatch):
+    r = _Redis()
+    calls = _catchup_env(db, on, monkeypatch, r)
+    assert sb.catchup_due(db, _at(23, 0))[0] is True              # a catch-up would be due ...
+    sb.job_collect()                                              # ... but the admin-callable collect never builds
+    assert calls == []
+    from app.services import admin_jobs
+    assert "stock_briefs_catchup" not in admin_jobs.RUNNERS
+
+
+def test_catchup_is_scheduled_as_its_own_job():
+    pytest.importorskip("apscheduler")
+    added = []
+
+    class S:
+        def add_job(self, fn, trigger, **kw):
+            added.append(kw["id"])
+    sb.schedule(S())
+    assert "stock_briefs_catchup" in added
+
+
+@pytest.mark.asyncio
+async def test_batch_created_then_crash_keeps_the_run_collectable_and_returns_submitted(db, on, monkeypatch):
+    real = db.commit
+    state = {"n": 0}
+
+    def flaky_commit():
+        run = db.query(StockBriefRun).first()
+        if run is not None and run.status == "submitted" and state["n"] == 0:
+            state["n"] = 1
+            raise RuntimeError("db hiccup")
+        real()
+    monkeypatch.setattr(db, "commit", flaky_commit)
+    cli = client_with({})
+    res = await submit(db, cli, ["AAPL"])
+    assert res["status"] == "submitted" and res["batch_id"] == "msgbatch_1"
+    monkeypatch.setattr(db, "commit", real)
+    assert db.query(StockBriefRun).one().status == "submitted"
+
+
+def test_stored_intraday_quote_read_after_the_close_is_not_called_the_close(db):
+    # Tuesday 2026-12-01: printed 14:00 ET (19:00 UTC), read 18:00 ET (23:00 UTC), after the 16:00 close
+    printed = datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc)
+    db.add(QuoteSnapshot(symbol="AAPL", fetched_at=printed, ttl_seconds=60, data_source="yfinance",
+                         payload={"price": 234.56, "change_percent": 1.25, "previous_close": 231.66,
+                                  "market_time": printed.isoformat(), "data_source": "yfinance"}))
+    db.add(QuoteSnapshot(symbol="ZERO", fetched_at=printed, ttl_seconds=60, data_source="x",
+                         payload={"price": 0.0, "market_time": printed.isoformat()}))
+    db.commit()
+    now = datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+    q = sb.stored_quote_fact("AAPL", db=db, now=now)
+    assert "2026-12-01 14:00 ET" in q.freshness_note and "stored quote snapshot" in q.freshness_note
+    assert "INTRADAY" in q.freshness_note and "never call it the close" in q.freshness_note
+    assert "regular-session close of" not in q.freshness_note and q.stale is True
+    assert q.as_of.startswith("2026-12-01T19:00")
+    assert sb.stored_quote_fact("ZERO", db=db, now=now) is None          # price must be > 0
+    # a print at the close is said to be at or after the close
+    closed = datetime(2026, 12, 1, 21, 0, tzinfo=timezone.utc)
+    db.add(QuoteSnapshot(symbol="MSFT", fetched_at=closed, ttl_seconds=60, data_source="x",
+                         payload={"price": 400.0, "previous_close": 398.0, "market_time": closed.isoformat()}))
+    db.commit()
+    assert "at or after that session's close" in sb.stored_quote_fact("MSFT", db=db, now=now).freshness_note
