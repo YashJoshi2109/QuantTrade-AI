@@ -8,7 +8,7 @@ import { rulesReport, toneText, type TechnicalInputs, type TrendLabel } from '@/
 import { CardTitle, ResearchCard } from './ResearchCard'
 import InsightsPanel from '@/components/insights/InsightsPanel'
 
-const sentimentTone = (s: TrendLabel) => (s === 'Bullish' ? 'up' : s === 'Bearish' ? 'down' : 'neutral')
+const sentimentTone = (s: TrendLabel) => (s === 'Above its moving averages' ? 'up' : s === 'Below its moving averages' ? 'down' : 'neutral')
 
 function SentimentPill({ sentiment }: { sentiment: TrendLabel }) {
   return (
@@ -64,7 +64,7 @@ export function AiSummaryCard({
         </div>
       )}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-3">
-        <p className="text-[11px] text-fg-muted">Rules-based read of {symbol} indicators. Not investment advice.</p>
+        <p className="text-[11px] text-fg-muted">Rules-based read of {symbol} indicators. Informational only, not investment advice.</p>
         {onOpenInsights && (
           <button
             type="button"

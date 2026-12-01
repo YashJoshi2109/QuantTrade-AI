@@ -170,8 +170,22 @@ const FALLBACK_NOTE: Record<string, string> = {
   invalid_output: 'Built directly from the filing data because the AI output did not pass our figure checks.',
 }
 
+/** Friendly model name for the "Written by" note; unknown ids are not shown raw. */
+export function modelDisplayName(id: string | null | undefined): string | null {
+  if (!id) return null
+  const m = id.toLowerCase()
+  const family = m.includes('opus') ? 'Opus' : m.includes('sonnet') ? 'Sonnet' : m.includes('haiku') ? 'Haiku' : m.includes('nova') ? 'Nova' : null
+  if (!family) return null
+  const ver = id.match(/(?:opus|sonnet|haiku)[-_]?(\d+)(?:[-_.](\d))?(?![\d])/i)
+  const v = ver ? `${ver[1]}${ver[2] && ver[2].length === 1 && ver[1].length === 1 ? `.${ver[2]}` : ''}` : ''
+  return `Claude ${family}${v ? ` ${v}` : ''}`.replace('Claude Nova', 'Amazon Nova')
+}
+
 export function generatorLabel(g: InsightsGenerator): { badge: string; note: string | null } {
-  if (g.kind === 'ai') return { badge: 'AI-generated', note: g.model ? `Written by ${g.model} and checked against the filing data.` : 'Checked against the filing data.' }
+  if (g.kind === 'ai') {
+    const name = modelDisplayName(g.model)
+    return { badge: 'AI-generated', note: name ? `Written by ${name} and checked against the filing data.` : 'Written by an AI model and checked against the filing data.' }
+  }
   return { badge: 'Generated from filing data', note: (g.fallback_reason && FALLBACK_NOTE[g.fallback_reason]) || null }
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { fullDoc, previewDoc, unavailableDoc } from './__fixtures__/stockInsightsEXM'
-import { generatorLabel, insightsDateLabel, parseInsights, SECTION_IDS } from './stockInsights'
+import { generatorLabel, insightsDateLabel, modelDisplayName, parseInsights, SECTION_IDS } from './stockInsights'
 import { parseBriefInsights } from './stockBrief'
 
 const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x))
@@ -60,5 +60,16 @@ describe('helpers', () => {
     expect(parseBriefInsights({ status: 'none', insights: null })).toBeNull()
     expect(parseBriefInsights({ status: 'none', insights: clone(unavailableDoc) })).toBeNull()
     expect(parseBriefInsights({ status: 'none' })).toBeNull()
+  })
+})
+
+describe('modelDisplayName', () => {
+  it('shows a friendly name and never a raw id', () => {
+    expect(modelDisplayName('claude-haiku-4-5-20251001')).toBe('Claude Haiku 4.5')
+    expect(modelDisplayName('claude-sonnet-5-5')).toBe('Claude Sonnet 5.5')
+    expect(modelDisplayName('us.anthropic.claude-sonnet-4-6-v1:0')).toContain('Claude Sonnet')
+    expect(modelDisplayName('weird-model-xyz')).toBeNull()
+    expect(modelDisplayName(null)).toBeNull()
+    expect(generatorLabel({ kind: 'ai', model: 'weird-model-xyz', generated_at: null, fallback_reason: null }).note).not.toContain('weird')
   })
 })

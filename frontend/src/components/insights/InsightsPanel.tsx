@@ -8,11 +8,14 @@
 import { useQuery } from '@tanstack/react-query'
 import { InsightsError, InsightsSkeleton, InsightsView, type InsightsHeadingLevel } from './InsightsView'
 import { fetchInsights, InsightsFetchError, type StockInsights } from '@/lib/stockInsights'
+import { getUser } from '@/lib/auth'
 
 export function useStockInsights(symbol: string | null | undefined, enabled = true) {
   const sym = (symbol || '').toUpperCase()
+  // The document differs for signed-in users, so sign-in state is part of the cache key.
+  const signedIn = !!getUser()
   return useQuery<StockInsights, InsightsFetchError>({
-    queryKey: ['stock-insights', 'v1', sym],
+    queryKey: ['stock-insights', 'v2', sym, signedIn ? 'in' : 'out'],
     queryFn: ({ signal }) => fetchInsights(sym, signal),
     enabled: !!sym && enabled,
     staleTime: 30 * 60_000,
