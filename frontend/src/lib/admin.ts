@@ -18,9 +18,12 @@ export const RANGES: { key: RangeKey; label: string }[] = [
 
 export class AdminApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  /** Structured `detail` ({ code, message, ... }) when the route sends one. */
+  detail?: { code?: string; message?: string; [k: string]: unknown }
+  constructor(status: number, message: string, detail?: AdminApiError['detail']) {
     super(message)
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -34,14 +37,20 @@ export async function adminFetch<T = any>(path: string, init?: RequestInit): Pro
   const ct = res.headers.get('content-type') || ''
   const body = ct.includes('application/json') ? await res.json().catch(() => ({})) : {}
   if (!res.ok) {
-    const detail = typeof body?.detail === 'string' ? body.detail : Array.isArray(body?.detail) ? body.detail[0]?.msg : null
-    throw new AdminApiError(res.status, detail || `Request failed (${res.status})`)
+    const raw = body?.detail
+    const structured = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : undefined
+    const detail = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw[0]?.msg : structured?.message
+    throw new AdminApiError(res.status, detail || `Request failed (${res.status})`, structured)
   }
   return body as T
 }
 
 export function adminPost<T = any>(path: string, body: unknown): Promise<T> {
   return adminFetch<T>(path, { method: 'POST', body: JSON.stringify(body) })
+}
+
+export function adminSend<T = any>(method: 'POST' | 'PUT' | 'PATCH', path: string, body?: unknown): Promise<T> {
+  return adminFetch<T>(path, { method, body: JSON.stringify(body ?? {}) })
 }
 
 // ── Formatting ───────────────────────────────────────────────────────────────
@@ -205,4 +214,5 @@ export const ADMIN_PAGES: { href: string; label: string; section: string }[] = [
   { href: '/admin/health', label: 'System Health', section: 'Platform operations' },
   { href: '/admin/data', label: 'Data Intelligence', section: 'Platform operations' },
   { href: '/admin/security', label: 'Security & Audit', section: 'Platform operations' },
+  { href: '/admin/brokerage', label: 'Brokerage', section: 'Platform operations' },
 ]

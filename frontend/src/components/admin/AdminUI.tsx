@@ -5,7 +5,7 @@
  * pills, range control, confirm-with-reason dialog, charts. Every value shown
  * comes from the backend; a missing value renders "—" with the reason.
  */
-import { createContext, ReactNode, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Area, AreaChart, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis, CartesianGrid, Legend } from 'recharts'
 import { Download, RefreshCw, X, AlertTriangle, Info } from 'lucide-react'
@@ -151,8 +151,8 @@ export function StatusPill({ status, label, tone }: { status?: string | null; la
 
 // ── Page header ──────────────────────────────────────────────────────────────
 
-export function PageHeader({ title, subtitle, page, exportData, noRange }: {
-  title: string; subtitle: string; page: string; exportData?: Record<string, unknown> | null; noRange?: boolean
+export function PageHeader({ title, subtitle, page, exportData, noRange, noExport }: {
+  title: string; subtitle: string; page: string; exportData?: Record<string, unknown> | null; noRange?: boolean; noExport?: boolean
 }) {
   const { range, setRange } = useAdminRange()
   const qc = useQueryClient()
@@ -190,7 +190,7 @@ export function PageHeader({ title, subtitle, page, exportData, noRange }: {
         <button onClick={refresh} aria-label="Refresh" className="rounded-xl border border-slate-200 bg-white p-2 text-slate-500 hover:text-slate-900 dark:border-slate-800 dark:bg-[#0c1424] dark:text-slate-400 dark:hover:text-white">
           <RefreshCw className={cn('h-4 w-4', spinning && 'animate-spin')} />
         </button>
-        <div className="relative">
+        {!noExport && <div className="relative">
           <button
             onClick={() => setMenu((m) => !m)}
             disabled={!exportData}
@@ -210,7 +210,7 @@ export function PageHeader({ title, subtitle, page, exportData, noRange }: {
               ))}
             </div>
           )}
-        </div>
+        </div>}
       </div>
     </div>
   )
@@ -396,6 +396,37 @@ export function TableWrap({ children }: { children: ReactNode }) {
 
 // ── Confirm dialog with reason ───────────────────────────────────────────────
 
+/**
+ * Dialog focus management: move focus into the dialog when it opens, keep Tab
+ * inside it, close on Escape and give focus back to whatever opened it.
+ * Attach the returned ref to the dialog panel.
+ */
+export function useDialogFocus(open: boolean, onClose: () => void, initial = '#confirm-reason') {
+  const box = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    if (!open) return
+    const opener = document.activeElement as HTMLElement | null
+    const focusables = () => Array.from(box.current?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])
+    const first = box.current?.querySelector<HTMLElement>(initial) ?? focusables()[0]
+    first?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current(); return }
+      if (e.key !== 'Tab') return
+      const items = focusables()
+      if (!items.length) return
+      const a = items[0], z = items[items.length - 1]
+      if (e.shiftKey && document.activeElement === a) { e.preventDefault(); z.focus() }
+      else if (!e.shiftKey && document.activeElement === z) { e.preventDefault(); a.focus() }
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => { document.removeEventListener('keydown', onKey, true); opener?.focus?.() }
+  }, [open, initial])
+  return box
+}
+
 export function ConfirmDialog({ open, title, description, confirmLabel, danger, onClose, onConfirm, children, extraValid = true }: {
   open: boolean; title: string; description: ReactNode; confirmLabel: string; danger?: boolean
   onClose: () => void; onConfirm: (reason: string) => Promise<void>; children?: ReactNode; extraValid?: boolean
@@ -404,11 +435,12 @@ export function ConfirmDialog({ open, title, description, confirmLabel, danger, 
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => { if (open) { setReason(''); setErr(null); setBusy(false) } }, [open])
+  const box = useDialogFocus(open, onClose)
   if (!open) return null
   const valid = reason.trim().length >= 5 && extraValid
   return (
     <div className="fixed inset-0 z-[80] flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-      <div className={cn(cardCls, 'w-full max-w-md rounded-b-none p-5 sm:rounded-2xl')}>
+      <div ref={box} className={cn(cardCls, 'w-full max-w-md rounded-b-none p-5 sm:rounded-2xl')}>
         <div className="flex items-start justify-between gap-3">
           <h3 id="confirm-title" className="text-base font-semibold text-slate-900 dark:text-white">{title}</h3>
           <button onClick={onClose} aria-label="Close" className="text-slate-400 hover:text-slate-700 dark:hover:text-white"><X className="h-4 w-4" /></button>
