@@ -98,6 +98,10 @@ services:
       - .env
     environment:
       - DEBUG=false
+      # Print the Python stack of every thread when the process dies on a fatal
+      # signal (SIGSEGV, SIGABRT...). The worker has been segfaulting in native
+      # code; without this the log shows only "Worker was sent SIGSEGV".
+      - PYTHONFAULTHANDLER=1
       - LOG_LEVEL=INFO
       # Background jobs: 1 = run them in this API container (default, "embedded").
       # SCHEDULER_MODE=separate (deploy.yml) sets API_RUN_BACKGROUND_JOBS=0 and starts
