@@ -486,45 +486,74 @@ async def test_progress_is_committed_per_chunk(db, on, monkeypatch):
     assert db.query(StockBriefRun).one().symbols_considered == 20
 
 
-def test_abandoned_building_runs_are_failed(db, monkeypatch):
-    monkeypatch.setattr(sb, "_PROCESS_STARTED", datetime.now(timezone.utc) - timedelta(hours=1))
-    old = _run(db, status="building")
-    old.started_at = datetime.now(timezone.utc) - sb.BUILD_ABANDON_AFTER - timedelta(minutes=5)
-    fresh = _run(db, status="building")
+def _building(db, heartbeat_ago=None, started_ago=timedelta(minutes=1)):
+    run = _run(db, status="building")
+    run.started_at = datetime.now(timezone.utc) - started_ago
+    run.note = sb._compose_note("building", {}, datetime.now(timezone.utc) - heartbeat_ago if heartbeat_ago else None)
     db.commit()
-    assert sb.reap_abandoned_runs(db) == 1
-    db.refresh(old), db.refresh(fresh)
-    assert old.status == "failed" and old.finished_at is not None and "abandoned" in old.note
-    assert fresh.status == "building"
-    # a run that began before this process started belongs to a dead process
-    fresh.started_at = sb._PROCESS_STARTED - timedelta(minutes=1)   # older than the (patched) process start
+    return run
+
+
+def test_only_runs_without_a_recent_heartbeat_are_reaped(db):
+    dead = _building(db, heartbeat_ago=sb.BUILD_HEARTBEAT_STALE + timedelta(minutes=5), started_ago=timedelta(hours=1))
+    never = _building(db, heartbeat_ago=None, started_ago=timedelta(hours=1))        # no heartbeat: started_at counts
+    live = _building(db, heartbeat_ago=timedelta(minutes=1), started_ago=timedelta(hours=3))   # long build, fresh heartbeat
+    assert sb.reap_abandoned_runs(db) == 2
+    for r in (dead, never, live):
+        db.refresh(r)
+    assert dead.status == never.status == "failed" and dead.finished_at is not None and "abandoned" in dead.note
+    assert live.status == "building"           # a live build in another process is left alone
+
+
+def test_reaping_errors_queued_rows_and_names_the_possible_batch(db):
+    dead = _building(db, heartbeat_ago=timedelta(hours=1), started_ago=timedelta(hours=2))
+    db.add(StockBrief(symbol="AAPL", run_id=dead.id, status="pending", as_of=datetime.now(timezone.utc),
+                      model="m", input_hash="h", facts_json=[{"id": "x"}]))
     db.commit()
-    assert sb.reap_abandoned_runs(db) == 1
-    db.refresh(fresh)
-    assert fresh.status == "failed"
+    sb.reap_abandoned_runs(db)
+    db.refresh(dead)
+    assert "may exist at Anthropic" in dead.note and "brief-" in dead.note
+    assert db.query(StockBrief).one().status == "errored"
 
 
 @pytest.mark.asyncio
-async def test_submit_and_collect_reap_stuck_runs_and_do_not_overlap_live_build(db, on, monkeypatch):
-    monkeypatch.setattr(sb, "_PROCESS_STARTED", datetime.now(timezone.utc) - timedelta(hours=1))
-    stuck = _run(db, status="building")
-    stuck.started_at = datetime.now(timezone.utc) - timedelta(hours=3)
-    db.commit()
+async def test_submit_and_collect_reap_stuck_runs_and_do_not_overlap_live_build(db, on):
+    stuck = _building(db, heartbeat_ago=timedelta(hours=3), started_ago=timedelta(hours=3))
     cli = client_with({})
     res = await submit(db, cli, ["AAPL"])
     assert res["status"] == "submitted"
     db.refresh(stuck)
     assert stuck.status == "failed"
-    stuck2 = _run(db, status="building")
-    stuck2.started_at = datetime.now(timezone.utc) - timedelta(hours=3)
-    db.commit()
+    stuck2 = _building(db, heartbeat_ago=timedelta(hours=3), started_ago=timedelta(hours=3))
     await sb.collect_results(db, client=cli)
     db.refresh(stuck2)
     assert stuck2.status == "failed"
-    live = _run(db, status="building")
-    live.started_at = datetime.now(timezone.utc) - timedelta(minutes=2)
-    db.commit()
+    _building(db, heartbeat_ago=timedelta(minutes=2), started_ago=timedelta(hours=3))
     assert (await submit(db, client_with({}), ["MSFT"]))["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_a_reaped_build_stops_and_submits_nothing(db, on):
+    class Reaper(FakeSources):
+        async def quote(self, t):
+            run = db.query(StockBriefRun).one()
+            run.status, run.finished_at = "failed", datetime.now(timezone.utc)      # reaped by another process
+            db.commit()
+            return await super().quote(t)
+    cli = client_with({})
+    res = await submit(db, cli, ["AAPL", "MSFT"], sources=Reaper())
+    assert res["status"] == "aborted"
+    assert cli.messages.batches.created == []
+    assert db.query(StockBriefRun).one().status == "failed"        # not overwritten
+    assert db.query(StockBrief).count() == 0
+    assert ai_guard.global_summary()["system_spent_usd"] == 0
+
+
+def test_heartbeat_is_written_at_each_chunk_and_survives_in_the_note(db):
+    run = _run(db, status="building")
+    run.note = sb._compose_note("building: 8 of 20", {"no_quote": 2}, datetime(2026, 12, 1, 22, 31, tzinfo=timezone.utc))
+    assert sb.heartbeat_of(run.note) == datetime(2026, 12, 1, 22, 31, tzinfo=timezone.utc)
+    assert sb.skip_reasons(run.note) == {"no_quote": 2} and sb.note_text(run.note) == "building: 8 of 20"
 
 
 class _NoQuoteSources(FakeSources):
@@ -692,20 +721,125 @@ def test_catchup_not_due_while_a_build_runs_or_when_disabled(db, on, monkeypatch
     assert sb.catchup_due(db, _at(23, 0))[0] is False
 
 
-def test_collect_job_runs_catchup_once(db, on, monkeypatch):
+def test_catchup_is_disabled_without_an_api_key(db, on, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    from app.config import settings
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", None, raising=False)
+    assert sb.catchup_due(db, _at(23, 0)) == (False, "disabled")
+
+
+class _Redis:
+    def __init__(self):
+        self.d = {}
+
+    def set(self, k, v, nx=False, px=None, ex=None):
+        if nx and k in self.d:
+            return None
+        self.d[k] = v
+        return True
+
+    def get(self, k):
+        return self.d.get(k)
+
+    def delete(self, k):
+        self.d.pop(k, None)
+
+
+def _catchup_env(db, on, monkeypatch, redis):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     monkeypatch.setattr(sb, "_session", lambda: db)
     monkeypatch.setattr(db, "close", lambda: None)
     monkeypatch.setattr(sb, "_now", lambda: _at(23, 0))
+    from app.services import scheduler_guard
+    monkeypatch.setattr(scheduler_guard, "sync_redis_from_env", lambda: redis)
     calls = []
 
     async def fake_submit(*a, **k):
-        calls.append(1)
+        calls.append(redis.d.get("qt:job:stock_briefs_submit"))
         r = _run(db, status="skipped")
         r.started_at = _at(23, 0)
         db.commit()
-        return {"status": "submitted"}
+        return {"status": "skipped"}
     monkeypatch.setattr(sb, "submit_nightly", fake_submit)
-    sb.job_collect()
-    sb.job_collect()
-    assert len(calls) == 1
+    return calls
+
+
+def test_catchup_job_runs_once_holding_the_submit_lock(db, on, monkeypatch):
+    r = _Redis()
+    calls = _catchup_env(db, on, monkeypatch, r)
+    sb.job_catch_up()
+    sb.job_catch_up()
+    assert len(calls) == 1 and calls[0] is not None            # the submit lock was held during the build
+    assert "qt:job:stock_briefs_submit" not in r.d            # and released
+
+
+def test_catchup_cannot_overlap_the_scheduled_or_admin_submit(db, on, monkeypatch):
+    r = _Redis()
+    calls = _catchup_env(db, on, monkeypatch, r)
+    r.d["qt:job:stock_briefs_submit"] = "someone-else"         # the scheduled / admin submit is running
+    assert sb.job_catch_up()["status"] == "skipped"
+    assert calls == [] and r.d["qt:job:stock_briefs_submit"] == "someone-else"
+
+
+def test_collect_job_never_starts_a_build(db, on, monkeypatch):
+    r = _Redis()
+    calls = _catchup_env(db, on, monkeypatch, r)
+    assert sb.catchup_due(db, _at(23, 0))[0] is True              # a catch-up would be due ...
+    sb.job_collect()                                              # ... but the admin-callable collect never builds
+    assert calls == []
+    from app.services import admin_jobs
+    assert "stock_briefs_catchup" not in admin_jobs.RUNNERS
+
+
+def test_catchup_is_scheduled_as_its_own_job():
+    pytest.importorskip("apscheduler")
+    added = []
+
+    class S:
+        def add_job(self, fn, trigger, **kw):
+            added.append(kw["id"])
+    sb.schedule(S())
+    assert "stock_briefs_catchup" in added
+
+
+@pytest.mark.asyncio
+async def test_batch_created_then_crash_keeps_the_run_collectable_and_returns_submitted(db, on, monkeypatch):
+    real = db.commit
+    state = {"n": 0}
+
+    def flaky_commit():
+        run = db.query(StockBriefRun).first()
+        if run is not None and run.status == "submitted" and state["n"] == 0:
+            state["n"] = 1
+            raise RuntimeError("db hiccup")
+        real()
+    monkeypatch.setattr(db, "commit", flaky_commit)
+    cli = client_with({})
+    res = await submit(db, cli, ["AAPL"])
+    assert res["status"] == "submitted" and res["batch_id"] == "msgbatch_1"
+    monkeypatch.setattr(db, "commit", real)
+    assert db.query(StockBriefRun).one().status == "submitted"
+
+
+def test_stored_intraday_quote_read_after_the_close_is_not_called_the_close(db):
+    # Tuesday 2026-12-01: printed 14:00 ET (19:00 UTC), read 18:00 ET (23:00 UTC), after the 16:00 close
+    printed = datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc)
+    db.add(QuoteSnapshot(symbol="AAPL", fetched_at=printed, ttl_seconds=60, data_source="yfinance",
+                         payload={"price": 234.56, "change_percent": 1.25, "previous_close": 231.66,
+                                  "market_time": printed.isoformat(), "data_source": "yfinance"}))
+    db.add(QuoteSnapshot(symbol="ZERO", fetched_at=printed, ttl_seconds=60, data_source="x",
+                         payload={"price": 0.0, "market_time": printed.isoformat()}))
+    db.commit()
+    now = datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+    q = sb.stored_quote_fact("AAPL", db=db, now=now)
+    assert "2026-12-01 14:00 ET" in q.freshness_note and "stored quote snapshot" in q.freshness_note
+    assert "INTRADAY" in q.freshness_note and "never call it the close" in q.freshness_note
+    assert "regular-session close of" not in q.freshness_note and q.stale is True
+    assert q.as_of.startswith("2026-12-01T19:00")
+    assert sb.stored_quote_fact("ZERO", db=db, now=now) is None          # price must be > 0
+    # a print at the close is said to be at or after the close
+    closed = datetime(2026, 12, 1, 21, 0, tzinfo=timezone.utc)
+    db.add(QuoteSnapshot(symbol="MSFT", fetched_at=closed, ttl_seconds=60, data_source="x",
+                         payload={"price": 400.0, "previous_close": 398.0, "market_time": closed.isoformat()}))
+    db.commit()
+    assert "at or after that session's close" in sb.stored_quote_fact("MSFT", db=db, now=now).freshness_note

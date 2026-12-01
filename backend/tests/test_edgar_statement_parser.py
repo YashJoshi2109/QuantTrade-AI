@@ -158,3 +158,126 @@ def test_rows_for_companies_that_work_today_are_unchanged(name):
     golden = json.loads((FX / f"golden_{name}_rows.json").read_text())
     now = sec.parse_financials(load(f"facts_{name}"), "0000000001", 1, name.upper())
     assert json.loads(json.dumps(now, sort_keys=True)) == golden
+
+
+# ── review round: the merge is strict, off by default, and never changes the issuer's own values ──
+
+def issuer_values(facts):
+    return {(t, u, e.get("start"), e.get("end"), e.get("accn")): e["val"] for t, u, e in sec._usgaap_entries(facts)}
+
+
+def test_merge_is_off_unless_the_setting_is_on(monkeypatch):
+    monkeypatch.delenv("STATEMENT_COREGISTRANT_MERGE", raising=False)
+    assert sec.coregistrant_merge_enabled() is False
+    for v in ("", "  ", "0", "no", "off"):
+        monkeypatch.setenv("STATEMENT_COREGISTRANT_MERGE", v)
+        assert sec.coregistrant_merge_enabled() is False
+    for v in ("1", "true", " YES ", "on"):
+        monkeypatch.setenv("STATEMENT_COREGISTRANT_MERGE", v)
+        assert sec.coregistrant_merge_enabled() is True
+
+
+def test_merge_adds_only_newer_periods_and_never_changes_an_existing_value():
+    before = issuer_values(load("facts_nee"))
+    facts, m = merged("nee", "facts_nee_coreg_fpl", "0000753308", coreg_cik="0000037634")
+    assert m and all(x["anchors"] >= sec.MIN_ANCHORS for x in m)
+    after = issuer_values(facts)
+    assert all(after[k] == v for k, v in before.items())            # nothing of the issuer's was touched
+    for (t, u, start, end, accn) in set(after) - set(before):
+        assert end > "2026-03-31"                                    # only periods newer than the issuer's newest
+
+
+def test_a_subsidiary_that_matches_revenue_and_assets_but_not_net_income_is_not_merged():
+    """An operating partnership or utility subsidiary shares revenue, assets and cash flow
+    with its parent; net income and EPS differ. Zero differences on anchors are required."""
+    facts = load("facts_nee")
+    before = copy.deepcopy(facts)
+    co = load("facts_nee_coreg_fpl")
+    changed = 0
+    for tag in ("NetIncomeLoss", "EarningsPerShareBasic", "EarningsPerShareDiluted", "ProfitLoss"):
+        for es in co["facts"]["us-gaap"].get(tag, {}).get("units", {}).values():
+            for e in es:
+                e["val"] = e["val"] * 0.8
+                changed += 1
+    assert changed > 0
+    out = sec.merge_coregistrant_facts(facts, {"filings": SUBS["NEE"]["filings"]}, "0000753308",
+                                       fetch_facts=lambda c: copy.deepcopy(co), registrants=lambda c, a: REGISTRANTS[a])
+    assert out == []
+    assert facts == before                                           # not a single stored value changed
+    assert periods(sec.parse_financials(facts, "x", 1, "NEE"))[0] == "2026-Q1"
+
+
+def test_too_few_anchors_or_zero_matches_do_not_count():
+    co = load("facts_nee_coreg_fpl")
+    only_assets = copy.deepcopy(co)
+    only_assets["facts"]["us-gaap"] = {"Assets": only_assets["facts"]["us-gaap"]["Assets"]}
+    facts = load("facts_nee")
+    assert sec.merge_coregistrant_facts(facts, {"filings": SUBS["NEE"]["filings"]}, "0000753308",
+                                        fetch_facts=lambda c: copy.deepcopy(only_assets),
+                                        registrants=lambda c, a: REGISTRANTS[a]) == []
+    zeros = copy.deepcopy(co)                                        # zero equals zero is not agreement
+    base = load("facts_nee")
+    for tag in sec._ANCHOR_TAGS:
+        for body in (zeros, base):
+            for es in body["facts"]["us-gaap"].get(tag, {}).get("units", {}).values():
+                for e in es:
+                    e["val"] = 0
+    assert sec.merge_coregistrant_facts(base, {"filings": SUBS["NEE"]["filings"]}, "0000753308",
+                                        fetch_facts=lambda c: copy.deepcopy(zeros),
+                                        registrants=lambda c, a: REGISTRANTS[a]) == []
+
+
+def test_each_co_registrant_is_downloaded_once_and_the_number_of_downloads_is_capped():
+    calls = []
+    co = load("facts_nee_coreg_fpl")
+    facts = load("facts_nee")
+    sec.merge_coregistrant_facts(facts, {"filings": SUBS["NEE"]["filings"]}, "0000753308",
+                                 fetch_facts=lambda c: calls.append(c) or copy.deepcopy(co),
+                                 registrants=lambda c, a: REGISTRANTS[a])
+    assert calls == ["0000037634"]                                    # two accessions, one download
+    calls.clear()
+    many = [f"00000000{i:02d}" for i in range(10, 20)]
+    sec.merge_coregistrant_facts(load("facts_nee"), {"filings": SUBS["NEE"]["filings"]}, "0000753308",
+                                 fetch_facts=lambda c: calls.append(c) or None, registrants=lambda c, a: many)
+    assert len(calls) == sec.MAX_COREG_FETCHES
+
+
+def facts_with(entries_10k, entries_10q, tag="Revenues"):
+    def mk(rows):
+        return [{"start": s, "end": e, "val": v, "accn": a, "fy": fy, "fp": fp, "form": f, "filed": fd}
+                for s, e, v, a, fy, fp, f, fd in rows]
+    return {"cik": 1, "facts": {"us-gaap": {tag: {"units": {"USD": mk(entries_10k + entries_10q)}}}}}
+
+
+def test_year_label_convention_is_taken_from_the_companys_own_10k():
+    """A January year end labelled by the year it starts in (FY2025 ends 2026-01-31)."""
+    f = facts_with(
+        [("2025-02-01", "2026-01-31", 400, "a1", 2025, "FY", "10-K", "2026-03-20")],
+        [("2026-02-01", "2026-05-02", 90, "a2", 2026, "FY", "10-Q", "2026-06-05")])        # fp wrongly "FY"
+    r = {x["period_end_date"]: x for x in sec.parse_financials(f, "1", 1, "X")}
+    assert r["2026-05-02"]["period"] == "2026-Q1" and r["2026-05-02"]["fiscal_year"] == 2026
+    assert r["2026-01-31"]["period"] == "2025-FY"
+
+
+def test_a_period_lost_to_a_label_collision_is_logged_and_reported(caplog):
+    f = facts_with([], [("2025-01-01", "2025-03-31", 80, "a1", 2025, "Q1", "10-Q", "2025-05-01"),
+                        ("2026-01-01", "2026-03-31", 90, "a2", 2025, "Q1", "10-Q", "2026-05-01")])   # no 10-K: no fix possible
+    with caplog.at_level("WARNING"):
+        rs = sec.parse_financials(f, "1", 1, "X")
+    assert periods(rs) == ["2025-Q1"]
+    assert f["_dropped_periods"] == [{"period_end_date": "2026-03-31", "label": "2025-Q1", "kept": "2025-03-31"}]
+    assert "dropped" in caplog.text
+
+
+def test_ttwo_december_quarter_mislabelled_q2_by_sec_gets_its_own_label():
+    """The one TTWO row whose label changes (M9). Take-Two's FY ends 31 March. SEC's companyfacts has the
+    quarter ended 2021-12-31 (10-Q filed 2022-02-08) as fy 2022 / fp Q2, the same label as the quarter ended
+    2021-09-30 (filed 2021-11-04). Before: whichever came first kept '2022-Q2' and the 2021-12-31 quarter was
+    DROPPED. Now: 2021-09-30 keeps '2022-Q2' and 2021-12-31 becomes '2022-Q3' (December is 9 months after a March
+    year end), so a previously dropped quarter appears; it falls inside the newest-20 window as the oldest row."""
+    f = facts_with(
+        [("2021-04-01", "2022-03-31", 3500, "k", 2022, "FY", "10-K", "2022-05-17")],
+        [("2021-07-01", "2021-09-30", 800, "q2", 2022, "Q2", "10-Q", "2021-11-04"),
+         ("2021-10-01", "2021-12-31", 900, "q3", 2022, "Q2", "10-Q", "2022-02-08")])
+    r = {x["period_end_date"]: x["period"] for x in sec.parse_financials(f, "1", 1, "TTWO")}
+    assert r == {"2022-03-31": "2022-FY", "2021-09-30": "2022-Q2", "2021-12-31": "2022-Q3"}

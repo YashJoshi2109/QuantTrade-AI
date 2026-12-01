@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone, timedelta
@@ -11,6 +12,8 @@ from typing import Optional
 
 import requests
 from sqlalchemy.orm import Session
+
+from app.services import sec_http
 
 logger = logging.getLogger(__name__)
 
@@ -23,31 +26,54 @@ _CIK_CACHE_TS: float = 0.0
 
 # ── CIK lookup ────────────────────────────────────────────────────────
 
-def get_cik(ticker: str) -> Optional[str]:
-    """Return zero-padded 10-digit CIK for ticker, or None if not found.
-    Uses SEC's bulk ticker JSON (cached in memory 4 hours).
-    """
-    global _CIK_CACHE, _CIK_CACHE_TS
+class CikMapUnavailable(Exception):
+    """SEC's ticker-to-CIK map could not be loaded (not the same as "no such ticker")."""
+
+
+_CIK_FAIL_TS: float = 0.0
+_CIK_RETRY_S = 300.0      # after a failed load, do not hit SEC again for this long
+
+
+def get_cik_strict(ticker: str) -> Optional[str]:
+    """Zero-padded 10-digit CIK for ticker, None when SEC's map has no such ticker.
+    Raises CikMapUnavailable when the map itself could not be loaded, so callers can
+    tell a transient SEC failure from an unknown ticker. A failed load is not retried
+    for _CIK_RETRY_S, so a run does not refetch the map for every ticker."""
+    global _CIK_CACHE, _CIK_CACHE_TS, _CIK_FAIL_TS
     ticker = ticker.upper().replace(".", "-")  # BRK-B handling
     if _CIK_CACHE and (time.time() - _CIK_CACHE_TS) < 14400:
         return _CIK_CACHE.get(ticker)
-
+    if time.time() - _CIK_FAIL_TS < _CIK_RETRY_S and not _CIK_CACHE:
+        raise CikMapUnavailable("SEC ticker map load failed recently")
     try:
-        resp = requests.get(
-            "https://www.sec.gov/files/company_tickers.json",
-            headers=SEC_HEADERS, timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        raw = sec_http.get_bytes("https://www.sec.gov/files/company_tickers.json", SEC_HEADERS, timeout=15,
+                                 max_bytes=20 << 20)
+        data = json.loads(raw)
         _CIK_CACHE = {
             v["ticker"].upper(): str(v["cik_str"]).zfill(10)
             for v in data.values()
         }
         _CIK_CACHE_TS = time.time()
+        _CIK_FAIL_TS = 0.0
         logger.info("Loaded %d CIK mappings from SEC", len(_CIK_CACHE))
+    except sec_http.SecBlocked:
+        raise
     except Exception as e:
-        logger.warning("CIK fetch failed: %s", e)
+        _CIK_FAIL_TS = time.time()
+        logger.warning("CIK fetch failed: %s", type(e).__name__)
+        if not _CIK_CACHE:
+            raise CikMapUnavailable(type(e).__name__) from e
     return _CIK_CACHE.get(ticker)
+
+
+def get_cik(ticker: str) -> Optional[str]:
+    """Like get_cik_strict, but None for both "unknown" and "map unavailable"."""
+    try:
+        return get_cik_strict(ticker)
+    except CikMapUnavailable:
+        return None
+    except sec_http.SecBlocked:
+        return None
 
 
 # ── S3 caching helpers ─────────────────────────────────────────────────
@@ -104,33 +130,46 @@ def _is_stale(data: dict, max_age_hours: float) -> bool:
 
 # ── Company facts (XBRL) ───────────────────────────────────────────────
 
-def get_company_facts(cik: str, force_refresh: bool = False) -> Optional[dict]:
-    """Fetch company facts JSON from EDGAR (S3-cached 24h)."""
+#: Largest companyfacts download accepted (decoded bytes). Measured 2026-12-01: the biggest of
+#: 12 filers fetched (Citigroup) is 9.1 MB; JPM/BAC were not measured (the research page comment
+#: says "tens of MB"). 40 MiB is ~4x the largest measured; a larger file is skipped, not parsed.
+MAX_FACTS_BYTES = 40 << 20
+
+
+def get_company_facts(cik: str, force_refresh: bool = False, *, newer_than: Optional[str] = None,
+                      max_bytes: int = MAX_FACTS_BYTES, strict: bool = False) -> Optional[dict]:
+    """Fetch company facts JSON from EDGAR (S3-cached 24h). ``newer_than`` (YYYY-MM-DD):
+    a cached copy is reused only if it was cached after that date, i.e. it can contain a
+    filing made on that date; otherwise SEC is asked again. ``strict``: raise SecBlocked
+    (403/429 or open circuit) instead of returning None."""
     s3_key = f"edgar/company_facts/{cik}.json"
 
     if not force_refresh:
         cached = _s3_get(s3_key)
         if cached and not _is_stale(cached, max_age_hours=24):
-            return cached
+            if newer_than is None or str(cached.get("_cached_at", ""))[:10] > newer_than:
+                return cached
 
-    time.sleep(0.12)  # SEC rate limit: max 10 req/sec
     try:
-        resp = requests.get(
-            f"{EDGAR_BASE}/api/xbrl/companyfacts/CIK{cik}.json",
-            headers=SEC_HEADERS, timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        data = json.loads(sec_http.get_bytes(f"{EDGAR_BASE}/api/xbrl/companyfacts/CIK{cik}.json",
+                                             SEC_HEADERS, timeout=30, max_bytes=max_bytes))
         data["_cached_at"] = datetime.now(timezone.utc).isoformat()
         _s3_put(s3_key, data)
         return data
+    except sec_http.SecBlocked:
+        if strict:
+            raise
+        return None
+    except sec_http.SecTooLarge as e:
+        logger.warning("Company facts for CIK %s skipped: %s", cik, e)
+        return None
     except Exception as e:
-        logger.warning("Company facts fetch failed for CIK %s: %s", cik, e)
+        logger.warning("Company facts fetch failed for CIK %s: %s", cik, type(e).__name__)
         return None
 
 
-def get_submissions(cik: str, force_refresh: bool = False) -> Optional[dict]:
-    """Fetch submissions/filings list (S3-cached 24h)."""
+def get_submissions(cik: str, force_refresh: bool = False, strict: bool = False) -> Optional[dict]:
+    """Fetch submissions/filings list (S3-cached 24h). ``strict``: raise SecBlocked."""
     s3_key = f"edgar/submissions/{cik}.json"
 
     if not force_refresh:
@@ -138,19 +177,18 @@ def get_submissions(cik: str, force_refresh: bool = False) -> Optional[dict]:
         if cached and not _is_stale(cached, max_age_hours=24):
             return cached
 
-    time.sleep(0.12)
     try:
-        resp = requests.get(
-            f"{EDGAR_BASE}/submissions/CIK{cik}.json",
-            headers=SEC_HEADERS, timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        data = json.loads(sec_http.get_bytes(f"{EDGAR_BASE}/submissions/CIK{cik}.json", SEC_HEADERS,
+                                             timeout=30, max_bytes=30 << 20))
         data["_cached_at"] = datetime.now(timezone.utc).isoformat()
         _s3_put(s3_key, data)
         return data
+    except sec_http.SecBlocked:
+        if strict:
+            raise
+        return None
     except Exception as e:
-        logger.warning("Submissions fetch failed for CIK %s: %s", cik, e)
+        logger.warning("Submissions fetch failed for CIK %s: %s", cik, type(e).__name__)
         return None
 
 
@@ -328,7 +366,7 @@ def stored_parser_version(row) -> int:
     return 0
 
 
-def _discover_periods(facts_data: dict) -> list[dict]:
+def _discover_periods(facts_data: dict, dropped: Optional[list] = None) -> list[dict]:
     """Reporting periods labelled with SEC's own fiscal year/period.
 
     The earliest filing reporting a period end is the filing *for* that period,
@@ -363,6 +401,15 @@ def _discover_periods(facts_data: dict) -> list[dict]:
     # Fiscal-year-end month of the company, from its 10-K period ends (newest wins).
     ks = sorted(end for (end, form) in first if form == "10-K")
     fye = _fiscal_month(ks[-1]) if ks else None
+    # How the company's own 10-K labels its fiscal year against the year it ends in
+    # (0: "FY2026" ends in 2026; -1: a January-2027 year end labelled FY2026).
+    fy_offset = 0
+    if ks:
+        last = first[(ks[-1], "10-K")]
+        try:
+            fy_offset = max(-1, min(1, int(last.get("fy")) - _fiscal_month(ks[-1])[0]))
+        except (TypeError, ValueError):
+            fy_offset = 0
 
     periods: dict[str, dict] = {}
     # Oldest period first: when two period ends map to one label the earlier one
@@ -370,7 +417,7 @@ def _discover_periods(facts_data: dict) -> list[dict]:
     for (end, form), e in sorted(first.items(), key=lambda kv: (kv[0][0], kv[0][1])):
         fy = int(e.get("fy") or end[:4])
         fp = e.get("fp") or ""
-        derived = _derived_quarter(end, fye) if form == "10-Q" else None
+        derived = _derived_quarter(end, fye, fy_offset) if form == "10-Q" else None
         if form == "10-K":
             label, fq = f"{fy}-FY", None
         elif len(fp) == 2 and fp[0] == "Q" and fp[1] in "123":
@@ -393,6 +440,12 @@ def _discover_periods(facts_data: dict) -> list[dict]:
         else:
             continue
         if label in periods:
+            # Two period ends under one label and no date-derived alternative: the later
+            # one is lost. Never silent: logged and returned to the caller.
+            logger.warning("period %s (%s) dropped: label %s already used by %s", end, form, label,
+                           periods[label]["period_end_date"])
+            if dropped is not None:
+                dropped.append({"period_end_date": end, "label": label, "kept": periods[label]["period_end_date"]})
             continue
         periods[label] = {
             "period": label, "fiscal_year": fy, "fiscal_quarter": fq,
@@ -411,7 +464,7 @@ def _fiscal_month(end: str) -> tuple[int, int]:
     return y, m
 
 
-def _derived_quarter(end: str, fye: Optional[tuple[int, int]]) -> Optional[tuple[int, int]]:
+def _derived_quarter(end: str, fye: Optional[tuple[int, int]], fy_offset: int = 0) -> Optional[tuple[int, int]]:
     """(fiscal_year, quarter 1-3) for a 10-Q period end, from the fiscal year end
     month. fiscal_year is the calendar year the fiscal year ends in (the
     convention SEC uses for NVDA / ORCL / TTWO). None when the month is not 3, 6
@@ -422,7 +475,7 @@ def _derived_quarter(end: str, fye: Optional[tuple[int, int]]) -> Optional[tuple
     k = (m - fye[1]) % 12
     if k not in (3, 6, 9):
         return None
-    return y + (m + (12 - k) - 1) // 12, k // 3
+    return y + (m + (12 - k) - 1) // 12 + fy_offset, k // 3
 
 
 def _fallback_value(field: str, series, period_end: str, is_annual: bool) -> Optional[float]:
@@ -439,7 +492,9 @@ def parse_financials(facts_data: dict, cik: str, symbol_id: int, ticker: str) ->
     Parse EDGAR company_facts JSON into a list of FinancialStatement dicts.
     Returns up to 20 most recent periods (mix of annual + quarterly).
     """
-    periods = _discover_periods(facts_data)[:20]
+    dropped: list = []
+    periods = _discover_periods(facts_data, dropped)[:20]
+    facts_data["_dropped_periods"] = dropped
 
     series_cache: dict[tuple, list[dict]] = {}
 
@@ -498,22 +553,41 @@ def parse_financials(facts_data: dict, cik: str, symbol_id: int, ticker: str) ->
 # ── Combined filings (co-registrants) ──────────────────────────────────
 
 _PERIODIC = ("10-K", "10-Q")
+MAX_COREG_FETCHES = 3          # co-registrant companyfacts downloads per sync
+MIN_ANCHORS = 6                # overlapping anchor facts needed to trust a co-registrant file
+_ANCHOR_TAGS = frozenset(
+    list(_INCOME_TAGS["revenue"]) + ["NetIncomeLoss", "Assets", "StockholdersEquity",
+                                     "EarningsPerShareBasic", "EarningsPerShareDiluted"])
+
+
+class RegistrantsUnavailable(Exception):
+    """The filing header could not be read (not the same as a single registrant)."""
+
+
+def coregistrant_merge_enabled() -> bool:
+    """STATEMENT_COREGISTRANT_MERGE, read at call time; blank / unset is OFF.
+    Off by default: figures taken from another registrant's CIK are only trusted once
+    the affected issuers have been checked against their filings."""
+    return os.getenv("STATEMENT_COREGISTRANT_MERGE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def filing_registrants(cik: str, accession: str) -> list[str]:
-    """CIKs of every registrant on one filing (zero-padded), from the filing's
-    SGML header on www.sec.gov. Empty when it cannot be read."""
+    """CIKs of every registrant on one filing (zero-padded), from the filing's SGML
+    header on www.sec.gov. Raises RegistrantsUnavailable when the header cannot be
+    read, SecBlocked on 403/429."""
     acc_nodash = accession.replace("-", "")
-    time.sleep(0.12)
     try:
-        resp = requests.get(
+        raw = sec_http.get_bytes(
             f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_nodash}/{accession}.hdr.sgml",
-            headers=SEC_HEADERS, timeout=20)
-        resp.raise_for_status()
-        return [c.zfill(10) for c in re.findall(r"<CIK>\s*(\d+)", resp.text)]
+            SEC_HEADERS, timeout=20, max_bytes=2 << 20)
+    except sec_http.SecBlocked:
+        raise
     except Exception as e:
-        logger.warning("Registrants fetch failed for %s: %s", accession, e)
-        return []
+        raise RegistrantsUnavailable(type(e).__name__) from e
+    ciks = [c.zfill(10) for c in re.findall(r"<CIK>\s*(\d+)", raw.decode("utf-8", "replace"))]
+    if not ciks:
+        raise RegistrantsUnavailable("no CIK in the filing header")
+    return ciks
 
 
 def _usgaap_entries(facts_data: dict):
@@ -545,55 +619,95 @@ def merge_coregistrant_facts(facts_data: dict, submissions_data: Optional[dict],
                              fetch_facts=None, registrants=None) -> list[dict]:
     """Add the facts of combined filings that SEC filed under a co-registrant's CIK.
 
-    Utilities, REITs with an operating partnership and similar issuers file one
-    10-Q for several registrants. SEC's companyfacts then holds the parent's
-    figures for the newer filings under ANOTHER registrant's CIK: NextEra's
-    2026 Q2/Q3 10-Qs sit under Florida Power & Light (CIK 37634), Prologis's
-    under Prologis, L.P. (1045610), Duke's under Duke Energy Progress (17797).
-    Reading only the issuer's own CIK stops at the last filing SEC attributed to it.
+    Utilities and REITs with an operating partnership file one 10-Q for several
+    registrants. SEC's companyfacts then holds the parent's figures for the newer
+    filings under ANOTHER registrant's CIK (NextEra's 2026 Q2/Q3 10-Qs under Florida
+    Power & Light, 37634; Prologis's under Prologis, L.P., 1045610).
 
-    Only entries of the missing accession are taken, and only when the
-    co-registrant's figures reconcile with ours: the target filing repeats prior
-    periods, so >= 3 of those must exist in both files and (almost) all must be
-    equal. Otherwise nothing is merged. Returns what was merged."""
+    A wrong number shown as fact is worse than a missing quarter, so this is strict:
+      * only for accessions missing from the issuer's file, and only entries for periods
+        ENDING AFTER the issuer's newest period; a key the issuer already has
+        (tag, unit, start, end) is never replaced;
+      * the co-registrant file must reconcile on anchor line items. Of the facts of that
+        accession that the issuer also reports (the prior-year comparatives), at least
+        MIN_ANCHORS must be anchors (revenue, NetIncomeLoss, Assets, StockholdersEquity,
+        EPS) with a non-zero value on both sides, ALL anchors must be equal, and at most
+        5% of the other overlapping facts may differ. A subsidiary or operating
+        partnership shares revenue and assets with its parent but not net income or EPS,
+        so it fails here;
+      * each co-registrant file is downloaded once (cached), at most MAX_COREG_FETCHES
+        per sync. A header that cannot be read raises RegistrantsUnavailable.
+    Returns what was merged."""
     fetch_facts = fetch_facts or get_company_facts
     registrants = registrants or filing_registrants
     merged: list[dict] = []
     todo = missing_periodic_accessions(facts_data, submissions_data)
     if not todo:
         return merged
-    ours: dict[tuple, float] = {}
+    # the issuer's value for each key (latest filing wins) and its newest periodic period end
+    ours: dict[tuple, tuple] = {}
+    newest_end = ""
     for tag, unit, e in _usgaap_entries(facts_data):
-        ours[(tag, unit, e.get("start"), e.get("end"))] = e.get("val")
+        k = (tag, unit, e.get("start"), e.get("end"))
+        if k not in ours or (e.get("filed", "") >= ours[k][1]):
+            ours[k] = (e.get("val"), e.get("filed", ""))
+        if e.get("form") in _PERIODIC and (e.get("end") or "") > newest_end:
+            newest_end = e["end"]
     own = str(cik).zfill(10)
+    cache: dict[str, Optional[dict]] = {}
+    fetches = 0
+
+    def close(a, b) -> bool:
+        return abs((a or 0) - (b or 0)) <= 1e-6 * max(1.0, abs(a or 0))
+
     for item in todo:
+        done = False
         for other in registrants(own, item["accession"]):
-            if other == own:
+            if other == own or done:
                 continue
-            co = fetch_facts(other)
+            if other not in cache:
+                if fetches >= MAX_COREG_FETCHES:
+                    logger.info("co-registrant fetch cap reached for CIK %s", own)
+                    break
+                fetches += 1
+                cache[other] = fetch_facts(other)
+            co = cache[other]
             if not co:
                 continue
             take = [(t, u, e) for t, u, e in _usgaap_entries(co) if e.get("accn") == item["accession"]]
-            same = diff = 0
+            anchors = other_same = other_diff = anchor_diff = 0
             for t, u, e in take:
                 k = (t, u, e.get("start"), e.get("end"))
-                if k in ours:
-                    if abs((ours[k] or 0) - (e.get("val") or 0)) <= 1e-6 * max(1.0, abs(ours[k] or 0)):
-                        same += 1
-                    else:
-                        diff += 1
-            ok = bool(take) and same >= 3 and diff <= 0.05 * (same + diff)
-            del co
+                if k not in ours:
+                    continue
+                a, b = ours[k][0], e.get("val")
+                if t in _ANCHOR_TAGS:
+                    if not a or not b:
+                        continue                      # a zero equal to a zero is not agreement
+                    anchors += 1
+                    anchor_diff += 0 if close(a, b) else 1
+                elif close(a, b):
+                    other_same += 1
+                else:
+                    other_diff += 1
+            ok = (bool(take) and anchors >= MIN_ANCHORS and anchor_diff == 0
+                  and other_diff <= 0.05 * (other_same + other_diff))
             if not ok:
-                logger.info("co-registrant %s of %s: %d facts for %s, %d match / %d differ: not merged",
-                            other, own, len(take), item["accession"], same, diff)
+                logger.info("co-registrant %s of %s: %s not merged (%d anchors, %d anchor diffs, %d/%d other)",
+                            other, own, item["accession"], anchors, anchor_diff, other_diff,
+                            other_same + other_diff)
                 continue
             body = facts_data.setdefault("facts", {}).setdefault("us-gaap", {})
+            added = 0
             for t, u, e in take:
+                if (e.get("end") or "") <= newest_end or (t, u, e.get("start"), e.get("end")) in ours:
+                    continue                          # only NEW periods; never replace the issuer's values
                 body.setdefault(t, {}).setdefault("units", {}).setdefault(u, []).append(dict(e))
-            merged.append({**item, "from_cik": other, "facts": len(take), "reconciled": same})
-            logger.info("merged %d facts of %s from co-registrant %s into CIK %s", len(take), item["accession"], other, own)
-            break
+                added += 1
+            merged.append({**item, "from_cik": other, "facts": added, "anchors": anchors})
+            logger.info("merged %d facts of %s from co-registrant %s into CIK %s", added, item["accession"], other, own)
+            done = True
+    cache.clear()
     return merged
 
 
@@ -667,14 +781,26 @@ def parse_filings_list(submissions_data: dict, form_types: list[str] = None, lim
 
 # ── Main sync function ─────────────────────────────────────────────────
 
-def sync_edgar_data(ticker: str, db: Session, force_refresh: bool = False) -> dict:
+def sync_edgar_data(ticker: str, db: Session, force_refresh: bool = False, *, strict: bool = False,
+                    explain: bool = False, newer_than: Optional[str] = None,
+                    max_bytes: int = MAX_FACTS_BYTES) -> dict:
     """
-    Full sync: fetch CIK → company facts → submissions → parse → upsert DB.
-    Returns {"status": "ok"|"error", "message": str, "cik": str|None}
+    Full sync: fetch CIK → company facts → submissions → parse → replace rows.
+    Returns {"status": "ok"|"error", "message": str, "cik": str|None, ...}.
+
+    The rows of a company are replaced in one transaction, EXCEPT when the new parse
+    would end at an older period than what is stored (a transient SEC gap must never
+    destroy a newer stored period): then the stored rows are kept and
+    ``kept_existing`` / ``reason`` say so.
+
+    strict: raise sec_http.SecBlocked / CikMapUnavailable instead of returning an error
+    (the scheduled job stops on them). explain: when SEC lists a filing the company's
+    facts lack and the co-registrant merge is off, read the filing header once to say
+    whether its figures sit under a co-registrant CIK. newer_than: see get_company_facts.
     """
     from app.models.edgar import CompanyEDGAR, FinancialStatement
     from app.models.symbol import Symbol
-    from sqlalchemy import select
+    from sqlalchemy import func
 
     # 1. Resolve symbol — Symbol model uses .symbol column (not .ticker)
     symbol = db.query(Symbol).filter(Symbol.symbol == ticker.upper()).first()
@@ -682,21 +808,44 @@ def sync_edgar_data(ticker: str, db: Session, force_refresh: bool = False) -> di
         return {"status": "error", "message": f"Symbol {ticker} not found in DB"}
 
     # 2. Get CIK
-    cik = get_cik(ticker)
+    cik = get_cik_strict(ticker) if strict else get_cik(ticker)
     if not cik:
         return {"status": "error", "message": f"CIK not found for {ticker}"}
 
     # 3. Fetch data
-    facts_data = get_company_facts(cik, force_refresh=force_refresh)
-    submissions_data = get_submissions(cik, force_refresh=force_refresh)
+    fkw: dict = {"force_refresh": force_refresh}
+    skw: dict = {"force_refresh": False}
+    if newer_than is not None:
+        fkw["newer_than"] = newer_than
+    if max_bytes != MAX_FACTS_BYTES:
+        fkw["max_bytes"] = max_bytes
+    if strict:
+        fkw["strict"] = skw["strict"] = True
+    facts_data = get_company_facts(cik, **fkw)
+    submissions_data = get_submissions(cik, **skw)
 
     if not facts_data:
         return {"status": "error", "message": f"Could not fetch EDGAR data for {ticker}"}
-    try:
-        merged = merge_coregistrant_facts(facts_data, submissions_data, cik)
-    except Exception as e:  # noqa: BLE001 (the issuer's own facts are still good)
-        logger.warning("co-registrant merge failed for %s: %s", ticker, e)
-        merged = []
+
+    merged: list = []
+    coreg: Optional[dict] = None
+    missing = missing_periodic_accessions(facts_data, submissions_data)
+    if missing:
+        try:
+            if coregistrant_merge_enabled():
+                merged = merge_coregistrant_facts(facts_data, submissions_data, cik)
+                coreg = {"state": "merged" if merged else "not_reconciled"}
+            elif explain:
+                regs = [c for c in filing_registrants(cik, missing[-1]["accession"]) if c != str(cik).zfill(10)]
+                coreg = {"state": "merge_off" if regs else "single_registrant", "registrants": regs}
+        except sec_http.SecBlocked:
+            if strict:
+                raise
+            coreg = {"state": "blocked"}
+        except Exception as e:  # noqa: BLE001 (the issuer's own facts are still good)
+            logger.warning("co-registrant step failed for %s: %s", ticker, type(e).__name__)
+            coreg = {"state": "header_unreadable" if isinstance(e, RegistrantsUnavailable) else "merge_error",
+                     "error": type(e).__name__}
 
     # 4. Upsert CompanyEDGAR
     overview = parse_company_overview(facts_data, submissions_data or {}, cik)
@@ -714,18 +863,29 @@ def sync_edgar_data(ticker: str, db: Session, force_refresh: bool = False) -> di
         company_edgar = CompanyEDGAR(symbol_id=symbol.id, **overview)
         db.add(company_edgar)
 
-    # 5. Parse + upsert financial statements
+    # 5. Parse + replace financial statements
     financial_rows = parse_financials(facts_data, cik, symbol.id, ticker)
-    upserted = 0
+    dropped = facts_data.get("_dropped_periods") or []
+    out = {"status": "ok", "cik": cik, "periods": len(financial_rows), "new_records": 0,
+           "coregistrant_merged": merged, "coregistrant": coreg, "missing_filings": missing,
+           "dropped_periods": dropped}
     if financial_rows:
+        stored_newest = db.query(func.max(FinancialStatement.period_end_date)).filter(
+            FinancialStatement.symbol_id == symbol.id).scalar()
+        new_newest = max(r["period_end_date"] for r in financial_rows)
+        if stored_newest and new_newest < stored_newest:
+            db.commit()                                # the overview update only
+            out.update(kept_existing=True, new_records=0, reason=(
+                f"kept stored rows: this sync ends at {new_newest}, older than the stored {stored_newest}"))
+            logger.warning("EDGAR sync for %s kept existing rows: %s", ticker, out["reason"])
+            return out
         # Replace, don't merge: period labels can change between parser versions
         # (calendar → fiscal quarters), and stale labels would linger as duplicates.
         db.query(FinancialStatement).filter(FinancialStatement.symbol_id == symbol.id).delete(synchronize_session=False)
         for row in financial_rows:
             db.add(FinancialStatement(**row))
-            upserted += 1
+        out["new_records"] = len(financial_rows)
 
     db.commit()
-    logger.info("Synced EDGAR data for %s: CIK=%s, %d periods, %d new", ticker, cik, len(financial_rows), upserted)
-    return {"status": "ok", "cik": cik, "periods": len(financial_rows), "new_records": upserted,
-            "coregistrant_merged": merged}
+    logger.info("Synced EDGAR data for %s: CIK=%s, %d periods", ticker, cik, len(financial_rows))
+    return out

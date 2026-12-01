@@ -107,10 +107,10 @@ MAX_TOKENS = int(os.getenv("STOCK_BRIEF_MAX_TOKENS", "3000"))   # adaptive think
 CONCURRENCY = int(os.getenv("STOCK_BRIEF_CONCURRENCY", "4"))
 STALE_BATCH_H = 30
 
-# A run still "building" after this long, or begun before this process started, was
-# killed (deploy / crash) and is marked failed so it can never sit "building" forever.
-BUILD_ABANDON_AFTER = timedelta(hours=2)
-_PROCESS_STARTED = datetime.now(timezone.utc)
+# A build updates a heartbeat (in the run note) at every chunk commit. A run still "building"
+# with no heartbeat for this long was killed (deploy / crash) and is marked failed, so it can
+# never sit "building" forever, and a live build in another process is never touched.
+BUILD_HEARTBEAT_STALE = timedelta(minutes=20)
 # Missing live quote: retry once after a short backoff, then use the stored
 # quote_snapshots row if it was fetched within QUOTE_FALLBACK_MAX_AGE_H hours.
 # The nightly run is after the close, so a snapshot from that day's session is the
@@ -420,13 +420,26 @@ def stored_quote_fact(symbol: str, db=None, now: Optional[datetime] = None):
         if payload.get("unavailable") or payload.get("needs_regular") or not payload.get("price"):
             return None
     fact = quote_fact(symbol.upper(), payload, now)
-    if fact is None:
+    if fact is None or fact.price is None or fact.price <= 0:
         return None
     if not fact.as_of:
         fact.as_of = fetched.replace(microsecond=0).isoformat()
-    fact.freshness_note = (f"from the stored quote snapshot fetched {fetched.strftime('%Y-%m-%d %H:%M')} UTC "
-                           f"({age_h:.1f} h before this summary was built); live providers did not answer"
-                           + (f"; {fact.freshness_note}" if fact.freshness_note else ""))
+    from app.services import market_calendar as mc
+    from app.services.copilot.sources import _parse_ts
+    printed = _parse_ts(fact.quote_time or fact.as_of) or fetched
+    day = printed.astimezone(mc.ET).date()
+    closing = printed >= datetime.combine(day, mc.close_time(day), tzinfo=mc.ET)
+    # The note is written from scratch: the generic quote note describes a live fetch (and
+    # says "close" for any canonical regular price read after the bell), which would be false
+    # for an intraday snapshot that is hours old.
+    fact.freshness_note = (
+        f"stored quote snapshot fetched {fetched.strftime('%Y-%m-%d %H:%M')} UTC; the price printed "
+        f"{printed.astimezone(mc.ET).strftime('%Y-%m-%d %H:%M ET')}, {(now - printed).total_seconds() / 3600:.1f} h "
+        "before this summary was built; live providers did not answer; "
+        + ("the print is at or after that session's close" if closing
+           else "an INTRADAY print, NOT the closing price: never call it the close"))
+    if not closing:
+        fact.stale = True
     return fact
 
 
@@ -728,13 +741,16 @@ def _now() -> datetime:
 SKIP_REASONS = ("no_quote", "no_data", "unresolved", "identity_mismatch", "context_error", "unchanged",
                 "budget_reached")
 _SKIP_MARK = "\nskip_reasons="
+_HB_MARK = "\nheartbeat="
 
 
-def _compose_note(text: Optional[str], skips: Dict[str, int]) -> str:
-    """Run note = short human text, then the skip counts as JSON (note is Text; no new column)."""
+def _compose_note(text: Optional[str], skips: Dict[str, int], heartbeat: Optional[datetime] = None) -> str:
+    """Run note = short human text, then the skip counts as JSON, then the build heartbeat
+    (note is Text; no new column)."""
     body = (text or "")[:NOTE_MAX - 200]
     counts = {k: v for k, v in skips.items() if v}
-    return body + (_SKIP_MARK + json.dumps(counts, separators=(",", ":"), sort_keys=True) if counts else "")
+    out = body + (_SKIP_MARK + json.dumps(counts, separators=(",", ":"), sort_keys=True) if counts else "")
+    return out + (_HB_MARK + heartbeat.isoformat(timespec="seconds") if heartbeat else "")
 
 
 def skip_reasons(note: Optional[str]) -> Dict[str, int]:
@@ -742,27 +758,49 @@ def skip_reasons(note: Optional[str]) -> Dict[str, int]:
     if not note or _SKIP_MARK not in note:
         return {}
     try:
-        d = json.loads(note.split(_SKIP_MARK, 1)[1])
+        d = json.loads(note.split(_SKIP_MARK, 1)[1].split(_HB_MARK, 1)[0])
         return {str(k): int(v) for k, v in d.items()}
     except (ValueError, TypeError, AttributeError):
         return {}
 
 
+def heartbeat_of(note: Optional[str]) -> Optional[datetime]:
+    if not note or _HB_MARK not in note:
+        return None
+    try:
+        return _aware(datetime.fromisoformat(note.split(_HB_MARK, 1)[1].strip()))
+    except ValueError:
+        return None
+
+
 def note_text(note: Optional[str]) -> str:
-    return (note or "").split(_SKIP_MARK, 1)[0]
+    return (note or "").split(_SKIP_MARK, 1)[0].split(_HB_MARK, 1)[0]
+
+
+class _RunAborted(Exception):
+    """The run was marked failed (reaped) while this build was still going: stop, submit nothing."""
+
+
+def _check_alive(db, run) -> None:
+    from app.models.stock_brief import StockBriefRun as R
+    status = db.query(R.status).filter(R.id == run.id).scalar()
+    if status != "building":
+        raise _RunAborted(f"run {run.id} is {status}")
 
 
 def reap_abandoned_runs(db) -> int:
-    """Mark runs left "building" by a dead process as failed. A run is dead when it
-    is older than BUILD_ABANDON_AFTER or started before this process did (only the
-    scheduler leader builds, so an earlier-started run is a previous container's).
-    Releases a reservation the dead run had already taken."""
+    """Mark runs left "building" by a dead process as failed: no heartbeat for
+    BUILD_HEARTBEAT_STALE (the heartbeat is the last chunk commit, or the start). A live
+    build in any process keeps its heartbeat fresh, so it is never touched. Releases a
+    reservation the dead run had taken and errors its pending rows; a run that had
+    already rows (so a batch may have been created without its id being saved) says so."""
+    from app.models.stock_brief import StockBrief as B
     from app.models.stock_brief import StockBriefRun as R
     n = 0
     now = _now()
     for run in db.query(R).filter(R.status == "building").all():
-        started = _aware(run.started_at)
-        if started is None or (now - started <= BUILD_ABANDON_AFTER and started >= _PROCESS_STARTED.replace(microsecond=0)):
+        last = heartbeat_of(run.note) or _aware(run.started_at)
+        if last is None or now - last <= BUILD_HEARTBEAT_STALE:
             continue
         res = _reservation(run)
         if res is not None:
@@ -770,10 +808,18 @@ def reap_abandoned_runs(db) -> int:
                 res.release()
             except Exception as e:  # noqa: BLE001
                 logger.warning("stock brief abandoned run %s: release failed: %s", run.id, e)
+            run.reservation_json = None            # the live builder (if any) must not release it again
+        pending = db.query(B).filter(B.run_id == run.id, B.status == "pending").all()
+        extra = ""
+        if pending:
+            ids = sorted(r.id for r in pending)
+            for r in pending:
+                r.status, r.reject_reason, r.facts_json = "errored", "run abandoned before the batch id was saved", None
+            extra = (f"; {len(pending)} briefs were queued (custom ids brief-{ids[0]}..brief-{ids[-1]}): a batch "
+                     "may exist at Anthropic without its id being recorded")
         run.status, run.finished_at = "failed", now
-        run.note = _compose_note("abandoned: still building after a process restart or "
-                                 f"{int(BUILD_ABANDON_AFTER.total_seconds() // 3600)} h; no brief was submitted",
-                                 skip_reasons(run.note))
+        run.note = _compose_note(f"abandoned: no heartbeat for {int(BUILD_HEARTBEAT_STALE.total_seconds() // 60)} "
+                                 f"min (process restarted?); no brief was submitted{extra}", skip_reasons(run.note))
         n += 1
     if n:
         db.commit()
@@ -796,7 +842,8 @@ def catchup_due(db, now: Optional[datetime] = None) -> Tuple[bool, str]:
     runs were already made."""
     from app.models.stock_brief import StockBriefRun as R
     now = now or _now()
-    if not (enabled() and nightly_budget_usd() > 0):
+    from app.services.agentic.bedrock_client import anthropic_configured
+    if not (enabled() and nightly_budget_usd() > 0 and anthropic_configured()):
         return False, "disabled"
     slot = session_slot(now)
     if slot is None:
@@ -859,7 +906,8 @@ async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optiona
         if building is not None:
             return {"status": "skipped", "reason": f"run {building.id} is still building"}
 
-        run = StockBriefRun(status="building", model=model, budget_usd=budget, symbols_considered=0)
+        run = StockBriefRun(status="building", model=model, budget_usd=budget, symbols_considered=0,
+                            note=_compose_note("building: starting", {}, _now()))
         db.add(run)
         db.commit()
         skips: Dict[str, int] = {}
@@ -870,6 +918,18 @@ async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optiona
                                            public_loader=public_loader, use_pack_cache=use_pack_cache,
                                            quote_fallback=quote_fallback)
         except BaseException as e:  # noqa: BLE001 (incl. cancellation: the run must not stay "building")
+            if isinstance(e, _RunAborted):
+                # reaped while building: submit nothing; release the reservation unless the reaper already did
+                try:
+                    db.rollback()
+                    from app.models.stock_brief import StockBriefRun as R
+                    if st["res"] is not None and st["batch"] is None and \
+                            db.query(R.reservation_json).filter(R.id == run.id).scalar():
+                        st["res"].release()
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.warning("stock brief build stopped: %s", e)
+                return {"status": "aborted", "reason": str(e)}
             if st["batch"] is None and st["res"] is not None:
                 try:
                     st["res"].release()
@@ -883,6 +943,9 @@ async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optiona
                     db.commit()
                 except Exception:  # noqa: BLE001
                     pass
+                if isinstance(e, Exception):
+                    return {"status": "submitted", "batch_id": run.batch_id, "submitted": run.submitted,
+                            "warning": f"{type(e).__name__} after the batch was created"}
             else:
                 _fail_run(db, run, e, skips)
                 logger.warning("stock brief submit failed: %s: %s", type(e).__name__, e)
@@ -961,12 +1024,14 @@ async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], 
                 break
             spent += usd
             planned.append((ctx, params, tin, tout, usd))
+        _check_alive(db, run)                        # reaped meanwhile? then stop, submit nothing
         run.unchanged = skips.get("unchanged", 0)
-        run.note = _compose_note(f"building: {run.symbols_considered} of {len(todo)} symbols", skips)
-        db.commit()                                  # progress survives a kill; the admin view shows it
+        run.note = _compose_note(f"building: {run.symbols_considered} of {len(todo)} symbols", skips, _now())
+        db.commit()                                  # progress + heartbeat survive a kill; the admin view shows it
         if stop:
             break
 
+    _check_alive(db, run)
     run.unchanged = skips.get("unchanged", 0)
     if not planned:
         run.status, run.finished_at = "skipped", _now()
@@ -987,7 +1052,9 @@ async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], 
     st["res"] = res
     run.reservation_json = {"keys": res.keys, "reserved_micro": res.reserved_micro, "provider": res.provider}
     run.reserved_usd = round(res.reserved_micro / 1e6, 6)
+    run.note = _compose_note(f"reserved; queuing {len(planned)} briefs", skips, _now())
     db.commit()                                      # a kill from here on can still release it
+    _check_alive(db, run)
 
     rows = []
     for ctx, params, _tin, _tout, _usd in planned:
@@ -998,7 +1065,13 @@ async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], 
                          input_hash=ctx.input_hash, facts_json=facts, snapshot_json=ctx.snapshot)
         db.add(row)
         rows.append((row, params))
-    db.flush()
+    # Rows (with their ids) are committed BEFORE the batch is created. The window that cannot be
+    # closed is the instant between Anthropic accepting the batch and our commit of its id: a
+    # crash there leaves pending rows and no batch id. The reaper then errors the rows and its
+    # note names the custom-id range so the batch can be found in the Anthropic console; the
+    # cost is bounded by the nightly budget (STOCK_BRIEF_NIGHTLY_BUDGET_USD, batch price).
+    run.note = _compose_note(f"submitting {len(rows)} briefs", skips, _now())
+    db.commit()
     requests = [{"custom_id": f"brief-{row.id}", "params": params} for row, params in rows]
     try:
         cli = client or _client()
@@ -1166,29 +1239,68 @@ def job_collect() -> Dict[str, Any]:
         res = {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
     if res.get("runs"):
         logger.info("stock brief collect: %s", res)
-    res["catch_up"] = _catch_up()
     return res
 
 
-def _catch_up() -> Optional[Dict[str, Any]]:
-    """The 22:30 UTC submit is lost when the process is down or killed during it.
-    The 15-minute collect tick (a leader-guarded job, one at a time) runs the submit
-    once more when tonight has no run past "building" yet; see catchup_due."""
+def _take_submit_lock():
+    """The submit job's own Redis lock (qt:job:stock_briefs_submit), the one the scheduled
+    submit and the admin "run now" hold, so a catch-up can never overlap them. Returns
+    (redis, key, token) when taken, "busy" when someone else holds it, None without Redis
+    (single scheduler assumed, as in scheduler_guard)."""
+    import uuid
+
+    from app.services.scheduler_guard import DEFAULT_JOB_TTL_MS, JOB_KEY, sync_redis_from_env
+    r = sync_redis_from_env()
+    if r is None:
+        return None
+    key, token = JOB_KEY.format("stock_briefs_submit"), uuid.uuid4().hex
+    try:
+        if not r.set(key, token, nx=True, px=DEFAULT_JOB_TTL_MS):
+            return "busy"
+    except Exception:  # noqa: BLE001
+        return None
+    return r, key, token
+
+
+def _release_submit_lock(lock) -> None:
+    if not lock or lock == "busy":
+        return
+    r, key, token = lock
+    try:
+        v = r.get(key)
+        if (v.decode() if isinstance(v, bytes) else v) == token:
+            r.delete(key)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def job_catch_up() -> Optional[Dict[str, Any]]:
+    """The 22:30 UTC submit is lost when the process is down or killed during it. This
+    scheduler job (every 15 min, leader-guarded; NOT reachable from the admin console)
+    runs the submit once more when tonight has no run past "building" yet (catchup_due),
+    holding the same submit lock as the scheduled submit so two builds never overlap."""
     try:
         db = _session()
         try:
+            reap_abandoned_runs(db)
             due, why = catchup_due(db)
         finally:
             db.close()
         if not due:
             return None
-        logger.warning("stock briefs: catch-up submit (%s)", why)
-        res = _run_async(submit_nightly())
+        lock = _take_submit_lock()
+        if lock == "busy":
+            return {"status": "skipped", "reason": "the submit job is running"}
+        try:
+            logger.warning("stock briefs: catch-up submit (%s)", why)
+            res = _run_async(submit_nightly())
+        finally:
+            _release_submit_lock(lock)
         logger.info("stock brief catch-up: %s", res)
         return res
     except Exception as e:  # noqa: BLE001
-        logger.warning("stock brief catch-up failed: %s", e)
-        return {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
+        logger.warning("stock brief catch-up failed: %s", type(e).__name__)
+        return {"status": "failed", "reason": f"{type(e).__name__}"}
 
 
 def schedule(sched) -> None:
@@ -1199,6 +1311,8 @@ def schedule(sched) -> None:
                   id="stock_briefs_submit",
                   replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=3600)
     sched.add_job(job_collect, CronTrigger(minute="*/15"), id="stock_briefs_collect",
+                  replace_existing=True, max_instances=1, coalesce=True)
+    sched.add_job(job_catch_up, CronTrigger(minute="5,20,35,50"), id="stock_briefs_catchup",
                   replace_existing=True, max_instances=1, coalesce=True)
 
 

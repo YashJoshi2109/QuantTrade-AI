@@ -22,6 +22,7 @@ from app.models.edgar import CompanyEDGAR, FinancialStatement
 from app.models.symbol import Symbol
 from app.models.user import User
 from app.api.auth import get_current_user
+from app.services import edgar_sync_lock
 from app.services import sec_edgar_service as _sec_mod
 from app.services.sec_filer import filer_type_for_cik
 from app.services.sec_edgar_service import (
@@ -50,16 +51,12 @@ def _get_symbol(ticker: str, db: Session) -> Symbol:
 # connections. Now: one sync per ticker at a time, in its own session; callers
 # with stale rows get them immediately while the re-sync runs in background.
 _SYNC_WAIT_S = 25.0
-_SYNC_FRESH_S = 600.0
-_sync_guard = threading.Lock()
-_sync_locks: dict = {}
-_sync_ok_at: dict = {}
+_SYNC_FRESH_S = edgar_sync_lock.SYNC_FRESH_S
+# The per-ticker lock and the "synced recently" map live in app.services.edgar_sync_lock
+# so the scheduled statement refresh takes the very same lock.
+_sync_lock = edgar_sync_lock.sync_lock
+_sync_ok_at = edgar_sync_lock.ok_at
 _sync_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="edgar-sync")
-
-
-def _sync_lock(ticker: str) -> threading.Lock:
-    with _sync_guard:
-        return _sync_locks.setdefault(ticker, threading.Lock())
 
 
 def _sync_once(ticker: str, wait: float = _SYNC_WAIT_S) -> dict:

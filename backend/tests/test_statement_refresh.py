@@ -17,6 +17,12 @@ from app.services import statement_refresh as sr
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _small_process(monkeypatch):
+    from app.services import sec_http as _h
+    monkeypatch.setattr(_h, "rss_mib", lambda: 100.0)      # the real test process can be above the RSS guard
+
+
 @pytest.fixture
 def db():
     eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
@@ -60,7 +66,7 @@ class Fake:
             return None
         return self.subs_by.get(cik[3:])
 
-    def _sync(self, ticker, db, force):
+    def _sync(self, ticker, db, force, **kw):
         self.synced.append(ticker)
         sid = db.query(Symbol.id).filter(Symbol.symbol == ticker).scalar()
         if ticker in self.after:

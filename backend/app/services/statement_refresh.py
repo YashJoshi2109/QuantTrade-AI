@@ -20,20 +20,29 @@ and on demand from the admin console (``admin_jobs``: job ``statement_refresh``)
      recorded with the reason and rechecked rarely; a filing SEC has not
      published facts for ("sec_lag") backs off but always expires.
 
-Memory: this runs in the backend container (limit 1536 MiB, ~530-730 MiB used),
-never the news-worker (768 MiB, ~470-565 MiB used). One company is in memory at a
-time (a companyfacts JSON is 0.3-9 MB, a few hundred MB decoded for the largest
-banks); ``gc.collect`` runs after each. Per-run bounds are below.
-SEC rate: every request sleeps 0.12 s first (<= ~8/s).
+Where it runs: wherever the scheduler runs (the API container when SCHEDULER_MODE is
+embedded, the scheduler container when separate), exactly once thanks to the leader lease
+and the per-job lock; the admin "run now" runs in the API container's thread with the same
+job lock. Never the news-worker (768 MiB limit, 470-565 MiB used).
+
+Load and SEC fair access: one company at a time (a companyfacts JSON is 0.2-9 MB, a few
+hundred MB decoded for the largest banks); ``gc.collect`` after each; downloads are capped
+(``sec_edgar_service.MAX_FACTS_BYTES``); full syncs are skipped while the process RSS is above
+``STATEMENT_REFRESH_MAX_RSS_MIB`` (default 1000 MiB); every SEC request goes through
+``sec_http`` (7 requests/s for the whole process, circuit open for 10+ minutes after a
+403/429, in which case the run stops at once). A sync takes the research page's per-ticker lock.
 """
 from __future__ import annotations
 
 import gc
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from app.services import edgar_sync_lock, sec_http
 
 logger = logging.getLogger("statement_refresh")
 
@@ -44,7 +53,7 @@ MAX_SYNCS_PER_RUN = 10           # full companyfacts syncs
 RUN_TIME_BUDGET_S = 15 * 60
 ADMIN_MAX_CHECKS = 150
 ADMIN_MAX_SYNCS = 40
-ADMIN_TIME_BUDGET_S = 40 * 60
+ADMIN_TIME_BUDGET_S = 20 * 60    # job lock TTL is 30 min (scheduler_guard); checked before every company
 
 # When to look at a ticker again.
 RECHECK_UP_TO_DATE = {"fresh": 7, "aging": 3, "stale": 1}      # by age of the newest stored filing
@@ -148,9 +157,30 @@ class Deps:
     sync: Callable[..., dict]
 
 
+def _locked_sync(symbol: str, db, force: bool = False, **kw) -> dict:
+    """sync_edgar_data under the research page's per-ticker lock."""
+    from app.services import sec_edgar_service as sec
+
+    def run():
+        res = sec.sync_edgar_data(symbol, db, force, **kw)
+        if res.get("status") == "ok":
+            edgar_sync_lock.ok_at[symbol.upper()] = time.monotonic()
+        return res
+    res = edgar_sync_lock.run_exclusive(symbol, run, wait=30.0)
+    return res if res is not None else {"status": "pending", "message": "another sync of this ticker is running"}
+
+
 def default_deps() -> Deps:
     from app.services import sec_edgar_service as sec
-    return Deps(get_cik=sec.get_cik, get_submissions=sec.get_submissions, sync=sec.sync_edgar_data)
+    return Deps(get_cik=sec.get_cik_strict,
+                get_submissions=lambda cik, **kw: sec.get_submissions(cik, strict=True, **kw),
+                sync=_locked_sync)
+
+
+def safe_message(e: BaseException, limit: int = 120) -> str:
+    """Exception type and a short message with URLs and long digit runs removed."""
+    msg = re.sub(r"https?://\S+", "<url>", str(e))
+    return f"{type(e).__name__}: {msg}"[:limit] if msg else type(e).__name__
 
 
 def _periodic_filings(subs: dict) -> List[Dict[str, str]]:
@@ -203,7 +233,13 @@ def check_symbol(db, symbol: str, now: Optional[datetime] = None, deps: Optional
         from app.models.symbol import Symbol
         if db.query(Symbol.id).filter(Symbol.symbol == symbol).first() is None:
             return done("no_symbol", "ticker is not in the symbols table", timedelta(days=RECHECK_NO_CIK_DAYS))
-        cik = deps.get_cik(symbol)
+        try:
+            cik = deps.get_cik(symbol)
+        except sec_edgar_service_errors().CikMapUnavailable as e:
+            res = done("error", f"SEC ticker map unavailable ({safe_message(e)})", timedelta(hours=1),
+                       attempts=attempts + 1)
+            res["stop"] = "ticker map unavailable"
+            return res
         if not cik:
             return done("no_cik", "SEC has no CIK mapping for this ticker", timedelta(days=RECHECK_NO_CIK_DAYS))
         subs = deps.get_submissions(cik)
@@ -223,31 +259,62 @@ def check_symbol(db, symbol: str, now: Optional[datetime] = None, deps: Optional
             return done("up_to_date", f"newest {newest['form']} filed {newest['filed']} is stored",
                         _up_to_date_delay(stored, now), cik=cik, sec_newest=newest["filed"])
         if not allow_sync:
-            return {"symbol": symbol, "status": "deferred", "reason": "sync budget used"}
+            return {"symbol": symbol, "status": "deferred", "reason": "sync budget used", "did_sync": False}
+        rss = sec_http.rss_mib()
+        if rss > sec_http.rss_limit_mib():
+            return done("deferred", f"process memory {rss:.0f} MiB is above {sec_http.rss_limit_mib():.0f} MiB; "
+                        "full sync skipped", timedelta(hours=1), cik=cik, sec_newest=newest["filed"])
         did_sync = True
-        res = deps.sync(symbol, db, True)
+        res = deps.sync(symbol, db, False, strict=True, explain=True, newer_than=newest["filed"])
+        if res.get("status") == "pending":
+            return {"symbol": symbol, "status": "deferred", "reason": res.get("message"), "did_sync": True}
         if res.get("status") != "ok":
             raise RuntimeError(str(res.get("message") or "sync failed"))
         after = latest_filed(db, [symbol]).get(symbol)
         merged = res.get("coregistrant_merged") or []
+        dropped = res.get("dropped_periods") or []
+        extra = f"; {len(dropped)} period(s) dropped by a label collision" if dropped else ""
         if after and after >= newest["filed"]:
             note = f"stored {res.get('periods')} periods, newest filed {after}"
             if merged:
                 note += f"; {len(merged)} filing(s) read from co-registrant CIKs"
-            return done("synced", note, _up_to_date_delay(after, now), cik=cik, sec_newest=newest["filed"],
-                        stored_newest=after)
-        return done("sec_lag", f"SEC lists {newest['form']} filed {newest['filed']} ({newest['accession']}) but its "
-                    f"companyfacts holds no facts for it; newest stored: {after or 'none'}",
-                    timedelta(days=min(SEC_LAG_MAX_BACKOFF_DAYS, 2 ** attempts)), cik=cik,
-                    sec_newest=newest["filed"], stored_newest=after, attempts=attempts + 1)
+            return done("synced", note + extra, _up_to_date_delay(after, now), cik=cik,
+                        sec_newest=newest["filed"], stored_newest=after)
+        coreg = res.get("coregistrant") or {}
+        head = f"SEC lists {newest['form']} filed {newest['filed']} ({newest['accession']})"
+        tail = f"; newest stored: {after or 'none'}" + (f"; {res['reason']}" if res.get("kept_existing") else "") + extra
+        if coreg.get("state") == "header_unreadable":
+            return done("error", f"{head}: could not read its filing header ({coreg.get('error')}); will retry{tail}",
+                        timedelta(hours=min(ERROR_MAX_BACKOFF_HOURS, 2 ** attempts)), cik=cik,
+                        sec_newest=newest["filed"], stored_newest=after, attempts=attempts + 1)
+        if coreg.get("state") == "merge_off":
+            why = (f"the figures sit under co-registrant CIK(s) {', '.join(coreg.get('registrants') or [])}; "
+                   "not read because STATEMENT_COREGISTRANT_MERGE is off")
+        elif coreg.get("state") == "not_reconciled":
+            why = "its figures under a co-registrant CIK did not reconcile with ours, so none were used"
+        else:
+            why = "SEC's companyfacts holds no facts for it"
+        return done("sec_lag", f"{head}: {why}{tail}", timedelta(days=min(SEC_LAG_MAX_BACKOFF_DAYS, 2 ** attempts)),
+                    cik=cik, sec_newest=newest["filed"], stored_newest=after, attempts=attempts + 1)
+    except sec_http.SecBlocked:
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     except Exception as e:  # noqa: BLE001 (one ticker must not stop the run)
         try:
             db.rollback()
         except Exception:  # noqa: BLE001
             pass
-        logger.warning("statement refresh %s failed: %s", symbol, e)
+        logger.warning("statement refresh %s failed: %s", symbol, type(e).__name__)
         hours = min(ERROR_MAX_BACKOFF_HOURS, 2 ** attempts)
-        return done("error", f"{type(e).__name__}: {e}"[:300], timedelta(hours=hours), attempts=attempts + 1)
+        return done("error", safe_message(e), timedelta(hours=hours), attempts=attempts + 1)
+
+
+def sec_edgar_service_errors():
+    from app.services import sec_edgar_service
+    return sec_edgar_service
 
 
 # ── a run ────────────────────────────────────────────────────────────────────
@@ -266,6 +333,10 @@ def run_refresh(db=None, *, max_checks: int = MAX_CHECKS_PER_RUN, max_syncs: int
     started = time.monotonic()
     out: Dict[str, Any] = {"checked": 0, "synced": 0, "deferred": 0, "by_status": {}, "symbols": []}
     try:
+        left = sec_http.blocked_for()
+        if left > 0:
+            out.update(stopped="sec_blocked", retry_after_s=int(left))
+            return out
         todo = plan(db, clock(), max_checks, symbols)
         out["due"] = len(todo)
         syncs = 0
@@ -273,7 +344,11 @@ def run_refresh(db=None, *, max_checks: int = MAX_CHECKS_PER_RUN, max_syncs: int
             if time.monotonic() - started > time_budget_s:
                 out["stopped"] = "time budget"
                 break
-            res = check_symbol(db, item["symbol"], clock(), deps, allow_sync=syncs < max_syncs)
+            try:
+                res = check_symbol(db, item["symbol"], clock(), deps, allow_sync=syncs < max_syncs)
+            except sec_http.SecBlocked as e:
+                out.update(stopped="sec_blocked", retry_after_s=int(e.retry_after_s))
+                break
             out["checked"] += 1
             out["by_status"][res["status"]] = out["by_status"].get(res["status"], 0) + 1
             syncs += 1 if res.get("did_sync") else 0
@@ -284,6 +359,9 @@ def run_refresh(db=None, *, max_checks: int = MAX_CHECKS_PER_RUN, max_syncs: int
             out["symbols"].append(f"{item['symbol']}:{res['status']}")
             db.expire_all()
             gc.collect()                      # drop the parsed companyfacts before the next company
+            if res.get("stop"):
+                out["stopped"] = res["stop"]
+                break
     finally:
         if own:
             db.close()
@@ -333,7 +411,15 @@ def freshness_summary(db, symbols: Optional[Sequence[str]] = None, now: Optional
         age = _age_days(newest.get(sym), now)
         ages[sym] = age
         counts[bucket_of(age)] += 1
-    states = {s.symbol: s for s in db.query(St).filter(St.symbol.in_(uni)).all()} if uni else {}
+    try:
+        states = {s.symbol: s for s in db.query(St).filter(St.symbol.in_(uni)).all()} if uni else {}
+    except Exception as e:  # noqa: BLE001  (the new state table is not created yet: still show the buckets)
+        logger.warning("statement_refresh_state unavailable: %s", type(e).__name__)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        states = {}
     worst_syms = sorted((s for s in uni if bucket_of(ages[s]) in ("101-135d", ">135d", "none")),
                         key=lambda s: (-(ages[s] if ages[s] is not None else 10 ** 6), s))
     worst = []

@@ -91,7 +91,7 @@ LABELS = {
     "eod_verification": "Verify bars and portfolio P&L",
     "stock_briefs_submit": "Submit the AI summary batch",
     "stock_briefs_collect": "Collect finished AI summaries",
-    "statement_refresh": "Refresh SEC financial statements (backfill, bounded)",
+    "statement_refresh": "Refresh SEC financial statements (backfill, stops after 20 minutes)",
 }
 
 
