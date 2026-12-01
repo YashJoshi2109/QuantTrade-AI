@@ -7,8 +7,9 @@ clusters, under a hard daily cap (NEWS_AI_DAILY_LIMIT, default 50).
 - Notes are stored on the cluster row and never regenerated (cache per cluster).
 - Runs in its own loop; ingestion never waits on it.
 
-Provider: guarded get_llm_anthropic() when ANTHROPIC_API_KEY is set, else
-get_llm_haiku() (Bedrock/OpenAI chain); always under ai_guard.system_context.
+Provider: the LLM provider layer (app.services.llm, fast tier: Bedrock Haiku,
+then the direct Anthropic API when a key is set); always under
+ai_guard.system_context.
 """
 from __future__ import annotations
 
@@ -130,26 +131,15 @@ def parse_note(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _call_llm(prompt: str) -> str:
-    """One guarded Haiku call charged to the system AI budget (ai_guard).
-
-    Goes through the guarded factories so the call is reserved/reconciled
-    against LLM_SYSTEM_DAILY_BUDGET_USD and the per-provider caps, on top of
-    the NEWS_AI_DAILY_LIMIT count cap above.
-    """
+    """One Haiku-tier call through the LLM provider layer, charged to the system
+    AI budget (ai_guard) and the ``news_notes`` feature budget / kill switch."""
+    from app.services import llm
     from app.services.ai_guard import system_context
-    from app.services.agentic.bedrock_client import get_llm_anthropic, get_llm_haiku
-    from app.config import settings
 
     with system_context("news_notes"):
-        llm = None
-        if os.environ.get("ANTHROPIC_API_KEY") or getattr(settings, "ANTHROPIC_API_KEY", None):
-            llm = get_llm_anthropic(max_tokens=300)  # None if langchain_anthropic missing
-        llm = llm or get_llm_haiku(max_tokens=300)
-        resp = llm.invoke([("system", SYSTEM_PROMPT), ("human", prompt)])
-    content = getattr(resp, "content", resp)
-    if isinstance(content, list):
-        content = "".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
-    return str(content)
+        result = llm.complete(feature="news_notes", tier="fast", system=SYSTEM_PROMPT, prompt=prompt,
+                              max_tokens=300, raise_on_unavailable=True)
+    return result.text
 
 
 def generate_note(item: Dict[str, Any], llm_call=None) -> Optional[Dict[str, Any]]:

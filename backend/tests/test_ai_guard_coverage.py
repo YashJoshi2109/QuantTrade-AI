@@ -37,6 +37,7 @@ ALLOWED_BACKEND = {
                                     "reconciled on collect",
     "app/services/llm/service.py": "every attempt is ai_guard.reserve'd before the call and commit'd with real tokens",
     "app/services/llm/anthropic_direct.py": "client factory only; called from llm/service.py under ai_guard.reserve",
+    "scripts/llm_evidence.py": "no direct client: calls app.services.llm.complete (reserved / reconciled there)",
     "app/services/nl_screener.py": "call_model → ai_guard.reserve / commit; admit_feature per-user cap",
 }
 # Another agent owns this package (PR #72); it must use reserve_system / the factories.

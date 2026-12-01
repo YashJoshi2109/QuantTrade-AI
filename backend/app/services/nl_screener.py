@@ -341,13 +341,26 @@ def request_params(query: str, model: str) -> Dict[str, Any]:
 
 
 def call_model(query: str, ctx: ai_guard.GuardContext, client=None) -> Dict[str, Any]:
-    """One guarded structured-output call. Returns the parsed JSON object."""
+    """One guarded structured-output call. Returns the parsed JSON object.
+
+    With no injected ``client`` the call goes through the LLM provider layer
+    (Bedrock first, direct Anthropic fallback; reserved / reconciled there).
+    An injected Anthropic-style ``client`` (tests) keeps the direct path."""
+    if client is None:
+        from app.services import llm
+        r = llm.complete(feature=FEATURE, tier="fast", prompt=f"<request>\n{query}\n</request>",
+                         system=SYSTEM_PROMPT, max_tokens=MAX_TOKENS, effort="low",
+                         output_format={"type": "json_schema", "schema": OUTPUT_SCHEMA}, ctx=ctx,
+                         raise_on_unavailable=True)
+        if r.stop_reason in ("refusal", "max_tokens"):
+            raise ValueError(f"model stopped: {r.stop_reason}")
+        return json.loads(r.text)
     model = model_id()
     params = request_params(query, model)
     est_in = int(ai_guard.estimate_tokens(len(SYSTEM_PROMPT) + len(query) + len(json.dumps(OUTPUT_SCHEMA))) * 1.15)
     res = ai_guard.reserve("anthropic", model, est_input_tokens=est_in, est_output_tokens=MAX_TOKENS, ctx=ctx)
     try:
-        msg = (client or _client()).messages.create(**params)
+        msg = client.messages.create(**params)
     except Exception:
         res.release()
         raise
@@ -382,7 +395,7 @@ def _fallback(query: str, reason: str) -> Dict[str, Any]:
 def interpret(query: str, ctx: ai_guard.GuardContext, client=None) -> Dict[str, Any]:
     """NL query -> validated screener params. Raises ai_guard.AIQuotaError only
     for the per-user cap (429); every other failure degrades to the rules."""
-    from app.services.agentic.bedrock_client import anthropic_configured
+    from app.services import llm
 
     q = normalize_query(query)
     if not q:
@@ -398,7 +411,7 @@ def interpret(query: str, ctx: ai_guard.GuardContext, client=None) -> Dict[str, 
             pass
     if not enabled():
         return _fallback(q, "AI search is switched off")
-    if client is None and not anthropic_configured():
+    if client is None and not llm.available():
         return _fallback(q, "AI search is not configured")
     limit = per_day(ctx.tier)
     try:

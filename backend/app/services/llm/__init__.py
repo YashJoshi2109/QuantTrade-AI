@@ -24,3 +24,9 @@ def health_snapshot():
     ``health`` submodule."""
     from app.services.llm import health as _h
     return _h.snapshot()
+
+
+def available(tier: str = "fast") -> bool:
+    """True when at least one provider is configured for ``tier`` (credentials
+    resolve / API key set).  Does not call a model; ignores breaker state."""
+    return bool(plan(tier))

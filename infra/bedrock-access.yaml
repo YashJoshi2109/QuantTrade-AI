@@ -1,0 +1,94 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  QuantTrade-AI least-privilege Bedrock invoke access for the app host role.
+  Allows Converse / ConverseStream / InvokeModel* only on the listed Claude
+  inference profiles (geographic us. and global.) and the foundation models
+  behind them, only when called through those profiles. No management actions.
+  Model access / agreements and service quotas are NOT changed by this stack;
+  see docs/llm-provider-report.md for those steps.
+
+Parameters:
+  AppInstanceRoleName:
+    Type: String
+    Default: QuantTradeEC2Role
+    Description: IAM role name of the EC2 app host (instance profile role).
+  ModelIds:
+    Type: CommaDelimitedList
+    Default: anthropic.claude-haiku-5-5,anthropic.claude-sonnet-5-5,anthropic.claude-opus-5-5,anthropic.claude-haiku-4-5-20251001-v1:0,anthropic.claude-sonnet-4-6
+    Description: Base model ids (without us. or global. prefix) the app may invoke.
+
+Resources:
+  BedrockInvokePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: QuantTradeBedrockInvoke
+      Roles:
+        - !Ref AppInstanceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # The inference profiles are what the app names in modelId.
+          - Sid: InvokeViaInferenceProfiles
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource:
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${Model}
+                - Model: !Select [0, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${Model}
+                - Model: !Select [0, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${Model}
+                - Model: !Select [1, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${Model}
+                - Model: !Select [1, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${Model}
+                - Model: !Select [2, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${Model}
+                - Model: !Select [2, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${Model}
+                - Model: !Select [3, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${Model}
+                - Model: !Select [3, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.${Model}
+                - Model: !Select [4, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${Model}
+                - Model: !Select [4, !Ref ModelIds]
+          # A cross-Region profile routes to the foundation model in other Regions:
+          # allow those only when the request came through one of our profiles.
+          - Sid: InvokeFoundationModelsOnlyViaOurProfiles
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource:
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:*::foundation-model/${Model}
+                - Model: !Select [0, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:*::foundation-model/${Model}
+                - Model: !Select [1, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:*::foundation-model/${Model}
+                - Model: !Select [2, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:*::foundation-model/${Model}
+                - Model: !Select [3, !Ref ModelIds]
+              - !Sub
+                - arn:${AWS::Partition}:bedrock:*::foundation-model/${Model}
+                - Model: !Select [4, !Ref ModelIds]
+            Condition:
+              StringLike:
+                bedrock:InferenceProfileArn:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.*
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.*
