@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2 } from 'lucide-react'
 import { Card, CardSkeleton, ErrorBox, StatusPill, useAdminQuery } from '@/components/admin/AdminUI'
 import { fmtAgo, fmtDate, fmtInt } from '@/lib/admin'
 import {
-  MODE_LABEL, STATUS_LABEL, missingRequirements, slotsRemainingText, type Overview,
+  MODE_LABEL, STATUS_LABEL, defaultRuleText, missingRequirements, slotsRemainingText, type Overview,
 } from '@/lib/adminBrokerage'
 
 function Tile({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
@@ -60,8 +60,8 @@ export default function BrokerageOverview() {
           <span title={fmtDate(o.last_sync_at)}>{fmtAgo(o.last_sync_at)}</span>
         </Tile>
         <Tile label="Who can connect">
-          {MODE_LABEL[o.access.mode]}
-          <span className="block text-[10px] font-normal text-slate-400">{o.access.source === 'default' ? 'Default rule, not set by an admin' : 'Set by an admin'}</span>
+          {o.access.mode ? MODE_LABEL[o.access.mode] : 'Not set'}
+          <span className="block text-[10px] font-normal text-slate-400">{o.access.mode ? 'Set by an admin' : defaultRuleText(o.access.default_rule, o.access.env_listed_count)}</span>
         </Tile>
         <Tile label="Per-user lifetime limit">{fmtInt(o.user_default_limit)}</Tile>
       </dl>

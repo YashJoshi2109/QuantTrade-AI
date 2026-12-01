@@ -330,7 +330,7 @@ def get_access(db: Session = Depends(get_db)):
                              "limit": access.user_limit_override(db, u.id) or settings.PLAID_USER_ITEM_LIMIT,
                              "also_granted": u.id in granted})
     return {
-        **_mode_state(db), "plaid_env": settings.PLAID_ENV, "slots_remaining": _plaid_remaining(db),
+        **_mode_state(db), "env_listed_count": len(env_ids), "plaid_env": settings.PLAID_ENV, "slots_remaining": _plaid_remaining(db),
         "user_default_limit": settings.PLAID_USER_ITEM_LIMIT,
         "grants": _grant_rows(db), "env_listed": env_rows,
     }

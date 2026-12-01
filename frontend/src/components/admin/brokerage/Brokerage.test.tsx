@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BrokeragePage from '@/app/admin/brokerage/page'
 import { AdminRangeProvider } from '@/components/admin/AdminUI'
 
-const user = { id: 7, email: 'alice@example.com', username: 'alice' }
+const user = { id: 7, email_masked: 'a•••@e•••.com', username: 'alice' }
 const overview = {
   ready: true, missing: { flag: false, plaid_keys: false, encryption_key: false }, plaid_env: 'production',
   snaptrade_enabled: false, transactions_enabled: false,
@@ -13,11 +13,11 @@ const overview = {
     { provider: 'snaptrade', used: 0, limit: null, remaining: null, enabled: false }],
   user_default_limit: 2, users_with_connection: 1, connections_total: 1, connections_by_status: { active: 1 },
   in_progress: 0, pending_removals: 1, last_sync_at: '2026-11-30T22:30:00Z',
-  access: { mode: 'admins_only', source: 'default', env_listed_count: 0, grants_count: 1 },
+  access: { mode: null, source: 'default', default_rule: 'admins_only', env_listed_count: 0, grants_count: 1 },
 }
 const access = {
-  mode: 'admins_only', source: 'default', plaid_env: 'production', slots_remaining: 6, user_default_limit: 2,
-  grants: [{ user: { id: 8, email: 'bob@example.com', username: 'bob' }, granted_by: user, granted_at: '2026-11-30T10:00:00Z',
+  mode: null, source: 'default', default_rule: 'admins_only', env_listed_count: 0, plaid_env: 'production', slots_remaining: 6, user_default_limit: 2,
+  grants: [{ user: { id: 8, email_masked: 'b•••@e•••.com', username: 'bob' }, granted_by: user, granted_at: '2026-11-30T10:00:00Z',
     note: 'friend', limit_override: null, used: 1, limit: 2 }],
   env_listed: [],
 }
@@ -141,7 +141,7 @@ describe('admin brokerage page', () => {
     const items = within(cards).getAllByRole('listitem', { hidden: true })
     const card = items.find((i) => i.textContent?.includes('Fidelity'))!
     expect(card).toBeTruthy()
-    for (const name of ['Sync Fidelity for alice@example.com', 'Disconnect Fidelity for alice@example.com', 'Details for Fidelity for alice@example.com']) {
+    for (const name of ['Sync Fidelity for alice', 'Disconnect Fidelity for alice', 'Details for Fidelity for alice']) {
       expect(within(card).getByRole('button', { name, hidden: true })).toBeInTheDocument()
       expect(within(table).getByRole('button', { name, hidden: true })).toBeInTheDocument()
     }
@@ -159,7 +159,7 @@ describe('admin brokerage page', () => {
   it('disconnect confirm says it never frees a slot and sends the reason', async () => {
     renderPage()
     const table = await screen.findByRole('table', { name: 'Linked brokerage connections', hidden: true })
-    fireEvent.click(within(table).getByRole('button', { name: 'Disconnect Fidelity for alice@example.com', hidden: true }))
+    fireEvent.click(within(table).getByRole('button', { name: 'Disconnect Fidelity for alice', hidden: true }))
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText(/never frees a connection slot/)).toBeInTheDocument()
     expect(within(dialog).getByText(/deletes the holdings and activity stored for this account/)).toBeInTheDocument()
@@ -167,7 +167,7 @@ describe('admin brokerage page', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete data and disconnect' }))
     await waitFor(() => expect(calls.find((c) => c.url.endsWith('/connections/c1/disconnect'))).toBeTruthy())
     expect(calls.find((c) => c.url.endsWith('/connections/c1/disconnect'))!.body).toEqual({ reason: 'User asked by email' })
-    expect(await screen.findByText(/Disconnected Fidelity for alice@example.com/)).toBeInTheDocument()
+    expect(await screen.findByText(/Disconnected Fidelity for alice/)).toBeInTheDocument()
   })
 
   it('pending removals show the provider item id and a named retry action', async () => {
@@ -185,8 +185,12 @@ describe('admin brokerage page', () => {
     fireEvent.change(within(form).getByLabelText('Email or user id'), { target: { value: '42' } })
     fireEvent.change(within(form).getByLabelText(/Lifetime limit/), { target: { value: '3' } })
     fireEvent.click(within(form).getByRole('button', { name: 'Add to allowlist' }))
+    expect(await screen.findByText(/Give a reason/)).toBeInTheDocument()
+    expect(calls.some((c) => c.method === 'PUT')).toBe(false)
+    fireEvent.change(within(form).getByLabelText(/Reason/), { target: { value: 'Friend of the owner' } })
+    fireEvent.click(within(form).getByRole('button', { name: 'Add to allowlist' }))
     await waitFor(() => expect(calls.find((c) => c.method === 'PUT' && c.url.endsWith('/access/grants'))).toBeTruthy())
-    expect(calls.find((c) => c.url.endsWith('/access/grants'))!.body).toEqual({ user_id: 42, limit_override: 3 })
+    expect(calls.find((c) => c.url.endsWith('/access/grants'))!.body).toEqual({ user_id: 42, limit_override: 3, reason: 'Friend of the owner' })
   })
 
   it('shows an error state with retry when the connections request fails', async () => {
@@ -205,5 +209,50 @@ describe('admin brokerage page', () => {
     expect(await screen.findByText('No pending removals.')).toBeInTheDocument()
     expect(await screen.findByText(/No activity recorded yet/)).toBeInTheDocument()
     expect(await screen.findByText('No one is on the allowlist.')).toBeInTheDocument()
+  })
+
+  it('describes the default rule precisely, apart from the explicit modes', async () => {
+    overrides['GET /linked/access'] = () => json({ ...access, default_rule: 'env_list', env_listed_count: 2 })
+    renderPage()
+    expect(await screen.findByText(/Not set\. Using the deployment list: only the 2 listed users can connect/)).toBeInTheDocument()
+    expect(screen.getByText(/Not set\. Admins only\./)).toBeInTheDocument() // overview tile, from the overview payload
+    for (const r of screen.getAllByRole('radio')) expect(r).not.toBeChecked()
+  })
+
+  it('masks emails and shows n/a lifetime for SnapTrade rows', async () => {
+    overrides['GET /linked/connections'] = () => json({ ...conns, items: [{ ...conns.items[0], provider: 'snaptrade', user_budget_used: null, user_limit: null }] })
+    const { container } = renderPage()
+    await screen.findByRole('table', { name: 'Linked brokerage connections', hidden: true })
+    expect(container.textContent).not.toContain('@example.com')
+    expect(container.textContent).toContain('a•••@e•••.com')
+    expect(screen.getAllByText('n/a').length).toBeGreaterThan(0)
+  })
+
+  it('changing a lifetime limit asks for a reason first', async () => {
+    renderPage()
+    const select = await screen.findAllByLabelText('Lifetime limit for bob', { selector: 'select' })
+    fireEvent.change(select[0], { target: { value: '3' } })
+    const dialog = await screen.findByRole('dialog')
+    expect(calls.some((c) => c.method === 'PATCH')).toBe(false)
+    fireEvent.change(within(dialog).getByLabelText(/Reason/), { target: { value: 'Needs two brokers' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Change limit' }))
+    await waitFor(() => expect(calls.find((c) => c.method === 'PATCH')).toBeTruthy())
+    expect(calls.find((c) => c.method === 'PATCH')!.body).toEqual({ limit_override: 3, reason: 'Needs two brokers' })
+  })
+
+  it('Escape does not close a dialog while its request is in flight', async () => {
+    let release: (r: Response) => void = () => {}
+    overrides['POST /linked/connections/c1/disconnect'] = () => new Promise<Response>((res) => { release = res }) as unknown as Response
+    renderPage()
+    const table = await screen.findByRole('table', { name: 'Linked brokerage connections', hidden: true })
+    fireEvent.click(within(table).getByRole('button', { name: 'Disconnect Fidelity for alice', hidden: true }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.change(within(dialog).getByLabelText(/Reason/), { target: { value: 'User asked by email' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete data and disconnect' }))
+    await within(dialog).findByText('Working…')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    release(json({ disconnected: true }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 })

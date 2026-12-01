@@ -8,7 +8,7 @@ import {
 } from '@/components/admin/AdminUI'
 import { adminFetch, adminSend, fmtAgo, fmtDate, fmtInt } from '@/lib/admin'
 import {
-  DISCONNECT_COPY, SLOT_COPY, STATUS_LABEL, userLabel, type ConnectionDetail, type ConnectionRow, type ConnectionsPage,
+  DISCONNECT_COPY, SLOT_COPY, STATUS_LABEL, lifetimeText, userLabel, type ConnectionDetail, type ConnectionRow, type ConnectionsPage,
 } from '@/lib/adminBrokerage'
 import { cn } from '@/lib/utils'
 
@@ -153,7 +153,7 @@ export default function ConnectionsCard({ announce }: { announce: (m: string) =>
                   <tr key={c.id}>
                     <th scope="row" className={cn(td, 'text-left font-normal')}>
                       <span className="font-semibold">{c.user.username}</span> <span className="text-slate-400">#{c.user.id}</span>
-                      <span className="block text-[11px] text-slate-500">{c.user.email}</span>
+                      <span className="block text-[11px] text-slate-500">{c.user.email_masked}</span>
                     </th>
                     <td className={td}>{c.institution_name || '—'}{c.broker_slug && c.broker_slug !== 'other' ? <span className="block text-[11px] text-slate-400">{c.broker_slug}</span> : null}</td>
                     <td className={td}>{c.provider}</td>
@@ -162,7 +162,7 @@ export default function ConnectionsCard({ announce }: { announce: (m: string) =>
                     <td className={td} title={fmtDate(c.last_synced_at)}>{c.last_synced_at ? fmtAgo(c.last_synced_at) : 'Never'}</td>
                     <td className={td}>{c.last_error_code || '—'}</td>
                     <td className={td}>{fmtInt(c.accounts)}</td><td className={td}>{fmtInt(c.holdings)}</td>
-                    <td className={td}>{c.user_budget_used} of {c.user_limit}</td>
+                    <td className={td}>{lifetimeText(c.user_budget_used, c.user_limit)}</td>
                     <td className={td}>{actions(c)}</td>
                   </tr>
                 ))}
@@ -183,8 +183,8 @@ export default function ConnectionsCard({ announce }: { announce: (m: string) =>
                   <span className="truncate text-sm font-semibold">{c.institution_name || 'Unknown institution'}</span>
                   <StatusPill tone={statusTone(c.status)} label={STATUS_LABEL[c.status] ?? c.status} />
                 </div>
-                <p className="mt-0.5 truncate text-slate-500">{c.user.username} #{c.user.id} · {c.user.email}</p>
-                <p className="mt-1 tabular-nums text-slate-500">{c.provider} · {fmtInt(c.accounts)} accounts · {fmtInt(c.holdings)} holdings · lifetime {c.user_budget_used} of {c.user_limit}</p>
+                <p className="mt-0.5 truncate text-slate-500">{c.user.username} #{c.user.id} · {c.user.email_masked}</p>
+                <p className="mt-1 tabular-nums text-slate-500">{c.provider} · {fmtInt(c.accounts)} accounts · {fmtInt(c.holdings)} holdings · lifetime {lifetimeText(c.user_budget_used, c.user_limit)}</p>
                 <p className="text-slate-400">Created {fmtAgo(c.created_at)} · synced {c.last_synced_at ? fmtAgo(c.last_synced_at) : 'never'}{c.last_error_code ? ` · ${c.last_error_code}` : ''}</p>
                 <div className="mt-2">{actions(c)}</div>
               </li>

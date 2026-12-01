@@ -16,11 +16,14 @@ export const MODE_LABEL: Record<AccessMode, string> = {
 
 export const MODE_HELP: Record<AccessMode, string> = {
   admins_only: 'Only admins can create new connections.',
-  allowlist: 'Admins, users on the allowlist below and users in the LINKED_BETA_USER_IDS setting can create new connections.',
+  allowlist: 'Admins, users on the allowlist below and users in the LINKED_BETA_USER_IDS setting can create new connections. This is the explicit mode: it admits every admin.',
   everyone: 'Any signed-in user with a verified email can create new connections, until the slots run out.',
 }
 
-export interface UserRef { id: number; email: string | null; username: string | null }
+/** Emails are masked by the API. Real addresses only through the console's reveal flow. */
+export interface UserRef { id: number; email_masked: string | null; username: string | null }
+
+export type DefaultRule = 'env_list' | 'admins_only'
 
 export interface SlotRow { provider: 'plaid' | 'snaptrade'; used: number; limit: number | null; remaining: number | null; enabled: boolean }
 
@@ -38,7 +41,7 @@ export interface Overview {
   in_progress: number
   pending_removals: number
   last_sync_at: string | null
-  access: { mode: AccessMode; source: 'default' | 'setting'; env_listed_count: number; grants_count: number }
+  access: { mode: AccessMode | null; source: 'default' | 'setting'; default_rule: DefaultRule | null; env_listed_count: number; grants_count: number }
 }
 
 export interface ConnectionRow {
@@ -53,8 +56,9 @@ export interface ConnectionRow {
   last_error_code: string | null
   accounts: number
   holdings: number
-  user_budget_used: number
-  user_limit: number
+  /** null for SnapTrade rows: the lifetime budget is Plaid's. */
+  user_budget_used: number | null
+  user_limit: number | null
 }
 
 export interface ConnectionsPage { items: ConnectionRow[]; total: number; page: number; page_size: number }
@@ -78,8 +82,10 @@ export interface GrantRow {
 export interface EnvListedRow { user: UserRef; used: number; limit: number; also_granted: boolean }
 
 export interface AccessState {
-  mode: AccessMode
+  mode: AccessMode | null
   source: 'default' | 'setting'
+  default_rule: DefaultRule | null
+  env_listed_count?: number
   plaid_env: string
   slots_remaining: number
   user_default_limit: number
@@ -124,7 +130,7 @@ export const SLOT_COPY = 'This never frees a connection slot or lowers the userâ
 
 export function userLabel(u: UserRef | null | undefined): string {
   if (!u) return 'â€”'
-  return u.email || u.username || `User ${u.id}`
+  return u.username || u.email_masked || `User ${u.id}`
 }
 
 /** Names the first missing requirement, in the order an operator fixes them. */
@@ -144,4 +150,15 @@ export async function putMode(mode: AccessMode, reason: string, confirmSlotsRema
   return adminSend('PUT', '/linked/access/mode', {
     mode, reason, ...(confirmSlotsRemaining !== undefined ? { confirm_slots_remaining: confirmSlotsRemaining } : {}),
   })
+}
+
+/** What applies while no mode has been set. Not one of the three explicit modes. */
+export function defaultRuleText(rule: DefaultRule | null | undefined, listed: number): string {
+  return rule === 'env_list'
+    ? `Not set. Using the deployment list: only the ${listed} listed ${listed === 1 ? 'user' : 'users'} can connect, and admins who are not listed cannot.`
+    : 'Not set. Admins only.'
+}
+
+export function lifetimeText(used: number | null, limit: number | null): string {
+  return used === null || limit === null ? 'n/a' : `${used} of ${limit}`
 }

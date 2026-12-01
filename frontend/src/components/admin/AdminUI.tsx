@@ -401,10 +401,12 @@ export function TableWrap({ children }: { children: ReactNode }) {
  * inside it, close on Escape and give focus back to whatever opened it.
  * Attach the returned ref to the dialog panel.
  */
-export function useDialogFocus(open: boolean, onClose: () => void, initial = '#confirm-reason') {
+export function useDialogFocus(open: boolean, onClose: () => void, initial = '#confirm-reason', blocked = false) {
   const box = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  const blockedRef = useRef(blocked)
+  blockedRef.current = blocked
   useEffect(() => {
     if (!open) return
     const opener = document.activeElement as HTMLElement | null
@@ -413,7 +415,7 @@ export function useDialogFocus(open: boolean, onClose: () => void, initial = '#c
     const first = box.current?.querySelector<HTMLElement>(initial) ?? focusables()[0]
     first?.focus()
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current(); return }
+      if (e.key === 'Escape') { e.stopPropagation(); if (!blockedRef.current) onCloseRef.current(); return }
       if (e.key !== 'Tab') return
       const items = focusables()
       if (!items.length) return
@@ -435,7 +437,7 @@ export function ConfirmDialog({ open, title, description, confirmLabel, danger, 
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => { if (open) { setReason(''); setErr(null); setBusy(false) } }, [open])
-  const box = useDialogFocus(open, onClose)
+  const box = useDialogFocus(open, onClose, '#confirm-reason', busy) // Escape does nothing while a request is in flight
   if (!open) return null
   const valid = reason.trim().length >= 5 && extraValid
   return (
