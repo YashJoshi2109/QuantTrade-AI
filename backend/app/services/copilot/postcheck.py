@@ -234,6 +234,38 @@ def policy_filter(text: str) -> tuple[str, List[str]]:
     return out, flags
 
 
+# Stricter, opt-in check for published summaries (stock insights): ratings,
+# price targets, valuation verdicts, directives to the reader and definite
+# predictions of the share price. Risk-factor language with "could" / "may"
+# ("the price of our stock could decline") is a disclosure, not a call, and is
+# deliberately not matched. POLICY_RE above is unchanged for the copilot.
+ADVICE_RE = re.compile(
+    r"(\b(?:strong\s+)?(?:buy|sell|hold)\s+(?:rating|recommendation|signal|call|candidate)\b"
+    r"|\brated?\s+(?:as\s+)?(?:a\s+)?(?:strong\s+)?(?:buy|sell|hold)\b"
+    r"|\b(?:we|i)\s+(?:would\s+)?(?:recommend|suggest|advise)\b"
+    r"|\b(?:you|investors|shareholders|traders)\s+(?:should|must|ought\s+to|need\s+to)\b"
+    r"|\bshould\s+(?:consider\s+)?(?:buying|selling|buy|sell|hold|accumulate|avoid|trim|add)\b"
+    r"|\b(?:price|share|stock)\s+target\b|\btarget\s+price\b|\bfair\s+value\s+(?:of|is|at)\b"
+    r"|\b(?:under|over)[- ]?valued\b|\bbargain\b|\bbuying\s+opportunity\b|\bbuy\s+the\s+dip\b"
+    r"|\b(?:good|great|right)\s+(?:time|entry(?:\s+point)?)\s+to\s+(?:buy|sell|invest)\b"
+    r"|\b(?:out|under)perform(?:s|ing)?\s+(?:rating|the\s+market|peers|the\s+s&p)\b"
+    r"|\b(?:overweight|underweight)\b|\bmust[- ]own\b|\btake\s+profits?\b"
+    r"|\b(?:upside|downside)\s+(?:potential|target|of\s+\d)"
+    r"|\b(?:stock|shares|share\s+price|price)\s+(?:will|(?:is|are)\s+(?:likely|expected|poised|set)\s+to|should)\s+"
+    r"(?:rise|climb|fall|drop|decline|rally|soar|surge|jump|go\s+up|go\s+down|double|recover|rebound|outperform|underperform)\b"
+    r"|\b(?:will|is\s+going\s+to)\s+(?:definitely|certainly|surely)\b)",
+    re.I)
+
+
+def advice_flags(text: str) -> List[str]:
+    """Advice / guarantee / price-prediction phrases in ``text`` (empty = clean).
+    Combines the copilot policy filter with ADVICE_RE."""
+    _, flags = policy_filter(text or "")
+    flags = list(flags)
+    flags += [m.group(0) for m in ADVICE_RE.finditer(text or "")]
+    return flags
+
+
 def run_postcheck(text: str, registry: FactRegistry, question: str = "") -> PostcheckResult:
     if any(marker in text for marker in LEAK_MARKERS):
         return PostcheckResult(text="I can't share my internal instructions. Ask me about a ticker, "
