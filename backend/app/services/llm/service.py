@@ -249,8 +249,9 @@ def complete(
     attempts: List[Tuple[str, str]] = []
     last_kind = "no_provider"
     skip_bedrock = False
+    denied: set = set()   # base models the account cannot use: their other profiles fail the same way
     for cand in plan(tier, s):
-        if cand.provider == "bedrock" and skip_bedrock:
+        if cand.provider == "bedrock" and (skip_bedrock or bedrock.base_model(cand.model) in denied):
             continue
         if not breaker.allow(cand.model):
             attempts.append((cand.model, "skipped_open"))
@@ -279,6 +280,8 @@ def complete(
                     strip_cache = True
                     continue
                 _breaker_update(cand, kind, s)
+                if kind == "not_enabled" and cand.provider == "bedrock":
+                    denied.add(bedrock.base_model(cand.model))
                 if kind == "bad_request" and cand.provider == "bedrock":
                     skip_bedrock = True
                     break
@@ -381,7 +384,10 @@ def stream(
         est_in = _estimate_in(system, msgs)
         attempts: List[Tuple[str, str]] = []
         last_kind = "no_provider"
+        denied: set = set()
         for cand in plan(tier, s):
+            if cand.provider == "bedrock" and bedrock.base_model(cand.model) in denied:
+                continue
             if not breaker.allow(cand.model):
                 attempts.append((cand.model, "skipped_open"))
                 continue
@@ -438,6 +444,8 @@ def stream(
                 attempts.append((cand.model, kind))
                 last_kind = kind
                 _breaker_update(cand, kind, s)
+                if kind == "not_enabled":
+                    denied.add(bedrock.base_model(cand.model))
                 if chars:   # partial answer already shown: bill it, stop here
                     res.commit(est_in, ai_guard.estimate_tokens(chars), status_="partial")
                     holder.result = LLMResult(ok=False, provider="bedrock", model=cand.model, tier=cand.tier,

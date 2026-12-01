@@ -1,6 +1,9 @@
 """Direct Anthropic API: the last model fallback, used only when
 ANTHROPIC_API_KEY is configured and LLM_ANTHROPIC_FALLBACK is on.
 
+Budget: llm/service.py reserves and commits every call through ai_guard
+before and after ``call``; this module only builds the client.
+
 The SDK is imported lazily and the client is built once.  SDK retries are
 off (the service layer retries inside the request deadline).
 """

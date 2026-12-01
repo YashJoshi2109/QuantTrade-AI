@@ -574,17 +574,24 @@ def test_voice_endpoints_require_auth():
     assert c.post("/api/v1/game/audio/voiceover", json={"text": "hi", "role": "narrator"}).status_code == 401
 
 
+def _fake_bedrock(monkeypatch, text, inp=50, out=5):
+    """No-network Bedrock for features routed through app.services.llm."""
+    from app.services.llm import bedrock
+    from app.services.llm.breaker import breaker
+
+    class _Client:
+        def converse(self, **req):
+            return {"output": {"message": {"content": [{"text": text}]}}, "stopReason": "end_turn",
+                    "usage": {"inputTokens": inp, "outputTokens": out}}
+
+    breaker.reset()
+    monkeypatch.setattr(bedrock, "credentials_available", lambda: True)
+    monkeypatch.setattr(bedrock, "runtime_client", lambda bucket, settings=None: _Client())
+
+
 def test_sec_insights_cached_so_refresh_does_not_rebill(monkeypatch, events):
     from app.services import sec_edgar_service as sec
-    from app.services.agentic import bedrock_client as bc
-
-    built = []
-
-    def fake_factory(**kw):
-        built.append(1)
-        return _guarded(model="claude-haiku-4-5-20251001")
-
-    monkeypatch.setattr(bc, "get_llm_anthropic", fake_factory)
+    _fake_bedrock(monkeypatch, "ok")
     admitted = []
     fin = [{"period": "2025-FY", "period_end_date": "2025-12-31", "revenue": '{"value": 1000000000}'}]
     with ai_guard.use_context(_user(feature="sec_insights")):
@@ -601,19 +608,8 @@ def test_sec_insights_cached_so_refresh_does_not_rebill(monkeypatch, events):
 
 def test_moderation_charged_to_system_budget(monkeypatch, events):
     from app.services import moderation_service as mod
-    from app.services.agentic import bedrock_client as bc
 
-    class JsonChat(FakeChat):
-        def _generate(self, messages, stop=None, run_manager=None, **kw):
-            msg = AIMessage(content='{"score": 0.1}', usage_metadata={
-                "input_tokens": 50, "output_tokens": 5, "total_tokens": 55})
-            return ChatResult(generations=[ChatGeneration(message=msg)])
-
-    def factory(**kw):
-        return JsonChat(callbacks=[ai_guard.GuardCallbackHandler(
-            "anthropic", "claude-haiku-4-5", 512, ctx=ai_guard.current_context())])
-
-    monkeypatch.setattr(bc, "get_llm_anthropic", factory)
+    _fake_bedrock(monkeypatch, '{"score": 0.1}')
     out = asyncio.run(mod.moderation_service._ai_analyze("hello"))
     assert out == {"score": 0.1}
     assert events[-1]["is_system"] is True and events[-1]["feature"] == "moderation"

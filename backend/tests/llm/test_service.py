@@ -389,3 +389,10 @@ def test_stream_unavailable(fake):
 async def test_acomplete(fake):
     r = await llm.acomplete(feature="t", tier="fast", prompt="hi")
     assert r.ok
+
+
+def test_denied_model_skips_its_global_profile(fake):
+    fake.script[H5] = [ClientError("AccessDeniedException", "not available for this account")]
+    r = call()
+    assert "global.anthropic.claude-haiku-5-5" not in fake.models
+    assert r.ok and r.model == H4

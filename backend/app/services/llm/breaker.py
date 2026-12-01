@@ -144,7 +144,10 @@ class CircuitBreaker:
 
     def reset(self) -> None:
         with self._lock:
+            known = list(self._states)
             self._states.clear()
+        for mid in known:
+            _shared_clear(mid)
 
 
 # ── shared (Redis via ai_guard cache) ───────────────────────────────────────

@@ -208,10 +208,18 @@ def test_endpoint(monkeypatch, ctx):
     app.dependency_overrides[require_auth] = lambda: SimpleNamespace(id=7, is_active=True, is_verified=True)
     app.dependency_overrides[get_db] = lambda: None
     monkeypatch.setattr(ai_quota, "build_context", lambda request, user, db, feature: ctx)
-    cli = FakeClient()
-    monkeypatch.setattr(nl, "_client", lambda: cli)
-    import app.services.agentic.bedrock_client as bc
-    monkeypatch.setattr(bc, "anthropic_configured", lambda: True)
+    # No injected client: the call goes through app.services.llm (fake Bedrock, no network).
+    from app.services.llm import bedrock
+    from app.services.llm.breaker import breaker
+
+    class _Bedrock:
+        def converse(self, **req):
+            return {"output": {"message": {"content": [{"text": json.dumps(SAMPLE_OUT)}]}},
+                    "stopReason": "end_turn", "usage": {"inputTokens": 1800, "outputTokens": 300}}
+
+    breaker.reset()
+    monkeypatch.setattr(bedrock, "credentials_available", lambda: True)
+    monkeypatch.setattr(bedrock, "runtime_client", lambda bucket, settings=None: _Bedrock())
     c = TestClient(app)
     r = c.post("/api/v1/screener/nl", json={"query": SAMPLE})
     body = r.json()
