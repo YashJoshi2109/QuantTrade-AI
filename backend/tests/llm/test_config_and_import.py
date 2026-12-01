@@ -99,3 +99,15 @@ def test_health_status_down_when_all_breakers_open(monkeypatch):
     assert health.status()[0] == "down"
     breaker.reset()
     assert health.status()[0] == "ok"
+
+
+def test_status_page_probe_registered_and_maps_status(monkeypatch):
+    import asyncio
+
+    from app.services import system_probes as sp
+    from app.services.system_status import NOT_CONFIGURED, ProbeContext
+    assert "bedrock_llm" in {p.id for p in sp.default_probes()}
+    monkeypatch.setattr(bedrock, "credentials_available", lambda: False)
+    probe = next(p for p in sp.default_probes() if p.id == "bedrock_llm")
+    res = asyncio.run(sp.probe_llm_provider(ProbeContext(now=lambda: 0.0, meter={})))
+    assert res.status == NOT_CONFIGURED and probe.can_cost is False
