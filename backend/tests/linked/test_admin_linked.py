@@ -45,7 +45,7 @@ def _set_mode(c, mode, headers=None, **extra):
 
 
 def _grant(c, **body):
-    return c.put(f"{BASE}/access/grants", json=body, headers=c.a)
+    return c.put(f"{BASE}/access/grants", json={"reason": "owner request for tests", **body}, headers=c.a)
 
 
 def _can_link(c, headers):
@@ -208,8 +208,8 @@ def test_limit_override_does_not_lower_or_reset_counter(adm):
     adm.settings.PLAID_ENV = "sandbox"
     assert _exchange(adm).status_code == 200
     assert _budget_used(adm, 1) == 1
-    assert adm.patch(f"{BASE}/access/grants/1", json={"limit_override": 5}, headers=adm.a).status_code == 200
-    assert adm.patch(f"{BASE}/access/grants/1", json={"limit_override": None}, headers=adm.a).status_code == 200
+    assert adm.patch(f"{BASE}/access/grants/1", json={"limit_override": 5, **REASON}, headers=adm.a).status_code == 200
+    assert adm.patch(f"{BASE}/access/grants/1", json={"limit_override": None, **REASON}, headers=adm.a).status_code == 200
     assert _budget_used(adm, 1) == 1
 
 
@@ -217,7 +217,7 @@ def test_limit_override_does_not_lower_or_reset_counter(adm):
 def test_limit_override_bounds(adm, bad):
     assert _grant(adm, user_id=2, limit_override=bad).status_code == 422
     _grant(adm, user_id=2)
-    assert adm.patch(f"{BASE}/access/grants/2", json={"limit_override": bad}, headers=adm.a).status_code == 422
+    assert adm.patch(f"{BASE}/access/grants/2", json={"limit_override": bad, **REASON}, headers=adm.a).status_code == 422
 
 
 # ---- mode change -----------------------------------------------------------------------
@@ -256,8 +256,10 @@ def test_grant_by_email_or_id_and_validation(adm):
     r = _grant(adm, email="U2@Example.com", note="friend", limit_override=3)
     assert r.status_code == 200 and r.json()["created"] is True
     assert _grant(adm, email="u2@example.com").json() == {
-        "user": {"id": 2, "email": "u2@example.com", "username": "u2"}, "created": False, "changed": False,
+        "user": {"id": 2, "email_masked": "u•••@e•••.com", "username": "u2"}, "created": False, "changed": False,
         "limit_override": 3}
+    assert _grant(adm, user_id=2, reason=None).status_code == 422
+    assert _grant(adm, user_id=2, reason="abc").status_code == 422
     assert _grant(adm, user_id=999).status_code == 404
     assert _grant(adm, email="nobody@example.com").status_code == 404
     assert _grant(adm).status_code == 422
@@ -352,7 +354,8 @@ def test_overview_reports_state_without_values(adm):
     assert o["users_with_connection"] == 2 and o["connections_total"] == 2
     assert o["connections_by_status"] == {"active": 1, "login_required": 1}
     assert o["in_progress"] == 1 and o["pending_removals"] == 1
-    assert o["access"]["mode"] == "admins_only" and o["access"]["source"] == "default"
+    assert o["access"]["mode"] is None and o["access"]["source"] == "default"
+    assert o["access"]["default_rule"] == "admins_only"
     text = json.dumps(o)
     for secret in ("client-id", "secret", RAW_TOKEN):
         assert f'"{secret}"' not in text
@@ -447,6 +450,7 @@ def test_no_response_contains_credentials_holdings_or_values(adm):
     s.commit()
     s.close()
     _grant(adm, user_id=2, note="n")
+    _seed_conn(adm, user_id=3, inst="ins_77", item="item-snap", name="Snap Co")
     bodies = [adm.get(f"{BASE}{p}", headers=adm.a) for p in (
         "/overview", "/connections", f"/connections/{cid}", "/access", "/pending-removals", "/activity")]
     for r in bodies:
@@ -612,3 +616,199 @@ def test_activity_is_capped_at_100_newest_first(adm):
     s.close()
     items = adm.get(f"{BASE}/activity", headers=adm.a).json()["items"]
     assert len(items) == 100 and items[0]["detail"] == "129" and items[-1]["detail"] == "30"
+
+
+# ---- review fixes ---------------------------------------------------------------------------
+
+def test_emails_are_masked_in_every_admin_response(adm):
+    cid = _seed_conn(adm, user_id=2)
+    _grant(adm, user_id=2, note="n")
+    adm.settings.LINKED_BETA_USER_IDS = "3"
+    _set_mode(adm, "allowlist")
+    for path in ("/connections", f"/connections/{cid}", "/access", "/activity", "/overview"):
+        r = adm.get(f"{BASE}{path}", headers=adm.a)
+        assert r.status_code == 200
+        assert "@example.com" not in r.text, path
+    r = _grant(adm, email="u3@example.com")
+    assert "@example.com" not in r.text
+    assert adm.get(f"{BASE}/connections", headers=adm.a).json()["items"][0]["user"] == {
+        "id": 2, "email_masked": "u•••@e•••.com", "username": "u2"}
+    # the search still matches the real address server-side
+    assert adm.get(f"{BASE}/connections?q=u2@example.com", headers=adm.a).json()["total"] == 1
+
+
+def test_default_state_names_the_legacy_rule(adm):
+    assert adm.get(f"{BASE}/access", headers=adm.a).json()["default_rule"] == "admins_only"
+    adm.settings.LINKED_BETA_USER_IDS = "3"
+    a = adm.get(f"{BASE}/access", headers=adm.a).json()
+    assert a["mode"] is None and a["source"] == "default" and a["default_rule"] == "env_list"
+    _set_mode(adm, "allowlist")
+    a = adm.get(f"{BASE}/access", headers=adm.a).json()
+    assert a["mode"] == "allowlist" and a["default_rule"] is None
+
+
+def test_snaptrade_rows_have_no_lifetime_budget(adm):
+    from app.services.linked.models import LinkedConnection
+    s = adm.SL()
+    s.add(LinkedConnection(user_id=2, provider="snaptrade", provider_item_id="auth-1", credential_enc="c",
+                           institution_id="SCHWAB", institution_name="Schwab", status="active"))
+    s.commit()
+    s.close()
+    row = adm.get(f"{BASE}/connections", headers=adm.a).json()["items"][0]
+    assert row["user_budget_used"] is None and row["user_limit"] is None
+
+
+def test_admin_disconnect_audit_details_are_ids_only(adm):
+    from app.models.admin import AdminAuditLog
+    cid = _seed_conn(adm, user_id=2, name="Fidelity Secretname")
+    adm.post(f"{BASE}/connections/{cid}/disconnect", json=REASON, headers=adm.a)
+    s = adm.SL()
+    row = s.execute(select(AdminAuditLog).where(AdminAuditLog.action == "linked.disconnect")).scalar_one()
+    assert row.details == {"user_id": 2, "provider": "plaid"}
+    s.close()
+
+
+def test_stored_mode_read_failure_fails_closed_in_production(adm, monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.services.linked.models import LinkedSetting
+    adm.settings.LINKED_BETA_USER_IDS = "3"
+    real = Session.get
+
+    def flaky(self, entity, ident, *a, **k):
+        if entity is LinkedSetting:
+            raise RuntimeError("db hiccup")
+        return real(self, entity, ident, *a, **k)
+
+    monkeypatch.setattr(Session, "get", flaky)
+    assert _can_link(adm, adm.c) is False   # env-listed user is not admitted by the legacy rule
+    assert _can_link(adm, adm.a) is True    # admins still are
+    assert _can_link(adm, adm.b) is False
+
+
+# races
+
+def test_set_mode_first_write_race_returns_current_state(adm, monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.services.linked import access
+    s = adm.SL()
+    s.add(access.LinkedSetting(key=access.MODE_KEY, value="admins_only"))
+    s.commit()
+    s.close()
+    real = Session.get
+    with monkeypatch.context() as m:  # this request saw no row yet
+        m.setattr(access, "stored_mode", lambda db: None)
+        m.setattr(Session, "get", lambda self, e, i, *a, **k: None if e is access.LinkedSetting
+                  else real(self, e, i, *a, **k))
+        r = _set_mode(adm, "allowlist")
+    assert r.status_code == 200 and r.json()["changed"] is False
+    assert adm.get(f"{BASE}/access", headers=adm.a).json()["mode"] == "admins_only"
+
+
+def test_add_grant_race_returns_stored_row(adm, monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.services.linked.models import LinkedAccessGrant
+    s = adm.SL()
+    s.add(LinkedAccessGrant(user_id=2, granted_by=1, limit_override=4))
+    s.commit()
+    s.close()
+    real = Session.get
+    seen = {"n": 0}
+
+    def stale(self, entity, ident, *a, **k):
+        if entity is LinkedAccessGrant and seen["n"] == 0:
+            seen["n"] += 1
+            return None
+        return real(self, entity, ident, *a, **k)
+
+    monkeypatch.setattr(Session, "get", stale)
+    r = _grant(adm, user_id=2)
+    assert r.status_code == 200 and r.json()["created"] is False and r.json()["limit_override"] == 4
+
+
+def test_retry_removal_tolerates_a_row_removed_meanwhile(adm, monkeypatch):
+    from sqlalchemy.orm.exc import StaleDataError
+    from app.api import admin_linked
+    from app.services.linked.models import LinkedPendingRemoval
+    s = adm.SL()
+    row = LinkedPendingRemoval(provider="plaid", provider_item_id="item-r", credential_enc=crypto.seal("t"))
+    s.add(row)
+    s.commit()
+    rid = row.id
+    s.close()
+
+    def vanish(db, row_, provider=None):
+        o = adm.SL()
+        o.query(LinkedPendingRemoval).delete()
+        o.commit()
+        o.close()
+        raise StaleDataError("row vanished")
+
+    monkeypatch.setattr(admin_linked, "try_remove_row", vanish)
+    r = adm.post(f"{BASE}/pending-removals/{rid}/retry", headers=adm.a)
+    assert r.status_code == 404
+
+
+def test_sync_survives_the_connection_vanishing(adm, monkeypatch):
+    from app.api import admin_linked
+    from app.services.linked.models import LinkedConnection
+    from app.services.linked.sync import SyncResult
+    cid = _seed_conn(adm, user_id=2)
+
+    def sync_then_gone(db, connection_id, provider=None):
+        o = adm.SL()
+        o.query(LinkedConnection).delete()
+        o.commit()
+        o.close()
+        return SyncResult(0, 0, "gone")
+
+    monkeypatch.setattr(admin_linked, "sync_connection", sync_then_gone)
+    assert adm.post(f"{BASE}/connections/{cid}/sync", headers=adm.a).status_code == 200
+
+
+# events can never fail what they describe
+
+@pytest.fixture
+def broken_events():
+    from sqlalchemy import event
+    from app.services.linked.models import LinkedEvent
+
+    def boom(mapper, connection, target):
+        raise RuntimeError("event table broken")
+
+    event.listen(LinkedEvent, "before_insert", boom)
+    yield
+    event.remove(LinkedEvent, "before_insert", boom)
+
+
+def test_event_failure_does_not_fail_exchange_or_burn_a_slot(adm, broken_events):
+    from app.services.linked.models import LinkedConnection
+    adm.settings.PLAID_ENV = "sandbox"
+    _consent(adm, adm.b)
+    r = _exchange(adm, headers=adm.b)
+    assert r.status_code == 200, r.text
+    s = adm.SL()
+    conn = s.get(LinkedConnection, r.json()["connection_id"])
+    assert conn.status == "active" and conn.credential_enc
+    s.close()
+    assert _slot_used(adm) == 1 and _budget_used(adm, 2) == 1
+    assert adm.fake.removed == []  # the Item at Plaid was kept
+
+
+def test_event_failure_does_not_block_disconnect_or_status_change(adm, broken_events):
+    from app.services.linked.models import LinkedAccount, LinkedConnection
+    from app.services.linked.plaid_adapter import PlaidError
+    cid = _seed_conn(adm, user_id=2)
+    adm.fake.holdings_error = PlaidError("ITEM_LOGIN_REQUIRED", "x", status=400)
+    adm.post(f"/api/v1/linked/connections/{cid}/sync", headers=adm.b)
+    s = adm.SL()
+    assert s.get(LinkedConnection, cid).status == "login_required"
+    s.close()
+    assert adm.delete(f"/api/v1/linked/connections/{cid}", headers=adm.b).status_code == 204
+    s = adm.SL()
+    assert s.get(LinkedConnection, cid) is None and s.execute(select(LinkedAccount)).first() is None
+    s.close()
+
+
+def test_event_failure_does_not_block_admin_mode_change(adm, broken_events):
+    assert _set_mode(adm, "allowlist").json()["changed"] is True
+    assert adm.get(f"{BASE}/access", headers=adm.a).json()["mode"] == "allowlist"

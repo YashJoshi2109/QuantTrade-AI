@@ -20,6 +20,7 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
 from app.api.admin import ReasonBody, audit, require_admin_console
@@ -27,6 +28,7 @@ from app.api import linked as linked_api
 from app.config import settings
 from app.db.database import get_db
 from app.models.user import User
+from app.services import admin_service as svc
 from app.services.linked import access, crypto
 from app.services.linked.delete import GIVE_UP_ATTEMPTS, remove_connection, try_remove_row
 from app.services.linked.events import record_event
@@ -58,15 +60,17 @@ def _require_ready() -> None:
 
 
 def _user_out(u: Optional[User]) -> Optional[dict]:
-    return None if u is None else {"id": u.id, "email": u.email, "username": u.username}
+    # Masked like the rest of the console; real addresses only through POST /users/reveal-emails.
+    return None if u is None else {"id": u.id, "email_masked": svc.mask_email(u.email), "username": u.username}
 
 
 def _mode_state(db: Session) -> dict:
+    """``mode`` is None until an admin sets one; ``default_rule`` then names the legacy rule in force."""
     stored = access.stored_mode(db)
     if stored is None:
-        # What the owner has today: the env list decides.
-        return {"mode": "allowlist" if access.env_user_ids() else "admins_only", "source": "default"}
-    return {"mode": stored, "source": "setting"}
+        return {"mode": None, "source": "default",
+                "default_rule": "env_list" if access.env_user_ids() else "admins_only"}
+    return {"mode": stored, "source": "setting", "default_rule": None}
 
 
 def _plaid_remaining(db: Session) -> int:
@@ -198,8 +202,9 @@ def list_connections(
             "created_at": c.created_at.isoformat() if c.created_at else None,
             "last_synced_at": c.last_synced_at.isoformat() if c.last_synced_at else None,
             "last_error_code": c.last_error_code, "accounts": n_acc, "holdings": n_hold,
-            "user_budget_used": used or 0,
-            "user_limit": override if override is not None else default_cap,
+            # The lifetime count and cap are Plaid's; SnapTrade has none.
+            "user_budget_used": None if c.provider != "plaid" else (used or 0),
+            "user_limit": None if c.provider != "plaid" else (override if override is not None else default_cap),
         }
         for c, u, n_acc, n_hold, used, override in rows
     ]
@@ -250,6 +255,8 @@ async def sync_now(
     if conn.provider == "snaptrade" and not settings.SNAPTRADE_ENABLED:
         raise _err(409, "provider_off", "SnapTrade is switched off, so nothing can be sent to it.")
     provider = snaptrade if conn.provider == "snaptrade" else plaid
+    # Captured now: a concurrent removal must not turn the report below into a 500.
+    owner_id, prov_name, inst_name = conn.user_id, conn.provider, conn.institution_name
     # The users' cooldown applies to admins too: it protects the provider's per-call cost.
     key = linked_api._sync_key(connection_id)
     if not await linked_api._set_once(request, key, linked_api.SYNC_COOLDOWN_SECONDS):
@@ -262,11 +269,11 @@ async def sync_now(
         if not succeeded:
             await linked_api._hold_key(request, key, linked_api.SYNC_FAILURE_COOLDOWN_SECONDS)
     db.expire_all()
-    record_event(db, "admin_sync", user_id=conn.user_id, actor_user_id=admin.id, connection_id=connection_id,
-                 provider=conn.provider, institution_name=conn.institution_name, detail=result.status)
+    record_event(db, "admin_sync", user_id=owner_id, actor_user_id=admin.id, connection_id=connection_id,
+                 provider=prov_name, institution_name=inst_name, detail=result.status)
     db.commit()
     audit(db, admin, request, "linked.sync", "linked_connection", connection_id, None,
-          {"user_id": conn.user_id, "provider": conn.provider, "result": result.status})
+          {"user_id": owner_id, "provider": prov_name, "result": result.status})
     return {"status": result.status, "holdings": result.holdings, "transactions": result.transactions}
 
 
@@ -279,7 +286,7 @@ def disconnect(
     """Same removal as the user's own disconnect: provider first (or a pending record), then the
     stored data. The slot and the user's counter are never touched."""
     conn = _connection_or_404(db, connection_id)
-    info = {"user_id": conn.user_id, "provider": conn.provider, "institution": conn.institution_name}
+    info = {"user_id": conn.user_id, "provider": conn.provider}  # ids only: no institution, no email
     off = conn.provider == "snaptrade" and not settings.SNAPTRADE_ENABLED
     provider = None if off else (snaptrade if conn.provider == "snaptrade" else plaid)
     if not remove_connection(db, connection_id, conn.user_id, provider=provider, actor_user_id=admin.id):
@@ -348,16 +355,22 @@ def set_mode(
                        "Opening to everyone needs confirmation of the remaining connection slots.",
                        slots_remaining=remaining)
     if before["source"] == "setting" and before["mode"] == body.mode:
-        return {**before, "changed": False}
+        return {"mode": body.mode, "source": "setting", "changed": False}
     row = db.get(LinkedSetting, access.MODE_KEY)
-    if row is None:
-        db.add(LinkedSetting(key=access.MODE_KEY, value=body.mode, updated_by=admin.id))
-    else:
-        row.value, row.updated_by = body.mode, admin.id
-    record_event(db, "admin_mode_changed", actor_user_id=admin.id, detail=f"{before['mode']}>{body.mode}")
+    try:
+        if row is None:
+            db.add(LinkedSetting(key=access.MODE_KEY, value=body.mode, updated_by=admin.id))
+        else:
+            row.value, row.updated_by = body.mode, admin.id
+        db.flush()
+    except IntegrityError:
+        # Another admin set the first mode at the same moment: report what is stored now.
+        db.rollback()
+        return {**_mode_state(db), "changed": False}
+    record_event(db, "admin_mode_changed", actor_user_id=admin.id, detail=f"{before['mode'] or 'default'}>{body.mode}")
     db.commit()
     audit(db, admin, request, "linked.mode_change", "linked_access", access.MODE_KEY, body.reason,
-          {"before": before["mode"], "after": body.mode, "slots_remaining": remaining})
+          {"before": before["mode"] or "default", "after": body.mode, "slots_remaining": remaining})
     return {"mode": body.mode, "source": "setting", "changed": True}
 
 
@@ -366,6 +379,7 @@ class GrantBody(BaseModel):
     email: Optional[str] = Field(None, min_length=3, max_length=255)
     note: Optional[str] = Field(None, max_length=200)
     limit_override: Optional[int] = Field(None, ge=access.LIMIT_OVERRIDE_MIN, le=access.LIMIT_OVERRIDE_MAX)
+    reason: str = Field(..., min_length=5, max_length=2000)  # written to the audit row
 
     @model_validator(mode="after")
     def _one_target(self):
@@ -392,6 +406,14 @@ def add_grant(
         grant = LinkedAccessGrant(user_id=user.id, granted_by=admin.id, note=body.note,
                                   limit_override=body.limit_override)
         db.add(grant)
+        try:
+            db.flush()
+        except IntegrityError:
+            # Another admin added the same user a moment ago: report the stored row.
+            db.rollback()
+            grant = db.get(LinkedAccessGrant, user.id)
+            return {"user": _user_out(user), "created": False, "changed": False,
+                    "limit_override": grant.limit_override if grant else None}
     else:
         if "note" in body.model_fields_set and grant.note != body.note:
             grant.note, changed = body.note, True
@@ -402,11 +424,12 @@ def add_grant(
                      actor_user_id=admin.id, detail=f"limit={grant.limit_override}" if grant.limit_override else None)
         db.commit()
         audit(db, admin, request, "linked.grant_add" if created else "linked.grant_update", "user", user.id,
-              body.note, {"limit_override": grant.limit_override})
+              body.reason, {"limit_override": grant.limit_override})
     return {"user": _user_out(user), "created": created, "changed": changed, "limit_override": grant.limit_override}
 
 
 class GrantPatch(BaseModel):
+    reason: str = Field(..., min_length=5, max_length=2000)
     limit_override: Optional[int] = Field(None, ge=access.LIMIT_OVERRIDE_MIN, le=access.LIMIT_OVERRIDE_MAX)
     note: Optional[str] = Field(None, max_length=200)
 
@@ -429,7 +452,7 @@ def update_grant(
         record_event(db, "admin_grant_updated", user_id=user_id, actor_user_id=admin.id,
                      detail=f"limit={grant.limit_override}")
         db.commit()
-        audit(db, admin, request, "linked.grant_update", "user", user_id, body.note,
+        audit(db, admin, request, "linked.grant_update", "user", user_id, body.reason,
               {"limit_override": grant.limit_override})
     return {"user_id": user_id, "changed": changed, "limit_override": grant.limit_override}
 
@@ -479,7 +502,14 @@ def retry_removal(
     if row.provider == "snaptrade" and not settings.SNAPTRADE_ENABLED:
         raise _err(409, "provider_off", "SnapTrade is switched off, so nothing can be sent to it.")
     info = {"provider": row.provider, "provider_item_id": row.provider_item_id}
-    cleared = try_remove_row(db, row, provider=snaptrade if row.provider == "snaptrade" else plaid)
+    try:
+        cleared = try_remove_row(db, row, provider=snaptrade if row.provider == "snaptrade" else plaid)
+    except SQLAlchemyError as exc:
+        # Another admin (or the daily job) removed the row while this call ran.
+        db.rollback()
+        if db.get(LinkedPendingRemoval, removal_id) is None:
+            raise _err(404, "not_found", "That removal is already cleared.")
+        raise _err(409, "retry_conflict", "The removal changed while retrying. Reload and try again.") from exc
     record_event(db, "admin_removal_retry", actor_user_id=admin.id, provider=info["provider"],
                  detail="cleared" if cleared else "failed")
     db.commit()

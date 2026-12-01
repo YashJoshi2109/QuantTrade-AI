@@ -29,7 +29,7 @@ from app.services.linked.catalog import (
     BROKERS, OTHER_SLUG, broker_for_institution, catalog_institution_id, get_broker, route_broker,
 )
 from app.services.linked.delete import record_pending_removal, remove_connection
-from app.services.linked.events import record_event
+from app.services.linked.events import record_event_after_commit
 from app.services.linked.models import (
     LinkConsent, LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
@@ -743,9 +743,11 @@ def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
         conn.institution_name = institution_name
         conn.broker_slug = linked_broker.slug if linked_broker else OTHER_SLUG
         conn.status = "active"
-        record_event(db, "connected", user_id=user_id, connection_id=placeholder_id, provider="plaid",
-                     institution_name=institution_name)
         db.commit()
+        # After the activation commit and best effort: an event failure must never undo
+        # a connection that already spent a lifetime slot.
+        record_event_after_commit(db, "connected", user_id=user_id, connection_id=placeholder_id,
+                                  provider="plaid", institution_name=institution_name)
         return placeholder_id
     except HTTPException:
         raise
@@ -827,9 +829,9 @@ def snaptrade_complete(
         db.add(conn)
         db.flush()
         connection_id = conn.id
-        record_event(db, "connected", user_id=user.id, connection_id=connection_id, provider="snaptrade",
-                     institution_name=broker.name)
         db.commit()
+        record_event_after_commit(db, "connected", user_id=user.id, connection_id=connection_id,
+                                  provider="snaptrade", institution_name=broker.name)
     except SlotsFullError:
         db.rollback()
         raise _err(409, "slots_full", "Connections for this brokerage are full right now.")

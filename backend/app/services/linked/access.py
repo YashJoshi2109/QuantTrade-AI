@@ -28,16 +28,17 @@ def env_user_ids() -> set[int]:
 def stored_mode(db: Session) -> str | None:
     """The admin-set mode, or None when none was set (legacy rule applies).
 
-    A value that is not a known mode fails closed to ``admins_only``. A read
-    failure falls back to None, which is the same or stricter than any mode an
-    admin could have opened up.
+    A value that is not a known mode fails closed to ``admins_only``. So does a
+    read failure in production: the legacy rule could admit env-listed users
+    after an admin chose ``admins_only``. Outside production creation is open
+    anyway, so the fallback there is irrelevant.
     """
     try:
         row = db.get(LinkedSetting, MODE_KEY)
     except Exception as exc:
         db.rollback()
         logger.warning("linked access mode read failed code=%s", type(exc).__name__)
-        return None
+        return ADMINS_ONLY if settings.PLAID_ENV == "production" else None
     if row is None:
         return None
     return row.value if row.value in MODES else ADMINS_ONLY

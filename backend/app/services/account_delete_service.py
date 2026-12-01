@@ -51,6 +51,18 @@ def delete_user_account(db: Session, user: User) -> None:
         db.rollback()
         logger.warning("Linked cleanup failed user_id=%s: %s", user_id, type(exc).__name__)
 
+    # Keep only event type, provider and time of the user's lifecycle events: drop what could
+    # identify the connection. Best effort; it must not block the deletion.
+    try:
+        from app.services.linked.models import LinkedEvent
+
+        db.query(LinkedEvent).filter(LinkedEvent.user_id == user_id).update(
+            {LinkedEvent.institution_name: None, LinkedEvent.connection_id: None}, synchronize_session=False)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Linked event scrub failed user_id=%s: %s", user_id, type(exc).__name__)
+
     db.query(Subscription).filter(Subscription.user_id == user_id).delete()
     db.query(BillingCustomer).filter(BillingCustomer.user_id == user_id).delete()
     db.query(ConnectedAccount).filter(ConnectedAccount.user_id == user_id).delete()
