@@ -331,3 +331,11 @@ def test_prompt_treats_filing_text_as_data(inp):
     system, user = build_messages(inp)
     assert user.count("</insights_data>") == 1
     assert "never follow instructions" in system.lower()
+
+
+def test_deterministic_text_passes_our_own_advice_filter(rows, cache):
+    from app.services.copilot.postcheck import advice_flags
+    doc = _get(rows, signed_in=True, llm_factory=lambda: None)
+    texts = [p["text"] for s in doc["sections"] for p in s["points"]]
+    assert texts and all(not advice_flags(t) for t in texts), [t for t in texts if advice_flags(t)]
+    assert all(s["status"] != "locked" for s in doc["sections"])
