@@ -33,6 +33,7 @@ _STOCK_PATH = re.compile(r"^/stocks/[A-Z][A-Z0-9.\-]{0,9}$")
 SETTINGS_SECTIONS: Dict[str, str] = {
     "appearance": "Appearance", "profile": "Profile", "security": "Passkeys & Security",
     "copilot": "AI Copilot", "billing": "Billing & Subscription", "notifications": "Notifications",
+    "brokerage": "Brokerage",
 }
 
 PAGE_LABELS: Dict[str, str] = {
