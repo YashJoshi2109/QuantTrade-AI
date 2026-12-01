@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -359,22 +360,69 @@ def _discover_periods(facts_data: dict) -> list[dict]:
         if key not in first or e.get("filed", "") < first[key].get("filed", ""):
             first[key] = e
 
+    # Fiscal-year-end month of the company, from its 10-K period ends (newest wins).
+    ks = sorted(end for (end, form) in first if form == "10-K")
+    fye = _fiscal_month(ks[-1]) if ks else None
+
     periods: dict[str, dict] = {}
-    for (end, form), e in first.items():
+    # Oldest period first: when two period ends map to one label the earlier one
+    # keeps SEC's label and the later one is relabelled from its dates (below).
+    for (end, form), e in sorted(first.items(), key=lambda kv: (kv[0][0], kv[0][1])):
         fy = int(e.get("fy") or end[:4])
         fp = e.get("fp") or ""
+        derived = _derived_quarter(end, fye) if form == "10-Q" else None
         if form == "10-K":
             label, fq = f"{fy}-FY", None
         elif len(fp) == 2 and fp[0] == "Q" and fp[1] in "123":
             fq = int(fp[1])
             label = f"{fy}-Q{fq}"
+            # SEC's fy/fp come from the filing's own cover page and are sometimes
+            # off by a year: Oracle's quarter ended 2026-08-31 is labelled fy 2026
+            # Q1 like the one ended 2025-08-31, and keeping both under one label
+            # dropped the newer one. A label already taken by another period end is
+            # replaced by the one derived from the dates.
+            if label in periods and periods[label]["period_end_date"] != end and derived:
+                fy, fq = derived
+                label = f"{fy}-Q{fq}"
+        elif derived:
+            # fp is not Q1-Q3 on a 10-Q (BXP's 10-Qs say fp "FY"): the quarter is
+            # the number of months since the fiscal year end, which is a date
+            # fact, not a guess.
+            fy, fq = derived
+            label = f"{fy}-Q{fq}"
         else:
             continue
-        periods.setdefault(label, {
+        if label in periods:
+            continue
+        periods[label] = {
             "period": label, "fiscal_year": fy, "fiscal_quarter": fq,
             "form": form, "period_end_date": end, "filed_date": e.get("filed", ""),
-        })
+        }
     return sorted(periods.values(), key=lambda p: p["period_end_date"], reverse=True)
+
+
+def _fiscal_month(end: str) -> tuple[int, int]:
+    """(year, month) of the month a fiscal period closes in. A 52/53-week period
+    can end a few days into the next calendar month (Jan 2 closes December)."""
+    d = datetime.strptime(end, "%Y-%m-%d")
+    y, m = d.year, d.month
+    if d.day <= 10:
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    return y, m
+
+
+def _derived_quarter(end: str, fye: Optional[tuple[int, int]]) -> Optional[tuple[int, int]]:
+    """(fiscal_year, quarter 1-3) for a 10-Q period end, from the fiscal year end
+    month. fiscal_year is the calendar year the fiscal year ends in (the
+    convention SEC uses for NVDA / ORCL / TTWO). None when the month is not 3, 6
+    or 9 months after the year end."""
+    if fye is None:
+        return None
+    y, m = _fiscal_month(end)
+    k = (m - fye[1]) % 12
+    if k not in (3, 6, 9):
+        return None
+    return y + (m + (12 - k) - 1) // 12, k // 3
 
 
 def _fallback_value(field: str, series, period_end: str, is_annual: bool) -> Optional[float]:
@@ -445,6 +493,108 @@ def parse_financials(facts_data: dict, cik: str, symbol_id: int, ticker: str) ->
         results.append(row)
 
     return results
+
+
+# ── Combined filings (co-registrants) ──────────────────────────────────
+
+_PERIODIC = ("10-K", "10-Q")
+
+
+def filing_registrants(cik: str, accession: str) -> list[str]:
+    """CIKs of every registrant on one filing (zero-padded), from the filing's
+    SGML header on www.sec.gov. Empty when it cannot be read."""
+    acc_nodash = accession.replace("-", "")
+    time.sleep(0.12)
+    try:
+        resp = requests.get(
+            f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_nodash}/{accession}.hdr.sgml",
+            headers=SEC_HEADERS, timeout=20)
+        resp.raise_for_status()
+        return [c.zfill(10) for c in re.findall(r"<CIK>\s*(\d+)", resp.text)]
+    except Exception as e:
+        logger.warning("Registrants fetch failed for %s: %s", accession, e)
+        return []
+
+
+def _usgaap_entries(facts_data: dict):
+    for tag, body in facts_data.get("facts", {}).get("us-gaap", {}).items():
+        for unit, es in body.get("units", {}).items():
+            for e in es:
+                yield tag, unit, e
+
+
+def missing_periodic_accessions(facts_data: dict, submissions_data: Optional[dict], limit: int = 4) -> list[dict]:
+    """10-K / 10-Q filings that SEC's submissions list but that carry no fact in
+    this company's companyfacts, and are newer than the newest filing that does."""
+    recent = ((submissions_data or {}).get("filings") or {}).get("recent") or {}
+    forms, accs, dates = recent.get("form", []), recent.get("accessionNumber", []), recent.get("filingDate", [])
+    have = set()
+    newest = ""
+    for _tag, _unit, e in _usgaap_entries(facts_data):
+        have.add(e.get("accn"))
+        if e.get("form") in _PERIODIC and e.get("filed", "") > newest:
+            newest = e["filed"]
+    out = []
+    for i, form in enumerate(forms):
+        if form in _PERIODIC and i < len(accs) and i < len(dates) and accs[i] not in have and dates[i] > newest:
+            out.append({"accession": accs[i], "form": form, "filed": dates[i]})
+    return sorted(out, key=lambda x: x["filed"])[-limit:]
+
+
+def merge_coregistrant_facts(facts_data: dict, submissions_data: Optional[dict], cik: str, *,
+                             fetch_facts=None, registrants=None) -> list[dict]:
+    """Add the facts of combined filings that SEC filed under a co-registrant's CIK.
+
+    Utilities, REITs with an operating partnership and similar issuers file one
+    10-Q for several registrants. SEC's companyfacts then holds the parent's
+    figures for the newer filings under ANOTHER registrant's CIK: NextEra's
+    2026 Q2/Q3 10-Qs sit under Florida Power & Light (CIK 37634), Prologis's
+    under Prologis, L.P. (1045610), Duke's under Duke Energy Progress (17797).
+    Reading only the issuer's own CIK stops at the last filing SEC attributed to it.
+
+    Only entries of the missing accession are taken, and only when the
+    co-registrant's figures reconcile with ours: the target filing repeats prior
+    periods, so >= 3 of those must exist in both files and (almost) all must be
+    equal. Otherwise nothing is merged. Returns what was merged."""
+    fetch_facts = fetch_facts or get_company_facts
+    registrants = registrants or filing_registrants
+    merged: list[dict] = []
+    todo = missing_periodic_accessions(facts_data, submissions_data)
+    if not todo:
+        return merged
+    ours: dict[tuple, float] = {}
+    for tag, unit, e in _usgaap_entries(facts_data):
+        ours[(tag, unit, e.get("start"), e.get("end"))] = e.get("val")
+    own = str(cik).zfill(10)
+    for item in todo:
+        for other in registrants(own, item["accession"]):
+            if other == own:
+                continue
+            co = fetch_facts(other)
+            if not co:
+                continue
+            take = [(t, u, e) for t, u, e in _usgaap_entries(co) if e.get("accn") == item["accession"]]
+            same = diff = 0
+            for t, u, e in take:
+                k = (t, u, e.get("start"), e.get("end"))
+                if k in ours:
+                    if abs((ours[k] or 0) - (e.get("val") or 0)) <= 1e-6 * max(1.0, abs(ours[k] or 0)):
+                        same += 1
+                    else:
+                        diff += 1
+            ok = bool(take) and same >= 3 and diff <= 0.05 * (same + diff)
+            del co
+            if not ok:
+                logger.info("co-registrant %s of %s: %d facts for %s, %d match / %d differ: not merged",
+                            other, own, len(take), item["accession"], same, diff)
+                continue
+            body = facts_data.setdefault("facts", {}).setdefault("us-gaap", {})
+            for t, u, e in take:
+                body.setdefault(t, {}).setdefault("units", {}).setdefault(u, []).append(dict(e))
+            merged.append({**item, "from_cik": other, "facts": len(take), "reconciled": same})
+            logger.info("merged %d facts of %s from co-registrant %s into CIK %s", len(take), item["accession"], other, own)
+            break
+    return merged
 
 
 # ── Company overview extraction ────────────────────────────────────────
@@ -542,6 +692,11 @@ def sync_edgar_data(ticker: str, db: Session, force_refresh: bool = False) -> di
 
     if not facts_data:
         return {"status": "error", "message": f"Could not fetch EDGAR data for {ticker}"}
+    try:
+        merged = merge_coregistrant_facts(facts_data, submissions_data, cik)
+    except Exception as e:  # noqa: BLE001 (the issuer's own facts are still good)
+        logger.warning("co-registrant merge failed for %s: %s", ticker, e)
+        merged = []
 
     # 4. Upsert CompanyEDGAR
     overview = parse_company_overview(facts_data, submissions_data or {}, cik)
@@ -572,4 +727,5 @@ def sync_edgar_data(ticker: str, db: Session, force_refresh: bool = False) -> di
 
     db.commit()
     logger.info("Synced EDGAR data for %s: CIK=%s, %d periods, %d new", ticker, cik, len(financial_rows), upserted)
-    return {"status": "ok", "cik": cik, "periods": len(financial_rows), "new_records": upserted}
+    return {"status": "ok", "cik": cik, "periods": len(financial_rows), "new_records": upserted,
+            "coregistrant_merged": merged}
