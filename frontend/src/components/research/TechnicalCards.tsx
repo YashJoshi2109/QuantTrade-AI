@@ -98,8 +98,8 @@ export function TrendSummaryCard({ inputs, loading, className }: CardProps) {
         <>
           <Gauge score={trend?.score ?? null} />
           <div className="-mt-1 flex justify-between px-2 text-[10px] uppercase tracking-wide text-fg-muted">
-            <span>Bearish</span>
-            <span>Bullish</span>
+            <span>Below averages</span>
+            <span>Above averages</span>
           </div>
           <p className={cn('mt-2 text-center text-lg font-semibold', toneText(trend?.tone))} data-testid="trend-label">
             {trend?.label ?? '—'}
@@ -172,7 +172,7 @@ export function MovingAveragesCard({ inputs, loading, className, showTrend = fal
       <CardTitle
         right={
           showTrend && !loading && trend ? (
-            <span className={cn('text-[12px] font-medium', toneText(trend.tone))}>{trend.label} trend</span>
+            <span className={cn('text-[12px] font-medium', toneText(trend.tone))}>{trend.label}</span>
           ) : undefined
         }
       >

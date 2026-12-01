@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,7 @@ from app.services import sec_edgar_service as _sec_mod
 from app.services.sec_filer import filer_type_for_cik
 from app.services.sec_edgar_service import (
     sync_edgar_data, get_cik, parse_filings_list, get_submissions,
-    generate_filing_insights, stored_parser_version, PARSER_VERSION,
+    stored_parser_version, PARSER_VERSION,
 )
 
 router = APIRouter(prefix="/api/v1/research", tags=["research"])
@@ -454,74 +454,81 @@ def get_filings(  # sync: blocking SEC HTTP + DB run in FastAPI's threadpool
 async def get_ai_insights(
     ticker: str,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_current_user),
 ):
-    """AI-generated analysis of company financials and filings.
+    """Filing-based insights as one structured document (app.services.stock_insights).
 
-    Cached results are served to anyone.  A cache miss calls the model only for
-    an authenticated, verified user with AI quota (ai_guard); anonymous callers
-    get the rule-based summary instead.
+    Same shape for every symbol and visitor. Signed out: the summary and
+    "what changed" sections, the rest locked, and never a model call (the
+    cached AI document if one exists, else the deterministic one). Signed in:
+    every section; a cache miss generates once per symbol per new filing for a
+    verified user with AI quota, otherwise the deterministic document.
+    Legacy fields ``ticker`` / ``insights`` (markdown) / ``requires_login`` are
+    kept for clients built before the structured response.
     """
-    sym = await asyncio.to_thread(_get_symbol, ticker, db)
+    from app.services.copilot.resolver import normalize_symbol
+    from app.services.stock_insights import service as si
+
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Cookie, Authorization"
+    upper = normalize_symbol(ticker)[:20]
+    signed_in = user is not None
+
+    def _legacy(doc: dict) -> dict:
+        return {**doc, "ticker": upper, "insights": si.to_markdown(doc),
+                "requires_login": doc.get("access", {}).get("level") == "preview"}
+
+    if not upper or not all(c.isalnum() or c in ".-^=" for c in upper):
+        return _legacy(si.unavailable_doc(upper or ticker[:20].upper(), "unknown_symbol", signed_in=signed_in))
+    sym = await asyncio.to_thread(lambda: db.query(Symbol).filter(Symbol.symbol == upper).first())
+    if sym is None:
+        return _legacy(si.unavailable_doc(upper, "unknown_symbol", signed_in=signed_in))
+    if classify_asset_type(upper, sym.asset_type) != "equity":
+        return _legacy(si.unavailable_doc(upper, "not_company", sym.name, "fund", signed_in))
+    sym_id, sym_name = sym.id, sym.name
 
     def _load_rows():
         return db.query(FinancialStatement).filter(
-            FinancialStatement.symbol_id == sym.id
-        ).order_by(FinancialStatement.period_end_date.desc()).limit(12).all()
+            FinancialStatement.symbol_id == sym_id
+        ).order_by(FinancialStatement.period_end_date.desc()).limit(24).all()
 
     rows = await asyncio.to_thread(_load_rows)
-    # Never feed the model numbers from the old (YTD-mixing) parser.
+    # Never summarize numbers from an older parser (YTD-mixing): re-sync first.
     if not rows or stored_parser_version(rows[0]) < PARSER_VERSION:
-        synced = await asyncio.to_thread(_sync_once, ticker)
+        await asyncio.to_thread(_end_read_txn, db)
+        synced = await asyncio.to_thread(_sync_once, upper)
         if synced.get("status") == "ok":
             rows = await asyncio.to_thread(_load_rows)
+        if rows and stored_parser_version(rows[0]) < PARSER_VERSION:
+            rows = []
 
-    fields = (
-        "revenue", "gross_profit", "operating_income", "net_income", "eps_diluted",
-        "operating_cash_flow", "capital_expenditures", "free_cash_flow",
-        "cash_and_equivalents", "total_assets", "total_liabilities", "current_assets",
-        "current_liabilities", "long_term_debt", "stockholders_equity",
-    )
-    financials = [
-        {"period": r.period, "form": r.form, "period_end_date": r.period_end_date,
-         **{f: getattr(r, f) for f in fields}}
-        for r in rows
-    ]
-
-    edgar = await asyncio.to_thread(
-        lambda: _edgar_row(db, sym.id, ticker.upper())
-    )
-    company_info = {
-        "company_name": edgar.company_name if edgar else ticker,
-        "sic_description": edgar.sic_description if edgar else "",
+    edgar = await asyncio.to_thread(lambda: _edgar_row(db, sym_id, upper))
+    company = {
+        "company_name": (edgar.company_name if edgar else None) or sym_name or upper,
+        "sic_description": edgar.sic_description if edgar else None,
+        "cik": edgar.cik if edgar else None,
     }
-
-    # Get recent filings
-    cik = await asyncio.to_thread(get_cik, ticker)
-    filings = []
-    if cik:
-        submissions = await asyncio.to_thread(get_submissions, cik)
-        if submissions:
-            filings = parse_filings_list(submissions, limit=5)
+    filer_type = "domestic"
+    if not rows:
+        filer_type = await asyncio.to_thread(_filer_type, db, sym_id, company["cik"])
 
     from app.api.ai_quota import build_context
     from app.services import ai_guard
 
-    admitted = {"ai": False}
-
     def _before_llm() -> bool:
         if user is None:
             return False
-        ctx = build_context(request, user, db, "sec_insights")
-        ai_guard.admit_request(ctx)  # 429 / 503 propagate to the caller
+        ctx = build_context(request, user, db, si.FEATURE)   # 403 unverified -> deterministic document
+        ai_guard.admit_request(ctx)                          # 429 / 503 -> deterministic document
         ai_guard.set_context(ctx)
-        admitted["ai"] = True
         return True
 
-    insights = await generate_filing_insights(ticker, financials, filings, company_info, before_llm=_before_llm)
-    return {"ticker": ticker.upper(), "insights": insights,
-            "requires_login": user is None and not admitted["ai"]}
+    doc = await si.get_insights(
+        upper, si.rows_as_dicts(rows), company, filer_type=filer_type, signed_in=signed_in,
+        before_llm=_before_llm if signed_in else None)
+    return _legacy(doc)
 
 
 # ── Sync trigger ───────────────────────────────────────────────────────

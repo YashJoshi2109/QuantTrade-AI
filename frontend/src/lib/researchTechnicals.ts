@@ -10,7 +10,7 @@
  * TREND  - four votes, each +1 / -1 (a tie is 0):
  *            price vs SMA 20, price vs SMA 50, price vs SMA 200, MACD line sign.
  *          score = sum / votes available, in [-1, 1]; needs >= 2 votes.
- *          score >= +0.5 Bullish, <= -0.5 Bearish, otherwise Neutral.
+ *          score >= +0.5 Above its moving averages, <= -0.5 Below, otherwise Mixed signals.
  *          The gauge needle sits at the score.
  * MOMENTUM - RSI(14): < 30 Oversold, < 45 Weak, <= 55 Neutral, < 70 Strong,
  *          >= 70 Overbought. The RSI card uses the classic 3 zones
@@ -20,7 +20,7 @@
  * BOLLINGER position = (price - lower) / (upper - lower):
  *          < 0 Below lower band, <= 0.2 Near lower band, < 0.8 Mid band,
  *          <= 1 Near upper band, > 1 Above upper band.
- * MACD   - MACD line above its signal line Bullish, below Bearish, equal Neutral.
+ * MACD   - MACD line above its signal line, below it, or level with it.
  */
 
 import { macd as macdSeries, type MACDPoint } from './indicators'
@@ -48,7 +48,7 @@ export interface TechnicalInputs {
 // ── Plain-language meanings (shown in the ⓘ popovers) ────────────────
 
 export const TREND_MEANING =
-  'Which way the price has been heading. Bullish means it is above its usual averages (rising), Bearish below them (falling).'
+  'Where the price sits relative to its usual averages and the MACD line. It describes the past, it does not forecast.'
 export const MOMENTUM_MEANING =
   'How strong recent buying or selling has been. Very strong moves (Overbought / Oversold) often cool off.'
 export const RSI_MEANING =
@@ -64,9 +64,11 @@ export const MACD_MEANING =
 
 export const TREND_RULE =
   'One vote each for price vs SMA 20, SMA 50 and SMA 200 (above +1, below -1) and for the MACD line sign. ' +
-  'Score = votes / signals available. Score >= +0.5 Bullish, <= -0.5 Bearish, otherwise Neutral.'
+  'Score = votes / signals available. Score >= +0.5 Above its moving averages, <= -0.5 Below its moving averages, otherwise Mixed signals.'
 
-export type TrendLabel = 'Bullish' | 'Bearish' | 'Neutral'
+/** Descriptive states only (where price sits versus its averages), never a market view. */
+export type TrendLabel = 'Above its moving averages' | 'Below its moving averages' | 'Mixed signals'
+export type MacdLabel = 'MACD above signal' | 'MACD below signal' | 'MACD at signal'
 
 export interface TrendSignal {
   label: TrendLabel
@@ -105,7 +107,7 @@ export function trendSignal(t: TechnicalInputs | null | undefined): TrendSignal 
   if (votes.length < 2) return null
   const sum = votes.reduce((a, b) => a + b, 0)
   const score = sum / votes.length
-  const label: TrendLabel = score >= 0.5 ? 'Bullish' : score <= -0.5 ? 'Bearish' : 'Neutral'
+  const label: TrendLabel = score >= 0.5 ? 'Above its moving averages' : score <= -0.5 ? 'Below its moving averages' : 'Mixed signals'
   const reasons: string[] = []
   const sr = smaReason(price, [['20', t.sma_20], ['50', t.sma_50], ['200', t.sma_200]])
   if (sr) reasons.push(sr)
@@ -115,7 +117,7 @@ export function trendSignal(t: TechnicalInputs | null | undefined): TrendSignal 
     score,
     votes: sum,
     available: votes.length,
-    tone: label === 'Bullish' ? 'up' : label === 'Bearish' ? 'down' : 'neutral',
+    tone: score >= 0.5 ? 'up' : score <= -0.5 ? 'down' : 'neutral',
     reason: reasons.join(' · '),
   }
 }
@@ -188,17 +190,17 @@ export function bollingerPosition(
 
 // ── MACD ────────────────────────────────────────────────────────────────
 
-export const MACD_RULE = 'MACD (12, 26, 9): MACD line above its signal line Bullish, below Bearish.'
+export const MACD_RULE = 'MACD (12, 26, 9): MACD line above its signal line, or below it.'
 
 export function macdSignal(
   macd: TechnicalInputs['macd'],
-): { label: TrendLabel; tone: Tone; macd: number; signal: number; histogram: number | null } | null {
+): { label: MacdLabel; tone: Tone; macd: number; signal: number; histogram: number | null } | null {
   if (!macd || !isFiniteNumber(macd.macd) || !isFiniteNumber(macd.signal)) return null
   const d = macd.macd - macd.signal
-  const label: TrendLabel = d > 0 ? 'Bullish' : d < 0 ? 'Bearish' : 'Neutral'
+  const label: MacdLabel = d > 0 ? 'MACD above signal' : d < 0 ? 'MACD below signal' : 'MACD at signal'
   return {
     label,
-    tone: label === 'Bullish' ? 'up' : label === 'Bearish' ? 'down' : 'neutral',
+    tone: d > 0 ? 'up' : d < 0 ? 'down' : 'neutral',
     macd: macd.macd,
     signal: macd.signal,
     histogram: isFiniteNumber(macd.histogram) ? macd.histogram : d,
@@ -312,9 +314,9 @@ export function rulesReport(
     const d = m.macd - m.signal
     macdText =
       d > 0
-        ? 'MACD line sits above its signal line, which often accompanies bullish momentum shifts.'
+        ? 'MACD line sits above its signal line.'
         : d < 0
-          ? 'MACD line sits below its signal line, which often accompanies bearish momentum shifts.'
+          ? 'MACD line sits below its signal line.'
           : 'MACD and signal are effectively tied — short-term momentum is in balance.'
   }
 
@@ -323,19 +325,19 @@ export function rulesReport(
   if (pos) {
     const pct = (pos.position * 100).toFixed(0)
     if (pos.position > 0.85) bbText = `Price is in the upper part of the band (${pct}% of the range) — watch for extension vs. mean reversion.`
-    else if (pos.position < 0.15) bbText = `Price is in the lower part of the band (${pct}% of the range) — bounce risk or trend continuation depending on volume.`
+    else if (pos.position < 0.15) bbText = `Price is in the lower part of the band (${pct}% of the range)`
     else bbText = `Price trades near the middle of the bands (${pct}% of range), away from volatility extremes.`
   }
 
   const parts: string[] = []
   if (positive(p) && positive(sma20)) parts.push(p > sma20 ? 'above the 20-day SMA' : 'at or under the 20-day SMA')
   if (positive(p) && positive(sma50)) parts.push(p > sma50 ? 'above the 50-day SMA' : 'at or under the 50-day SMA')
-  if (positive(p) && positive(sma200)) parts.push(p > sma200 ? 'above the 200-day SMA (long-term bid often intact)' : 'under the 200-day SMA (long-term trend pressure)')
+  if (positive(p) && positive(sma200)) parts.push(p > sma200 ? 'above the 200-day SMA' : 'under the 200-day SMA')
   let stackNote = ''
   if (positive(sma20) && positive(sma50) && positive(sma200)) {
-    if (sma20 > sma50 && sma50 > sma200) stackNote = ' SMAs stack bullish (20 over 50 over 200).'
-    else if (sma20 < sma50 && sma50 < sma200) stackNote = ' SMAs stack bearish (20 under 50 under 200).'
-    else stackNote = ' SMA alignment is mixed — the trend regime looks transitional.'
+    if (sma20 > sma50 && sma50 > sma200) stackNote = ' The 20-day SMA is above the 50-day, which is above the 200-day.'
+    else if (sma20 < sma50 && sma50 < sma200) stackNote = ' The 20-day SMA is below the 50-day, which is below the 200-day.'
+    else stackNote = ' SMA alignment is mixed.'
   }
   const maSummary =
     parts.length > 0 ? `Relative to moving averages, price is ${parts.join(', ')}.${stackNote}` : 'Moving-average context needs synced indicator data.'
@@ -349,7 +351,7 @@ export function rulesReport(
   if (positive(quote.volume)) bullets.push(`Volume: about ${fmtNum(quote.volume / 1e6, 2)}M shares on this print.`)
 
   return {
-    sentiment: trend?.label ?? 'Neutral',
+    sentiment: trend?.label ?? 'Mixed signals',
     rsiSignal: rsiZone(rsi) ?? 'N/A',
     trendSignal: positive(p) && positive(sma50) ? (p > sma50 ? 'Above SMA 50' : 'Below SMA 50') : 'N/A',
     macdText,

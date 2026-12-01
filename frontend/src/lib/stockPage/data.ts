@@ -11,7 +11,7 @@
  * lookups. Retired tickers (renamed / acquired / delisted / reused) 404.
  */
 import { RETIRED_SYMBOLS } from './universe'
-import { parseBrief, briefEmptyText } from '@/lib/stockBrief'
+import { parseBrief, briefEmptyText, parseBriefInsights } from '@/lib/stockBrief'
 import type {
   CompanyOverviewPayload,
   DividendsPayload,
@@ -204,6 +204,7 @@ export async function loadStockPage(symbol: string, fetchJson: JsonFetcher = mak
       bars: barList,
       brief: parseBrief(brief.body),
       briefEmptyText: briefEmptyText(brief.body),
+      briefInsights: parseBriefInsights(brief.body),
       fetchedAt: new Date().toISOString(),
     },
   }

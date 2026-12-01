@@ -101,6 +101,7 @@ export default async function StockPage({ params }: { params: Promise<Params> })
         fetchedAt={data.fetchedAt}
         brief={data.brief ?? null}
         briefEmptyText={data.briefEmptyText}
+        briefInsights={data.briefInsights}
       />
     </AppLayout>
   )

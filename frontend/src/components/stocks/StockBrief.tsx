@@ -4,6 +4,8 @@
  * client-side in the Research page header (desktop + mobile, AiBriefCard).
  */
 import { ExternalLink, History, Sparkles } from 'lucide-react'
+import { InsightsView } from '@/components/insights/InsightsView'
+import type { StockInsights } from '@/lib/stockInsights'
 import {
   BRIEF_EMPTY_TEXT, briefAsOfLabel, briefSources, citationChipLabel, citationHref, citationTitle, isExternal,
   type BriefCitation, type BriefLinkContext, type StockBrief as Brief,
@@ -18,6 +20,8 @@ interface Props {
   className?: string
   /** Empty-state copy from the API (next run / paused); defaults to BRIEF_EMPTY_TEXT. */
   emptyText?: string
+  /** Filing-insights preview, shown instead of the empty state when no nightly brief is published. */
+  insights?: StockInsights | null
 }
 
 function Chip({ c, symbol, context }: { c: BriefCitation; symbol: string; context: BriefLinkContext }) {
@@ -49,7 +53,7 @@ function Chips({ items, symbol, context }: { items: BriefCitation[]; symbol: str
   )
 }
 
-export default function StockBrief({ symbol, brief, context, compact = false, className = '', emptyText = BRIEF_EMPTY_TEXT }: Props) {
+export default function StockBrief({ symbol, brief, context, compact = false, className = '', emptyText = BRIEF_EMPTY_TEXT, insights = null }: Props) {
   const pad = compact ? 'p-3.5' : 'p-4 md:p-6'
   const head = (
     <h2 id="ai-brief" className={`flex items-center gap-2 font-semibold text-fg-primary ${compact ? 'text-[15px]' : 'text-lg md:text-xl'}`}>
@@ -57,6 +61,20 @@ export default function StockBrief({ symbol, brief, context, compact = false, cl
       {symbol} AI summary
     </h2>
   )
+
+  if (!brief && insights && insights.status === 'ok') {
+    return (
+      <section aria-label={`${symbol} AI summary from SEC filings`} className={`rs-card ${pad} ${className}`} data-testid="stock-brief-insights">
+        <InsightsView doc={insights} headingLevel="h2" only={['summary', 'changes']} compact={compact} returnTo={`/research?symbol=${encodeURIComponent(symbol)}`} />
+        <p className="mt-2 text-[12px] leading-relaxed text-fg-muted">
+          The nightly market summary is not published for this stock yet, so this one comes from its latest SEC filings.{' '}
+          <a href={`/research?symbol=${encodeURIComponent(symbol)}`} className="font-medium text-blue-600 underline-offset-2 hover:underline dark:text-sky-400">
+            See every section on the Research page
+          </a>
+        </p>
+      </section>
+    )
+  }
 
   if (!brief) {
     return (

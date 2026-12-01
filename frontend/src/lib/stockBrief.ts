@@ -9,6 +9,7 @@
  * parse here is treated as "no brief": the UI never renders a half-valid one.
  */
 import { stockPath } from '@/lib/stockPage/symbol'
+import { parseInsights, type StockInsights } from '@/lib/stockInsights'
 
 export type BriefTopic = 'happening' | 'valuation' | 'earnings' | 'ownership' | 'risks'
 
@@ -221,6 +222,13 @@ export function briefEmptyText(body: unknown): string {
   return `No AI summary yet. The next nightly run is ${when}, after the US close; busy tickers are written first, so it can take a few nights to reach every stock. ${BRIEF_GROUNDING}`
 }
 
+/** The signed-out filing-insights preview that rides on the brief response (null when absent or invalid). */
+export function parseBriefInsights(body: unknown): StockInsights | null {
+  const ins = (body as { insights?: unknown } | null)?.insights
+  const doc = parseInsights(ins)
+  return doc && doc.status === 'ok' ? doc : null
+}
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
 
 /** Client fetch (Research page). Server pages load it in lib/stockPage/data. */
@@ -229,9 +237,9 @@ export async function fetchBrief(symbol: string, signal?: AbortSignal): Promise<
 }
 
 /** The brief plus the empty-state copy (next run / paused) when there is none. */
-export async function fetchBriefState(symbol: string, signal?: AbortSignal): Promise<{ brief: StockBrief | null; emptyText: string }> {
+export async function fetchBriefState(symbol: string, signal?: AbortSignal): Promise<{ brief: StockBrief | null; emptyText: string; insights: StockInsights | null }> {
   const res = await fetch(`${API_URL}/api/v1/briefs/${encodeURIComponent(symbol)}`, { signal })
-  if (!res.ok) return { brief: null, emptyText: BRIEF_EMPTY_TEXT }
+  if (!res.ok) return { brief: null, emptyText: BRIEF_EMPTY_TEXT, insights: null }
   const body = await res.json().catch(() => null)
-  return { brief: parseBrief(body), emptyText: briefEmptyText(body) }
+  return { brief: parseBrief(body), emptyText: briefEmptyText(body), insights: parseBriefInsights(body) }
 }

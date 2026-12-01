@@ -30,7 +30,7 @@ const TSM = {
 describe('trendSignal', () => {
   it('is Bearish when price is below all three SMAs and MACD is negative', () => {
     const t = trendSignal(TSM)!
-    expect(t.label).toBe('Bearish')
+    expect(t.label).toBe('Below its moving averages')
     expect(t.score).toBe(-1)
     expect(t.available).toBe(4)
     expect(t.reason).toBe('Price below all three SMAs · MACD negative')
@@ -38,7 +38,7 @@ describe('trendSignal', () => {
 
   it('is Bullish when every vote is up', () => {
     const t = trendSignal({ price: 500, sma_20: 480, sma_50: 450, sma_200: 400, macd: { macd: 3, signal: 1 } })!
-    expect(t.label).toBe('Bullish')
+    expect(t.label).toBe('Above its moving averages')
     expect(t.score).toBe(1)
     expect(t.reason).toBe('Price above all three SMAs · MACD positive')
   })
@@ -46,12 +46,12 @@ describe('trendSignal', () => {
   it('is Neutral on a split vote and names both sides', () => {
     const t = trendSignal({ price: 400, sma_20: 410, sma_50: 390, sma_200: 380, macd: { macd: -1, signal: 0 } })!
     expect(t.score).toBe(0)
-    expect(t.label).toBe('Neutral')
+    expect(t.label).toBe('Mixed signals')
     expect(t.reason).toBe('Price above SMA 50/200, below SMA 20 · MACD negative')
   })
 
   it('crosses to Bullish at +0.5 (3 up, 1 down)', () => {
-    expect(trendSignal({ price: 400, sma_20: 410, sma_50: 390, sma_200: 380, macd: { macd: 1, signal: 0 } })!.label).toBe('Bullish')
+    expect(trendSignal({ price: 400, sma_20: 410, sma_50: 390, sma_200: 380, macd: { macd: 1, signal: 0 } })!.label).toBe('Above its moving averages')
   })
 
   it('needs a price and at least two votes', () => {
@@ -105,7 +105,7 @@ describe('volatility and Bollinger position', () => {
 describe('macdSignal', () => {
   it('compares MACD with its signal line', () => {
     const m = macdSignal(TSM.macd)!
-    expect(m.label).toBe('Bearish')
+    expect(m.label).toBe('MACD below signal')
     expect(m.signal).toBe(-17.57)
     expect(macdSignal({ macd: 2, signal: 1, histogram: null })!.histogram).toBe(1)
     expect(macdSignal({ macd: null, signal: 1 })).toBeNull()
@@ -145,7 +145,7 @@ describe('formatting', () => {
 describe('rulesReport', () => {
   it('summarises the same inputs the trend rule uses', () => {
     const r = rulesReport(TSM, { percent: -1.96, volume: 12_340_000 })
-    expect(r.sentiment).toBe('Bearish')
+    expect(r.sentiment).toBe('Below its moving averages')
     expect(r.rsiSignal).toBe('Neutral')
     expect(r.trendSignal).toBe('Below SMA 50')
     expect(r.maSummary).toContain('SMA alignment is mixed')
@@ -154,7 +154,7 @@ describe('rulesReport', () => {
 
   it('degrades without indicator data', () => {
     const r = rulesReport(null)
-    expect(r.sentiment).toBe('Neutral')
+    expect(r.sentiment).toBe('Mixed signals')
     expect(r.rsiSignal).toBe('N/A')
     expect(r.bullets).toEqual([])
   })
