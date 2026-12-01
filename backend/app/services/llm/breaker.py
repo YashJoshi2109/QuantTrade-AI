@@ -128,7 +128,7 @@ class CircuitBreaker:
         _shared_clear(model_id)
 
     def record_failure(self, model_id: str, kind: str, *, threshold: int, cooldown_s: float,
-                       not_enabled_s: float) -> bool:
+                       not_enabled_s: float, escalate: bool = True) -> bool:
         """Count one failure.  ``kind``: not_enabled | transient.  Returns True
         when this failure opened the breaker."""
         now = self._clock()
@@ -140,7 +140,7 @@ class CircuitBreaker:
                 ttl = not_enabled_s
             else:
                 st.failures += 1
-                if st.successes == 0 and st.failures >= 2:
+                if escalate and st.successes == 0 and st.failures >= 2:
                     # never worked and fails twice (any wording): treat as a dead quota / access
                     ttl = not_enabled_s
                 elif st.half_open or st.failures >= threshold:

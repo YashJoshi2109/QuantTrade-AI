@@ -363,7 +363,7 @@ LLM_DEFAULT_TIER_MODELS = {
     "deep": ("us.anthropic.claude-opus-5-5", "us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-4-6"),
 }
 # Direct Anthropic API ids: the ones production already uses today (known good),
-# not the 5.5 ids, which were never called on the direct API from this repo.
+# (the screener keeps NL_SCREENER_MODEL, default claude-haiku-5-5, which main already called directly).
 LLM_DEFAULT_ANTHROPIC_MODELS = {"fast": "claude-haiku-4-5-20251001", "standard": "claude-sonnet-4-6",
                                 "deep": "claude-sonnet-5"}
 

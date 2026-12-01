@@ -189,7 +189,15 @@ def _log(feature: str, cand: Candidate, attempt: int, outcome: str, latency_ms: 
 
 def _breaker_update(cand: Candidate, kind: str, s) -> None:
     """Record a failure.  A denied / out-of-quota base model also opens its sibling
-    us. / global. profiles (the account-level cause is the same for all of them)."""
+    us. / global. profiles (the account-level cause is the same for all of them).
+
+    Direct Anthropic had no breaker before this layer: with Bedrock off it gets none;
+    with Bedrock on it only gets a short cooldown after consecutive failures."""
+    if cand.provider == "anthropic":
+        if s.bedrock_enabled and kind not in ("bad_request", "cache_rejected"):
+            breaker.record_failure(cand.model, "transient", threshold=3, cooldown_s=60.0,
+                                   not_enabled_s=60.0, escalate=False)
+        return
     if kind in ("not_enabled", "quota_day"):
         models = [cand.model]
         if cand.provider == "bedrock":
@@ -232,9 +240,29 @@ FEATURE_DEADLINES = {"moderation": 10.0, "nl_screener": 10.0, "copilot_router": 
 _PAIR = "bad_request:"
 
 
-def _deadline_for(feature: str, deadline_s: Optional[float], s) -> float:
+# Direct-Anthropic read timeouts that equal what each feature used before this layer
+# (screener: 20 s client timeout; everything else: ai_guard.io_caps()["timeout_s"], 60 s).
+FEATURE_ANTHROPIC_READ = {"nl_screener": 20.0}
+
+
+def _anthropic_read_timeout(feature: str, override: Optional[float]) -> float:
+    if override is not None:
+        return float(override)
+    if feature.lower() in FEATURE_ANTHROPIC_READ:
+        return FEATURE_ANTHROPIC_READ[feature.lower()]
+    try:
+        from app.services import ai_guard
+        return float(ai_guard.io_caps()["timeout_s"])
+    except Exception:  # noqa: BLE001
+        return 60.0
+
+
+def _deadline_for(feature: str, deadline_s: Optional[float], s, read_timeout: Optional[float] = None) -> float:
     if deadline_s is not None:
         return float(deadline_s)
+    if not s.bedrock_enabled:
+        # Bedrock off: same waiting budget as before (one read timeout, one retry).
+        return 2.0 * _anthropic_read_timeout(feature, read_timeout) + 2.0
     return min(FEATURE_DEADLINES.get(feature.lower(), s.deadline_s), s.deadline_s)
 
 
@@ -250,6 +278,7 @@ def complete(
     temperature: Optional[float] = None,
     output_format: Optional[Dict[str, Any]] = None,
     anthropic_model: Optional[str] = None,
+    read_timeout_s: Optional[float] = None,
     cache_system: bool = True,
     cache_prefix: bool = False,
     deadline_s: Optional[float] = None,
@@ -272,7 +301,7 @@ def complete(
     if _disabled(feature, s):
         return _unavailable("disabled", [], raise_on_unavailable, tier)
     start = _clock()
-    total = _deadline_for(feature, deadline_s, s)
+    total = _deadline_for(feature, deadline_s, s, read_timeout_s)
     deadline = start + total
     cands = plan(tier, s)
     if anthropic_model:
@@ -296,16 +325,22 @@ def complete(
         if is_bedrock and not breaker.allow(pair):
             attempts.append((cand.model, "skipped_open"))
             continue
-        if not breaker.allow(cand.model):
+        if (is_bedrock or s.bedrock_enabled) and not breaker.allow(cand.model):
             attempts.append((cand.model, "skipped_open"))
             continue
-        read_timeout = s.fast_read_timeout_s if cand.tier == "fast" else s.read_timeout_s
+        if is_bedrock:
+            read_timeout = s.fast_read_timeout_s if cand.tier == "fast" else s.read_timeout_s
+        else:
+            read_timeout = _anthropic_read_timeout(feature, read_timeout_s)
         strip_cache = False
         for attempt in range(s.max_retries + 2):   # +1: one extra try without cache points
-            if attempt and not breaker.allow(cand.model):
+            if attempt and (is_bedrock or s.bedrock_enabled) and not breaker.allow(cand.model):
                 break   # opened by the failure we just recorded
             remaining = limit - _clock()
-            bucket = bedrock.timeout_bucket(read_timeout, remaining)
+            if is_bedrock:
+                bucket = bedrock.timeout_bucket(read_timeout, remaining)
+            else:   # direct Anthropic: the configured timeout exactly
+                bucket = (read_timeout if remaining >= read_timeout - 1.0 else remaining) if remaining >= 0.5 else None
             if bucket is None:
                 attempts.append((cand.model, "deadline"))
                 last_kind = "deadline"
@@ -336,7 +371,7 @@ def complete(
                 if kind == "timeout" and is_bedrock:
                     skip_bedrock = True   # the slow call may still bill: do not stack more Bedrock calls
                     break
-                if kind in bedrock.RETRYABLE and kind != "timeout" and attempt - int(strip_cache) < s.max_retries \
+                if kind in bedrock.RETRYABLE and (kind != "timeout" or not is_bedrock) and attempt - int(strip_cache) < s.max_retries \
                         and _backoff(attempt, s, limit - _clock(), _sleep):
                     continue
                 break
@@ -347,7 +382,8 @@ def complete(
                                   cache_write_tokens=u.cache_write_tokens)
             else:   # no usage reported: charge the estimate (never under-count)
                 cost = res.commit(est_in, ai_guard.estimate_tokens(parsed.text) or 1)
-            breaker.record_success(cand.model)
+            if is_bedrock or s.bedrock_enabled:
+                breaker.record_success(cand.model)
             if is_bedrock:
                 breaker.record_success(pair)
             _log(feature, cand, attempt, "ok", ms, usage=u, cost=cost)
@@ -377,13 +413,12 @@ def _unavailable(kind: str, attempts, raise_: bool, tier: str) -> LLMResult:
     return LLMResult(ok=False, tier=tier, attempts=list(attempts), error_kind=kind, message=UNAVAILABLE_MESSAGE)
 
 
-# Dedicated bounded pool for LLM calls: the event loop's default executor also serves
+# Dedicated bounded pool (8 workers) for LLM calls: the event loop's default executor also serves
 # DNS lookups for every httpx call (see app/main.py), so model calls must not use it.
 _POOL_WORKERS = 8
 _GRACE_S = 2.0   # extra wait past the call deadline before acomplete gives up
 _pool: Optional[ThreadPoolExecutor] = None
 _pool_lock = threading.Lock()
-_slots = threading.BoundedSemaphore(_POOL_WORKERS)
 
 
 def _executor() -> ThreadPoolExecutor:
@@ -395,11 +430,6 @@ def _executor() -> ThreadPoolExecutor:
     return _pool
 
 
-def _run_limited(kwargs: Dict[str, Any]) -> LLMResult:
-    with _slots:
-        return complete(**kwargs)
-
-
 async def acomplete(**kwargs: Any) -> LLMResult:
     """Async wrapper: runs complete() on the dedicated LLM pool and never waits
     past its deadline (+2 s grace).  A result that arrives later is discarded (the
@@ -407,11 +437,11 @@ async def acomplete(**kwargs: Any) -> LLMResult:
     worker is bounded by the client timeouts, so an abandoned call cannot hang."""
     from app.config import llm_settings
     s = llm_settings()
-    dl = _deadline_for(kwargs.get("feature", ""), kwargs.get("deadline_s"), s)
+    dl = _deadline_for(kwargs.get("feature", ""), kwargs.get("deadline_s"), s, kwargs.get("read_timeout_s"))
     raise_ = kwargs.get("raise_on_unavailable", False)
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
-    fut = loop.run_in_executor(_executor(), lambda: ctx.run(_run_limited, kwargs))
+    fut = loop.run_in_executor(_executor(), lambda: ctx.run(lambda: complete(**kwargs)))
     try:
         return await asyncio.wait_for(fut, timeout=dl + _GRACE_S)
     except asyncio.TimeoutError:

@@ -4,10 +4,13 @@ LLM provider layer.
 ``LayerChatModel`` is a drop-in for what ``get_llm_anthropic(max_tokens=...)``
 returns where the caller only does ``await model.ainvoke([system, human])`` and
 reads ``.content`` / ``.usage_metadata``.  The AI-insights feature
-(``stock_insights.default_llm_factory``) can switch to it with a one-line change:
+(``stock_insights.service.default_llm_factory``) can switch to it by replacing the body of
+that function (the follow-up, not part of this change) with:
 
     from app.services.llm.adapters import layer_chat_model
-    return layer_chat_model(max_tokens=max_tokens, timeout=timeout)
+    return layer_chat_model(max_tokens=MAX_OUTPUT_TOKENS, timeout=MODEL_TIMEOUT_S)
+
+``layer_chat_model`` returns None when no provider is configured, like ``get_llm_anthropic``.
 """
 from __future__ import annotations
 
@@ -52,15 +55,19 @@ def _split(messages: Any) -> Tuple[Optional[str], List[Dict[str, Any]]]:
 
 class LayerChatModel:
     def __init__(self, *, feature: str = "sec_insights", tier: str = "fast", max_tokens: int = 800,
-                 temperature: Optional[float] = None, timeout: Optional[float] = None) -> None:
+                 temperature: Optional[float] = 0.0, timeout: Optional[float] = None) -> None:
         self.feature, self.tier = feature, tier
         self.max_tokens, self.temperature, self.timeout = max_tokens, temperature, timeout
+        planned = llm.plan(tier)
+        self.model: Optional[str] = planned[0].model if planned else None   # read by _model_name()
 
     async def ainvoke(self, messages: Sequence[Any] | str, **_: Any) -> LayerMessage:
         system, msgs = _split(messages)
         r = await llm.acomplete(feature=self.feature, tier=self.tier, system=system, messages=msgs,
                                 max_tokens=self.max_tokens, temperature=self.temperature,
-                                deadline_s=self.timeout, raise_on_unavailable=True)
+                                deadline_s=self.timeout, read_timeout_s=self.timeout,
+                                raise_on_unavailable=True)
+        self.model = r.model or self.model
         u = r.usage or {}
         total_in = u.get("input_tokens", 0) + u.get("cache_read_tokens", 0) + u.get("cache_write_tokens", 0)
         return LayerMessage(
@@ -71,5 +78,8 @@ class LayerChatModel:
         )
 
 
-def layer_chat_model(**kwargs: Any) -> LayerChatModel:
+def layer_chat_model(**kwargs: Any) -> Optional[LayerChatModel]:
+    """The model object, or None when no provider is available (as get_llm_anthropic)."""
+    if not llm.available(kwargs.get("tier", "fast")):
+        return None
     return LayerChatModel(**kwargs)

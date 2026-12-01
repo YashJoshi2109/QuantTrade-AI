@@ -48,7 +48,7 @@ The 5.5 models are first because they are cheaper in the price table; the breake
 - 5.5 models first in each tier: if wrong, one fast failed call per 10 minutes per model.
 - `global.` profiles as throttle fallback (data may leave US Regions): switch off with `LLM_BEDROCK_GLOBAL_FALLBACK=0`.
 - SEC insights on the fast tier (previously Haiku too): if wrong, summaries are less detailed than Sonnet.
-- Copilot LangChain loop not rewritten: it shares breaker and client only; botocore retries removed, so a transient throttle now falls to the next provider instead of retrying once.
+- Copilot LangChain loop not rewritten: it shares breaker and client only; botocore retries removed (see round 2: now truly one attempt), so a transient throttle now falls to the next provider instead of retrying once.
 - Quota-exhausted ("Too many tokens per day") is treated like not-enabled (10 minute breaker) so a dead quota does not add latency.
 - Existing tests `test_ai_guard.py` (2 tests) and `test_nl_screener.py::test_endpoint` were changed to use a fake Bedrock client because the call sites now route through the layer.
 
@@ -98,3 +98,30 @@ Status as of the review (2026-12-01): the Claude 5.5 Haiku and Sonnet model agre
 14. Fixed: docs (screener tier, wired and unwired settings); `LLM_BEDROCK_REGION`, `LLM_ANTHROPIC_FALLBACK`, `LLM_DEADLINE_S`, `LLM_TIER_FALLBACK` wired in `deploy.yml`.
 
 Template checks (read-only): `aws cloudformation validate-template` succeeded. `aws iam simulate-custom-policy` on the rendered policy: us. profile allowed; foundation model in us-east-1 and us-west-2 allowed only with the matching profile ARN in context; foundation model without a profile, `global.` profile under the us-only policy, empty-Region global foundation-model ARN under the us-only policy, and an unlisted model all implicitDeny; with the global statements, the `global.` profile and the empty-Region foundation-model ARN (with context) are allowed.
+
+
+## Review fixes, round 2
+
+Merged `origin/main` (PR 210 and 212) into the branch first.
+
+1. Botocore retries: config now uses `total_max_attempts: 1` (verified in botocore `args.py`: `max_attempts` counts retries, so the old value allowed 2 attempts). Test asserts one attempt; docs corrected.
+2. Timeouts equal main with Bedrock off: moderation and news notes 60 s read (`LLM_TIMEOUT_S`), screener 20 s, one retry on 429, 5xx or timeout. The direct path now honors the configured timeout exactly (per-call `timeout=`); the 5 s bucket rounding applied only to Bedrock. Short deadlines and the 60% cap apply only with Bedrock on.
+3. No breaker on direct Anthropic with Bedrock off; with Bedrock on only a 60 s cooldown after 3 consecutive failures, no zero-success rule. Both tested.
+4. News notes with a key skip the note on failure; the `get_llm_haiku` chain runs only without a key. Tested.
+5. Adapter: `.model`, `layer_chat_model` returns None without a provider, `temperature=0.0` default, exact timeout, working docstring example, exact max-tokens test, and a test through the real `stock_insights` shape (`messages_for_langchain` to `_text_of`, one `sec_insights` spend event). `default_llm_factory()` not switched; follow-up in `docs/llm-provider.md` section 10.
+6. Docs: what `LLM_BEDROCK_ENABLED` controls (and that it does not disable Bedrock in the Copilot LangChain loop), the wrong "never called" sentence fixed in `config.py` and docs, Region and `AllowGlobalProfiles` stated in the template and docs.
+7. Removed `iter_stream`, the `converse_stream` fixture and the semaphore; added the router-with-flag-on test.
+
+Parity with defaults (Bedrock off), main versus this branch:
+
+| feature | provider | model | temperature | read timeout | retries | on failure |
+|---|---|---|---|---|---|---|
+| moderation | direct Anthropic (both) | `ANTHROPIC_HAIKU_MODEL`, default haiku-4-5 (both) | 0.0 (both) | 60 s (both) | 1 on 429, 5xx, timeout (both) | keyword filter (both) |
+| news notes, key set | direct Anthropic (both) | same | 0.0 (both) | 60 s (both) | 1 (both) | note skipped (both) |
+| news notes, no key | `get_llm_haiku` chain (both) | chain default | chain default | chain default | chain default | next chain element (both) |
+| NL screener | direct Anthropic (both) | `NL_SCREENER_MODEL`, default haiku-5-5 (both) | none (both) | 20 s (both) | 1 (both) | rule parser (both) |
+| router classifier | `get_llm_haiku` chain (both) | chain default | chain default | chain default | chain default | None (both) |
+| SEC insights | unchanged (not edited here) | n/a | n/a | n/a | n/a | n/a |
+| Copilot chat | LangChain chain (both) | unchanged | unchanged | `LLM_TIMEOUT_S` bucketed | botocore attempts now 1 (main: 2) | next provider |
+
+Known remaining differences: Copilot's Bedrock client uses one botocore attempt (main: two) and bucketed timeouts; moderation, news notes and the screener now write one `llm_call` log line and use the layer's accounting (the same `ai_guard` budgets).

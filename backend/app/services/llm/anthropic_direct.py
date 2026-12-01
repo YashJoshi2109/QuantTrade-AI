@@ -28,8 +28,8 @@ def configured() -> bool:
     return bool(key or os.getenv("ANTHROPIC_API_KEY"))
 
 
-def client(read_timeout_s: float, connect_timeout_s: float) -> Any:
-    k = f"{read_timeout_s}:{connect_timeout_s}"
+def client(connect_timeout_s: float) -> Any:
+    k = f"{connect_timeout_s}"
     c = _client.get(k)
     if c is not None:
         return c
@@ -42,7 +42,7 @@ def client(read_timeout_s: float, connect_timeout_s: float) -> Any:
             c = anthropic.Anthropic(
                 api_key=settings.ANTHROPIC_API_KEY or os.getenv("ANTHROPIC_API_KEY", ""),
                 max_retries=0,
-                timeout=httpx.Timeout(read_timeout_s, connect=connect_timeout_s),
+                timeout=httpx.Timeout(60.0, connect=connect_timeout_s),
             )
             _client[k] = c
     return c
@@ -83,7 +83,10 @@ def build_params(model: str, *, messages: Sequence[Dict[str, Any]], max_tokens: 
 
 
 def call(params: Dict[str, Any], read_timeout_s: float, connect_timeout_s: float) -> Parsed:
-    msg = client(read_timeout_s, connect_timeout_s).messages.create(**params)
+    import httpx
+    # the read timeout is per call and exact (it is the feature's own value, e.g. 60 s / 20 s)
+    msg = client(connect_timeout_s).messages.create(
+        timeout=httpx.Timeout(read_timeout_s, connect=connect_timeout_s), **params)
     u = getattr(msg, "usage", None)
     g = (lambda k: int(getattr(u, k, 0) or 0)) if u is not None else (lambda k: 0)
     usage = Usage(g("input_tokens"), g("output_tokens"), g("cache_read_input_tokens"),

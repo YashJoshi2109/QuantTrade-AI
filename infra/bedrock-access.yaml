@@ -6,7 +6,8 @@ Description: >
   and the foundation models behind them, and only when called through those
   profiles. Geographic us. profiles are always allowed; global. profiles only
   when AllowGlobalProfiles is true. No management actions. Model access and
-  service quotas are NOT changed by this stack.
+  service quotas are NOT changed by this stack. Deploy it in the same Region the
+  app calls Bedrock from (us-east-2); AllowGlobalProfiles stays false unless the owner opts in.
 
 Parameters:
   AppInstanceRoleName:

@@ -63,8 +63,8 @@ uses cachePoints (bedrock_client), briefs use batch + response cache, others non
 | Status page | new probe `bedrock_llm` (no model call) | n/a |
 
 Direct Anthropic fallback ids default to the ids production already uses (`ANTHROPIC_HAIKU_MODEL`
-/ `ANTHROPIC_SONNET_MODEL` env names are honoured), because the 5.5 ids were never called on the
-direct API from this repo.
+/ `ANTHROPIC_SONNET_MODEL` env names are honoured), because production already calls these ids. The screener keeps its own
+`NL_SCREENER_MODEL` (default `claude-haiku-5-5`, which main already called directly).
 
 ## 3. Target design
 
@@ -75,7 +75,7 @@ One module family, `app.services.llm`:
   read/write tokens, cost, model, attempts). No raw provider error ever reaches the caller;
   failure is `ok=False` with `UNAVAILABLE_MESSAGE`.
 - `bedrock.py`: lazy boto3 import, one shared client per read-timeout bucket (thread safe, pooled),
-  botocore retries off (`max_attempts=1`; the service retries so a deadline holds), explicit
+  botocore retries off (`total_max_attempts=1`: in botocore `max_attempts` counts retries, so it alone would allow two tries; the service retries so a deadline holds), explicit
   connect and read timeouts, request building (maxTokens always explicit, no sampling params,
   cachePoints on large stable prefixes, `output_config.effort` only on models that accept it),
   response and stream parsing, error classification.
@@ -121,7 +121,7 @@ half-open trial. Shared across workers via the ai_guard cache.
 - Every attempt calls `ai_guard.reserve` before and `commit` after with real input, output,
   cache-read and cache-write tokens (global, hourly, provider, system, per-user limits).
 - Per-feature budgets: `LLM_FEATURE_BUDGETS_USD` (`feature:usd,...`); kill switch per feature:
-  `LLM_DISABLED_FEATURES` (`*` disables all). Global kill: `LLM_BEDROCK_ENABLED=0`.
+  `LLM_DISABLED_FEATURES` (`*` disables all). `LLM_BEDROCK_ENABLED` (default off) controls Bedrock only for the provider-layer features (moderation, news notes, NL screener) and the router classifier. It does NOT disable Bedrock for the Copilot chat's LangChain loop, which already tries Bedrock first on `origin/main`; that loop is governed by `PREFER_OPENAI` and the shared breaker.
 - Logs: one JSON line per attempt (feature, tier, provider, model, outcome, latency, tokens,
   cost); no prompt text, no user data, errors reduced to class and service code.
 
@@ -180,3 +180,25 @@ Secrets Manager if ever needed): `LLM_CONNECT_TIMEOUT_S`, `LLM_READ_TIMEOUT_S`, 
 `LLM_MAX_RETRIES`, `LLM_BACKOFF_*`, `LLM_BREAKER_*`, `BEDROCK_BREAKER_TTL_S`, `LLM_THINKING_MIN_TOKENS`,
 `LLM_PROMPT_CACHE`, `LLM_CACHE_MIN_CHARS`, `LLM_MAX_POOL_CONNECTIONS`, `LLM_ANTHROPIC_FLOOR`,
 `LLM_ANTHROPIC_<TIER>_MODEL`.
+
+## 10. Parity with main while Bedrock is off, and the insights follow-up
+
+With `LLM_BEDROCK_ENABLED` off the direct-Anthropic path equals main: moderation and news notes use a
+60 s read timeout (`LLM_TIMEOUT_S`), the screener 20 s; one retry on 429, 5xx or timeout; no circuit
+breaker on direct Anthropic (with Bedrock on: a 60 s cooldown after 3 consecutive failures only). The
+shorter deadlines and the 60% Bedrock cap apply only with Bedrock on. News notes with an Anthropic key skip
+the note on failure; the `get_llm_haiku` chain (Bedrock, OpenAI, OpenRouter) runs only without a key.
+
+AI-insights follow-up (after both PRs are merged), in `stock_insights/service.py`:
+
+```python
+def default_llm_factory():
+    from app.services.llm.adapters import layer_chat_model
+    return layer_chat_model(max_tokens=MAX_OUTPUT_TOKENS, timeout=MODEL_TIMEOUT_S)
+```
+
+It returns None when no provider is configured (as `get_llm_anthropic` does), exposes `.model`, sends
+`temperature=0.0` and honors the timeout exactly. Not switched in this PR.
+
+Region: deploy `infra/bedrock-access.yaml` in us-east-2, the Region the app calls from. Keep
+`AllowGlobalProfiles=false` unless the owner opts in (together with `LLM_BEDROCK_GLOBAL_FALLBACK=1`).

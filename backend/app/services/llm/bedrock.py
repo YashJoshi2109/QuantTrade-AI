@@ -7,7 +7,8 @@ a model.  Clients are thread-safe and reused (connection pooling); one client
 is kept per read-timeout bucket so a call never waits longer than the time
 left before its deadline.
 
-Retries are NOT done by botocore (``max_attempts=1``): the service layer
+Retries are NOT done by botocore (``total_max_attempts=1``: in botocore,
+``max_attempts`` counts retries after the first attempt, so it would still allow two tries): the service layer
 retries with jittered backoff inside the request deadline and the circuit
 breaker spaces out calls to a throttled model.  botocore's ``adaptive`` mode
 was not used because its client-side rate limiter can block the calling
@@ -66,7 +67,7 @@ def _config(read_timeout_s: float, settings) -> Any:
         region_name=settings.region,
         connect_timeout=settings.connect_timeout_s,
         read_timeout=read_timeout_s,
-        retries={"max_attempts": 1, "mode": "standard"},
+        retries={"total_max_attempts": 1, "mode": "standard"},
         max_pool_connections=settings.max_pool_connections,
         tcp_keepalive=True,
         user_agent_extra="quanttrade-llm",
@@ -296,37 +297,6 @@ def parse_response(resp: Dict[str, Any]) -> Parsed:
     return Parsed(text=text, stop_reason=str(resp.get("stopReason") or ""),
                   usage=Usage.from_converse(resp.get("usage")),
                   latency_ms=(resp.get("metrics") or {}).get("latencyMs"), tool_uses=tools)
-
-
-_STREAM_ERRORS = ("internalServerException", "modelStreamErrorException", "throttlingException",
-                  "validationException", "serviceUnavailableException")
-
-
-class StreamEventError(Exception):
-    """An error event inside a ConverseStream response."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
-
-
-def iter_stream(events: Iterator[Dict[str, Any]], state: Dict[str, Any]) -> Iterator[str]:
-    """Yield text deltas; fills ``state`` with stop_reason / usage.  Raises
-    StreamEventError for an error event."""
-    for ev in events:
-        for code in _STREAM_ERRORS:
-            if code in ev:
-                raise StreamEventError(code[0].upper() + code[1:])
-        if "contentBlockDelta" in ev:
-            delta = ev["contentBlockDelta"].get("delta") or {}
-            t = delta.get("text")
-            if t:
-                yield t
-        elif "messageStop" in ev:
-            state["stop_reason"] = ev["messageStop"].get("stopReason") or ""
-        elif "metadata" in ev:
-            state["usage"] = Usage.from_converse(ev["metadata"].get("usage"))
-            state["latency_ms"] = (ev["metadata"].get("metrics") or {}).get("latencyMs")
 
 
 # ── errors ──────────────────────────────────────────────────────────────────

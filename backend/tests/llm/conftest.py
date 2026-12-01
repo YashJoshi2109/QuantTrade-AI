@@ -36,7 +36,6 @@ class FakeBedrock:
         self.script = script or {}
         self.default = default
         self.calls = []
-        self.stream_events = {}
 
     def _next(self, model):
         seq = self.script.get(model)
@@ -53,19 +52,6 @@ class FakeBedrock:
         if isinstance(item, Exception):
             raise item
         return item
-
-    def converse_stream(self, **req):
-        self.calls.append(req)
-        item = self._next(req["modelId"])
-        if isinstance(item, Exception):
-            raise item
-        events = self.stream_events.get(req["modelId"])
-        if events is None:
-            events = [{"contentBlockDelta": {"delta": {"text": "he"}}},
-                      {"contentBlockDelta": {"delta": {"text": "llo"}}},
-                      {"messageStop": {"stopReason": "end_turn"}},
-                      {"metadata": {"usage": {"inputTokens": 50, "outputTokens": 5}, "metrics": {"latencyMs": 9}}}]
-        return {"stream": iter(events)}
 
     @property
     def models(self):

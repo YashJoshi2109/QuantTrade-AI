@@ -243,3 +243,148 @@ def test_adapter_raises_when_unavailable(fake):
     fake.default = ClientError("InternalServerException")
     with pytest.raises(llm.LLMUnavailable):
         asyncio.run(adapters.layer_chat_model().ainvoke([("system", "s"), ("human", "h")]))
+
+
+# ── round 2: parity with main while Bedrock is off ──────────────────────────
+
+class _Timeout(Exception):
+    status_code = None
+
+
+def _capture(monkeypatch, fail=None):
+    seen = []
+
+    def fake(params, rt, ct):
+        seen.append((params, rt))
+        if fail and len(seen) <= fail[0]:
+            raise fail[1]
+        return bedrock.Parsed('{"score": 0.1}', "end_turn", bedrock.Usage(10, 5))
+
+    monkeypatch.setattr(anthropic_direct, "call", fake)
+    return seen
+
+
+def test_effective_direct_read_timeouts_equal_main(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    seen = _capture(monkeypatch)
+    llm.complete(feature="moderation", prompt="x")
+    llm.complete(feature="news_notes", prompt="x")
+    llm.complete(feature="nl_screener", prompt="x")
+    assert [rt for _, rt in seen] == [60.0, 60.0, 20.0]
+
+
+def test_explicit_read_timeout_honored_exactly(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    seen = _capture(monkeypatch)
+    llm.complete(feature="sec_insights", prompt="x", read_timeout_s=37.0, deadline_s=37.0)
+    assert seen[0][1] == 37.0
+
+
+def test_direct_retries_once_on_429_5xx_and_timeout_like_main(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    seen = _capture(monkeypatch, fail=(1, RateLimitError()))
+    r = llm.complete(feature="moderation", prompt="x", _sleep=no_sleep)
+    assert r.ok and len(seen) == 2
+    seen = _capture(monkeypatch, fail=(1, TimeoutError()))
+    r = llm.complete(feature="moderation", prompt="x", _sleep=no_sleep)
+    assert r.ok and len(seen) == 2
+    seen = _capture(monkeypatch, fail=(5, RateLimitError()))
+    r = llm.complete(feature="moderation", prompt="x", _sleep=no_sleep)
+    assert not r.ok and len(seen) == 2   # one retry, as max_retries=1
+
+
+def test_no_breaker_on_direct_anthropic_when_bedrock_off(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    seen = _capture(monkeypatch, fail=(99, RateLimitError()))
+    for _ in range(4):
+        llm.complete(feature="moderation", prompt="x", _sleep=no_sleep)
+    assert len(seen) == 8                      # every call still tried (2 each), never skipped
+    assert breaker.snapshot().get("claude-haiku-4-5-20251001") is None
+    seen2 = _capture(monkeypatch)
+    assert llm.complete(feature="moderation", prompt="x").ok and len(seen2) == 1
+
+
+def test_direct_breaker_is_short_and_needs_three_failures_when_bedrock_on(fake, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("LLM_MAX_RETRIES", "0")
+    monkeypatch.setenv("LLM_FAST_MODELS", H5)
+    monkeypatch.setenv("LLM_BEDROCK_GLOBAL_FALLBACK", "0")
+    monkeypatch.setenv("LLM_TIER_FALLBACK", "0")
+    fake.default = ClientError("InternalServerException")
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    seen = _capture(monkeypatch, fail=(99, RateLimitError()))
+    model = "claude-haiku-4-5-20251001"
+    llm.complete(feature="t", prompt="x", _sleep=no_sleep)
+    llm.complete(feature="t", prompt="x", _sleep=no_sleep)
+    assert breaker.state(model) == "closed"   # two failures: no zero-success rule for direct Anthropic
+    llm.complete(feature="t", prompt="x", _sleep=no_sleep)
+    snap = breaker.snapshot()[model]
+    assert snap["state"] == "open" and 0 < snap["reopens_in_s"] <= 60
+
+
+def test_news_notes_with_key_skips_note_on_failure(monkeypatch):
+    from app.services.agentic import bedrock_client as bc
+    from app.services.news_intel import ai_notes
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    _capture(monkeypatch, fail=(99, TimeoutError()))
+    called = []
+    monkeypatch.setattr(bc, "get_llm_haiku", lambda **kw: called.append(1))
+    with pytest.raises(llm.LLMUnavailable):
+        ai_notes._call_llm("p")
+    assert not called                      # main skipped the note; no Bedrock / OpenAI round trip
+    assert ai_notes.generate_note({"cluster_id": 1}) is None
+
+
+def test_router_with_flag_on_uses_layer(fake, monkeypatch):
+    from app.services.copilot import router
+    fake.default = ok_response(text="analysis")
+    word = asyncio.run(router.llm_classify("hi"))
+    assert fake.calls and fake.calls[0]["modelId"] == H5
+    assert word in (None, "analysis")
+
+
+# ── adapter, real stock_insights call shape ─────────────────────────────────
+
+def test_adapter_exposes_model_returns_none_without_provider_and_exact_tokens(fake, monkeypatch):
+    monkeypatch.setenv("LLM_FAST_MODELS", H4)
+    m = adapters.layer_chat_model(max_tokens=300, timeout=20)
+    assert m.model == H4 and m.temperature == 0.0
+    asyncio.run(m.ainvoke([("system", "s"), ("human", "h")]))
+    assert fake.calls[0]["inferenceConfig"]["maxTokens"] == 300 and fake.calls[0]["inferenceConfig"]["temperature"] == 0.0
+    monkeypatch.setattr(bedrock, "credentials_available", lambda: False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert adapters.layer_chat_model() is None
+
+
+def test_adapter_through_stock_insights_call_shape(monkeypatch):
+    from app.services import ai_guard
+    from app.services.stock_insights import inputs as si_inputs
+    from app.services.stock_insights import prompt as si_prompt
+    from app.services.stock_insights import service as si_service
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    events = []
+    ai_guard.set_persist_sink(events.append)
+    seen = _capture(monkeypatch)
+    inp = si_inputs.InsightInputs(symbol="ZZZ", company_name="Z", filer_type="10-K", sic_description=None, cik=None,
+                                  metrics=[], sources={}, as_of=None, fingerprint="f")
+    model = adapters.layer_chat_model(max_tokens=si_prompt.MAX_OUTPUT_TOKENS, timeout=si_service.MODEL_TIMEOUT_S)
+    assert si_service._model_name(model) == "claude-haiku-4-5-20251001"
+    with ai_guard.use_context(ai_guard.GuardContext(feature="sec_insights", user_id=5, tier="free", ip="1.1.1.1")):
+        resp = asyncio.run(asyncio.wait_for(model.ainvoke(si_prompt.messages_for_langchain(inp)),
+                                            si_service.MODEL_TIMEOUT_S))
+    assert si_service._text_of(resp) == '{"score": 0.1}'
+    params, rt = seen[0]
+    assert rt == si_service.MODEL_TIMEOUT_S and params["max_tokens"] == si_prompt.MAX_OUTPUT_TOKENS
+    assert params["system"][0]["text"] and params["messages"][0]["role"] == "user"
+    assert len([e for e in events if e["feature"] == "sec_insights"]) == 1

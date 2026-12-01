@@ -77,7 +77,7 @@ def test_client_is_built_once_and_reused(monkeypatch):
     b = bedrock.runtime_client(30.0)
     c = bedrock.runtime_client(10.0)
     assert a is b and a is not c and len(built) == 2
-    assert built[0][0] == "bedrock-runtime" and built[0][1] == 30.0 and built[0][2]["max_attempts"] == 1
+    assert built[0][0] == "bedrock-runtime" and built[0][1] == 30.0 and built[0][2]["total_max_attempts"] == 1
     bedrock.reset_clients()
 
 
@@ -114,3 +114,15 @@ def test_status_page_probe_registered_and_maps_status(monkeypatch):
     probe = next(p for p in sp.default_probes() if p.id == "bedrock_llm")
     res = asyncio.run(sp.probe_llm_provider(ProbeContext(now=lambda: 0.0, meter={})))
     assert res.status == NOT_CONFIGURED and probe.can_cost is False
+
+
+def test_botocore_client_config_yields_exactly_one_attempt():
+    """max_attempts counts retries in botocore; total_max_attempts is the real cap."""
+    import botocore.config
+    from botocore.args import ClientArgsCreator  # noqa: F401  (documents where this is normalised)
+    cfg = bedrock._config(30.0, llm_settings())
+    assert cfg.retries["total_max_attempts"] == 1 and "max_attempts" not in cfg.retries
+    # botocore normalises a retries dict exactly like its client creator does
+    kw = {"retries": dict(cfg.retries)}
+    ClientArgsCreator._compute_retry_max_attempts(object.__new__(ClientArgsCreator), kw)
+    assert kw["retries"]["total_max_attempts"] == 1

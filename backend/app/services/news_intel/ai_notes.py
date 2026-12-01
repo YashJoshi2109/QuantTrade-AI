@@ -143,8 +143,14 @@ def _call_llm(prompt: str) -> str:
     from app.services.ai_guard import system_context
     from app.services.agentic.bedrock_client import get_llm_haiku
 
+    from app.services.llm import anthropic_direct
+
     with system_context("news_notes"):
-        if llm.available():
+        if anthropic_direct.configured():
+            # As before: with an Anthropic key only that path runs; a failure skips the note.
+            return llm.complete(feature="news_notes", tier="fast", system=SYSTEM_PROMPT, prompt=prompt,
+                                max_tokens=300, temperature=0.0, raise_on_unavailable=True).text
+        if llm.available():   # no key: Bedrock (only when enabled), then the original chain
             result = llm.complete(feature="news_notes", tier="fast", system=SYSTEM_PROMPT, prompt=prompt,
                                   max_tokens=300, temperature=0.0)
             if result.ok:
