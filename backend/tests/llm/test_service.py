@@ -54,7 +54,7 @@ def test_plan_adds_anthropic_only_with_key(fake, monkeypatch):
     assert all(c.provider == "bedrock" for c in llm.plan("fast"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     last = llm.plan("fast")[-1]
-    assert (last.provider, last.model) == ("anthropic", "claude-haiku-5-5")
+    assert (last.provider, last.model) == ("anthropic", "claude-haiku-4-5-20251001")
     monkeypatch.setenv("LLM_ANTHROPIC_FALLBACK", "0")
     assert all(c.provider == "bedrock" for c in llm.plan("fast"))
 
@@ -290,7 +290,7 @@ def test_anthropic_fallback_used_last(fake, monkeypatch):
 
     monkeypatch.setattr(anthropic_direct, "call", fake_call)
     r = call(system="s")
-    assert r.ok and r.provider == "anthropic" and r.model == "claude-haiku-5-5"
+    assert r.ok and r.provider == "anthropic" and r.model == "claude-haiku-4-5-20251001"
     assert seen["params"]["system"][0]["text"] == "s"
 
 

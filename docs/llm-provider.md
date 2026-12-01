@@ -49,6 +49,23 @@ Credentials: boto3 default chain (instance role in prod; `AWS_REGION=us-east-2` 
 Cost per call: `ai_guard.estimate_cost` (table in `ai_guard.py`, section 6). Caching: Copilot
 uses cachePoints (bedrock_client), briefs use batch + response cache, others none.
 
+## 2b. After this branch
+
+| Feature | Now goes through | Tier |
+|---|---|---|
+| Moderation (`moderation_service._ai_analyze`) | `llm.acomplete(feature="moderation")` | fast |
+| News AI notes (`ai_notes._call_llm`) | `llm.complete(feature="news_notes")` | fast |
+| SEC filing insights (`generate_filing_insights`) | `llm.acomplete(feature="sec_insights")` | fast (same cost class as the Haiku it used) |
+| NL screener (`nl_screener.call_model`, no injected client) | `llm.complete(feature="nl_screener")` | fast |
+| Copilot routing classifier (`router.llm_classify`) | `llm.acomplete(feature="copilot_router")` | fast |
+| Copilot chat (LangChain agent loop) | unchanged chain in `bedrock_client`, but it now shares this layer's circuit breaker and one pooled Bedrock client, and botocore retries are off | n/a |
+| Stock briefs (Anthropic Message Batches) | unchanged | n/a |
+| Status page | new probe `bedrock_llm` (no model call) | n/a |
+
+Direct Anthropic fallback ids default to the ids production already uses (`ANTHROPIC_HAIKU_MODEL`
+/ `ANTHROPIC_SONNET_MODEL` env names are honoured), because the 5.5 ids were never called on the
+direct API from this repo.
+
 ## 3. Target design
 
 One module family, `app.services.llm`:
@@ -128,3 +145,9 @@ independently re-verified on 2026-12-01 (see section 1). Override with `AI_PRICE
   Anthropic Message Batches, 50 % price).
 - No AWS changes made: IAM policy, quota requests and model access are prepared for the owner
   (`infra/bedrock-access.yaml`, report).
+
+## 8. Evidence run
+
+`backend/scripts/llm_evidence.py` was run on 2026-12-01 (output in the report). No model answered:
+5.5 models returned `not_enabled`, 4.x models returned `quota_day` (the account's token quota is 0).
+The script will print latency, tokens and cost per tier once access and quota exist.

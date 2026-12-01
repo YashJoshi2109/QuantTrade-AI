@@ -361,7 +361,10 @@ LLM_DEFAULT_TIER_MODELS = {
     "standard": ("us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-4-6"),
     "deep": ("us.anthropic.claude-opus-5-5", "us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-4-6"),
 }
-LLM_DEFAULT_ANTHROPIC_MODELS = {"fast": "claude-haiku-5-5", "standard": "claude-sonnet-5-5", "deep": "claude-opus-5-5"}
+# Direct Anthropic API ids: the ones production already uses today (known good),
+# not the 5.5 ids, which were never called on the direct API from this repo.
+LLM_DEFAULT_ANTHROPIC_MODELS = {"fast": "claude-haiku-4-5-20251001", "standard": "claude-sonnet-4-6",
+                                "deep": "claude-sonnet-5"}
 
 
 @_dataclass(frozen=True)
@@ -396,8 +399,9 @@ def llm_settings() -> LLMSettings:
         tier: _llm_list(f"LLM_{tier.upper()}_MODELS", models)
         for tier, models in LLM_DEFAULT_TIER_MODELS.items()
     }
+    legacy = {"fast": "ANTHROPIC_HAIKU_MODEL", "standard": "ANTHROPIC_SONNET_MODEL"}   # existing env names
     anth = {
-        tier: _llm_str(f"LLM_ANTHROPIC_{tier.upper()}_MODEL", model)
+        tier: _llm_str(f"LLM_ANTHROPIC_{tier.upper()}_MODEL", _llm_str(legacy.get(tier, "_"), model))
         for tier, model in LLM_DEFAULT_ANTHROPIC_MODELS.items()
     }
     read_timeout = _llm_float("LLM_READ_TIMEOUT_S", 30.0, 1.0, 300.0)

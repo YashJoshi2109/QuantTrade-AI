@@ -601,7 +601,7 @@ Write GitHub-flavored Markdown with exactly these four `###` headings, 2-3 sente
         return _fallback_insights(ticker, financials, company_info)
 
     try:
-        result = await llm.acomplete(feature="sec_insights", tier="standard", prompt=prompt, max_tokens=800)
+        result = await llm.acomplete(feature="sec_insights", tier="fast", prompt=prompt, max_tokens=800)
     except ai_guard.AIQuotaError:
         raise
     except Exception as e:
