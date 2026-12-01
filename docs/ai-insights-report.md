@@ -6,7 +6,7 @@ Resumed work: this branch was finished by a second agent. The first agent had al
 
 The stock "AI summary" and the SEC "AI insights" now share one structured, checked document per symbol: nine fixed sections, every figure tied to a period and a source, an as-of date, an AI-generated or generated-from-data label, and a disclaimer. Model output is validated point by point against the numbers we pass in; anything that fails is replaced by a sentence built straight from the data, so the panel is never empty or erroring. Signed-out visitors get the summary and "what changed" sections and a clear list of what a free account adds; signed-in users get all sections. The desktop and mobile Research page, the AI Insights tab and the public /stocks page all use one shared component.
 
-Pull request: see the link at the end of the final message (opened against `main`, not merged).
+Pull request: opened against `main`, not merged (link in the final message).
 
 Not done: nothing was run against production or a real model. The nightly brief pipeline was not changed (why it publishes nothing in production is not visible from outside; see "Needs the owner").
 
@@ -32,11 +32,11 @@ Measured on a realistic fixture (56 metrics): about 2.6k input tokens, up to abo
 
 ## Tests run (all pass unless listed)
 
-- `cd backend && python -m pytest tests/stock_insights -q`: 56 new tests (inputs, grounding, adversarial advice outputs, prompt-injection excerpts, fallback, cache, quota, API).
+- `cd backend && python -m pytest tests/stock_insights -q`: 52 new tests (inputs, grounding, adversarial advice outputs, prompt-injection excerpts, fallback, cache, quota, API).
 - `python -m pytest tests/stock_insights tests/test_ai_guard.py tests/test_stock_briefs.py tests/test_research_figures.py tests/test_research_sec_filer.py tests/services tests/copilot tests/test_async_routes_no_blocking_db.py tests/test_cache_control_headers.py -q`: 882 passed, 1 skipped, 1 failed.
 - The one failure, `tests/copilot/test_site_kb.py::test_nav_allowlist_matches_frontend`, fails the same way without this branch's changes (checked by stashing); not caused here.
 - `tests/public_data` cannot be collected in this environment (`defusedxml` not installed); unrelated.
-- Full backend suite: see the final message for the result.
+- Full backend suite (`python -m pytest tests --ignore=tests/public_data -q`): 2732 passed, 2 skipped, 4 failed. All 4 failures also fail on the base commit c7395a9 in a clean checkout (checked): `test_site_kb::test_nav_allowlist_matches_frontend`, `agentic/test_claude_55_upgrade::test_opus_55_deep_direct_api`, `community_bots/test_bot_runner::test_register_bot_jobs_one_cron_per_slot_in_eastern_time`, `linked/test_linked_api::test_sync_exception_keeps_short_cooldown`.
 - `cd frontend && npx vitest run`: 125 files, 1165 tests passed. `npx tsc --noEmit`: clean. (No ESLint config exists in the repo, so lint was not run.)
 
 Test changes: removed `tests/services/test_fallback_insights.py` and `test_sec_insights_cached_so_refresh_does_not_rebill` in `tests/test_ai_guard.py`; they tested the deleted markdown generator. Their behavior (like-for-like growth, cache once per input, no model call when signed out) is covered by `tests/stock_insights`.
