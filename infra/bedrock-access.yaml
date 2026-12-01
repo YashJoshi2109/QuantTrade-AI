@@ -1,0 +1,107 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  QuantTrade-AI least-privilege Bedrock invoke access for the app host role.
+  Allows InvokeModel and InvokeModelWithResponseStream (these also cover the
+  Converse and ConverseStream APIs) only on the listed Claude inference profiles
+  and the foundation models behind them, and only when called through those
+  profiles. Geographic us. profiles are always allowed; global. profiles only
+  when AllowGlobalProfiles is true. No management actions. Model access and
+  service quotas are NOT changed by this stack. Deploy it in the same Region the
+  app calls Bedrock from (us-east-2); AllowGlobalProfiles stays false unless the owner opts in.
+
+Parameters:
+  AppInstanceRoleName:
+    Type: String
+    Default: QuantTradeEC2Role
+    Description: IAM role name of the EC2 app host (instance profile role).
+  AllowGlobalProfiles:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Also allow global. cross-Region inference profiles (requests may be served
+      from any commercial Region). Keep false to stay in US Regions. Must match
+      LLM_BEDROCK_GLOBAL_FALLBACK in the app.
+
+Conditions:
+  AllowGlobal: !Equals [!Ref AllowGlobalProfiles, 'true']
+
+# Models covered (explicit statements, no list expansion needed):
+# anthropic.claude-haiku-5-5, anthropic.claude-sonnet-5-5, anthropic.claude-opus-5-5, anthropic.claude-sonnet-5, anthropic.claude-haiku-4-5-20251001-v1:0, anthropic.claude-sonnet-4-6
+# Tier ids (fast, standard, deep) from app/config.py plus the Copilot ids
+# COPILOT_MODEL_PRIMARY (sonnet-5) and COPILOT_MODEL_FALLBACK (sonnet-4-6) from
+# app/services/agentic/bedrock_client.py.
+Resources:
+  BedrockInvokePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: QuantTradeBedrockInvoke
+      Roles:
+        - !Ref AppInstanceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # The inference profile is what the app names in modelId.
+          - Sid: InvokeViaUsProfiles
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-5-5
+              - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5-5
+              - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-opus-5-5
+              - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-5
+              - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0
+              - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-4-6
+          # A cross-Region profile may route to the foundation model in any Region it
+          # covers, so the foundation-model ARN uses a wildcard Region. The condition
+          # limits it to requests made through one of our us. profiles.
+          - Sid: InvokeFoundationModelsViaUsProfiles
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-5-5
+              - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5
+              - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-opus-5-5
+              - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5
+              - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0
+              - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6
+            Condition:
+              StringLike:
+                bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.*
+          - !If
+            - AllowGlobal
+            - Sid: InvokeViaGlobalProfiles
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !If [AllowGlobal, !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-haiku-5-5", !Ref AWS::NoValue]
+                - !If [AllowGlobal, !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-sonnet-5-5", !Ref AWS::NoValue]
+                - !If [AllowGlobal, !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-opus-5-5", !Ref AWS::NoValue]
+                - !If [AllowGlobal, !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-sonnet-5", !Ref AWS::NoValue]
+                - !If [AllowGlobal, !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-haiku-4-5-20251001-v1:0", !Ref AWS::NoValue]
+                - !If [AllowGlobal, !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-sonnet-4-6", !Ref AWS::NoValue]
+            - !Ref AWS::NoValue
+          - !If
+            - AllowGlobal
+            - Sid: InvokeFoundationModelsViaGlobalProfiles
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-5-5
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-opus-5-5
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6
+              Condition:
+                StringLike:
+                  bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.*
+            - !Ref AWS::NoValue

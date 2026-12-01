@@ -150,20 +150,19 @@ Respond ONLY with valid JSON (no markdown fences):
         """Call Claude for content analysis. Returns parsed JSON or empty dict on failure.
 
         Moderation is a platform cost, so it is charged to the system budget
-        (LLM_SYSTEM_DAILY_BUDGET_USD) through the guarded factory; when that
+        (LLM_SYSTEM_DAILY_BUDGET_USD) through the LLM provider layer (app.services.llm); when that
         budget is exhausted the keyword filter alone decides.
         """
-        from app.services.agentic.bedrock_client import get_llm_anthropic
+        from app.services import llm
         from app.services.ai_guard import system_context
 
         try:
             with system_context("moderation"):
-                llm = get_llm_anthropic(max_tokens=512, temperature=0.0)
-                if llm is None:
-                    return {}
-                response = await llm.ainvoke([("human", prompt[:12000])])
-            content = response.content
-            raw = (content if isinstance(content, str) else str(content)).strip()
+                result = await llm.acomplete(feature="moderation", tier="fast", prompt=prompt[:12000],
+                                             max_tokens=512, temperature=0.0)
+            if not result.ok:
+                return {}
+            raw = result.text.strip()
             # Strip markdown fences if present
             if raw.startswith("```"):
                 raw = re.sub(r"^```(?:json)?\s*", "", raw)

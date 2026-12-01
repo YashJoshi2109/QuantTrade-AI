@@ -749,6 +749,17 @@ async def probe_copilot(ctx: ProbeContext) -> ProbeResult:
                              "synthetic_interval_s": synthetic_interval_s()})
 
 
+async def probe_llm_provider(ctx: ProbeContext) -> ProbeResult:
+    """Bedrock health from the LLM provider layer: credentials, circuit breakers
+    and the outcomes of recent real calls.  Makes no model call."""
+    from app.services.llm import health
+    status, detail, meta = await asyncio.to_thread(health.status)
+    mapped = {"ok": OK, "degraded": DEGRADED, "down": DOWN, "not_configured": NOT_CONFIGURED}[status]
+    return ProbeResult(mapped, detail, meta={"region": meta.get("region"), "breakers": meta.get("breakers"),
+                                             "disabled_features": meta.get("disabled_features"),
+                                             "anthropic_fallback": meta.get("anthropic_fallback")})
+
+
 async def probe_copilot_rag(ctx: ProbeContext) -> ProbeResult:
     """Qdrant filing index behind the copilot's filing search (count on the
     chunks collection, free).  Down = degraded, not down: filing questions are
@@ -848,6 +859,9 @@ def default_probes() -> List[Probe]:
         P("copilot_llm", "AI Copilot (LLM)", "intelligence", 5, probe_copilot, timeout_s=10,
           method="Ring buffer of real Copilot answers + breaker state; synthetic completion every 5 min",
           can_cost=True),
+        P("bedrock_llm", "Amazon Bedrock (LLM provider layer)", "intelligence", 15, probe_llm_provider, timeout_s=3,
+          method="Credentials, circuit-breaker state and recent call outcomes (never calls a model)",
+          can_cost=False),
         P("copilot_rag", "AI Copilot filing index (Qdrant)", "intelligence", 60, probe_copilot_rag, timeout_s=8,
           method="Point count on the Qdrant chunks collection (free); BM25 fallback when down", can_cost=False),
         P("news_worker", "News intelligence worker", "intelligence", 15, probe_news_worker, timeout_s=8,

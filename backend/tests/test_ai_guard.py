@@ -576,19 +576,12 @@ def test_voice_endpoints_require_auth():
 
 def test_moderation_charged_to_system_budget(monkeypatch, events):
     from app.services import moderation_service as mod
-    from app.services.agentic import bedrock_client as bc
+    from app.services.llm import anthropic_direct, bedrock
 
-    class JsonChat(FakeChat):
-        def _generate(self, messages, stop=None, run_manager=None, **kw):
-            msg = AIMessage(content='{"score": 0.1}', usage_metadata={
-                "input_tokens": 50, "output_tokens": 5, "total_tokens": 55})
-            return ChatResult(generations=[ChatGeneration(message=msg)])
-
-    def factory(**kw):
-        return JsonChat(callbacks=[ai_guard.GuardCallbackHandler(
-            "anthropic", "claude-haiku-4-5", 512, ctx=ai_guard.current_context())])
-
-    monkeypatch.setattr(bc, "get_llm_anthropic", factory)
+    # Moderation goes through app.services.llm (Bedrock off: direct Anthropic), fake client, no network.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(anthropic_direct, "call",
+                        lambda params, rt, ct: bedrock.Parsed('{"score": 0.1}', "end_turn", bedrock.Usage(50, 5)))
     out = asyncio.run(mod.moderation_service._ai_analyze("hello"))
     assert out == {"score": 0.1}
     assert events[-1]["is_system"] is True and events[-1]["feature"] == "moderation"

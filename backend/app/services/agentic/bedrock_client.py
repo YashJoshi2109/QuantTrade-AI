@@ -139,7 +139,6 @@ def _guard(provider: str, model: str, max_tokens: int):
 # ai_guard cache), and the chains skip it.  Throttling only falls back.
 
 BREAKER_TTL_S = int(os.getenv("BEDROCK_BREAKER_TTL_S", "600"))
-_breaker: dict[str, float] = {}
 _NOT_ENABLED_MARKERS = (
     "resourcenotfoundexception", "accessdeniedexception", "use case details", "model access",
     "not authorized", "don't have access", "do not have access", "on-demand throughput",
@@ -167,38 +166,23 @@ def is_model_not_enabled_error(exc: BaseException) -> bool:
 
 
 def mark_bedrock_unavailable(model_id: str, exc: BaseException | None = None) -> None:
-    import time as _t
-    already = _breaker.get(model_id, 0) > _t.monotonic()
-    _breaker[model_id] = _t.monotonic() + BREAKER_TTL_S
-    try:
-        from app.services import ai_guard
-        ai_guard.cache_set(_breaker_key(model_id), str(exc)[:200] if exc else "down", BREAKER_TTL_S)
-    except Exception:
-        pass
+    """Open the shared circuit breaker (app.services.llm.breaker) for this model."""
+    from app.services.llm.breaker import breaker
+    already = not breaker.allow(model_id)
+    breaker.force_open(model_id, BREAKER_TTL_S, "not_enabled")
     if not already:
         logger.error("Bedrock model %s unavailable (%s); skipping it for %ss",
                      model_id, (str(exc) or type(exc).__name__)[:200] if exc else "marked", BREAKER_TTL_S)
 
 
 def bedrock_model_available(model_id: str) -> bool:
-    import time as _t
-    until = _breaker.get(model_id)
-    if until is not None:
-        if until > _t.monotonic():
-            return False
-        _breaker.pop(model_id, None)
-    try:
-        from app.services import ai_guard
-        if ai_guard.cache_get(_breaker_key(model_id)) is not None:   # another worker tripped it
-            _breaker[model_id] = _t.monotonic() + 60
-            return False
-    except Exception:
-        pass
-    return True
+    from app.services.llm.breaker import breaker
+    return not breaker.blocked(model_id)
 
 
 def reset_breaker() -> None:
-    _breaker.clear()
+    from app.services.llm.breaker import breaker
+    breaker.reset()
 
 
 try:
@@ -296,8 +280,8 @@ def _bedrock_llm(model_id: str, temperature: float | None, max_tokens: int, stre
     ``streaming`` is accepted for signature parity; Converse streams on astream().
     Sampling params are dropped for models that reject them; ``effort`` goes in
     additionalModelRequestFields.output_config (Anthropic request field)."""
-    from botocore.config import Config
     from langchain_aws import ChatBedrockConverse
+    from app.services.llm import bedrock as _llm_bedrock
     kw: dict = {}
     if effort:
         kw["additional_model_request_fields"] = {"output_config": {"effort": effort}}
@@ -306,7 +290,9 @@ def _bedrock_llm(model_id: str, temperature: float | None, max_tokens: int, stre
         region_name=REGION,
         temperature=temperature if accepts_sampling(model_id) else None,
         max_tokens=max_tokens,
-        config=Config(read_timeout=_timeout(), connect_timeout=10, retries={"max_attempts": 2}),
+        # One shared, pooled bedrock-runtime client (app.services.llm.bedrock): explicit
+        # timeouts, no hidden botocore retries (the chain below falls over instead).
+        client=_llm_bedrock.runtime_client(_llm_bedrock.timeout_bucket(float(_timeout()), float(_timeout())) or 30.0),
         callbacks=_guard("bedrock", model_id, max_tokens) + [BedrockBreakerCallback(model_id)],
         **kw,
     )

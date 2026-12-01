@@ -444,12 +444,19 @@ def llm_classifier_enabled() -> bool:
 
 
 async def llm_classify(message: str) -> Optional[str]:
-    """One guarded Haiku call (ai_guard callbacks via get_llm_haiku); None on any problem."""
+    """One fast-tier call through app.services.llm; None on any problem."""
     try:
-        from app.services.agentic.bedrock_client import get_llm_haiku
-        llm = get_llm_haiku(max_tokens=5)
-        out = await llm.ainvoke(CLASSIFIER_PROMPT + message[:500])
-        word = str(getattr(out, "content", out) or "").strip().lower().split()[0].strip(".:,")
+        from app.services import llm
+        if llm.bedrock_on():
+            r = await llm.acomplete(feature="copilot_router", tier="fast", prompt=CLASSIFIER_PROMPT + message[:500],
+                                    max_tokens=5, effort="low", temperature=0.0)
+            if not r.ok:
+                return None
+            word = r.text.strip().lower().split()[0].strip(".:,")
+        else:   # Bedrock off: the original guarded Haiku chain, unchanged
+            from app.services.agentic.bedrock_client import get_llm_haiku
+            out = await get_llm_haiku(max_tokens=5).ainvoke(CLASSIFIER_PROMPT + message[:500])
+            word = str(getattr(out, "content", out) or "").strip().lower().split()[0].strip(".:,")
         return word if word in CLASSIFIER_LANES else None
     except Exception as e:  # noqa: BLE001
         logger.debug("router classifier skipped: %s", e)
