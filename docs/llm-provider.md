@@ -54,10 +54,10 @@ uses cachePoints (bedrock_client), briefs use batch + response cache, others non
 | Feature | Now goes through | Tier |
 |---|---|---|
 | Moderation (`moderation_service._ai_analyze`) | `llm.acomplete(feature="moderation")` | fast |
-| News AI notes (`ai_notes._call_llm`) | `llm.complete(feature="news_notes")` | fast |
-| SEC filing insights (`generate_filing_insights`) | `llm.acomplete(feature="sec_insights")` | fast (same cost class as the Haiku it used) |
-| NL screener (`nl_screener.call_model`, no injected client) | `llm.complete(feature="nl_screener")` | fast |
-| Copilot routing classifier (`router.llm_classify`) | `llm.acomplete(feature="copilot_router")` | fast |
+| News AI notes (`ai_notes._call_llm`) | `llm.complete(feature="news_notes")`, then the original `get_llm_haiku` chain (Bedrock, OpenAI, OpenRouter) as last resort | fast |
+| SEC filing insights | unchanged here (the AI-insights PR replaces it); `llm.adapters.layer_chat_model` is the one-line switch for its `default_llm_factory()` | fast |
+| NL screener (`nl_screener.call_model`, no injected client) | `llm.complete(feature="nl_screener")`, direct model `NL_SCREENER_MODEL` kept | fast (not standard) |
+| Copilot routing classifier (`router.llm_classify`) | `llm.acomplete(feature="copilot_router")` only when Bedrock is on; otherwise the original `get_llm_haiku` chain | fast |
 | Copilot chat (LangChain agent loop) | unchanged chain in `bedrock_client`, but it now shares this layer's circuit breaker and one pooled Bedrock client, and botocore retries are off | n/a |
 | Stock briefs (Anthropic Message Batches) | unchanged | n/a |
 | Status page | new probe `bedrock_llm` (no model call) | n/a |
@@ -151,3 +151,32 @@ independently re-verified on 2026-12-01 (see section 1). Override with `AI_PRICE
 `backend/scripts/llm_evidence.py` was run on 2026-12-01 (output in the report). No model answered:
 5.5 models returned `not_enabled`, 4.x models returned `quota_day` (the account's token quota is 0).
 The script will print latency, tokens and cost per tier once access and quota exist.
+
+
+## 9. Defaults and switches (review fixes)
+
+- **Bedrock is off by default** (`LLM_BEDROCK_ENABLED`). With it off each feature keeps the provider,
+  model id, temperature and chain it had on `origin/main`; the layer only adds accounting and the
+  shared breaker. Moderation sends `temperature=0.0` (only to models that accept sampling).
+- `global.` profiles are off by default (`LLM_BEDROCK_GLOBAL_FALLBACK`); `infra/bedrock-access.yaml`
+  has `AllowGlobalProfiles=false` to match.
+- Deadlines: moderation, screener, router 10 s; SEC insights, news notes 30 s; default 45 s. The fast
+  tier uses an 8 s read timeout. With a direct-Anthropic fallback in the plan, Bedrock attempts use at
+  most 60% of the deadline (`LLM_ANTHROPIC_FLOOR`).
+- Breaker: a denied or out-of-quota base model opens its `us.` and `global.` profiles; a model that
+  never succeeded and throttles twice (any wording) opens for 600 s; one half-open probe at a time;
+  two `bad_request` answers for the same feature and model open that pair for 600 s; a timeout is not
+  retried (the slow call may still bill) and stops further Bedrock attempts for that call.
+- LLM calls from `acomplete` run on a dedicated 8-thread pool with a semaphore, not the shared default
+  executor.
+- `stream()` was removed: nothing in production called it (Copilot streams through LangChain).
+
+### Settings wired in `deploy.yml` (repository variables, unset writes nothing)
+
+`LLM_BEDROCK_ENABLED`, `LLM_BEDROCK_REGION`, `LLM_BEDROCK_GLOBAL_FALLBACK`, `LLM_ANTHROPIC_FALLBACK`,
+`LLM_TIER_FALLBACK`, `LLM_DEADLINE_S`, `LLM_FAST_MODELS`, `LLM_STANDARD_MODELS`, `LLM_DEEP_MODELS`,
+`LLM_DISABLED_FEATURES`, `LLM_FEATURE_BUDGETS_USD`. Not wired (code defaults, set in the host `.env` or
+Secrets Manager if ever needed): `LLM_CONNECT_TIMEOUT_S`, `LLM_READ_TIMEOUT_S`, `LLM_FAST_READ_TIMEOUT_S`,
+`LLM_MAX_RETRIES`, `LLM_BACKOFF_*`, `LLM_BREAKER_*`, `BEDROCK_BREAKER_TTL_S`, `LLM_THINKING_MIN_TOKENS`,
+`LLM_PROMPT_CACHE`, `LLM_CACHE_MIN_CHARS`, `LLM_MAX_POOL_CONNECTIONS`, `LLM_ANTHROPIC_FLOOR`,
+`LLM_ANTHROPIC_<TIER>_MODEL`.

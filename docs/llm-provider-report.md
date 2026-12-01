@@ -73,8 +73,28 @@ None of the public functions other code called were removed. Call-site edits in 
 
 ## Needs the owner
 
-1. **Model access for 5.5 models** (agreement shows `NOT_AVAILABLE`): Bedrock console, Model access, request the Anthropic models in us-east-2, submit the Anthropic use-case form if prompted. Check: `aws bedrock get-foundation-model-availability --model-id anthropic.claude-haiku-5-5 --region us-east-2`.
-2. **Quota**: all Claude quotas are 0. Request via Service Quotas (adjustable), for example `aws service-quotas list-service-quotas --service-code bedrock --region us-east-2` to get the quota codes, then `aws service-quotas request-service-quota-increase --service-code bedrock --quota-code <L-...> --desired-value <n>` for "Cross-region model inference tokens per minute for Anthropic Claude Haiku 4.5" and Sonnet 4.6 (and the requests-per-minute pair). New or free-plan accounts may need an AWS Support case.
-3. **IAM**: the instance role has no Bedrock permission. Deploy `infra/bedrock-access.yaml`: `aws cloudformation deploy --stack-name quanttrade-bedrock-access --template-file infra/bedrock-access.yaml --capabilities CAPABILITY_IAM --parameter-overrides AppInstanceRoleName=QuantTradeEC2Role`. It allows InvokeModel and InvokeModelWithResponseStream (which cover Converse) on the listed `us.` and `global.` profiles only.
-4. Optional GitHub repository variables (all unset by default, nothing written when unset): `LLM_BEDROCK_ENABLED`, `LLM_BEDROCK_GLOBAL_FALLBACK`, `LLM_FAST_MODELS`, `LLM_STANDARD_MODELS`, `LLM_DEEP_MODELS`, `LLM_DISABLED_FEATURES`, `LLM_FEATURE_BUDGETS_USD`. No new secrets.
-5. After 1 to 3: run `cd backend && AWS_REGION=us-east-2 python scripts/llm_evidence.py` and confirm each tier answers, then check the status page row "Amazon Bedrock (LLM provider layer)".
+Status as of the review (2026-12-01): the Claude 5.5 Haiku and Sonnet model agreements were accepted today (status PENDING). Quota increase requests are pending for Haiku 4.5 and Sonnet 4.6 (requests and tokens per minute) and Haiku 5.5 and Sonnet 5.5 (tokens per minute). All applied quotas are still 0, so Bedrock calls still fail today.
+
+1. Wait for the agreements to become active and the quota requests to be approved (check `aws bedrock get-foundation-model-availability --model-id anthropic.claude-haiku-5-5 --region us-east-2` and Service Quotas). Opus 5.5 and Sonnet 5 (Copilot primary) have no request recorded here.
+2. IAM (after re-review): `aws cloudformation deploy --stack-name quanttrade-bedrock-access --template-file infra/bedrock-access.yaml --capabilities CAPABILITY_IAM --parameter-overrides AppInstanceRoleName=QuantTradeEC2Role` (add `AllowGlobalProfiles=true` only together with `LLM_BEDROCK_GLOBAL_FALLBACK=1`).
+3. When 1 and 2 are done: set repository variable `LLM_BEDROCK_ENABLED=1`, deploy, run `cd backend && AWS_REGION=us-east-2 python scripts/llm_evidence.py`, and check the status page row "Amazon Bedrock (LLM provider layer)".
+4. Other optional variables are listed in `docs/llm-provider.md`, section 9.
+
+## Review fixes (PR 211 review, fix list 1 to 14)
+
+1. Fixed: `LLM_BEDROCK_ENABLED` defaults to false; with it off every migrated feature takes its `origin/main` provider path (tests assert first provider, model, temperature and max tokens for moderation, news notes, screener, router).
+2. Fixed: optional `temperature` on `complete` / `acomplete`, sent only to models that accept sampling; moderation 0.0, news notes 0.0 (as main).
+3. Fixed: the screener passes `NL_SCREENER_MODEL` as the direct-Anthropic model; wrong comment in `config.py` corrected.
+4. Fixed: per-feature deadlines (10 s moderation, screener, router; 30 s news notes and SEC insights), fast-tier read timeout 8 s, Bedrock capped at 60% of the deadline when a direct fallback exists.
+5. Fixed: `quota_day` joins the denied set, sibling `us.` / `global.` profiles open together, the breaker is re-checked before each retry, zero-success double throttle opens for 600 s, single-probe half-open, repeated `bad_request` opens the feature+model pair.
+6. Fixed: `LLM_BEDROCK_GLOBAL_FALLBACK` defaults to false; template has `AllowGlobalProfiles` (default false).
+7. Fixed: template covers haiku-5-5, sonnet-5-5, opus-5-5, sonnet-5 (Copilot primary), haiku-4-5, sonnet-4-6; explicit statements (no `!Select`), profile ARNs plus wildcard-Region foundation-model ARNs.
+8. Fixed by reverting: the `sec_edgar_service.py` edit and the SEC test change in `tests/test_ai_guard.py` match `origin/main`; `llm/adapters.py` provides `layer_chat_model(...)` with async `ainvoke` returning `.content` / `.usage_metadata`.
+9. Fixed: dedicated 8-thread pool plus semaphore; late results are discarded; a timeout is not retried.
+10. Fixed: news notes keep the `get_llm_haiku` (Bedrock, OpenAI, OpenRouter) last-resort chain.
+11. Fixed: half-open lets one probe through (`breaker.blocked()` is the read-only check used by `bedrock_client`).
+12. Fixed: see 5 (bad_request pair). Not verified: whether Converse accepts `output_config.format`; with Bedrock off this is unreachable.
+13. Fixed: `stream()` and its tests removed (no production caller).
+14. Fixed: docs (screener tier, wired and unwired settings); `LLM_BEDROCK_REGION`, `LLM_ANTHROPIC_FALLBACK`, `LLM_DEADLINE_S`, `LLM_TIER_FALLBACK` wired in `deploy.yml`.
+
+Template checks (read-only): `aws cloudformation validate-template` succeeded. `aws iam simulate-custom-policy` on the rendered policy: us. profile allowed; foundation model in us-east-1 and us-west-2 allowed only with the matching profile ARN in context; foundation model without a profile, `global.` profile under the us-only policy, empty-Region global foundation-model ARN under the us-only policy, and an unlisted model all implicitDeny; with the global statements, the `global.` profile and the empty-Region foundation-model ARN (with context) are allowed.
