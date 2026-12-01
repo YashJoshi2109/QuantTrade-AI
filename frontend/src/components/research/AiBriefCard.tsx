@@ -11,7 +11,7 @@ import { fetchBriefState } from '@/lib/stockBrief'
 export function useStockBrief(symbol: string | null | undefined) {
   const sym = (symbol || '').toUpperCase()
   return useQuery({
-    queryKey: ['stock-brief', 'v2', sym],
+    queryKey: ['stock-brief', 'v3', sym],
     queryFn: ({ signal }) => fetchBriefState(sym, signal),
     enabled: !!sym,
     staleTime: 10 * 60_000,
@@ -30,5 +30,5 @@ export default function AiBriefCard({ symbol, compact = false }: { symbol: strin
       </div>
     )
   }
-  return <StockBrief symbol={symbol.toUpperCase()} brief={q.data?.brief ?? null} emptyText={q.data?.emptyText} context="research" compact={compact} />
+  return <StockBrief symbol={symbol.toUpperCase()} brief={q.data?.brief ?? null} emptyText={q.data?.emptyText} insights={q.data?.insights ?? null} context="research" compact={compact} />
 }

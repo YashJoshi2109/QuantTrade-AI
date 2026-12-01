@@ -1,11 +1,11 @@
 'use client'
 
 import { useState, useCallback, useEffect } from 'react'
-import ReactMarkdown from 'react-markdown'
+import InsightsPanel from '@/components/insights/InsightsPanel'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   FileText, RefreshCw, ExternalLink, ChevronDown,
-  Building2, Sparkles, Loader2, AlertTriangle, BarChart2, TrendingUp,
+  Building2, AlertTriangle, BarChart2, TrendingUp,
   DollarSign, Landmark, Activity, Globe2,
 } from 'lucide-react'
 import { Skeleton } from '@/components/Skeleton'
@@ -450,8 +450,6 @@ export default function SecEdgarPanel({ symbol }: { symbol: string }) {
   const [periodType, setPeriodType] = useState<'quarterly' | 'annual'>('quarterly')
   const [expandedPeriods, setExpandedPeriods] = useState<Set<string>>(new Set())
   const [showFilings, setShowFilings] = useState(false)
-  const [aiInsights, setAiInsights] = useState<string | null>(null)
-  const [aiLoading, setAiLoading] = useState(false)
   const [filingFilter, setFilingFilter] = useState<string>('all')
 
   const queryClient = useQueryClient()
@@ -461,7 +459,6 @@ export default function SecEdgarPanel({ symbol }: { symbol: string }) {
   useEffect(() => {
     setFilingFilter('all')
     setExpandedPeriods(new Set())
-    setAiInsights(null)
     setSyncNote(null)
   }, [symbol])
 
@@ -547,30 +544,6 @@ export default function SecEdgarPanel({ symbol }: { symbol: string }) {
       return next
     })
   }, [])
-
-  const fetchAiInsights = useCallback(async () => {
-    setAiLoading(true)
-    setAiInsights(null)
-    try {
-      const { getAuthHeaders } = await import('@/lib/auth')
-      const res = await fetch(`${API_BASE}/api/v1/research/${symbol}/ai-insights`, {
-        credentials: 'include',
-        headers: getAuthHeaders(),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        // 429 daily limit, 503 "AI features are paused for today (budget reached)."
-        setAiInsights(typeof data.detail === 'string' ? data.detail : 'AI insights unavailable right now.')
-        return
-      }
-      const note = data.requires_login ? '\n\n_Sign in for the full AI analysis._' : ''
-      setAiInsights(data.insights ? `${data.insights}${note}` : null)
-    } catch {
-      setAiInsights('AI insights unavailable right now.')
-    } finally {
-      setAiLoading(false)
-    }
-  }, [symbol])
 
   const periods: FinancialPeriod[] = financialsData?.periods ?? []
   const filings: FilingItem[] = filingsData?.filings ?? []
@@ -761,51 +734,16 @@ export default function SecEdgarPanel({ symbol }: { symbol: string }) {
                 </div>
               </div>
 
-              {/* AI Insights button (needs parsed statements to analyse) */}
-              {!(foreign && periods.length === 0) && <button
-                type="button"
-                onClick={fetchAiInsights}
-                disabled={aiLoading}
-                className="flex items-center gap-2 text-xs px-4 py-2 rounded-xl border border-violet-500/30 bg-gradient-to-r from-violet-500/10 to-purple-500/10 text-violet-300 hover:from-violet-500/20 hover:to-purple-500/20 hover:border-violet-500/50 hover:shadow-[0_0_16px_rgba(139,92,246,0.2)] transition-all duration-200 disabled:opacity-50 font-medium"
-              >
-                {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                {aiLoading ? 'Analyzing…' : 'AI Insights'}
-              </button>}
             </div>
 
-            {/* ── AI Insights output ──────────────────────────────────── */}
-            {aiInsights && (
-              <div className="rounded-2xl border border-violet-500/20 bg-gradient-to-br from-violet-500/[0.07] to-purple-500/[0.04] backdrop-blur-sm p-4 sm:p-5 text-sm text-fg-secondary leading-relaxed shadow-[0_0_24px_rgba(139,92,246,0.08)]">
-                <div className="flex items-center justify-between gap-2 mb-3 pb-3 border-b border-violet-500/15">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-violet-400 shrink-0" />
-                    <span className="text-xs font-bold text-violet-400 uppercase tracking-wider">QuantTrade AI Analysis</span>
-                  </div>
-                  <span className="text-[10px] text-fg-muted">From SEC filings · not investment advice</span>
-                </div>
-                <div className="space-y-2">
-                  <ReactMarkdown
-                    components={{
-                      h1: () => null,
-                      h2: ({ children }) => <h3 className="text-sm font-semibold text-fg-primary">{children}</h3>,
-                      h3: ({ children }) => (
-                        <h3 className="pt-2 first:pt-0 text-[11px] font-bold uppercase tracking-wider text-violet-300 flex items-center gap-1.5">
-                          <span className="w-1 h-3.5 bg-violet-400 rounded-full" />
-                          {children}
-                        </h3>
-                      ),
-                      p: ({ children }) => <p className="text-fg-secondary">{children}</p>,
-                      strong: ({ children }) => <strong className="font-semibold text-fg-primary">{children}</strong>,
-                      ul: ({ children }) => <ul className="list-disc pl-5 space-y-1">{children}</ul>,
-                      ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1">{children}</ol>,
-                      li: ({ children }) => <li className="text-fg-secondary">{children}</li>,
-                    }}
-                  >
-                    {aiInsights}
-                  </ReactMarkdown>
-                </div>
-              </div>
-            )}
+            {/* ── Filing insights (structured, checked against the data) ── */}
+            <section
+              aria-label="AI filing insights"
+              className="rounded-2xl border border-violet-500/20 bg-gradient-to-br from-violet-500/[0.07] to-purple-500/[0.04] p-4 sm:p-5"
+              data-testid="sec-ai-insights"
+            >
+              <InsightsPanel symbol={symbol} headingLevel="h3" returnTo={`/research?symbol=${encodeURIComponent(symbol)}`} />
+            </section>
 
             {/* ── Period cards ────────────────────────────────────────── */}
             {finLoading || (finSyncing && periods.length === 0) ? (

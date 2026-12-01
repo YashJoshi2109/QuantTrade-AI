@@ -4,6 +4,7 @@
  * be missing, and the page skips a sentence rather than invent a number.
  */
 import type { StockBrief } from '@/lib/stockBrief'
+import type { StockInsights } from '@/lib/stockInsights'
 
 export interface IdentityPayload {
   ticker?: string
@@ -231,6 +232,8 @@ export interface StockPageData {
   brief?: StockBrief | null
   /** Empty-state copy for the brief card (next nightly run / paused). */
   briefEmptyText?: string
+  /** Signed-out filing-insights preview, shown when no nightly brief is published. */
+  briefInsights?: StockInsights | null
   /** when this page's data was assembled (UTC ISO) */
   fetchedAt: string
 }
