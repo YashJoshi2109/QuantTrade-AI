@@ -10,12 +10,10 @@ from app.services.llm.service import (  # noqa: F401
     UNAVAILABLE_MESSAGE,
     Candidate,
     LLMResult,
-    LLMStream,
     LLMUnavailable,
     acomplete,
     complete,
     plan,
-    stream,
 )
 
 
@@ -30,3 +28,9 @@ def available(tier: str = "fast") -> bool:
     """True when at least one provider is configured for ``tier`` (credentials
     resolve / API key set).  Does not call a model; ignores breaker state."""
     return bool(plan(tier))
+
+
+def bedrock_on() -> bool:
+    """True when Bedrock is switched on (LLM_BEDROCK_ENABLED) in this process."""
+    from app.config import llm_settings
+    return llm_settings().bedrock_enabled

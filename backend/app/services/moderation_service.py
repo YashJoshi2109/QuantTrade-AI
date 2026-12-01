@@ -159,7 +159,7 @@ Respond ONLY with valid JSON (no markdown fences):
         try:
             with system_context("moderation"):
                 result = await llm.acomplete(feature="moderation", tier="fast", prompt=prompt[:12000],
-                                             max_tokens=512)
+                                             max_tokens=512, temperature=0.0)
             if not result.ok:
                 return {}
             raw = result.text.strip()

@@ -131,15 +131,29 @@ def parse_note(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _call_llm(prompt: str) -> str:
-    """One Haiku-tier call through the LLM provider layer, charged to the system
-    AI budget (ai_guard) and the ``news_notes`` feature budget / kill switch."""
+    """One guarded Haiku call charged to the system AI budget (ai_guard).
+
+    Goes through the LLM provider layer (direct Anthropic when a key is set, plus
+    Bedrock when LLM_BEDROCK_ENABLED).  When the layer has no provider or none
+    answers, the previous last-resort chain (get_llm_haiku: Bedrock, OpenAI,
+    OpenRouter) runs exactly as before, still reserved against
+    LLM_SYSTEM_DAILY_BUDGET_USD and the per-provider caps.
+    """
     from app.services import llm
     from app.services.ai_guard import system_context
+    from app.services.agentic.bedrock_client import get_llm_haiku
 
     with system_context("news_notes"):
-        result = llm.complete(feature="news_notes", tier="fast", system=SYSTEM_PROMPT, prompt=prompt,
-                              max_tokens=300, raise_on_unavailable=True)
-    return result.text
+        if llm.available():
+            result = llm.complete(feature="news_notes", tier="fast", system=SYSTEM_PROMPT, prompt=prompt,
+                                  max_tokens=300, temperature=0.0)
+            if result.ok:
+                return result.text
+        resp = get_llm_haiku(max_tokens=300).invoke([("system", SYSTEM_PROMPT), ("human", prompt)])
+    content = getattr(resp, "content", resp)
+    if isinstance(content, list):
+        content = "".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
+    return str(content)
 
 
 def generate_note(item: Dict[str, Any], llm_call=None) -> Optional[Dict[str, Any]]:

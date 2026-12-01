@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 _REDIS_PREFIX = "bedrock_down:"
+_PROBE_S = 30.0   # a half-open probe that never reports back frees the slot after this
 
 
 @dataclass
@@ -33,6 +34,8 @@ class _State:
     open_until: float = 0.0
     reason: str = ""
     half_open: bool = False
+    probing_until: float = 0.0   # a half-open probe is in flight until this time
+    successes: int = 0
     opened_count: int = 0
     last_change: float = field(default_factory=time.time)
 
@@ -52,10 +55,16 @@ class CircuitBreaker:
             if st is not None and st.open_until:
                 if st.open_until > now:
                     return False
-                # cooldown over: half-open trial
+                # cooldown over: half-open trial, one probe at a time
                 st.open_until = 0.0
                 st.half_open = True
+                st.probing_until = now + _PROBE_S
                 st.last_change = time.time()
+                return True
+            if st is not None and st.half_open:
+                if st.probing_until > now:
+                    return False
+                st.probing_until = now + _PROBE_S
                 return True
         if st is None or not st.open_until:
             shared = _shared_get(model_id)
@@ -67,6 +76,19 @@ class CircuitBreaker:
                     s.last_change = time.time()
                 return False
         return True
+
+    def blocked(self, model_id: str) -> bool:
+        """Read-only: would ``allow`` refuse right now?  Never takes a half-open probe slot."""
+        now = self._clock()
+        with self._lock:
+            st = self._states.get(model_id)
+            if st is not None and st.open_until > now:
+                return True
+            if st is not None and st.half_open and st.probing_until > now:
+                return True
+            if st is not None and (st.open_until or st.half_open):
+                return False
+        return bool(_shared_get(model_id))
 
     def state(self, model_id: str) -> str:
         now = self._clock()
@@ -95,11 +117,11 @@ class CircuitBreaker:
     # ── updates ──────────────────────────────────────────────────────────
     def record_success(self, model_id: str) -> None:
         with self._lock:
-            st = self._states.get(model_id)
-            if st is None:
-                return
+            st = self._states.setdefault(model_id, _State())
+            st.successes += 1
             st.failures = 0
             st.half_open = False
+            st.probing_until = 0.0
             st.open_until = 0.0
             st.reason = ""
             st.last_change = time.time()
@@ -118,13 +140,17 @@ class CircuitBreaker:
                 ttl = not_enabled_s
             else:
                 st.failures += 1
-                if st.half_open or st.failures >= threshold:
+                if st.successes == 0 and st.failures >= 2:
+                    # never worked and fails twice (any wording): treat as a dead quota / access
+                    ttl = not_enabled_s
+                elif st.half_open or st.failures >= threshold:
                     ttl = cooldown_s
             if ttl:
                 opened = not (st.open_until > now)
                 st.open_until = now + ttl
                 st.reason = kind
                 st.half_open = False
+                st.probing_until = 0.0
                 st.failures = 0
                 st.opened_count += int(opened)
                 st.last_change = time.time()

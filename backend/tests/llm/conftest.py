@@ -90,6 +90,8 @@ def _clean(monkeypatch):
 @pytest.fixture
 def fake(monkeypatch):
     f = FakeBedrock()
+    monkeypatch.setenv("LLM_BEDROCK_ENABLED", "1")
+    monkeypatch.setenv("LLM_BEDROCK_GLOBAL_FALLBACK", "1")
     monkeypatch.setattr(bedrock, "credentials_available", lambda: True)
     monkeypatch.setattr(bedrock, "runtime_client", lambda bucket, settings=None: f)
     return f

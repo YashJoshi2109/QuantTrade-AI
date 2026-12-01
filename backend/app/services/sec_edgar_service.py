@@ -590,26 +590,29 @@ Write GitHub-flavored Markdown with exactly these four `###` headings, 2-3 sente
 
     import asyncio as _asyncio
     from app.services import ai_guard
-    from app.services import llm
+    from app.services.agentic.bedrock_client import get_llm_anthropic
 
     cache_key = f"sec_insights:v{INSIGHTS_PROMPT_VERSION}:{ticker.upper()}:" + ai_guard.cache_key(prompt)[:32]
     cached = await _asyncio.to_thread(ai_guard.cache_get, cache_key, persistent=True)
     if cached:
         return cached
 
+    llm = get_llm_anthropic(max_tokens=800)
+    if llm is None:
+        return _fallback_insights(ticker, financials, company_info)
     if before_llm is not None and before_llm() is False:
         return _fallback_insights(ticker, financials, company_info)
 
     try:
-        result = await llm.acomplete(feature="sec_insights", tier="fast", prompt=prompt, max_tokens=800)
+        from langchain_core.messages import HumanMessage
+
+        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        text = response.content if isinstance(response.content, str) else str(response.content)
     except ai_guard.AIQuotaError:
         raise
     except Exception as e:
         logger.warning("AI insight generation failed: %s", e)
         return _fallback_insights(ticker, financials, company_info)
-    if not result.ok:
-        return _fallback_insights(ticker, financials, company_info)
-    text = result.text
     if text:
         await _asyncio.to_thread(ai_guard.cache_set, cache_key, text, INSIGHTS_CACHE_TTL_S, persistent=True)
     return text

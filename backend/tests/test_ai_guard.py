@@ -574,24 +574,17 @@ def test_voice_endpoints_require_auth():
     assert c.post("/api/v1/game/audio/voiceover", json={"text": "hi", "role": "narrator"}).status_code == 401
 
 
-def _fake_bedrock(monkeypatch, text, inp=50, out=5):
-    """No-network Bedrock for features routed through app.services.llm."""
-    from app.services.llm import bedrock
-    from app.services.llm.breaker import breaker
-
-    class _Client:
-        def converse(self, **req):
-            return {"output": {"message": {"content": [{"text": text}]}}, "stopReason": "end_turn",
-                    "usage": {"inputTokens": inp, "outputTokens": out}}
-
-    breaker.reset()
-    monkeypatch.setattr(bedrock, "credentials_available", lambda: True)
-    monkeypatch.setattr(bedrock, "runtime_client", lambda bucket, settings=None: _Client())
-
-
 def test_sec_insights_cached_so_refresh_does_not_rebill(monkeypatch, events):
     from app.services import sec_edgar_service as sec
-    _fake_bedrock(monkeypatch, "ok")
+    from app.services.agentic import bedrock_client as bc
+
+    built = []
+
+    def fake_factory(**kw):
+        built.append(1)
+        return _guarded(model="claude-haiku-4-5-20251001")
+
+    monkeypatch.setattr(bc, "get_llm_anthropic", fake_factory)
     admitted = []
     fin = [{"period": "2025-FY", "period_end_date": "2025-12-31", "revenue": '{"value": 1000000000}'}]
     with ai_guard.use_context(_user(feature="sec_insights")):
@@ -608,8 +601,12 @@ def test_sec_insights_cached_so_refresh_does_not_rebill(monkeypatch, events):
 
 def test_moderation_charged_to_system_budget(monkeypatch, events):
     from app.services import moderation_service as mod
+    from app.services.llm import anthropic_direct, bedrock
 
-    _fake_bedrock(monkeypatch, '{"score": 0.1}')
+    # Moderation goes through app.services.llm (Bedrock off: direct Anthropic), fake client, no network.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(anthropic_direct, "call",
+                        lambda params, rt, ct: bedrock.Parsed('{"score": 0.1}', "end_turn", bedrock.Usage(50, 5)))
     out = asyncio.run(mod.moderation_service._ai_analyze("hello"))
     assert out == {"score": 0.1}
     assert events[-1]["is_system"] is True and events[-1]["feature"] == "moderation"

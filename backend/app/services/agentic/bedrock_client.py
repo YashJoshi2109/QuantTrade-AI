@@ -177,7 +177,7 @@ def mark_bedrock_unavailable(model_id: str, exc: BaseException | None = None) ->
 
 def bedrock_model_available(model_id: str) -> bool:
     from app.services.llm.breaker import breaker
-    return breaker.state(model_id) != "open" and breaker.allow(model_id)
+    return not breaker.blocked(model_id)
 
 
 def reset_breaker() -> None:

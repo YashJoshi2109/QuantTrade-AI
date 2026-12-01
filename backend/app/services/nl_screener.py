@@ -350,6 +350,7 @@ def call_model(query: str, ctx: ai_guard.GuardContext, client=None) -> Dict[str,
         from app.services import llm
         r = llm.complete(feature=FEATURE, tier="fast", prompt=f"<request>\n{query}\n</request>",
                          system=SYSTEM_PROMPT, max_tokens=MAX_TOKENS, effort="low",
+                         anthropic_model=model_id(),
                          output_format={"type": "json_schema", "schema": OUTPUT_SCHEMA}, ctx=ctx,
                          raise_on_unavailable=True)
         if r.stop_reason in ("refusal", "max_tokens"):

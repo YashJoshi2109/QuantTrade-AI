@@ -263,6 +263,7 @@ def test_breaker_half_open_trial_and_close():
     from app.services.llm.breaker import CircuitBreaker
     b = CircuitBreaker(clock=lambda: t["now"])
     kw = dict(threshold=2, cooldown_s=60, not_enabled_s=600)
+    b.record_success("m")   # it has worked before: failures use the short cooldown
     assert b.record_failure("m", "transient", **kw) is False
     assert b.record_failure("m", "transient", **kw) is True
     assert not b.allow("m")
@@ -344,45 +345,6 @@ def test_usage_missing_charges_estimate(fake):
     fake.default = {"output": {"message": {"content": [{"text": "abc"}]}}, "stopReason": "end_turn"}
     r = call(prompt="x" * 400)
     assert r.ok and r.cost_usd > 0
-
-
-# ── streaming ───────────────────────────────────────────────────────────────
-
-def test_stream_assembles_text_and_usage(fake):
-    s = llm.stream(feature="copilot", tier="standard", prompt="hi")
-    assert "".join(s) == "hello"
-    assert s.result.ok and s.result.usage["input_tokens"] == 50 and s.result.model == S5
-
-
-def test_stream_falls_back_before_first_delta(fake):
-    fake.script[S5] = [ClientError("ThrottlingException")]
-    fake.script["global.anthropic.claude-sonnet-5-5"] = [ClientError("ThrottlingException")]
-    s = llm.stream(feature="copilot", tier="standard", prompt="hi")
-    assert "".join(s) == "hello" and s.result.model == S4
-
-
-def test_stream_error_after_partial_text_ends_stream(fake):
-    fake.stream_events[S5] = [{"contentBlockDelta": {"delta": {"text": "par"}}},
-                              {"modelStreamErrorException": {"message": "x"}}]
-    s = llm.stream(feature="copilot", tier="standard", prompt="hi")
-    assert "".join(s) == "par"
-    assert not s.result.ok and fake.models == [S5]   # no replay after text was shown
-
-
-def test_stream_early_close_bills_partial(fake, monkeypatch):
-    s = llm.stream(feature="copilot", tier="standard", prompt="hi")
-    it = iter(s)
-    next(it)
-    it.close()
-    gkey = ai_guard._k("g", "cost", ai_guard._day())
-    g, _ = ai_guard._run(lambda st: st.get_many([gkey]))
-    assert g[0] > 0
-
-
-def test_stream_unavailable(fake):
-    fake.default = ClientError("InternalServerException")
-    s = llm.stream(feature="copilot", tier="fast", prompt="hi")
-    assert "".join(s) == "" and not s.result.ok and s.result.message == llm.UNAVAILABLE_MESSAGE
 
 
 @pytest.mark.asyncio

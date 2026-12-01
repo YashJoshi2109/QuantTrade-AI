@@ -6,6 +6,8 @@
     else:    show(llm.UNAVAILABLE_MESSAGE)
 
 Fallback order for one call (each step skipped while its circuit breaker is open):
+  0. Bedrock is used only with LLM_BEDROCK_ENABLED=1 (default off: each feature
+     keeps the provider path it had before this layer);
   1. the tier's Bedrock models in order, each as its geographic profile
      (``us.``) and then, with LLM_BEDROCK_GLOBAL_FALLBACK on, the same model's
      ``global.`` profile;
@@ -16,7 +18,7 @@ Fallback order for one call (each step skipped while its circuit breaker is open
   4. an ``ok=False`` result carrying UNAVAILABLE_MESSAGE (or LLMUnavailable
      when ``raise_on_unavailable``).
 
-Retries: only throttling / timeouts / 5xx, at most LLM_MAX_RETRIES per model,
+Retries: only throttling / 5xx (a timeout moves on: the slow call may still bill), at most LLM_MAX_RETRIES per model,
 full-jitter exponential backoff, never past the call's deadline
 (LLM_DEADLINE_S, or ``deadline_s``).  A request with an invalid shape is not
 retried on other Bedrock models (it would fail the same way).
@@ -28,12 +30,15 @@ and logged as one structured line without prompt text or user data.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import random
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from app.services.llm import anthropic_direct, bedrock, budget, health
 from app.services.llm.breaker import breaker
@@ -183,10 +188,17 @@ def _log(feature: str, cand: Candidate, attempt: int, outcome: str, latency_ms: 
 
 
 def _breaker_update(cand: Candidate, kind: str, s) -> None:
+    """Record a failure.  A denied / out-of-quota base model also opens its sibling
+    us. / global. profiles (the account-level cause is the same for all of them)."""
     if kind in ("not_enabled", "quota_day"):
-        breaker.record_failure(cand.model, "not_enabled", threshold=s.breaker_failures,
-                               cooldown_s=s.breaker_cooldown_s, not_enabled_s=s.breaker_not_enabled_s)
-    elif kind in bedrock.RETRYABLE:
+        models = [cand.model]
+        if cand.provider == "bedrock":
+            base = bedrock.base_model(cand.model)
+            models += [p + base for p in ("us.", "global.") if p + base != cand.model]
+        for m in models:
+            breaker.record_failure(m, "not_enabled", threshold=s.breaker_failures,
+                                   cooldown_s=s.breaker_cooldown_s, not_enabled_s=s.breaker_not_enabled_s)
+    elif kind in bedrock.RETRYABLE or kind == "timeout":
         breaker.record_failure(cand.model, "transient", threshold=s.breaker_failures,
                                cooldown_s=s.breaker_cooldown_s, not_enabled_s=s.breaker_not_enabled_s)
 
@@ -213,6 +225,19 @@ def _messages(prompt: Optional[str], messages: Optional[Sequence[Dict[str, Any]]
 
 # ── complete ────────────────────────────────────────────────────────────────
 
+# Default per-call deadlines (seconds) for user-facing features: a hung provider must not
+# hold a request thread for the global 45 s.  LLM_DEADLINE_S still caps them from above.
+FEATURE_DEADLINES = {"moderation": 10.0, "nl_screener": 10.0, "copilot_router": 10.0,
+                     "sec_insights": 30.0, "news_notes": 30.0}
+_PAIR = "bad_request:"
+
+
+def _deadline_for(feature: str, deadline_s: Optional[float], s) -> float:
+    if deadline_s is not None:
+        return float(deadline_s)
+    return min(FEATURE_DEADLINES.get(feature.lower(), s.deadline_s), s.deadline_s)
+
+
 def complete(
     *,
     feature: str,
@@ -222,7 +247,9 @@ def complete(
     system: Optional[str] = None,
     max_tokens: int = 512,
     effort: Optional[str] = None,
+    temperature: Optional[float] = None,
     output_format: Optional[Dict[str, Any]] = None,
+    anthropic_model: Optional[str] = None,
     cache_system: bool = True,
     cache_prefix: bool = False,
     deadline_s: Optional[float] = None,
@@ -233,6 +260,8 @@ def complete(
 ) -> LLMResult:
     """One non-streaming completion with fallbacks (see module docstring).
 
+    ``temperature`` is sent only to models that accept sampling.  ``anthropic_model``
+    overrides the direct-Anthropic model id (a feature that already pinned one).
     Raises ai_guard.AIQuotaError when a budget / user limit refuses the call
     (callers already handle it: 429 / 503), LLMUnavailable only with
     ``raise_on_unavailable``.  Never raises a raw provider error."""
@@ -243,35 +272,53 @@ def complete(
     if _disabled(feature, s):
         return _unavailable("disabled", [], raise_on_unavailable, tier)
     start = _clock()
-    deadline = start + (deadline_s if deadline_s is not None else s.deadline_s)
+    total = _deadline_for(feature, deadline_s, s)
+    deadline = start + total
+    cands = plan(tier, s)
+    if anthropic_model:
+        cands = [Candidate(c.provider, anthropic_model, c.tier) if c.provider == "anthropic" else c for c in cands]
+    # When a direct-Anthropic fallback follows, Bedrock attempts may use only the
+    # first (1 - floor) of the deadline so the fallback always keeps its share.
+    has_fallback = any(c.provider == "anthropic" for c in cands)
+    bedrock_deadline = start + total * (1.0 - s.anthropic_floor) if has_fallback else deadline
     gctx = _guard_ctx(feature, ctx)
     est_in = _estimate_in(system, msgs)
     attempts: List[Tuple[str, str]] = []
     last_kind = "no_provider"
     skip_bedrock = False
-    denied: set = set()   # base models the account cannot use: their other profiles fail the same way
-    for cand in plan(tier, s):
-        if cand.provider == "bedrock" and (skip_bedrock or bedrock.base_model(cand.model) in denied):
+    denied: set = set()   # base models the account cannot use or has no quota for
+    for cand in cands:
+        is_bedrock = cand.provider == "bedrock"
+        limit = bedrock_deadline if is_bedrock else deadline
+        if is_bedrock and (skip_bedrock or bedrock.base_model(cand.model) in denied):
+            continue
+        pair = f"{_PAIR}{feature}:{bedrock.base_model(cand.model)}"
+        if is_bedrock and not breaker.allow(pair):
+            attempts.append((cand.model, "skipped_open"))
             continue
         if not breaker.allow(cand.model):
             attempts.append((cand.model, "skipped_open"))
             continue
+        read_timeout = s.fast_read_timeout_s if cand.tier == "fast" else s.read_timeout_s
         strip_cache = False
         for attempt in range(s.max_retries + 2):   # +1: one extra try without cache points
-            remaining = deadline - _clock()
-            bucket = bedrock.timeout_bucket(s.read_timeout_s, remaining)
+            if attempt and not breaker.allow(cand.model):
+                break   # opened by the failure we just recorded
+            remaining = limit - _clock()
+            bucket = bedrock.timeout_bucket(read_timeout, remaining)
             if bucket is None:
                 attempts.append((cand.model, "deadline"))
-                return _unavailable("deadline", attempts, raise_on_unavailable, tier)
+                last_kind = "deadline"
+                break
             out_cap = bedrock.effective_max_tokens(cand.model, max_tokens, s.thinking_min_tokens)
             res = _reserve(feature, cand, est_in, out_cap, gctx, s)
             t0 = _clock()
             try:
-                parsed = _call(cand, msgs, system, max_tokens, effort, output_format,
+                parsed = _call(cand, msgs, system, max_tokens, effort, output_format, temperature,
                                cache_system and not strip_cache, cache_prefix and not strip_cache, bucket, s)
             except Exception as exc:  # noqa: BLE001
                 res.release()
-                kind = (bedrock.classify(exc) if cand.provider == "bedrock" else anthropic_direct.classify(exc))
+                kind = (bedrock.classify(exc) if is_bedrock else anthropic_direct.classify(exc))
                 ms = int((_clock() - t0) * 1000)
                 _log(feature, cand, attempt, kind, ms, error=bedrock.safe_error(exc))
                 attempts.append((cand.model, kind))
@@ -280,13 +327,17 @@ def complete(
                     strip_cache = True
                     continue
                 _breaker_update(cand, kind, s)
-                if kind == "not_enabled" and cand.provider == "bedrock":
+                if kind in ("not_enabled", "quota_day") and is_bedrock:
                     denied.add(bedrock.base_model(cand.model))
-                if kind == "bad_request" and cand.provider == "bedrock":
+                if kind == "bad_request" and is_bedrock:
+                    breaker.record_failure(pair, "transient", threshold=2, cooldown_s=600.0, not_enabled_s=600.0)
                     skip_bedrock = True
                     break
-                if kind in bedrock.RETRYABLE and attempt - int(strip_cache) < s.max_retries \
-                        and _backoff(attempt, s, deadline - _clock(), _sleep):
+                if kind == "timeout" and is_bedrock:
+                    skip_bedrock = True   # the slow call may still bill: do not stack more Bedrock calls
+                    break
+                if kind in bedrock.RETRYABLE and kind != "timeout" and attempt - int(strip_cache) < s.max_retries \
+                        and _backoff(attempt, s, limit - _clock(), _sleep):
                     continue
                 break
             ms = int((_clock() - t0) * 1000)
@@ -297,6 +348,8 @@ def complete(
             else:   # no usage reported: charge the estimate (never under-count)
                 cost = res.commit(est_in, ai_guard.estimate_tokens(parsed.text) or 1)
             breaker.record_success(cand.model)
+            if is_bedrock:
+                breaker.record_success(pair)
             _log(feature, cand, attempt, "ok", ms, usage=u, cost=cost)
             attempts.append((cand.model, "ok"))
             return LLMResult(ok=True, text=parsed.text, provider=cand.provider, model=cand.model, tier=cand.tier,
@@ -305,16 +358,16 @@ def complete(
     return _unavailable(last_kind, attempts, raise_on_unavailable, tier)
 
 
-def _call(cand: Candidate, msgs, system, max_tokens, effort, output_format, cache_system, cache_prefix,
-          bucket: float, s) -> bedrock.Parsed:
+def _call(cand: Candidate, msgs, system, max_tokens, effort, output_format, temperature, cache_system,
+          cache_prefix, bucket: float, s) -> bedrock.Parsed:
     if cand.provider == "bedrock":
         req = bedrock.build_request(cand.model, messages=msgs, max_tokens=max_tokens, system=system,
                                     effort=effort, output_format=output_format, cache_system=cache_system,
-                                    cache_prefix=cache_prefix, settings=s)
+                                    cache_prefix=cache_prefix, temperature=temperature, settings=s)
         return bedrock.parse_response(bedrock.runtime_client(bucket, s).converse(**req))
     params = anthropic_direct.build_params(cand.model, messages=msgs, max_tokens=max_tokens, system=system,
                                            effort=effort, output_format=output_format,
-                                           cache_system=cache_system, settings=s)
+                                           cache_system=cache_system, settings=s, temperature=temperature)
     return anthropic_direct.call(params, bucket, s.connect_timeout_s)
 
 
@@ -324,151 +377,42 @@ def _unavailable(kind: str, attempts, raise_: bool, tier: str) -> LLMResult:
     return LLMResult(ok=False, tier=tier, attempts=list(attempts), error_kind=kind, message=UNAVAILABLE_MESSAGE)
 
 
+# Dedicated bounded pool for LLM calls: the event loop's default executor also serves
+# DNS lookups for every httpx call (see app/main.py), so model calls must not use it.
+_POOL_WORKERS = 8
+_GRACE_S = 2.0   # extra wait past the call deadline before acomplete gives up
+_pool: Optional[ThreadPoolExecutor] = None
+_pool_lock = threading.Lock()
+_slots = threading.BoundedSemaphore(_POOL_WORKERS)
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                _pool = ThreadPoolExecutor(max_workers=_POOL_WORKERS, thread_name_prefix="llm")
+    return _pool
+
+
+def _run_limited(kwargs: Dict[str, Any]) -> LLMResult:
+    with _slots:
+        return complete(**kwargs)
+
+
 async def acomplete(**kwargs: Any) -> LLMResult:
-    """Async wrapper: runs complete() in a worker thread and never waits past
-    its deadline (+2 s grace).  The worker itself is bounded by the client
-    timeouts, so an abandoned call cannot hang forever."""
+    """Async wrapper: runs complete() on the dedicated LLM pool and never waits
+    past its deadline (+2 s grace).  A result that arrives later is discarded (the
+    worker already reconciled its own spend once; nothing is billed twice).  The
+    worker is bounded by the client timeouts, so an abandoned call cannot hang."""
     from app.config import llm_settings
-    dl = kwargs.get("deadline_s") or llm_settings().deadline_s
+    s = llm_settings()
+    dl = _deadline_for(kwargs.get("feature", ""), kwargs.get("deadline_s"), s)
     raise_ = kwargs.get("raise_on_unavailable", False)
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    fut = loop.run_in_executor(_executor(), lambda: ctx.run(_run_limited, kwargs))
     try:
-        return await asyncio.wait_for(asyncio.to_thread(complete, **kwargs), timeout=dl + 2.0)
+        return await asyncio.wait_for(fut, timeout=dl + _GRACE_S)
     except asyncio.TimeoutError:
         return _unavailable("deadline", [], raise_, kwargs.get("tier", "fast"))
-
-
-# ── stream ──────────────────────────────────────────────────────────────────
-
-class LLMStream:
-    """Iterate for text deltas; ``.result`` (LLMResult) is set when iteration
-    ends.  Falls back to the next candidate only before the first delta;
-    after that a failure ends the stream with result.ok=False and
-    error_kind set (the caller already showed partial text)."""
-
-    def __init__(self, gen_factory: Callable[["LLMStream"], Iterator[str]]) -> None:
-        self.result: Optional[LLMResult] = None
-        self._gen = gen_factory(self)
-
-    def __iter__(self) -> Iterator[str]:
-        return self._gen
-
-
-def stream(
-    *,
-    feature: str,
-    tier: str = "standard",
-    prompt: Optional[str] = None,
-    messages: Optional[Sequence[Dict[str, Any]]] = None,
-    system: Optional[str] = None,
-    max_tokens: int = 1024,
-    effort: Optional[str] = None,
-    cache_system: bool = True,
-    deadline_s: Optional[float] = None,
-    ctx=None,
-    _clock: Callable[[], float] = time.monotonic,
-) -> LLMStream:
-    """Streaming completion over ConverseStream (Bedrock candidates only; the
-    direct-Anthropic fallback answers non-streamed and is yielded as one chunk)."""
-    from app.config import llm_settings
-    from app.services import ai_guard
-    s = llm_settings()
-    msgs = _messages(prompt, messages)
-
-    def gen(holder: LLMStream) -> Iterator[str]:
-        if _disabled(feature, s):
-            holder.result = _unavailable("disabled", [], False, tier)
-            return
-        start = _clock()
-        deadline = start + (deadline_s if deadline_s is not None else s.deadline_s)
-        gctx = _guard_ctx(feature, ctx)
-        est_in = _estimate_in(system, msgs)
-        attempts: List[Tuple[str, str]] = []
-        last_kind = "no_provider"
-        denied: set = set()
-        for cand in plan(tier, s):
-            if cand.provider == "bedrock" and bedrock.base_model(cand.model) in denied:
-                continue
-            if not breaker.allow(cand.model):
-                attempts.append((cand.model, "skipped_open"))
-                continue
-            if cand.provider == "anthropic":
-                r = complete(feature=feature, tier=tier, messages=msgs, system=system, max_tokens=max_tokens,
-                             effort=effort, cache_system=cache_system,
-                             deadline_s=max(0.0, deadline - _clock()), ctx=ctx, _clock=_clock)
-                if r.ok and r.provider == "anthropic":
-                    if r.text:
-                        yield r.text
-                    r.attempts = attempts + r.attempts
-                    holder.result = r
-                    return
-                attempts += r.attempts
-                last_kind = r.error_kind or last_kind
-                continue
-            bucket = bedrock.timeout_bucket(s.read_timeout_s, deadline - _clock())
-            if bucket is None:
-                last_kind = "deadline"
-                break
-            out_cap = bedrock.effective_max_tokens(cand.model, max_tokens, s.thinking_min_tokens)
-            res = _reserve(feature, cand, est_in, out_cap, gctx, s)
-            t0 = _clock()
-            chars = 0
-            state: Dict[str, Any] = {}
-            try:
-                req = bedrock.build_request(cand.model, messages=msgs, max_tokens=max_tokens, system=system,
-                                            effort=effort, cache_system=cache_system, settings=s)
-                resp = bedrock.runtime_client(bucket, s).converse_stream(**req)
-                events = resp["stream"]
-                try:
-                    for delta in bedrock.iter_stream(iter(events), state):
-                        chars += len(delta)
-                        yield delta
-                        if _clock() > deadline:
-                            state["stop_reason"] = "deadline"
-                            break
-                finally:
-                    close = getattr(events, "close", None)
-                    if callable(close):
-                        try:
-                            close()
-                        except Exception:  # noqa: BLE001
-                            pass
-            except GeneratorExit:
-                # consumer stopped early (client disconnect): bill what was streamed
-                res.commit(est_in, ai_guard.estimate_tokens(chars) or 1, status_="partial")
-                raise
-            except Exception as exc:  # noqa: BLE001
-                kind = bedrock.classify(exc) if not isinstance(exc, bedrock.StreamEventError) else \
-                    bedrock.classify(type("E", (Exception,), {})(exc.code))
-                ms = int((_clock() - t0) * 1000)
-                _log(feature, cand, 0, kind, ms, error=bedrock.safe_error(exc), streamed=True)
-                attempts.append((cand.model, kind))
-                last_kind = kind
-                _breaker_update(cand, kind, s)
-                if kind == "not_enabled":
-                    denied.add(bedrock.base_model(cand.model))
-                if chars:   # partial answer already shown: bill it, stop here
-                    res.commit(est_in, ai_guard.estimate_tokens(chars), status_="partial")
-                    holder.result = LLMResult(ok=False, provider="bedrock", model=cand.model, tier=cand.tier,
-                                              attempts=attempts, error_kind=kind, message=UNAVAILABLE_MESSAGE,
-                                              latency_ms=int((_clock() - start) * 1000))
-                    return
-                res.release()
-                continue
-            ms = int((_clock() - t0) * 1000)
-            u = state.get("usage") or bedrock.Usage()
-            if u:
-                cost = res.commit(u.input_tokens, u.output_tokens, cache_read_tokens=u.cache_read_tokens,
-                                  cache_write_tokens=u.cache_write_tokens)
-            else:
-                cost = res.commit(est_in, ai_guard.estimate_tokens(chars) or 1,
-                                  status_="partial" if state.get("stop_reason") == "deadline" else "ok")
-            breaker.record_success(cand.model)
-            _log(feature, cand, 0, "ok", ms, usage=u, cost=cost, streamed=True)
-            attempts.append((cand.model, "ok"))
-            holder.result = LLMResult(ok=True, provider="bedrock", model=cand.model, tier=cand.tier,
-                                      stop_reason=str(state.get("stop_reason") or ""), usage=u.as_dict(),
-                                      cost_usd=cost, latency_ms=int((_clock() - start) * 1000), attempts=attempts)
-            return
-        holder.result = _unavailable(last_kind, attempts, False, tier)
-
-    return LLMStream(gen)

@@ -13,7 +13,7 @@ BACKEND = Path(__file__).resolve().parents[2]
 
 def test_defaults_need_no_configuration():
     s = llm_settings()
-    assert s.bedrock_enabled and s.region == "us-east-2" and s.max_retries == 1
+    assert s.bedrock_enabled is False and s.global_fallback is False and s.region == "us-east-2" and s.max_retries == 1
     assert s.tier_models["fast"][0] == "us.anthropic.claude-haiku-5-5"
     assert s.deadline_s == 45.0 and s.feature_budgets_usd == {} and s.disabled_features == ()
 
@@ -26,7 +26,7 @@ def test_blank_and_invalid_values_fall_back(monkeypatch):
         monkeypatch.setenv(k, v)
     s = llm_settings()
     assert s.max_retries == 1 and s.read_timeout_s == 30.0 and s.deadline_s == 45.0
-    assert s.bedrock_enabled is True and s.breaker_failures == 3
+    assert s.bedrock_enabled is False and s.breaker_failures == 3
     assert s.feature_budgets_usd == {"c": 2.5}
     assert s.tier_models["fast"] == llm_settings().tier_models["fast"] and s.tier_models["fast"]
     assert s.disabled_features == ("a", "b")
@@ -82,6 +82,7 @@ def test_client_is_built_once_and_reused(monkeypatch):
 
 
 def test_health_status_without_credentials(monkeypatch):
+    monkeypatch.setenv("LLM_BEDROCK_ENABLED", "1")
     monkeypatch.setattr(bedrock, "credentials_available", lambda: False)
     st, detail, meta = health.status()
     assert st == "not_configured" and "credentials" in detail
@@ -91,6 +92,8 @@ def test_health_status_without_credentials(monkeypatch):
 def test_health_status_down_when_all_breakers_open(monkeypatch):
     from app.services.llm.breaker import breaker
     monkeypatch.setattr(bedrock, "credentials_available", lambda: True)
+    monkeypatch.setenv("LLM_BEDROCK_ENABLED", "1")
+    monkeypatch.setenv("LLM_BEDROCK_GLOBAL_FALLBACK", "1")
     s = llm_settings()
     for models in s.tier_models.values():
         for m in models:

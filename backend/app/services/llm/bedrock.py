@@ -153,6 +153,15 @@ def thinking_on_by_default(model_id: str) -> bool:
     return any(x in m for x in _THINKING_DEFAULT_ON)
 
 
+_NO_SAMPLING = ("sonnet-5", "opus-5", "haiku-5", "fable-5", "mythos", "opus-4-7", "opus-4-8")
+
+
+def accepts_sampling(model_id: str) -> bool:
+    """False for models that reject temperature / top_p (same list as bedrock_client)."""
+    m = model_id.lower()
+    return not any(x in m for x in _NO_SAMPLING)
+
+
 def effective_max_tokens(model_id: str, max_tokens: int, thinking_min_tokens: int) -> int:
     if thinking_on_by_default(model_id):
         return max(int(max_tokens), int(thinking_min_tokens))
@@ -185,6 +194,7 @@ def build_request(
     tools: Optional[List[Dict[str, Any]]] = None,
     cache_system: bool = True,
     cache_prefix: bool = False,
+    temperature: Optional[float] = None,
     settings=None,
 ) -> Dict[str, Any]:
     """Converse request.  maxTokens is always explicit (an unset value reserves
@@ -205,6 +215,8 @@ def build_request(
         "messages": to_converse_messages(messages),
         "inferenceConfig": {"maxTokens": effective_max_tokens(model_id, max_tokens, settings.thinking_min_tokens)},
     }
+    if temperature is not None and accepts_sampling(model_id):
+        req["inferenceConfig"]["temperature"] = float(temperature)
     if system:
         sys_blocks: List[Dict[str, Any]] = [{"text": system}]
         if caching and cache_system and len(system) >= settings.cache_min_chars:

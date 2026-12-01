@@ -349,13 +349,14 @@ def _llm_budgets(name: str) -> dict:
     return out
 
 
-# Defaults (evidence and dates: docs/llm-provider.md).  The 5.5 models are
-# listed first because they are cheaper and newer; on account 208638972407
-# they currently answer AccessDenied ("not available for this account"), so
-# the circuit breaker skips them until access is granted and the 4.x models
-# (authorized, quota pending) serve.  Geographic ``us.`` profiles keep data in
-# US Regions; ``global.`` profiles are the throttle fallback (10% cheaper,
-# any commercial Region) and can be switched off with LLM_BEDROCK_GLOBAL_FALLBACK=0.
+# Defaults (evidence and dates: docs/llm-provider.md).  Bedrock is OFF by default
+# (LLM_BEDROCK_ENABLED): on account 208638972407 every model currently fails
+# (5.5 models: not available for this account; 4.x models: token quota 0), so
+# with the flag off each feature keeps exactly the provider path it had before
+# this layer.  When enabled, the 5.5 models are listed first because they are
+# cheaper; the circuit breaker skips a model that fails.  Geographic ``us.``
+# profiles keep data in US Regions; ``global.`` profiles (any commercial
+# Region) are used only with LLM_BEDROCK_GLOBAL_FALLBACK=1.
 LLM_DEFAULT_TIER_MODELS = {
     "fast": ("us.anthropic.claude-haiku-5-5", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
     "standard": ("us.anthropic.claude-sonnet-5-5", "us.anthropic.claude-sonnet-4-6"),
@@ -369,15 +370,17 @@ LLM_DEFAULT_ANTHROPIC_MODELS = {"fast": "claude-haiku-4-5-20251001", "standard":
 
 @_dataclass(frozen=True)
 class LLMSettings:
-    bedrock_enabled: bool = True
+    bedrock_enabled: bool = False
     region: str = "us-east-2"
     tier_models: dict = _field(default_factory=lambda: dict(LLM_DEFAULT_TIER_MODELS))
-    global_fallback: bool = True
+    global_fallback: bool = False
     tier_fallback: bool = True
     anthropic_fallback: bool = True
     anthropic_models: dict = _field(default_factory=lambda: dict(LLM_DEFAULT_ANTHROPIC_MODELS))
     connect_timeout_s: float = 3.0
     read_timeout_s: float = 30.0
+    fast_read_timeout_s: float = 8.0
+    anthropic_floor: float = 0.4
     deadline_s: float = 45.0
     max_retries: int = 1
     backoff_base_s: float = 0.25
@@ -406,15 +409,17 @@ def llm_settings() -> LLMSettings:
     }
     read_timeout = _llm_float("LLM_READ_TIMEOUT_S", 30.0, 1.0, 300.0)
     return LLMSettings(
-        bedrock_enabled=_llm_flag("LLM_BEDROCK_ENABLED", True) and not _llm_flag("PREFER_OPENAI", False),
+        bedrock_enabled=_llm_flag("LLM_BEDROCK_ENABLED", False) and not _llm_flag("PREFER_OPENAI", False),
         region=_llm_str("LLM_BEDROCK_REGION", _llm_str("AWS_REGION", "us-east-2")),
         tier_models=tiers,
-        global_fallback=_llm_flag("LLM_BEDROCK_GLOBAL_FALLBACK", True),
+        global_fallback=_llm_flag("LLM_BEDROCK_GLOBAL_FALLBACK", False),
         tier_fallback=_llm_flag("LLM_TIER_FALLBACK", True),
         anthropic_fallback=_llm_flag("LLM_ANTHROPIC_FALLBACK", True),
         anthropic_models=anth,
         connect_timeout_s=_llm_float("LLM_CONNECT_TIMEOUT_S", 3.0, 0.5, 30.0),
         read_timeout_s=read_timeout,
+        fast_read_timeout_s=_llm_float("LLM_FAST_READ_TIMEOUT_S", 8.0, 1.0, 300.0),
+        anthropic_floor=_llm_float("LLM_ANTHROPIC_FLOOR", 0.4, 0.0, 0.9),
         deadline_s=_llm_float("LLM_DEADLINE_S", 45.0, 1.0, 600.0),
         max_retries=_llm_int("LLM_MAX_RETRIES", 1, 0, 5),
         backoff_base_s=_llm_float("LLM_BACKOFF_BASE_S", 0.25, 0.0, 10.0),

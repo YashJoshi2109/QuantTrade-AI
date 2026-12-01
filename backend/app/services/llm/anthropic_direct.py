@@ -55,8 +55,8 @@ def reset() -> None:
 
 def build_params(model: str, *, messages: Sequence[Dict[str, Any]], max_tokens: int, system: Optional[str],
                  effort: Optional[str], output_format: Optional[Dict[str, Any]], cache_system: bool,
-                 settings) -> Dict[str, Any]:
-    from app.services.llm.bedrock import effective_max_tokens, supports_effort
+                 settings, temperature: Optional[float] = None) -> Dict[str, Any]:
+    from app.services.llm.bedrock import accepts_sampling, effective_max_tokens, supports_effort
     msgs: List[Dict[str, Any]] = []
     for m in messages:
         content = m.get("content")
@@ -70,6 +70,8 @@ def build_params(model: str, *, messages: Sequence[Dict[str, Any]], max_tokens: 
         if settings.prompt_cache and cache_system and len(system) >= settings.cache_min_chars:
             block["cache_control"] = {"type": "ephemeral"}
         params["system"] = [block]
+    if temperature is not None and accepts_sampling(model):
+        params["temperature"] = float(temperature)
     oc: Dict[str, Any] = {}
     if effort and supports_effort(model):
         oc["effort"] = effort
