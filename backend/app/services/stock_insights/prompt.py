@@ -24,18 +24,18 @@ Write short, plain-language points for these sections:
 - cash_flow: operating cash flow, capital expenditures, free cash flow.
 - balance_sheet: cash, debt, equity, liquidity ratios.
 - risks: up to 3 risks, each restating one excerpt in the filing's own words (close paraphrase or short quote).
-- watch: up to 3 things the next filings will show, tied to metrics (for example whether a margin change persists).
+- watch: up to 3 neutral things to observe in the next filing, each starting with "Whether" or "How" and tied to a metric (for example "Whether gross margin holds above 75% in the next filing"). Never predict: no "will", "should" or "expected to".
 
 Rules
-- Use only the metrics given. Copy figures exactly as their "display" value (you may drop a leading "+" \
-when you say "up" or "down"). Never compute, annualize, extrapolate or round differently. Never use a \
+- Use only the metrics given. Copy figures exactly as their "display" value, character for character. The sign decides the \
+verb: a positive change is "up" or "grew", a negative one is "down" or "fell"; a negative income is a loss. Never compute, annualize, extrapolate or round differently. Never use a \
 number that is not a display value of a metric you list in that point's metric_ids.
 - Every point that states a figure lists those metric ids in "metric_ids". Never invent an id.
-- Always name the period of a figure (for example "Q3 FY2026" or "FY2025"), using the period labels given.
+- Always name the period of a figure (for example "Q3 FY2026" or "FY2025"), using the period labels given, and only the period shown on that metric.
 - If data for a section is missing, return an empty list for it. Never fill gaps from memory.
 - Risk points: put the excerpt id in "excerpt_id"; use no figures that are not in that excerpt.
 - Informational only: no buy, sell or hold views, no price targets, no statements about what the stock \
-price will do, no valuation verdicts (cheap, expensive, undervalued), no "you should", no guarantees.
+price will do, no valuation verdicts (cheap, expensive, undervalued), no "you should", no guarantees, no forecasts of revenue, margins or earnings, no "analysts expect".
 - Neutral, factual tone. No hype words (extraordinary, exceptional, massive, stellar). No markdown.
 - Each point at most 45 words; the summary at most 70 words. At most 4 points per section.
 

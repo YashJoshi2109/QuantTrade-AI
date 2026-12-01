@@ -54,7 +54,7 @@ _RANGE_PART = re.compile(r"^\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:%|x|×|[TB
 NUM_RE = re.compile(
     r"(?<![\w.])(?P<neg>[-−])?(?P<cur>\$)?(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?P<dec>\.\d+)?"
     r"(?:\s?(?P<unit>%|percent\b|pp\b|bps\b|x\b|×|trillion\b|billion\b|million\b|thousand\b|bn\b|mn\b|[TBMK]\b))?"
-    r"(?![\w-])")
+    r"(?!\w|-(?![$\d]))")
 _MULT = {"trillion": 1e12, "t": 1e12, "billion": 1e9, "bn": 1e9, "b": 1e9, "million": 1e6, "mn": 1e6,
          "m": 1e6, "thousand": 1e3, "k": 1e3}
 
@@ -157,6 +157,9 @@ def mask_identifiers(text: str) -> str:
     return masked
 
 
+_UNIT_WORD = re.compile(r"\s+(?:trillion|billion|million|thousand|percent)\b", re.I)
+
+
 def _inside_token(masked: str, start: int, end: int) -> bool:
     """True when the figure at [start, end) is only part of a larger
     whitespace-delimited token (``100/200``, ``A1-5``, ``x12.5y``): such a
@@ -167,8 +170,8 @@ def _inside_token(masked: str, start: int, end: int) -> bool:
     b = end
     while b < len(masked) and not masked[b].isspace():
         b += 1
-    tok = _TOKEN_TAIL.sub("", _TOKEN_LEAD.sub("", masked[a:b]))
-    num = masked[start:end].strip()
+    tok = _TOKEN_TAIL.sub("", _TOKEN_LEAD.sub("", _UNIT_WORD.sub("", masked[a:b])))
+    num = _UNIT_WORD.sub("", masked[start:end]).strip()
     if not tok or tok == num or tok.lstrip("$") == num.lstrip("$"):
         return False
     # a range of figures ("5-10%", "$5-$7", "1.2x–1.5x") is still a claim
@@ -239,7 +242,7 @@ def policy_filter(text: str) -> tuple[str, List[str]]:
 # predictions of the share price. Risk-factor language with "could" / "may"
 # ("the price of our stock could decline") is a disclosure, not a call, and is
 # deliberately not matched. POLICY_RE above is unchanged for the copilot.
-ADVICE_RE = re.compile(
+_ADVICE_CORE_SRC = (
     r"(\b(?:strong\s+)?(?:buy|sell|hold)\s+(?:rating|recommendation|signal|call|candidate)\b"
     r"|\brated?\s+(?:as\s+)?(?:a\s+)?(?:strong\s+)?(?:buy|sell|hold)\b"
     r"|\b(?:we|i)\s+(?:would\s+)?(?:recommend|suggest|advise)\b"
@@ -251,18 +254,65 @@ ADVICE_RE = re.compile(
     r"|\b(?:out|under)perform(?:s|ing)?\s+(?:rating|the\s+market|peers|the\s+s&p)\b"
     r"|\b(?:overweight|underweight)\b|\bmust[- ]own\b|\btake\s+profits?\b"
     r"|\b(?:upside|downside)\s+(?:potential|target|of\s+\d)"
+    r"|\b(?:will|is\s+going\s+to)\s+(?:definitely|certainly|surely)\b)"
+)
+_ADVICE_CORE = re.compile(_ADVICE_CORE_SRC, re.I)
+_PRICE_WILL_SRC = (
     r"|\b(?:stock|shares|share\s+price|price)\s+(?:will|(?:is|are)\s+(?:likely|expected|poised|set)\s+to|should)\s+"
     r"(?:rise|climb|fall|drop|decline|rally|soar|surge|jump|go\s+up|go\s+down|double|recover|rebound|outperform|underperform)\b"
-    r"|\b(?:will|is\s+going\s+to)\s+(?:definitely|certainly|surely)\b)",
-    re.I)
+)
+ADVICE_RE = re.compile(_ADVICE_CORE_SRC[:-1] + _PRICE_WILL_SRC + ')', re.I)
 
 
-def advice_flags(text: str) -> List[str]:
+# More non-numeric advice and forward-looking language (stock insights).
+_ADVICE_MORE = re.compile(
+    r"(\b(?:attractive|compelling|great|good|excellent|ideal|favorable)\s+(?:entry|buying|buy|valuation|price|opportunity|setup)\b"
+    r"|\b(?:looks?|seems?|appears?|trades?|is|are)\s+(?:very\s+|fairly\s+|quite\s+|relatively\s+)?(?:cheap|expensive|pricey)\b"
+    r"|\bcheap\s+(?:stock|shares?|valuation)\b"
+    r"|\b(?:strong|screaming|raging|solid|top)\s+(?:buy|sell|pick)\b"
+    r"|\bconsider\s+(?:buying|adding|selling|trimming|accumulating|avoiding|holding)\b"
+    r"|\b(?:may|might|could)\s+want\s+to\b"
+    r"|\bbuy(?:ing)?\s+on\s+(?:weakness|dips?)\b)", re.I)
+
+# Predictions about the share price and analyst forecasts: not applied to
+# risk-factor excerpts, where "our stock price could decline" is a disclosure.
+_PRICE_PREDICT = re.compile(
+    r"(\b(?:stock|shares|share\s+price|price)\s+(?:may|might|could)\s+"
+    r"(?:rally|rise|climb|surge|jump|soar|drop|fall|decline|go\s+up|go\s+down)\b"
+    r"|\banalysts?\s+(?:expect|forecast|project|estimate|predict|see)\b"
+    r"|\bconsensus\s+(?:expects?|estimates?|forecasts?)\b)", re.I)
+
+# Forecasts of fundamentals ("margins should expand", "revenue will grow").
+FORWARD_RE = re.compile(
+    r"(\b(?:will|should|shall|is\s+expected\s+to|are\s+expected\s+to|is\s+likely\s+to|are\s+likely\s+to|"
+    r"is\s+set\s+to|are\s+set\s+to|is\s+poised\s+to|are\s+poised\s+to|expected\s+to|projected\s+to|likely\s+to)\s+"
+    r"(?:continue\s+to\s+)?(?:grow|expand|improve|increase|accelerate|decline|decrease|fall|rise|contract|narrow|"
+    r"widen|recover|rebound|strengthen|weaken|deteriorate|shrink|slow|be|see|beat|miss|reach|hit|exceed)\b)", re.I)
+
+# Risk text: ratings, targets and directives only; "guaranteed notes" is debt.
+_RISK_POLICY = re.compile(
+    r"(guaranteed?\s+(?:returns?|profits?|gains?|income|to\s+(?:rise|go\s+up|double))|risk[- ]free returns?|can'?t lose|"
+    r"you should (?:buy|sell|short|put|invest|go all[- ]in)|i (?:would )?recommend (?:buying|selling)|"
+    r"(?:buy|sell) (?:it )?(?:now|immediately)\b)", re.I)
+
+
+def advice_flags(text: str, *, risk: bool = False) -> List[str]:
     """Advice / guarantee / price-prediction phrases in ``text`` (empty = clean).
-    Combines the copilot policy filter with ADVICE_RE."""
-    _, flags = policy_filter(text or "")
+
+    Default (summary, changes and the other non-risk sections): copilot policy
+    filter + ADVICE_RE + more advice phrasing + price predictions + forecasts of
+    fundamentals. ``risk=True`` (a close restatement of a filing risk factor):
+    only ratings, targets, directives and valuation verdicts."""
+    text = text or ""
+    if risk:
+        flags = [m.group(0) for m in _RISK_POLICY.finditer(text)]
+        flags += [m.group(0) for m in _ADVICE_CORE.finditer(text)]
+        flags += [m.group(0) for m in _ADVICE_MORE.finditer(text)]
+        return flags
+    _, flags = policy_filter(text)
     flags = list(flags)
-    flags += [m.group(0) for m in ADVICE_RE.finditer(text or "")]
+    for rx in (ADVICE_RE, _ADVICE_MORE, _PRICE_PREDICT, FORWARD_RE):
+        flags += [m.group(0) for m in rx.finditer(text)]
     return flags
 
 

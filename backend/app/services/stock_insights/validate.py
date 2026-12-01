@@ -25,6 +25,20 @@ _STOP = set("""this that with from were have been their there which about into t
 over under also more most such other only very will would could should company companies business our
 including include includes may might result results significant significantly adversely affect affected
 affects operations financial condition future each period year years quarter""".split())
+_URLISH = re.compile(r"://|\bwww\.|@", re.I)
+_LABEL = re.compile(r"\b(?:Q([1-4])\s?)?FY\s?'?(\d{4})\b", re.I)
+_ISO = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+# a figure for another period is fine when the text says it is a comparison
+_RELATIVE = re.compile(r"\b(?:year\s+(?:earlier|ago)|a\s+year\s+before|prior[- ](?:year|quarter|period)|previous\s+"
+                       r"(?:year|quarter|period)|last\s+(?:year|quarter)|versus|vs\.?|compared\s+(?:with|to)|from)\b", re.I)
+_UP = re.compile(r"\b(?:up|rose|rise|rises|rising|grew|grow|grows|growth|increas\w*|higher|climb\w*|widen\w*|"
+                 r"expand\w*|gain\w*|improv\w*|jump\w*|surg\w*)\b", re.I)
+_DOWN = re.compile(r"\b(?:down|fell|fall|falls|falling|declin\w*|lower|decreas\w*|drop\w*|shr[au]nk|shrink\w*|"
+                   r"contract\w*|narrow\w*|slipp?\w*|reduc\w*)\b", re.I)
+_LOSS = re.compile(r"\b(?:loss|losses|deficit|negative|unprofitable|net\s+loss)\b", re.I)
+_PROFIT = re.compile(r"\b(?:profit|profits|profitable|earned|positive)\b", re.I)
+_INCOMEISH = ("net_income", "operating_income", "free_cash_flow", "operating_cash_flow", "eps_diluted")
+_WATCH_OK = re.compile(r"^(?:whether|how|if|the\s+(?:direction|level|pace|size|trend|change|change\s+in)\s+of)\b", re.I)
 LEAK_EXTRA = ("<insights_data>", "</insights_data>", "OUTPUT FORMAT", "You write the filing-based")
 
 
@@ -74,6 +88,48 @@ def _content_overlap(text: str, excerpt: str) -> float:
     return sum(1 for w in words if w in ex or w.rstrip("s") in ex) / len(words)
 
 
+def _labels(*texts: Optional[str]) -> set:
+    out = set()
+    for t in texts:
+        for m in _LABEL.finditer(t or ""):
+            out.add(f"Q{m.group(1)} FY{m.group(2)}" if m.group(1) else f"FY{m.group(2)}")
+        out.update(_ISO.findall(t or ""))
+    return out
+
+
+def _semantic_error(text: str, metrics: List[Any], inp: InsightInputs) -> Optional[str]:
+    """Direction, loss/profit and period checks against the cited metrics."""
+    signed = [m.value for m in metrics if m.unit in ("pct_change", "pp") and m.value != 0]
+    up, down = bool(_UP.search(text)), bool(_DOWN.search(text))
+    if signed and all(v > 0 for v in signed) and down and not up:
+        return "direction contradicts a cited increase"
+    if signed and all(v < 0 for v in signed) and up and not down:
+        return "direction contradicts a cited decrease"
+    inc = [m.value for m in metrics if m.id.split(":")[0] in _INCOMEISH and m.unit in ("usd", "usd_per_share")]
+    if inc and all(v > 0 for v in inc) and _LOSS.search(text):
+        return "loss stated for a positive value"
+    if inc and all(v < 0 for v in inc) and _PROFIT.search(text) and not _LOSS.search(text):
+        return "profit stated for a negative value"
+    text_labels = _labels(text)
+    if not text_labels:
+        return None
+    if not metrics:
+        return "period named without metric ids"
+    per_metric = {m.id: _labels(m.period, m.basis, m.period_end) for m in metrics}
+    allowed = set().union(*per_metric.values())
+    stray = sorted(text_labels - allowed)
+    if stray:
+        return f"period {stray[0]} is not a period of the cited metrics"
+    if _RELATIVE.search(text):
+        return None
+    figs = set(ground_numbers(text, _metric_registry(inp, []), strict=True)[2])
+    for f in figs:
+        hit = [m for m in metrics if f not in ground_numbers(text, _metric_registry(inp, [m.id]), strict=True)[2]]
+        if hit and not any(per_metric[m.id] & text_labels for m in hit):
+            return f"figure {f} belongs to a different period than the one named"
+    return None
+
+
 def check_point(sid: str, item: Any, inp: InsightInputs) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(item, dict) or not isinstance(item.get("text"), str):
         return None, "malformed"
@@ -87,7 +143,9 @@ def check_point(sid: str, item: Any, inp: InsightInputs) -> Tuple[Optional[Dict[
         return None, "markup or citation brackets"
     if any(mk.lower() in text.lower() for mk in (*LEAK_MARKERS, *LEAK_EXTRA)):
         return None, "prompt leakage"
-    flags = advice_flags(text)
+    if _URLISH.search(text):
+        return None, "link or address in text"
+    flags = advice_flags(text, risk=(sid == "risks"))
     if flags:
         return None, f"advice language ({flags[0]})"
     if sid == "risks":
@@ -105,6 +163,8 @@ def check_point(sid: str, item: Any, inp: InsightInputs) -> Tuple[Optional[Dict[
     if not isinstance(raw_ids, list):
         return None, "metric_ids not a list"
     ids = list(dict.fromkeys(str(i).strip() for i in raw_ids if isinstance(i, str) and i.strip()))
+    if sid == "watch" and not _WATCH_OK.match(text):
+        return None, "watch item is not phrased as something to observe"
     by = inp.by_id()
     unknown = [i for i in ids if i not in by]
     if unknown:
@@ -114,6 +174,9 @@ def check_point(sid: str, item: Any, inp: InsightInputs) -> Tuple[Optional[Dict[
         return None, "figures without metric ids"
     if bad:
         return None, f"ungrounded figure {bad[0]}"
+    sem = _semantic_error(text, [by[i] for i in ids], inp)
+    if sem:
+        return None, sem
     return point(text, ids, [by[i].source_id for i in ids], origin="ai"), None
 
 

@@ -29,7 +29,7 @@ def cache(monkeypatch):
     store = {}
     monkeypatch.setattr(ai_guard, "cache_get", lambda k, persistent=False: store.get(k))
     monkeypatch.setattr(ai_guard, "cache_set", lambda k, v, ttl=None, persistent=False: store.__setitem__(k, v))
-    si._locks.clear()
+    si._flights.clear()
     return store
 
 
@@ -189,7 +189,7 @@ def test_garbage_output_returns_error(inp):
 
 
 def test_unknown_sections_and_point_cap(inp):
-    pts = [{"text": f"Item {i} was noted.", "metric_ids": []} for i in range(9)]
+    pts = [{"text": f"Whether item {i} holds.", "metric_ids": []} for i in range(9)]
     out, _ = validate_output(json.dumps({"watch": pts, "events": pts, "evil": pts}), inp)
     assert set(out) == {"watch"} and len(out["watch"]) == 4
 

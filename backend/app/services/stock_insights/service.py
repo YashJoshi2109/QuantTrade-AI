@@ -9,9 +9,12 @@ Read paths:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
+import time
+import uuid
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -29,15 +32,94 @@ logger = logging.getLogger("stock_insights")
 
 FEATURE = "sec_insights"
 CACHE_TTL_S = 120 * 86400          # until a new filing changes the key; long TTL is only a backstop
-SHORT_TTL_S = 3 * 86400            # risk excerpts missing: try again in a few days
-FAIL_TTL_S = 15 * 60               # failed generation: do not call the model on every view
+SHORT_TTL_S = 3 * 86400            # risk excerpts missing for good ("none"): try again in a few days
+RISK_FAILED_TTL_S = 3600           # risk index was down: pick the excerpts up within the hour
+# Failed generations are remembered per filing fingerprint and persisted, so a
+# symbol that always fails cannot cost a paid call every few minutes.
+MODEL_ERROR_BACKOFF_S = (15 * 60, 15 * 60, 6 * 3600)    # after the 1st, 2nd, 3rd+ failure
+INVALID_OUTPUT_BACKOFF_S = 24 * 3600
+MAX_INVALID_ATTEMPTS = 3           # then stop until the fingerprint (a new filing) changes
+FAIL_RECORD_TTL_S = 30 * 86400
+LEASE_TTL_S = 120                  # cross-worker single flight
+LEASE_WAIT_S = 90.0
 RISK_TTL_S = 7 * 86400
 MODEL_TIMEOUT_S = 60.0
 RISK_TIMEOUT_S = 8.0
 EVENT_TIMEOUT_S = 5.0
 RISK_QUERY = "principal risk factors and uncertainties"
 
-_locks: Dict[str, asyncio.Lock] = {}
+# key -> [lock, users]; an entry lives while anyone holds or waits for it.
+_flights: Dict[str, List[Any]] = {}
+
+
+@contextlib.asynccontextmanager
+async def _flight(key: str):
+    ent = _flights.get(key)
+    if ent is None:
+        ent = _flights[key] = [asyncio.Lock(), 0]
+    ent[1] += 1
+    try:
+        async with ent[0]:
+            yield
+    finally:
+        ent[1] -= 1
+        if ent[1] == 0 and _flights.get(key) is ent:
+            del _flights[key]
+
+
+def _lease_acquire(key: str) -> Optional[str]:
+    """Redis SET NX EX lease. Token when acquired or when Redis is not in use
+    (the in-process lock then is the only guard); None when another worker holds it."""
+    try:
+        cli = ai_guard._redis_client()
+        if cli is None:
+            return "local"
+        token = uuid.uuid4().hex
+        return token if cli.set(ai_guard._k("lease", key), token, nx=True, ex=LEASE_TTL_S) else None
+    except Exception:  # noqa: BLE001
+        return "local"
+
+
+def _lease_release(key: str, token: str) -> None:
+    if token == "local":
+        return
+    try:
+        cli = ai_guard._redis_client()
+        name = ai_guard._k("lease", key)
+        if cli is not None and cli.get(name) in (token, token.encode()):
+            cli.delete(name)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _fail_state(key: str) -> Dict[str, Any]:
+    raw = ai_guard.cache_get(f"{key}:fail", persistent=True)
+    try:
+        d = json.loads(raw) if raw else {}
+    except ValueError:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def _blocked_reason(st: Dict[str, Any], now: float) -> Optional[str]:
+    """Why a new model call must not happen yet (None = allowed)."""
+    if int(st.get("invalid", 0)) >= MAX_INVALID_ATTEMPTS:
+        return "invalid_output"
+    if now < float(st.get("retry_after", 0)):
+        return "invalid_output" if st.get("last") == "invalid_output" else "model_error"
+    return None
+
+
+def _record_failure(key: str, st: Dict[str, Any], reason: str, now: float) -> None:
+    st = dict(st)
+    if reason == "invalid_output":
+        st["invalid"] = int(st.get("invalid", 0)) + 1
+        delay = INVALID_OUTPUT_BACKOFF_S
+    else:
+        st["error"] = n = int(st.get("error", 0)) + 1
+        delay = MODEL_ERROR_BACKOFF_S[min(n, len(MODEL_ERROR_BACKOFF_S)) - 1]
+    st["last"], st["retry_after"] = reason, now + delay
+    ai_guard.cache_set(f"{key}:fail", json.dumps(st), FAIL_RECORD_TTL_S, persistent=True)
 
 
 def _now_iso() -> str:
@@ -104,6 +186,8 @@ def finalize(doc: Dict[str, Any], *, full: bool, events: Optional[List[Dict[str,
     """Per-request view: events section (full only), signed-out locking, and
     only the metrics / sources the visible points use."""
     d = copy.deepcopy(doc)
+    if not full:
+        d.get("generator", {}).pop("validation", None)      # per-section counts include locked sections
     if d.get("status") != "ok":
         d["access"] = {"level": "full" if full else "preview", "locked_sections": [], "message": None}
         return d
@@ -137,7 +221,7 @@ async def load_risk_chunks(symbol: str) -> List[Any]:
     return await LiveSources().filings(symbol, RISK_QUERY, filing_types=["10-K"], section="Risk Factors", limit=4)
 
 
-async def load_risks(inp: InsightInputs, loader: Callable[[str], Awaitable[List[Any]]] = load_risk_chunks) -> None:
+async def load_risks(inp: InsightInputs, loader: Optional[Callable[[str], Awaitable[List[Any]]]] = None) -> None:
     """Fill inp.excerpts (cached per symbol + data as-of)."""
     key = f"stock_insights:risk:v1:{inp.symbol}:{inp.as_of}"
     cached = await asyncio.to_thread(ai_guard.cache_get, key, persistent=True)
@@ -149,7 +233,7 @@ async def load_risks(inp: InsightInputs, loader: Callable[[str], Awaitable[List[
         except Exception:  # noqa: BLE001
             pass
     try:
-        chunks = await asyncio.wait_for(loader(inp.symbol), RISK_TIMEOUT_S)
+        chunks = await asyncio.wait_for((loader or load_risk_chunks)(inp.symbol), RISK_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001  (timeout, index down, EDGAR down)
         logger.info("insights risks %s failed: %s", inp.symbol, e)
         inp.risk_status = "failed"
@@ -225,17 +309,15 @@ def _model_name(llm: Any) -> Optional[str]:
 # ── generation ───────────────────────────────────────────────────────────────
 
 async def generate_doc(inp: InsightInputs, *, before_llm: Callable[[], bool],
-                       llm_factory: Callable[[], Any] = default_llm_factory) -> Tuple[Optional[Dict[str, Any]], str]:
+                       llm_factory: Optional[Callable[[], Any]] = None) -> Tuple[Optional[Dict[str, Any]], str]:
     """(document, "") on success, (None, reason) otherwise. ``before_llm`` admits
     the request on the user's AI quota and binds the guard context; it may
     raise ai_guard.AIQuotaError or an HTTPException, which propagate."""
-    if llm_factory() is None:
+    llm = (llm_factory or default_llm_factory)()   # built once; the guard callback resolves the user's context at call time
+    if llm is None:
         return None, "model_unavailable"
     if before_llm() is False:
         return None, "signed_out"
-    llm = llm_factory()            # built after the guard context is bound, so spend is attributed
-    if llm is None:
-        return None, "model_unavailable"
     try:
         resp = await asyncio.wait_for(llm.ainvoke(messages_for_langchain(inp)), MODEL_TIMEOUT_S)
     except ai_guard.AIQuotaError:
@@ -256,11 +338,14 @@ async def generate_doc(inp: InsightInputs, *, before_llm: Callable[[], bool],
 async def get_insights(symbol: str, rows: List[Dict[str, Any]], company: Dict[str, Any], *,
                        filer_type: str = "domestic", signed_in: bool = False,
                        before_llm: Optional[Callable[[], bool]] = None,
-                       llm_factory: Callable[[], Any] = default_llm_factory,
-                       risk_loader: Callable[[str], Awaitable[List[Any]]] = load_risk_chunks,
-                       events_loader: Callable[[str], Awaitable[List[Dict[str, Any]]]] = load_events,
+                       llm_factory: Optional[Callable[[], Any]] = None,
+                       risk_loader: Optional[Callable[[str], Awaitable[List[Any]]]] = None,
+                       events_loader: Optional[Callable[[str], Awaitable[List[Dict[str, Any]]]]] = None,
                        ) -> Dict[str, Any]:
     from fastapi import HTTPException
+    # resolved at call time so tests and the provider branch can swap the module functions
+    risk_loader = risk_loader or load_risk_chunks
+    events_loader = events_loader or load_events
 
     inp = build_inputs(symbol, rows, company, filer_type)
     if not inp.has_data():
@@ -278,28 +363,42 @@ async def get_insights(symbol: str, rows: List[Dict[str, Any]], company: Dict[st
     reason: Optional[str] = None if doc else "signed_out"
 
     if doc is None and signed_in and before_llm is not None:
-        lock = _locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        async with _flight(key):
             raw = await asyncio.to_thread(ai_guard.cache_get, key, persistent=True)
             if raw:
                 doc = json.loads(raw)
-            elif await asyncio.to_thread(ai_guard.cache_get, f"{key}:failed"):
-                reason = "model_error"
             else:
-                await load_risks(inp, risk_loader)
-                try:
-                    doc, reason = await generate_doc(inp, before_llm=before_llm, llm_factory=llm_factory)
-                except ai_guard.AIQuotaError:
-                    doc, reason = None, "ai_limit"
-                except HTTPException as e:
-                    doc, reason = None, "not_verified" if e.status_code == 403 else "signed_out"
-                if doc is not None:
-                    ttl = CACHE_TTL_S if inp.risk_status in ("ok", "none") else SHORT_TTL_S
-                    await asyncio.to_thread(ai_guard.cache_set, key, json.dumps(doc), ttl, persistent=True)
-                elif reason in ("model_error", "invalid_output"):
-                    await asyncio.to_thread(ai_guard.cache_set, f"{key}:failed", reason, FAIL_TTL_S)
-        if not lock.locked():
-            _locks.pop(key, None)
+                state = await asyncio.to_thread(_fail_state, key)
+                blocked = _blocked_reason(state, time.time())
+                token = await asyncio.to_thread(_lease_acquire, key) if blocked is None else None
+                if blocked is not None:
+                    reason = blocked
+                elif token is None:                     # another worker is generating this key
+                    deadline = time.monotonic() + LEASE_WAIT_S
+                    while doc is None and time.monotonic() < deadline:
+                        await asyncio.sleep(1.0)
+                        raw = await asyncio.to_thread(ai_guard.cache_get, key, persistent=True)
+                        if raw:
+                            doc = json.loads(raw)
+                        elif await asyncio.to_thread(ai_guard.cache_get, f"{key}:fail", persistent=True):
+                            break
+                    reason = "model_unavailable"
+                else:
+                    try:
+                        await load_risks(inp, risk_loader)
+                        try:
+                            doc, reason = await generate_doc(inp, before_llm=before_llm, llm_factory=llm_factory)
+                        except ai_guard.AIQuotaError:
+                            doc, reason = None, "ai_limit"
+                        except HTTPException as e:
+                            doc, reason = None, "not_verified" if e.status_code == 403 else "signed_out"
+                        if doc is not None:
+                            ttl = {"ok": CACHE_TTL_S, "none": SHORT_TTL_S}.get(inp.risk_status, RISK_FAILED_TTL_S)
+                            await asyncio.to_thread(ai_guard.cache_set, key, json.dumps(doc), ttl, persistent=True)
+                        elif reason in ("model_error", "invalid_output"):
+                            await asyncio.to_thread(_record_failure, key, state, reason, time.time())
+                    finally:
+                        await asyncio.to_thread(_lease_release, key, token)
     elif doc is None and signed_in:
         reason = "model_unavailable"
 

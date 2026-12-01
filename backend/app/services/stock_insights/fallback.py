@@ -233,7 +233,7 @@ def watch_points(inp: InsightInputs, events: Optional[List[Dict[str, Any]]] = No
                          _ids(om_chg), _srcs(om_chg)))
     debt, prior = m("long_term_debt", "bs"), m("long_term_debt", "q_yoy" if lab.get("q_period") else "fy_prev")
     if debt and prior and prior.value > 0 and abs(debt.value / prior.value - 1) >= 0.1:
-        pts.append(point(f"Borrowing: long-term debt is {debt.display} against {prior.display} a year earlier.",
+        pts.append(point(f"How borrowing develops: long-term debt is {debt.display} against {prior.display} a year earlier.",
                          _ids(debt, prior), _srcs(debt, prior)))
     for ev in events or []:
         if ev.get("kind") == "earnings":
