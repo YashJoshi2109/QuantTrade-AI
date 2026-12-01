@@ -4,7 +4,7 @@ Resumed a partially completed task: a previous agent had left `config.py` settin
 
 ## Outcome
 
-Every feature that called a model directly now goes through one layer, `backend/app/services/llm/`: lazy single Bedrock client, Converse API, tiered models, fallback chain, circuit breaker, per-feature budgets and kill switches, real-token accounting through `ai_guard`, structured logs and a status-page probe. 51 new tests with a fake Bedrock client pass. **Bedrock cannot serve any request from this account today** (see below), so until the owner acts, the layer skips Bedrock after one failed call per model and relies on the direct Anthropic API where a key is set. Pull request: opened against `main`, not merged (link in the final message).
+Every feature that called a model directly now goes through one layer, `backend/app/services/llm/`: lazy single Bedrock client, Converse API, tiered models, fallback chain, circuit breaker, per-feature budgets and kill switches, real-token accounting through `ai_guard`, structured logs and a status-page probe. 52 new tests with a fake Bedrock client pass. **Bedrock cannot serve any request from this account today** (see below), so until the owner acts, the layer skips Bedrock after one failed call per model and relies on the direct Anthropic API where a key is set. Pull request: opened against `main`, not merged (link in the final message).
 
 ## Map of today (origin/main before this branch) and after
 
@@ -62,7 +62,7 @@ None of the public functions other code called were removed. Call-site edits in 
 
 ## Tests run
 
-- `cd backend && python -m pytest tests/llm -q`: 51 passed.
+- `cd backend && python -m pytest tests/llm -q`: 52 passed.
 - `python -m pytest tests -q --ignore=tests/public_data`: 2736 passed, 2 skipped, 4 failed. The 4 failures also fail on a clean `origin/main` checkout: `test_claude_55_upgrade::test_opus_55_deep_direct_api`, `community_bots::test_register_bot_jobs_one_cron_per_slot_in_eastern_time` (module `apscheduler` missing), `copilot/test_site_kb::test_nav_allowlist_matches_frontend`, `linked::test_sync_exception_keeps_short_cooldown`. `tests/public_data` cannot be collected locally (module `defusedxml` missing), also on `origin/main`.
 - Not run: any test against real Bedrock (nothing answers), the deploy workflow, the CloudFormation template through cfn-lint (not installed; YAML parsed only).
 
