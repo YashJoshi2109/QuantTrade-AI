@@ -107,6 +107,23 @@ MAX_TOKENS = int(os.getenv("STOCK_BRIEF_MAX_TOKENS", "3000"))   # adaptive think
 CONCURRENCY = int(os.getenv("STOCK_BRIEF_CONCURRENCY", "4"))
 STALE_BATCH_H = 30
 
+# A run still "building" after this long, or begun before this process started, was
+# killed (deploy / crash) and is marked failed so it can never sit "building" forever.
+BUILD_ABANDON_AFTER = timedelta(hours=2)
+_PROCESS_STARTED = datetime.now(timezone.utc)
+# Missing live quote: retry once after a short backoff, then use the stored
+# quote_snapshots row if it was fetched within QUOTE_FALLBACK_MAX_AGE_H hours.
+# The nightly run is after the close, so a snapshot from that day's session is the
+# honest "latest price"; older than this the symbol is skipped as before.
+QUOTE_RETRY_BACKOFF_S = 1.5
+QUOTE_RETRY_TIMEOUT_S = 8.0
+QUOTE_FALLBACK_MAX_AGE_H = 30
+# Catch-up for a missed 22:30 UTC slot (deploy during the build): wait this long
+# after the slot, and make at most this many runs (scheduled + catch-up) per session.
+CATCHUP_GRACE_MIN = 10
+MAX_SESSION_ATTEMPTS = 3
+NOTE_MAX = 600
+
 
 def config_status() -> Dict[str, Any]:
     from app.services.agentic.bedrock_client import anthropic_configured
@@ -365,12 +382,84 @@ def _brief_sources():
     return BriefSources()
 
 
+def _aware(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def stored_quote_fact(symbol: str, db=None, now: Optional[datetime] = None):
+    """QuoteFact from the stored quote_snapshots row, or None when there is no
+    row, it is older than QUOTE_FALLBACK_MAX_AGE_H, or it cannot be read as a
+    regular-session price. The fact keeps the quote's own as-of time (never "now")
+    and says in freshness_note that it came from the stored snapshot."""
+    from app.models.quote_snapshot import QuoteSnapshot
+    from app.services.canonical_quote import QUOTE_VERSION, canonicalize
+    from app.services.copilot.sources import quote_fact
+
+    own = db is None
+    db = db or _session()
+    try:
+        snap = db.query(QuoteSnapshot).filter(QuoteSnapshot.symbol == symbol.upper()).first()
+        fetched = _aware(snap.fetched_at) if snap is not None else None
+        payload = dict(snap.payload or {}) if snap is not None else {}
+    finally:
+        if own:
+            db.close()
+    if fetched is None or not payload:
+        return None
+    now = now or _now()
+    age_h = (now - fetched).total_seconds() / 3600
+    if age_h > QUOTE_FALLBACK_MAX_AGE_H:
+        return None
+    if payload.get("quote_version") != QUOTE_VERSION:
+        if payload.get("quote_version") is not None:
+            return None                       # older contract: not a trustworthy regular price
+        # canonicalised as of when it was fetched, so it is not re-stamped as current
+        payload = canonicalize(payload, now=fetched) or {}
+        if payload.get("unavailable") or payload.get("needs_regular") or not payload.get("price"):
+            return None
+    fact = quote_fact(symbol.upper(), payload, now)
+    if fact is None:
+        return None
+    if not fact.as_of:
+        fact.as_of = fetched.replace(microsecond=0).isoformat()
+    fact.freshness_note = (f"from the stored quote snapshot fetched {fetched.strftime('%Y-%m-%d %H:%M')} UTC "
+                           f"({age_h:.1f} h before this summary was built); live providers did not answer"
+                           + (f"; {fact.freshness_note}" if fact.freshness_note else ""))
+    return fact
+
+
+async def _quote_fill(rt, sources, quote_fallback: Callable):
+    """The live quote is intermittent (provider timeouts): retry once after a short
+    backoff, then fall back to the stored snapshot. Returns a QuoteFact or None."""
+    await asyncio.sleep(QUOTE_RETRY_BACKOFF_S)
+    try:
+        fact = await asyncio.wait_for(sources.quote(rt.symbol), QUOTE_RETRY_TIMEOUT_S)
+        if fact is not None:
+            return fact
+    except Exception as e:  # noqa: BLE001 (incl. timeout)
+        logger.debug("brief quote retry %s failed: %s", rt.symbol, e)
+    try:
+        return await asyncio.to_thread(quote_fallback, rt.symbol)
+    except Exception as e:  # noqa: BLE001
+        logger.info("brief stored-quote fallback %s failed: %s", rt.symbol, e)
+        return None
+
+
 async def gather_context(rt, sources, model: str, prev: Optional[Dict[str, Any]] = None,
-                         public_loader: Callable = _public_facts, use_cache: bool = True) -> BriefContext:
+                         public_loader: Callable = _public_facts, use_cache: bool = True,
+                         quote_fallback: Callable = stored_quote_fact) -> BriefContext:
     """Context for one ticker from the copilot context pack (+ public datasets)."""
     from app.services.copilot.context_pack import build_pack
     pack = await build_pack(rt, sources, filings_query=RISK_QUERY if rt.asset_type == "equity" else None,
                             use_cache=use_cache)
+    if pack.quote is None and rt.asset_type == "equity" \
+            and pack.identity.status not in ("changed", "mismatch"):
+        fact = await _quote_fill(rt, sources, quote_fallback)
+        if fact is not None:
+            pack.quote = fact
+            pack.errors.pop("quote", None)
     public = await public_loader(rt.symbol) if rt.asset_type == "equity" else []
     snap = snapshot_of(pack, public)
     prev = prev or {}
@@ -634,14 +723,118 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# ── run bookkeeping: skip reasons, abandoned runs, catch-up ──────────────────
+
+SKIP_REASONS = ("no_quote", "no_data", "unresolved", "identity_mismatch", "context_error", "unchanged",
+                "budget_reached")
+_SKIP_MARK = "\nskip_reasons="
+
+
+def _compose_note(text: Optional[str], skips: Dict[str, int]) -> str:
+    """Run note = short human text, then the skip counts as JSON (note is Text; no new column)."""
+    body = (text or "")[:NOTE_MAX - 200]
+    counts = {k: v for k, v in skips.items() if v}
+    return body + (_SKIP_MARK + json.dumps(counts, separators=(",", ":"), sort_keys=True) if counts else "")
+
+
+def skip_reasons(note: Optional[str]) -> Dict[str, int]:
+    """Skip counts recorded in a run note ({} when none)."""
+    if not note or _SKIP_MARK not in note:
+        return {}
+    try:
+        d = json.loads(note.split(_SKIP_MARK, 1)[1])
+        return {str(k): int(v) for k, v in d.items()}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def note_text(note: Optional[str]) -> str:
+    return (note or "").split(_SKIP_MARK, 1)[0]
+
+
+def reap_abandoned_runs(db) -> int:
+    """Mark runs left "building" by a dead process as failed. A run is dead when it
+    is older than BUILD_ABANDON_AFTER or started before this process did (only the
+    scheduler leader builds, so an earlier-started run is a previous container's).
+    Releases a reservation the dead run had already taken."""
+    from app.models.stock_brief import StockBriefRun as R
+    n = 0
+    now = _now()
+    for run in db.query(R).filter(R.status == "building").all():
+        started = _aware(run.started_at)
+        if started is None or (now - started <= BUILD_ABANDON_AFTER and started >= _PROCESS_STARTED.replace(microsecond=0)):
+            continue
+        res = _reservation(run)
+        if res is not None:
+            try:
+                res.release()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("stock brief abandoned run %s: release failed: %s", run.id, e)
+        run.status, run.finished_at = "failed", now
+        run.note = _compose_note("abandoned: still building after a process restart or "
+                                 f"{int(BUILD_ABANDON_AFTER.total_seconds() // 3600)} h; no brief was submitted",
+                                 skip_reasons(run.note))
+        n += 1
+    if n:
+        db.commit()
+        logger.warning("stock briefs: marked %d abandoned building run(s) failed", n)
+    return n
+
+
+def session_slot(now: Optional[datetime] = None) -> Optional[datetime]:
+    """Today's submit time (UTC) when today is a weekday, else None."""
+    now = now or _now()
+    if now.weekday() >= 5:
+        return None
+    return now.replace(hour=SUBMIT_HOUR_UTC, minute=SUBMIT_MINUTE_UTC, second=0, microsecond=0)
+
+
+def catchup_due(db, now: Optional[datetime] = None) -> Tuple[bool, str]:
+    """Should the submit run now because tonight's slot was missed (deploy or crash)?
+    Only on a weekday after the slot plus a grace; never when a run for this session
+    already reached submitted/ended/skipped, one is building, or MAX_SESSION_ATTEMPTS
+    runs were already made."""
+    from app.models.stock_brief import StockBriefRun as R
+    now = now or _now()
+    if not (enabled() and nightly_budget_usd() > 0):
+        return False, "disabled"
+    slot = session_slot(now)
+    if slot is None:
+        return False, "not a weekday"
+    if now < slot + timedelta(minutes=CATCHUP_GRACE_MIN):
+        return False, "before the submit slot"
+    runs = db.query(R).filter(R.started_at >= slot - timedelta(minutes=5)).all()
+    if any(r.status in ("submitted", "ended", "skipped") for r in runs):
+        return False, "tonight already handled"
+    if any(r.status == "building" for r in runs):
+        return False, "a build is in progress"
+    if len(runs) >= MAX_SESSION_ATTEMPTS:
+        return False, f"{len(runs)} attempts already failed tonight"
+    return True, "no run reached submitted tonight"
+
+
+def _fail_run(db, run, exc: BaseException, skips: Dict[str, int]) -> None:
+    try:
+        db.rollback()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        run.status, run.finished_at = "failed", _now()
+        run.note = _compose_note(f"failed: {type(exc).__name__}: {exc}"[:300], skips)
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.error("stock briefs: could not record failed run: %s", e)
+
+
 # ── job: submit ──────────────────────────────────────────────────────────────
 
 async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optional[Callable] = None,
                          symbols: Optional[Sequence[str]] = None, public_loader: Callable = _public_facts,
-                         use_pack_cache: bool = True) -> Dict[str, Any]:
+                         use_pack_cache: bool = True, quote_fallback: Callable = stored_quote_fact) -> Dict[str, Any]:
     """Build contexts in priority order up to the nightly budget and submit
-    one Message Batch. Returns a small status dict (also logged)."""
-    from app.models.stock_brief import StockBrief, StockBriefRun
+    one Message Batch. Returns a small status dict (also logged). Whatever goes
+    wrong after the run row is created, the run ends ``failed`` with a note."""
+    from app.models.stock_brief import StockBriefRun
     from app.services.agentic.bedrock_client import anthropic_configured
 
     if not enabled():
@@ -656,118 +849,181 @@ async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optiona
     db = db or _session()
     model = model_id()
     try:
+        reap_abandoned_runs(db)
         open_run = (db.query(StockBriefRun).filter(StockBriefRun.status == "submitted",
                                                    StockBriefRun.started_at >= _now() - timedelta(hours=STALE_BATCH_H))
                     .first())
         if open_run is not None:
             return {"status": "skipped", "reason": f"batch {open_run.batch_id} still processing"}
-
-        if resolve is None:
-            from app.services.copilot.resolver import TickerResolver, normalize_symbol
-            resolver = TickerResolver(db)
-
-            def resolve(sym: str):
-                row = resolver.lookup(sym)
-                return resolver._make(row, normalize_symbol(sym), "explicit") if row is not None else None
-        sources = sources or _brief_sources()
-        todo = list(symbols) if symbols is not None else priority_symbols(db, max_symbols())
-        prev = _latest_published(db, todo)
+        building = db.query(StockBriefRun).filter(StockBriefRun.status == "building").first()
+        if building is not None:
+            return {"status": "skipped", "reason": f"run {building.id} is still building"}
 
         run = StockBriefRun(status="building", model=model, budget_usd=budget, symbols_considered=0)
         db.add(run)
         db.commit()
-
-        planned: List[Tuple[BriefContext, Dict[str, Any], int, int, float]] = []
-        spent = 0.0
-        unchanged = 0
-        stop = False
-        sem = asyncio.Semaphore(max(1, CONCURRENCY))
-
-        async def one(sym: str):
-            async with sem:
-                rt = await asyncio.to_thread(resolve, sym)
-                if rt is None or rt.identity.status in ("changed", "mismatch"):
-                    return None
-                return await gather_context(rt, sources, model, prev.get(rt.symbol), public_loader, use_pack_cache)
-
-        for i in range(0, len(todo), max(1, CONCURRENCY) * 2):
-            chunk = todo[i:i + max(1, CONCURRENCY) * 2]
-            ctxs = await asyncio.gather(*[one(s) for s in chunk], return_exceptions=True)
-            for sym, ctx in zip(chunk, ctxs):
-                run.symbols_considered += 1
-                if isinstance(ctx, BaseException) or ctx is None:
-                    if isinstance(ctx, BaseException):
-                        logger.info("brief context %s failed: %s", sym, ctx)
-                    continue
-                if not has_enough_data(ctx):
-                    continue
-                if prev.get(ctx.symbol, {}).get("input_hash") == ctx.input_hash:
-                    unchanged += 1
-                    continue
-                params = build_request(ctx, model)
-                tin, tout, usd = estimate_request(params)
-                if spent + usd > budget:
-                    stop = True
-                    break
-                spent += usd
-                planned.append((ctx, params, tin, tout, usd))
-            if stop:
-                break
-
-        run.unchanged = unchanged
-        if not planned:
-            run.status, run.finished_at = "skipped", _now()
-            run.note = "nothing to submit (no data, unchanged, or budget below one request)"
-            db.commit()
-            return {"status": "skipped", "reason": run.note, "unchanged": unchanged}
-
+        skips: Dict[str, int] = {}
+        st: Dict[str, Any] = {"res": None, "batch": None}
         try:
-            res = ai_guard.reserve("anthropic", model, est_input_tokens=sum(p[2] for p in planned),
-                                   est_output_tokens=sum(p[3] for p in planned),
-                                   ctx=ai_guard.GuardContext(feature=FEATURE, system=True, tier="system"),
-                                   price_mult=ai_guard.BATCH_PRICE_MULT)
-        except ai_guard.AIQuotaError as e:
-            run.status, run.finished_at = "skipped", _now()
-            run.note = f"AI budget guard refused the batch ({e.reason}): {e.detail}"
-            db.commit()
-            return {"status": "skipped", "reason": run.note}
-
-        rows = []
-        for ctx, params, _tin, _tout, _usd in planned:
-            facts = [fact_to_json(f) for f in ctx.facts]
-            # numbers from the company name / identity note are context too
-            facts.append({"id": "__extra__", "kind": "__extra__", "source": "", "values": ctx.extra_numbers})
-            row = StockBrief(symbol=ctx.symbol, run_id=run.id, status="pending", as_of=ctx.as_of, model=model,
-                             input_hash=ctx.input_hash, facts_json=facts, snapshot_json=ctx.snapshot)
-            db.add(row)
-            rows.append((row, params))
-        db.flush()
-        requests = [{"custom_id": f"brief-{row.id}", "params": params} for row, params in rows]
-        try:
-            cli = client or _client()
-            batch = await cli.messages.batches.create(requests=requests)
-        except Exception as e:  # noqa: BLE001
-            res.release()
-            for row, _ in rows:
-                row.status, row.reject_reason, row.facts_json = "errored", f"submit failed: {type(e).__name__}", None
-            run.status, run.finished_at, run.note = "failed", _now(), f"batch submit failed: {type(e).__name__}: {e}"[:500]
-            db.commit()
-            logger.warning("stock brief batch submit failed: %s", e)
-            return {"status": "failed", "reason": run.note}
-
-        run.status = "submitted"
-        run.batch_id = getattr(batch, "id", None)
-        run.submitted = len(rows)
-        run.reserved_usd = round(res.reserved_micro / 1e6, 6)
-        run.reservation_json = {"keys": res.keys, "reserved_micro": res.reserved_micro, "provider": res.provider}
-        db.commit()
-        logger.info("stock briefs: submitted %d (%s, est $%.4f, budget $%.2f, unchanged %d)",
-                    len(rows), model, spent, budget, unchanged)
-        return {"status": "submitted", "batch_id": run.batch_id, "submitted": len(rows),
-                "estimated_usd": round(spent, 6), "unchanged": unchanged}
+            return await _build_and_submit(db, run, skips, st, budget=budget, model=model, client=client,
+                                           sources=sources, resolve=resolve, symbols=symbols,
+                                           public_loader=public_loader, use_pack_cache=use_pack_cache,
+                                           quote_fallback=quote_fallback)
+        except BaseException as e:  # noqa: BLE001 (incl. cancellation: the run must not stay "building")
+            if st["batch"] is None and st["res"] is not None:
+                try:
+                    st["res"].release()
+                except Exception:  # noqa: BLE001
+                    pass
+            if st["batch"] is not None:      # Anthropic has the batch: keep the run collectable
+                try:
+                    db.rollback()
+                    run.status, run.batch_id = "submitted", getattr(st["batch"], "id", None)
+                    run.submitted = int(st.get("count") or 0)
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                _fail_run(db, run, e, skips)
+                logger.warning("stock brief submit failed: %s: %s", type(e).__name__, e)
+            if not isinstance(e, Exception):
+                raise
+            return {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
     finally:
         if own:
             db.close()
+
+
+async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], *, budget: float, model: str,
+                            client, sources, resolve, symbols, public_loader, use_pack_cache,
+                            quote_fallback) -> Dict[str, Any]:
+    from app.models.stock_brief import StockBrief
+
+    if resolve is None:
+        from app.services.copilot.resolver import TickerResolver, normalize_symbol
+        resolver = TickerResolver(db)
+
+        def resolve(sym: str):
+            row = resolver.lookup(sym)
+            return resolver._make(row, normalize_symbol(sym), "explicit") if row is not None else None
+    sources = sources or _brief_sources()
+    todo = list(symbols) if symbols is not None else priority_symbols(db, max_symbols())
+    prev = _latest_published(db, todo)
+
+    def skip(reason: str, n: int = 1) -> None:
+        skips[reason] = skips.get(reason, 0) + n
+
+    planned: List[Tuple[BriefContext, Dict[str, Any], int, int, float]] = []
+    spent = 0.0
+    sem = asyncio.Semaphore(max(1, CONCURRENCY))
+
+    async def one(sym: str):
+        """(skip reason or None, context or None)"""
+        async with sem:
+            rt = await asyncio.to_thread(resolve, sym)
+            if rt is None:
+                return "unresolved", None
+            if rt.identity.status in ("changed", "mismatch"):
+                return "identity_mismatch", None
+            return None, await gather_context(rt, sources, model, prev.get(rt.symbol), public_loader,
+                                              use_pack_cache, quote_fallback)
+
+    step = max(1, CONCURRENCY) * 2
+    for i in range(0, len(todo), step):
+        chunk = todo[i:i + step]
+        outs = await asyncio.gather(*[one(s) for s in chunk], return_exceptions=True)
+        stop = False
+        for k, (sym, out) in enumerate(zip(chunk, outs)):
+            run.symbols_considered += 1
+            if isinstance(out, BaseException):
+                if not isinstance(out, Exception):
+                    raise out
+                logger.info("brief context %s failed: %s", sym, out)
+                skip("context_error")
+                continue
+            reason, ctx = out
+            if ctx is None:
+                skip(reason or "context_error")
+                continue
+            if not has_enough_data(ctx):
+                skip("no_quote" if not any(f.kind == "quote" for f in ctx.facts) else "no_data")
+                continue
+            if prev.get(ctx.symbol, {}).get("input_hash") == ctx.input_hash:
+                skip("unchanged")
+                continue
+            params = build_request(ctx, model)
+            tin, tout, usd = estimate_request(params)
+            if spent + usd > budget:
+                # this one and everything still to come no longer fits the night's budget
+                skip("budget_reached", (len(chunk) - k) + (len(todo) - i - len(chunk)))
+                run.symbols_considered = min(len(todo), i + len(chunk))
+                stop = True
+                break
+            spent += usd
+            planned.append((ctx, params, tin, tout, usd))
+        run.unchanged = skips.get("unchanged", 0)
+        run.note = _compose_note(f"building: {run.symbols_considered} of {len(todo)} symbols", skips)
+        db.commit()                                  # progress survives a kill; the admin view shows it
+        if stop:
+            break
+
+    run.unchanged = skips.get("unchanged", 0)
+    if not planned:
+        run.status, run.finished_at = "skipped", _now()
+        run.note = _compose_note("nothing to submit (no data, unchanged, or budget below one request)", skips)
+        db.commit()
+        return {"status": "skipped", "reason": note_text(run.note), "unchanged": run.unchanged, "skipped": dict(skips)}
+
+    try:
+        res = ai_guard.reserve("anthropic", model, est_input_tokens=sum(p[2] for p in planned),
+                               est_output_tokens=sum(p[3] for p in planned),
+                               ctx=ai_guard.GuardContext(feature=FEATURE, system=True, tier="system"),
+                               price_mult=ai_guard.BATCH_PRICE_MULT)
+    except ai_guard.AIQuotaError as e:
+        run.status, run.finished_at = "skipped", _now()
+        run.note = _compose_note(f"AI budget guard refused the batch ({e.reason}): {e.detail}", skips)
+        db.commit()
+        return {"status": "skipped", "reason": note_text(run.note)}
+    st["res"] = res
+    run.reservation_json = {"keys": res.keys, "reserved_micro": res.reserved_micro, "provider": res.provider}
+    run.reserved_usd = round(res.reserved_micro / 1e6, 6)
+    db.commit()                                      # a kill from here on can still release it
+
+    rows = []
+    for ctx, params, _tin, _tout, _usd in planned:
+        facts = [fact_to_json(f) for f in ctx.facts]
+        # numbers from the company name / identity note are context too
+        facts.append({"id": "__extra__", "kind": "__extra__", "source": "", "values": ctx.extra_numbers})
+        row = StockBrief(symbol=ctx.symbol, run_id=run.id, status="pending", as_of=ctx.as_of, model=model,
+                         input_hash=ctx.input_hash, facts_json=facts, snapshot_json=ctx.snapshot)
+        db.add(row)
+        rows.append((row, params))
+    db.flush()
+    requests = [{"custom_id": f"brief-{row.id}", "params": params} for row, params in rows]
+    try:
+        cli = client or _client()
+        batch = await cli.messages.batches.create(requests=requests)
+    except Exception as e:  # noqa: BLE001
+        res.release()
+        st["res"] = None
+        for row, _ in rows:
+            row.status, row.reject_reason, row.facts_json = "errored", f"submit failed: {type(e).__name__}", None
+        run.status, run.finished_at = "failed", _now()
+        run.note = _compose_note(f"batch submit failed: {type(e).__name__}: {e}"[:300], skips)
+        db.commit()
+        logger.warning("stock brief batch submit failed: %s", e)
+        return {"status": "failed", "reason": note_text(run.note)}
+
+    st["batch"], st["count"] = batch, len(rows)
+    run.status = "submitted"
+    run.batch_id = getattr(batch, "id", None)
+    run.submitted = len(rows)
+    run.note = _compose_note(f"submitted {len(rows)} of {run.symbols_considered} symbols considered", skips)
+    db.commit()
+    logger.info("stock briefs: submitted %d (%s, est $%.4f, budget $%.2f) skipped %s",
+                len(rows), model, spent, budget, dict(skips))
+    return {"status": "submitted", "batch_id": run.batch_id, "submitted": len(rows),
+            "estimated_usd": round(spent, 6), "unchanged": run.unchanged, "skipped": dict(skips)}
 
 
 # ── job: collect ─────────────────────────────────────────────────────────────
@@ -828,6 +1084,7 @@ async def collect_results(db=None, *, client=None) -> Dict[str, Any]:
     db = db or _session()
     out: Dict[str, Any] = {"runs": 0, "published": 0, "rejected": 0, "errored": 0}
     try:
+        reap_abandoned_runs(db)
         runs = db.query(StockBriefRun).filter(StockBriefRun.status == "submitted").all()
         if not runs:
             return out
@@ -909,7 +1166,29 @@ def job_collect() -> Dict[str, Any]:
         res = {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
     if res.get("runs"):
         logger.info("stock brief collect: %s", res)
+    res["catch_up"] = _catch_up()
     return res
+
+
+def _catch_up() -> Optional[Dict[str, Any]]:
+    """The 22:30 UTC submit is lost when the process is down or killed during it.
+    The 15-minute collect tick (a leader-guarded job, one at a time) runs the submit
+    once more when tonight has no run past "building" yet; see catchup_due."""
+    try:
+        db = _session()
+        try:
+            due, why = catchup_due(db)
+        finally:
+            db.close()
+        if not due:
+            return None
+        logger.warning("stock briefs: catch-up submit (%s)", why)
+        res = _run_async(submit_nightly())
+        logger.info("stock brief catch-up: %s", res)
+        return res
+    except Exception as e:  # noqa: BLE001
+        logger.warning("stock brief catch-up failed: %s", e)
+        return {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
 
 
 def schedule(sched) -> None:
@@ -993,7 +1272,8 @@ def admin_status(db, limit: int = 14) -> Dict[str, Any]:
         "runs": [{"id": r.id, "status": r.status, "batch_id": r.batch_id, "model": r.model,
                   "budget_usd": r.budget_usd, "reserved_usd": r.reserved_usd, "cost_usd": r.cost_usd,
                   "considered": r.symbols_considered, "submitted": r.submitted, "unchanged": r.unchanged,
-                  "published": r.published, "rejected": r.rejected, "errored": r.errored, "note": r.note,
+                  "published": r.published, "rejected": r.rejected, "errored": r.errored,
+                  "note": note_text(r.note), "skip_reasons": skip_reasons(r.note),
                   "started_at": r.started_at.isoformat() if r.started_at else None,
                   "finished_at": r.finished_at.isoformat() if r.finished_at else None} for r in runs],
     }
