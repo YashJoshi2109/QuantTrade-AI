@@ -14,6 +14,7 @@ import { StockScrubPrice, StockScrubScope } from './StockScrub'
 import { TransitionLink } from '@/components/motion/RouteTransition'
 import StockBrief from './StockBrief'
 import type { StockBrief as Brief } from '@/lib/stockBrief'
+import type { StockInsights } from '@/lib/stockInsights'
 
 interface Props {
   facts: StockFacts
@@ -26,6 +27,7 @@ interface Props {
   /** stored nightly AI summary; null renders the honest empty state */
   brief?: Brief | null
   briefEmptyText?: string
+  briefInsights?: StockInsights | null
 }
 
 const card = 'rs-card p-4 md:p-6'
@@ -47,7 +49,7 @@ function changeClass(v: number | null): string {
   return v > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
 }
 
-export default function StockPageView({ facts: f, sections, faq, bars, peers, etfs, fetchedAt, brief = null, briefEmptyText }: Props) {
+export default function StockPageView({ facts: f, sections, faq, bars, peers, etfs, fetchedAt, brief = null, briefEmptyText, briefInsights = null }: Props) {
   const T = f.symbol
   const asOf = formatEt(f.asOf) ?? formatDate(f.sessionDate)
   const stats: Array<[string, string | null, string?]> = [
@@ -139,7 +141,7 @@ export default function StockPageView({ facts: f, sections, faq, bars, peers, et
       </StockScrubScope>
 
       {/* AI summary (server-rendered, cited) */}
-      <StockBrief symbol={T} brief={brief} emptyText={briefEmptyText} context="stocks" />
+      <StockBrief symbol={T} brief={brief} emptyText={briefEmptyText} insights={briefInsights} context="stocks" />
 
       {/* Key stats */}
       <section aria-labelledby="stats" className={card}>

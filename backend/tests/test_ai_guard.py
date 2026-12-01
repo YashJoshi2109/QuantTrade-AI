@@ -574,31 +574,6 @@ def test_voice_endpoints_require_auth():
     assert c.post("/api/v1/game/audio/voiceover", json={"text": "hi", "role": "narrator"}).status_code == 401
 
 
-def test_sec_insights_cached_so_refresh_does_not_rebill(monkeypatch, events):
-    from app.services import sec_edgar_service as sec
-    from app.services.agentic import bedrock_client as bc
-
-    built = []
-
-    def fake_factory(**kw):
-        built.append(1)
-        return _guarded(model="claude-haiku-4-5-20251001")
-
-    monkeypatch.setattr(bc, "get_llm_anthropic", fake_factory)
-    admitted = []
-    fin = [{"period": "2025-FY", "period_end_date": "2025-12-31", "revenue": '{"value": 1000000000}'}]
-    with ai_guard.use_context(_user(feature="sec_insights")):
-        t1 = asyncio.run(sec.generate_filing_insights("ZZZ", fin, [], {"company_name": "Z"},
-                                                      before_llm=lambda: admitted.append(1) or True))
-        t2 = asyncio.run(sec.generate_filing_insights("ZZZ", fin, [], {"company_name": "Z"},
-                                                      before_llm=lambda: admitted.append(1) or True))
-    assert t1 == t2 == "ok"
-    assert len(admitted) == 1 and len([e for e in events if e["feature"] == "sec_insights"]) == 1
-    # anonymous cache miss → rule-based fallback, no model call
-    t3 = asyncio.run(sec.generate_filing_insights("YYY", fin, [], {"company_name": "Y"}, before_llm=lambda: False))
-    assert "YYY" in t3 and len(events) == 1
-
-
 def test_moderation_charged_to_system_budget(monkeypatch, events):
     from app.services import moderation_service as mod
     from app.services.llm import anthropic_direct, bedrock

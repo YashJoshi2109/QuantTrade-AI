@@ -16,11 +16,12 @@ const SIGNAL_COLORS = {
   STRONG_SELL: '#FF3366',
 } as const
 
-type SignalLevel = 'Bullish' | 'Buy' | 'Neutral' | 'Sell' | 'Bearish'
+/** Descriptive tallies of rule results, never a recommendation. */
+type SignalLevel = 'Mostly positive' | 'Leaning positive' | 'Mixed' | 'Leaning negative' | 'Mostly negative'
 
 interface SignalResult {
   label: SignalLevel
-  /** -1 (Bearish) → 0 (Neutral) → +1 (Bullish) */
+  /** -1 (mostly negative) → 0 (mixed) → +1 (mostly positive) */
   value: number
   color: string
 }
@@ -28,11 +29,11 @@ interface SignalResult {
 /* ────────────────── Signal computation ────────────────── */
 
 function classifyValue(val: number): SignalResult {
-  if (val >= 0.5) return { label: 'Bullish', value: val, color: SIGNAL_COLORS.STRONG_BUY }
-  if (val >= 0.1) return { label: 'Buy', value: val, color: SIGNAL_COLORS.BUY }
-  if (val > -0.1) return { label: 'Neutral', value: val, color: SIGNAL_COLORS.NEUTRAL }
-  if (val > -0.5) return { label: 'Sell', value: val, color: SIGNAL_COLORS.SELL }
-  return { label: 'Bearish', value: val, color: SIGNAL_COLORS.STRONG_SELL }
+  if (val >= 0.5) return { label: 'Mostly positive', value: val, color: SIGNAL_COLORS.STRONG_BUY }
+  if (val >= 0.1) return { label: 'Leaning positive', value: val, color: SIGNAL_COLORS.BUY }
+  if (val > -0.1) return { label: 'Mixed', value: val, color: SIGNAL_COLORS.NEUTRAL }
+  if (val > -0.5) return { label: 'Leaning negative', value: val, color: SIGNAL_COLORS.SELL }
+  return { label: 'Mostly negative', value: val, color: SIGNAL_COLORS.STRONG_SELL }
 }
 
 function computeMovingAverages(
@@ -149,7 +150,7 @@ function Gauge({ signal, title, subtitle, delay = 0 }: GaugeProps) {
           gradientColors={gradient}
           valueColor={signal.color}
           centerLabel={signal.label}
-          bottomLabel={`bias ${biasScore >= 0 ? '+' : ''}${biasScore}`}
+          bottomLabel={`score ${biasScore >= 0 ? '+' : ''}${biasScore}`}
         />
       </div>
     </div>
@@ -160,11 +161,11 @@ function Gauge({ signal, title, subtitle, delay = 0 }: GaugeProps) {
 
 function ZoneLabels() {
   const labels: { text: string; color: string }[] = [
-    { text: 'Bearish', color: SIGNAL_COLORS.STRONG_SELL },
-    { text: 'Sell', color: SIGNAL_COLORS.SELL },
-    { text: 'Neutral', color: SIGNAL_COLORS.NEUTRAL },
-    { text: 'Buy', color: SIGNAL_COLORS.BUY },
-    { text: 'Bullish', color: SIGNAL_COLORS.STRONG_BUY },
+    { text: 'Mostly negative', color: SIGNAL_COLORS.STRONG_SELL },
+    { text: 'Leaning negative', color: SIGNAL_COLORS.SELL },
+    { text: 'Mixed', color: SIGNAL_COLORS.NEUTRAL },
+    { text: 'Leaning positive', color: SIGNAL_COLORS.BUY },
+    { text: 'Mostly positive', color: SIGNAL_COLORS.STRONG_BUY },
   ]
 
   return (
@@ -271,7 +272,7 @@ export default function TechnicalAnalysisGauge({
               Technical analysis
             </h3>
             <p className="text-[11px] text-fg-muted mt-1 max-w-md leading-relaxed">
-              Gauges blend RSI, MACD, Bollinger position, and SMA alignment into a single readable bias.
+              Gauges tally RSI, MACD, Bollinger position and SMA alignment rules. Rules-based indicators. Informational only, not investment advice.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -297,7 +298,7 @@ export default function TechnicalAnalysisGauge({
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-fg-muted">
                 <Radio className="w-3.5 h-3.5 text-fg-muted" aria-hidden />
-                Composite signal
+                Composite of rule results
               </div>
               <div
                 className="text-xl sm:text-2xl font-black tracking-tight"
@@ -306,7 +307,7 @@ export default function TechnicalAnalysisGauge({
                   textShadow: `0 0 28px ${summary.color}33`,
                 }}
               >
-                {summary.label}
+                {summary.label === 'Mixed' ? 'Mixed signals' : `${summary.label} signals`}
               </div>
             </div>
             <p className="text-[11px] text-fg-muted mt-2 leading-snug border-t border-line-subtle/40 pt-2">
@@ -327,6 +328,7 @@ export default function TechnicalAnalysisGauge({
         </div>
 
         <ZoneLabels />
+        <p className="text-center text-[11px] text-fg-muted">Rules-based indicators. Informational only, not investment advice.</p>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <SignalCounts indicators={indData} price={price} type="oscillators" />
@@ -414,7 +416,7 @@ function SignalCounts({ indicators, price, type }: SignalCountsProps) {
   }, [indicators, price, type])
 
   const typeLabel =
-    type === 'oscillators' ? 'Oscillator votes' : type === 'ma' ? 'MA alignment' : 'Mixed tally'
+    type === 'oscillators' ? 'Oscillator votes' : type === 'ma' ? 'MA alignment' : 'Combined tally'
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -424,7 +426,7 @@ function SignalCounts({ indicators, price, type }: SignalCountsProps) {
       <div className="flex items-center justify-center gap-2 sm:gap-3 bg-surface-raised/35 p-2.5 rounded-xl border border-line-subtle/45 backdrop-blur-sm shadow-inner">
         <div className="flex flex-col items-center min-w-[36px] gap-0.5">
           <TrendingDown className="w-3.5 h-3.5 text-[#FF3366]/80" aria-hidden />
-          <span className="text-[9px] text-fg-muted font-medium">Sell</span>
+          <span className="text-[9px] text-fg-muted font-medium">Negative</span>
           <span className="text-[#FF3366] font-extrabold text-sm tabular-nums drop-shadow-[0_0_5px_rgba(255,51,102,0.35)]">
             {counts.sell}
           </span>
@@ -436,7 +438,7 @@ function SignalCounts({ indicators, price, type }: SignalCountsProps) {
         </div>
         <div className="flex flex-col items-center min-w-[36px] gap-0.5">
           <TrendingUp className="w-3.5 h-3.5 text-[#00FF88]/80" aria-hidden />
-          <span className="text-[9px] text-fg-muted font-medium">Buy</span>
+          <span className="text-[9px] text-fg-muted font-medium">Positive</span>
           <span className="text-[#00FF88] font-extrabold text-sm tabular-nums drop-shadow-[0_0_5px_rgba(0,255,136,0.35)]">
             {counts.buy}
           </span>
