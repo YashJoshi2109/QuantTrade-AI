@@ -94,7 +94,7 @@ def udb():
     from app.services.linked import models as m
 
     eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    Base.metadata.create_all(bind=eng, tables=[m.ProviderSlot.__table__, m.LinkedUserBudget.__table__])
+    Base.metadata.create_all(bind=eng, tables=[m.ProviderSlot.__table__, m.LinkedUserBudget.__table__, m.LinkedAccessGrant.__table__])
     s = sessionmaker(bind=eng)()
     yield s
     s.close()

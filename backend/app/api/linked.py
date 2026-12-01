@@ -24,11 +24,12 @@ from app.api.auth import is_admin_user, require_auth
 from app.middleware.rate_limit import client_ip
 from app.config import settings
 from app.db.database import get_db
-from app.services.linked import crypto
+from app.services.linked import access, crypto
 from app.services.linked.catalog import (
     BROKERS, OTHER_SLUG, broker_for_institution, catalog_institution_id, get_broker, route_broker,
 )
 from app.services.linked.delete import record_pending_removal, remove_connection
+from app.services.linked.events import record_event
 from app.services.linked.models import (
     LinkConsent, LinkedAccount, LinkedConnection, LinkedHolding, LinkedTransaction,
 )
@@ -99,24 +100,19 @@ def _already_linked(institution_name: str | None) -> HTTPException:
 
 
 def _beta_user_ids() -> set[int]:
-    return {int(p) for p in settings.LINKED_BETA_USER_IDS.split(",") if p.strip().isascii() and p.strip().isdigit()}
+    return access.env_user_ids()
 
 
-def _may_create_links(user) -> bool:
-    """Production is a closed beta: listed users, or admins when the list is empty.
+def _may_create_links(user, db: Session) -> bool:
+    """Who may start a NEW connection in production; see services/linked/access.py.
 
     Applies to new links only; existing connections keep working for everyone.
     """
-    if settings.PLAID_ENV != "production":
-        return True
-    allowed = _beta_user_ids()
-    if allowed:
-        return user.id in allowed
-    return is_admin_user(user)
+    return access.may_create_links(db, user, is_admin_user(user))
 
 
-def _require_beta(user) -> None:
-    if not _may_create_links(user):
+def _require_beta(user, db: Session) -> None:
+    if not _may_create_links(user, db):
         raise _err(403, "beta_only",
                    "Brokerage connections are in a limited beta. Your account does not have access yet.")
 
@@ -387,7 +383,7 @@ def _linked_broker(provider: str, institution_id: str | None, broker_slug: str |
 
 @router.get("/brokers", response_model=list[BrokerOut])
 def list_brokers(user=Depends(require_auth), db: Session = Depends(get_db)):
-    if not _may_create_links(user):
+    if not _may_create_links(user, db):
         return [BrokerOut(slug=b.slug, name=b.name, provider=None, status="waitlist") for b in BROKERS]
     left = _all_slots_left(db)
     linked: dict[str, str] = {}
@@ -458,7 +454,7 @@ async def create_link(
     if body.connection_id is not None:
         limit_key, limit = f"linked:rl:relink:{body.connection_id}", RELINK_LIMIT
     else:
-        _require_beta(user)
+        _require_beta(user, db)
         limit_key, limit = f"linked:rl:link:{user.id}", NEW_LINK_LIMIT
     # Every refusal (ownership, routing, consent, duplicate, user limit) happens
     # first; only a request that will ask the provider for a link is counted.
@@ -572,7 +568,7 @@ async def plaid_exchange(
     db: Session = Depends(get_db),
     plaid: PlaidProvider = Depends(get_plaid_provider),
 ):
-    _require_beta(user)
+    _require_beta(user, db)
     await run_in_threadpool(_exchange_precheck, body, user.id, db)
     # Charged only now, so refused requests (duplicate, consent, limits) never
     # lock a user out: only attempts that go on to reserve a slot and call Plaid count.
@@ -747,6 +743,8 @@ def _exchange(body: ExchangeIn, user_id: int, db: Session, plaid) -> str:
         conn.institution_name = institution_name
         conn.broker_slug = linked_broker.slug if linked_broker else OTHER_SLUG
         conn.status = "active"
+        record_event(db, "connected", user_id=user_id, connection_id=placeholder_id, provider="plaid",
+                     institution_name=institution_name)
         db.commit()
         return placeholder_id
     except HTTPException:
@@ -803,7 +801,7 @@ def snaptrade_complete(
         background.add_task(_background_sync, existing.id, snaptrade)
         return ExchangeOut(connection_id=existing.id)
 
-    _require_beta(user)  # a new connection; reconnects above stay open to everyone
+    _require_beta(user, db)  # a new connection; reconnects above stay open to everyone
     same_broker = db.execute(
         select(LinkedConnection.id).where(
             LinkedConnection.user_id == user.id,
@@ -829,6 +827,8 @@ def snaptrade_complete(
         db.add(conn)
         db.flush()
         connection_id = conn.id
+        record_event(db, "connected", user_id=user.id, connection_id=connection_id, provider="snaptrade",
+                     institution_name=broker.name)
         db.commit()
     except SlotsFullError:
         db.rollback()

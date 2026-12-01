@@ -173,3 +173,44 @@ class LinkedPendingRemoval(Base):
     attempts = Column(Integer, nullable=False, default=0)
     last_error_code = Column(String(100))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class LinkedSetting(Base):
+    """Small key/value operator settings (today: ``access_mode``). Never holds secrets."""
+    __tablename__ = "linked_settings"
+
+    key = Column(String(50), primary_key=True)
+    value = Column(String(100), nullable=False)
+    updated_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class LinkedAccessGrant(Base):
+    """An admin-granted right to create new connections, plus an optional lifetime cap.
+
+    ``limit_override`` (1 to 5) replaces ``PLAID_USER_ITEM_LIMIT`` for this user.
+    It only changes the cap; the user's counter is never touched by it.
+    """
+    __tablename__ = "linked_access_grants"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    granted_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    granted_at = Column(DateTime(timezone=True), server_default=func.now())
+    note = Column(String(200))
+    limit_override = Column(Integer)
+
+
+class LinkedEvent(Base):
+    """Append-only lifecycle and admin trail. No credentials, tokens or portfolio data."""
+    __tablename__ = "linked_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+    event_type = Column(String(40), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    actor_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    # No foreign key: the row outlives the connection it describes.
+    connection_id = Column(String(36))
+    provider = Column(String(20))
+    institution_name = Column(String(255))
+    detail = Column(String(100))
