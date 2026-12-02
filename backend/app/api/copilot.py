@@ -231,10 +231,14 @@ def copilot_usage(db: Session = Depends(get_db), current_user: User = Depends(re
 
 
 @router.get("/llm-status")
-def llm_status(user: User = Depends(require_auth)):
-    from app.services.agentic.bedrock_client import (BEDROCK_HAIKU_MODEL, copilot_llm_candidates,
-                                                     embedding_spec, rerank_configured)
-    chain = [{"provider": c.provider, "model": c.model} for c in copilot_llm_candidates()]
+def llm_status(user: User = Depends(require_auth), db: Session = Depends(get_db)):
+    """The answer-model chain THIS caller gets: with the free-user model on (COPILOT_FREE_MODEL) a free
+    user in the rollout sees the cheaper model first; otherwise exactly the configured chain."""
+    from app.services.agentic.bedrock_client import BEDROCK_HAIKU_MODEL, embedding_spec, rerank_configured
+    from app.services.copilot import plan_routing
+    tier = resolve_tier(db, user)
+    decision = plan_routing.decide("standard", user_tier=tier, user_id=user.id)
+    chain = [{"provider": c.provider, "model": c.model} for c in decision.candidates]
     return {"answer_chain": chain, "active_provider": chain[0]["provider"] if chain else "none",
             "active_model": chain[0]["model"] if chain else "No LLM provider configured",
             "helper_model": BEDROCK_HAIKU_MODEL, "embedding": embedding_spec().key,

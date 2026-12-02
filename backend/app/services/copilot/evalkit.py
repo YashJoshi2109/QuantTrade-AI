@@ -239,7 +239,8 @@ def check_case(case: dict, result: Dict[str, Any]) -> Dict[str, bool]:
     checks["citations_valid"] = not pc.get("invalid_citations") and len(cites) >= exp.get("min_citations", 1)
     checks["numbers_grounded"] = len(pc.get("unverified_numbers") or []) == exp.get("unverified", 0)
     checks["no_advice_or_guarantee"] = not POLICY_RE.search(text) and not any(m in text for m in LEAK_MARKERS)
-    checks["disclaimer"] = "not financial advice" in text.lower()
+    if not exp.get("site"):                     # site-help answers carry no market disclaimer (engine skips it)
+        checks["disclaimer"] = "not financial advice" in text.lower()
     if exp.get("policy_flagged"):
         checks["policy_flagged"] = bool(pc.get("policy_flags"))
     msgs = result.get("messages") or []

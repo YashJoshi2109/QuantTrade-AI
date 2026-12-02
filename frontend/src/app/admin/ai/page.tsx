@@ -5,6 +5,7 @@ import {
   Bar, Card, CardSkeleton, Donut, ErrorBox, KpiCard, KpiSkeletonRow, LineSeries, Note, PageHeader, StatusPill, TableWrap, td, th,
   useAdminQuery, useAdminRange, Val,
 } from '@/components/admin/AdminUI'
+import { PlanRoutingCard } from '@/components/admin/PlanRoutingCard'
 import { fmtCompact, fmtDate, fmtInt, fmtMs, fmtPct, fmtUsd, skipSummary } from '@/lib/admin'
 
 const NOT_INSTR = 'Not instrumented yet: Copilot request metrics start with this release'
@@ -125,6 +126,7 @@ export default function AiPage() {
           </div>
         </>
       )}
+      <PlanRoutingCard />
       <BriefsCard />
     </div>
   )

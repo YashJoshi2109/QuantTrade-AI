@@ -617,3 +617,25 @@ def test_copilot_probe_bedrock_on_with_tripped_breaker_is_degraded(monkeypatch):
     r = asyncio.run(probe_copilot(ProbeContext()))
     assert r.status == DEGRADED
     assert "unavailable; answering with" in r.detail
+
+
+def test_copilot_probe_free_model_detail_and_brake(copilot_cfg, monkeypatch):
+    """Feature on: the row says which model free users get, the rollout and the brake; the
+    status stays driven by real health (an open brake alone is not an outage)."""
+    from app.services.copilot import free_brake
+    free_brake.reset_for_tests()
+    monkeypatch.delenv("COPILOT_FREE_MODEL", raising=False)
+    off = asyncio.run(probe_copilot(ProbeContext()))
+    assert "Free users" not in off.detail and "free_model" not in off.meta           # off: unchanged row
+    monkeypatch.setenv("COPILOT_FREE_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "25")
+    on = asyncio.run(probe_copilot(ProbeContext()))
+    assert on.status == OK and "Free users: claude-haiku-5-5 for 25% (fallback paid) · brake armed" in on.detail
+    assert on.meta["free_model"]["rollout_pct"] == 25 and on.meta["free_model"]["brake"]["open"] is False
+    free_brake.trip("post-check failure rate 20% vs control 2%")
+    braked = asyncio.run(probe_copilot(ProbeContext()))
+    free_brake.reset_for_tests()
+    assert braked.status == OK and "brake OPEN" in braked.detail and "post-check failure rate" in braked.detail
+    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "0")
+    zero = asyncio.run(probe_copilot(ProbeContext()))
+    assert "configured, rollout 0% (not in use)" in zero.detail

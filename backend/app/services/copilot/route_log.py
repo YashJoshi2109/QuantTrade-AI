@@ -13,7 +13,8 @@ from typing import Any, Callable, Dict, Optional
 logger = logging.getLogger(__name__)
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="copilot-route-log")
 FIELDS = ("user_id", "conversation_id", "request_id", "lane", "tier", "model", "provider", "reason", "latency_ms",
-          "input_tokens", "output_tokens", "cost_usd", "postcheck_ok", "cache_status", "refusal", "error")
+          "input_tokens", "output_tokens", "cost_usd", "postcheck_ok", "cache_status", "refusal", "error",
+          "plan_bucket", "fallback_used")
 
 
 def _default_sink(event: Dict[str, Any]) -> None:
@@ -69,6 +70,9 @@ def build_event(route, trace: Dict[str, Any], *, model: Optional[str] = None, pr
         "latency_ms": (trace.get("stages_ms") or {}).get("total"),
         "input_tokens": tin, "output_tokens": tout, "cost_usd": cost, "postcheck_ok": postcheck_ok,
         "cache_status": cache_status, "refusal": refusal, "error": (error or None) and str(error)[:64],
+        # plan-aware routing (copilot/plan_routing.py): paid | free_model | free_control, None when not routed by plan
+        "plan_bucket": trace.get("plan_bucket"),
+        "fallback_used": bool(trace["fallback"]) if trace.get("plan_bucket") else None,
     }
     return {k: ev[k] for k in FIELDS}
 

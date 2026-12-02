@@ -30,7 +30,34 @@ class CopilotRouteEvent(Base):
     cache_status = Column(String(16), nullable=False, default="none")   # none | hit | miss (answer cache)
     refusal = Column(String(32), nullable=True)
     error = Column(String(64), nullable=True)
+    # plan-aware routing: paid | free_model | free_control (NULL = not routed by plan: eval / system / older rows)
+    plan_bucket = Column(String(16), nullable=True)
+    fallback_used = Column(Boolean, nullable=True)       # answered by a model other than the chain's first
 
     __table_args__ = (
         Index("ix_copilot_route_events_ts_lane", "ts", "lane"),
     )
+
+
+NEW_COLUMNS = (("plan_bucket", "VARCHAR(16)"), ("fallback_used", "BOOLEAN"))
+
+
+def ensure_copilot_route_event_columns(engine) -> list:
+    """Idempotently add the columns introduced after the table was first created
+    (create_all never alters an existing table).  Called on startup (app.main)."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    if not insp.has_table(CopilotRouteEvent.__tablename__):
+        return []
+    have = {c["name"] for c in insp.get_columns(CopilotRouteEvent.__tablename__)}
+    added = []
+    for name, ddl_type in NEW_COLUMNS:
+        if name in have:
+            continue
+        ddl = f"ALTER TABLE {CopilotRouteEvent.__tablename__} ADD COLUMN "
+        ddl += f"IF NOT EXISTS {name} {ddl_type}" if engine.dialect.name == "postgresql" else f"{name} {ddl_type}"
+        with engine.begin() as conn:
+            conn.execute(text(ddl))
+        added.append(name)
+    return added

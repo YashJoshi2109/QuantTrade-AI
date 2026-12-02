@@ -103,7 +103,7 @@ ROUTE_CASES = [
     ("POST", "/users/2/unsuspend", REASON), ("POST", "/users/2/ai-quota", {**REASON, "reset_today": True}),
     ("POST", "/users/2/plan", {**REASON, "plan": "pro"}),
     ("POST", "/users/2/conversations/c1/view", REASON),
-    ("GET", "/ai", None), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
+    ("GET", "/ai", None), ("GET", "/ai/plan-routing", None), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
     ("GET", "/activity", None), ("GET", "/data/tables", None), ("GET", "/data/tables/users", None),
     ("GET", "/data/freshness", None), ("GET", "/data/statements", None), ("GET", "/data/quotes", None), ("GET", "/data/verification", None), ("GET", "/audit", None), ("GET", "/security", None),
     ("GET", "/jobs", None), ("POST", "/jobs/run", {**REASON, "job": "not_a_job"}),
@@ -512,3 +512,56 @@ def test_traffic_with_mocked_google(client, monkeypatch):
     _call(client, "GET", "/traffic/ga4?range=7d", None, client.admin)
     assert len(calls) == n  # cached
     admin_traffic.set_transport(None)
+
+
+# ── plan-aware Copilot routing: 24 h table per plan bucket and model + brake ──
+def _route_event(s, **kw):
+    from app.models.copilot_route_event import CopilotRouteEvent
+    base = dict(lane="analysis", tier="standard", input_tokens=10, output_tokens=5, cache_status="none")
+    s.add(CopilotRouteEvent(**{**base, **kw}))
+
+
+def test_plan_routing_summary_groups_by_bucket_and_model(client, SL, monkeypatch):
+    from app.services.copilot import free_brake
+    free_brake.reset_for_tests()
+    monkeypatch.setenv("COPILOT_FREE_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "25")
+    now = datetime.now(timezone.utc)
+    s = SL()
+    for i in range(4):
+        _route_event(s, plan_bucket="free_model", model="claude-haiku-5-5", postcheck_ok=i != 0, latency_ms=1000 + i * 100,
+                     fallback_used=i == 3, cost_usd=0.002, ts=now - timedelta(hours=1))
+    for i in range(2):
+        _route_event(s, plan_bucket="paid", model="claude-sonnet-5", postcheck_ok=True, latency_ms=3000,
+                     fallback_used=False, cost_usd=0.03, ts=now - timedelta(hours=2))
+    _route_event(s, plan_bucket="free_control", model="claude-sonnet-5", postcheck_ok=True, latency_ms=2500,
+                 fallback_used=False, cost_usd=0.03, ts=now - timedelta(hours=3))
+    _route_event(s, plan_bucket="free_model", model="claude-haiku-5-5", postcheck_ok=True, latency_ms=900,
+                 fallback_used=False, cost_usd=0.002, ts=now - timedelta(hours=30))          # outside 24 h
+    _route_event(s, plan_bucket=None, model="claude-sonnet-5", postcheck_ok=True, ts=now)       # not routed by plan
+    _route_event(s, plan_bucket="paid", model=None, ts=now)                                      # canned: no model
+    s.commit()
+    s.close()
+    r = client.get("/api/v1/admin/ai/plan-routing", headers=client.admin)
+    assert r.status_code == 200
+    j = r.json()
+    by = {(g["bucket"], g["model"]): g for g in j["groups"]}
+    assert set(by) == {("paid", "claude-sonnet-5"), ("free_model", "claude-haiku-5-5"), ("free_control", "claude-sonnet-5")}
+    f = by[("free_model", "claude-haiku-5-5")]
+    assert f["answers"] == 4 and f["postcheck_pass_rate"] == 0.75 and f["fallbacks"] == 1
+    assert f["median_latency_ms"] == 1200 and f["est_cost_usd"] == 0.008 and f["est_cost_per_answer_usd"] == 0.002
+    assert by[("paid", "claude-sonnet-5")]["answers"] == 2
+    assert [g["bucket"] for g in j["groups"]] == ["paid", "free_model", "free_control"]
+    assert j["feature"] == {"on": True, "model": "claude-haiku-5-5", "rollout_pct": 25, "fallback": "paid"}
+    assert j["brake"]["open"] is False and j["window_hours"] == 24
+    assert client.get("/api/v1/admin/ai/plan-routing", headers=client.user).status_code in (401, 403, 404)
+
+
+def test_plan_routing_summary_shows_the_brake(client, monkeypatch):
+    from app.services.copilot import free_brake
+    free_brake.reset_for_tests()
+    free_brake.trip("test: gap too wide")
+    j = client.get("/api/v1/admin/ai/plan-routing", headers=client.admin).json()
+    free_brake.reset_for_tests()
+    assert j["brake"]["open"] is True and "gap too wide" in j["brake"]["reason"] and j["brake"]["seconds_left"] > 1700
+    assert j["groups"] == [] and j["feature"]["on"] is False

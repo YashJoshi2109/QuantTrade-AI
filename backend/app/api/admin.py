@@ -340,6 +340,12 @@ def ai_observability(range: RangeKey = "7d", db: Session = Depends(get_db)):
             "telemetry": svc.copilot_telemetry_block(db, w)}
 
 
+@router.get("/ai/plan-routing")
+def ai_plan_routing(db: Session = Depends(get_db)):
+    """Free-model rollout: answers, post-check pass rate, median latency, fallbacks and cost per plan bucket and model (24 h) + brake state."""
+    return svc.copilot_plan_routing_block(db)
+
+
 @router.get("/ai/briefs")
 def ai_stock_briefs(db: Session = Depends(get_db)):
     """Nightly AI stock brief job: config, recent batch runs, cost, reject reasons."""

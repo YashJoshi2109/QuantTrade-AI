@@ -444,6 +444,58 @@ def copilot_telemetry_block(db: Session, w: Window) -> Dict[str, Any]:
     return _safe(db, compute, {"instrumented": False, "requests": 0})
 
 
+PLAN_ROUTING_WINDOW = timedelta(hours=24)
+
+
+def copilot_plan_routing_block(db: Session, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Last 24 hours of answers per plan bucket (paid | free_model | free_control) and
+    model, from copilot_route_events: answers, post-check pass rate, median
+    latency, fallbacks, estimated cost, plus the free-model settings and the
+    brake.  Rows older than the plan_bucket column (NULL bucket) are not shown."""
+    from app.models.copilot_route_event import CopilotRouteEvent as E
+    from app.services.copilot import free_brake, plan_routing as pr
+
+    now = now or datetime.now(timezone.utc)
+    since = now - PLAN_ROUTING_WINDOW
+
+    def compute():
+        rows = (db.query(E.plan_bucket, E.model, E.postcheck_ok, E.latency_ms, E.fallback_used, E.cost_usd, E.error)
+                .filter(E.ts >= since, E.plan_bucket.isnot(None), E.model.isnot(None))
+                .limit(100_000).all())
+        groups: Dict[Tuple[str, str], List[Any]] = defaultdict(list)
+        for r in rows:
+            groups[(r.plan_bucket, r.model)].append(r)
+        out = []
+        for (bucket, model), rs in groups.items():
+            checked = [r for r in rs if r.postcheck_ok is not None]
+            lat = sorted(r.latency_ms for r in rs if r.latency_ms is not None)
+            costs = [r.cost_usd for r in rs if r.cost_usd is not None]
+            out.append({
+                "bucket": bucket, "model": model, "answers": len(rs),
+                "postcheck_pass_rate": round(sum(1 for r in checked if r.postcheck_ok) / len(checked), 4) if checked else None,
+                "median_latency_ms": int(lat[len(lat) // 2]) if lat else None,
+                "fallbacks": sum(1 for r in rs if r.fallback_used),
+                "errors": sum(1 for r in rs if r.error),
+                "est_cost_usd": round(sum(costs), 6) if costs else None,
+                "est_cost_per_answer_usd": round(sum(costs) / len(costs), 6) if costs else None,
+            })
+        order = {pr.PAID: 0, pr.FREE_MODEL: 1, pr.PAID_CHAIN_FREE_USER: 2}
+        out.sort(key=lambda g: (order.get(g["bucket"], 9), -g["answers"]))
+        return out
+
+    groups = _safe(db, compute, None)
+    try:
+        brake = free_brake.state()
+        stats = free_brake.stats()
+    except Exception:  # noqa: BLE001
+        brake, stats = {"open": False}, {}
+    return {"window_hours": 24, "groups": groups if groups is not None else [],
+            "available": groups is not None,
+            "feature": {"on": pr.feature_on(), "model": pr.free_model() or None, "rollout_pct": pr.rollout_pct(),
+                        "fallback": pr.fallback_mode()},
+            "brake": brake, "brake_window": stats}
+
+
 # ── Revenue ──────────────────────────────────────────────────────────────────
 
 _price_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}

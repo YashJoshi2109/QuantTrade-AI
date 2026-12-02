@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
 
 from app.db import database
-from app.services.copilot import composer, linked_tools, planner, route_log, router as copilot_router, site_kb, site_tools
+from app.services.copilot import (composer, free_brake, linked_tools, plan_routing, planner, route_log,
+                                  router as copilot_router, site_kb, site_tools)
 from app.services.copilot import actions as ui_actions
 from app.services.copilot.context_pack import build_pack
 from app.services.copilot.memory import ConversationMemory, InMemoryStore
@@ -98,7 +99,8 @@ class LLMHandle:
 
 
 def default_llm_chain(deep: bool = False, tier: Optional[str] = None, is_eval: bool = False,
-                      model_tier: Optional[str] = None) -> List[LLMHandle]:
+                      model_tier: Optional[str] = None, user_id: Optional[int] = None,
+                      decision: Optional[plan_routing.ChainDecision] = None) -> List[LLMHandle]:
     """Configured provider chain for a router model tier (fast = Haiku first,
     standard = the answer chain, deep = copilot_deep_candidates(): COPILOT_MODEL_DEEP
     first when set and the user tier may use it, pro / admin / eval).  Deep
@@ -107,7 +109,9 @@ def default_llm_chain(deep: bool = False, tier: Optional[str] = None, is_eval: b
     from app.services.agentic.bedrock_client import build_copilot_llm
     if model_tier is None:
         model_tier = "deep" if deep else "standard"
-    cands = copilot_router.tier_candidates(model_tier, user_tier=tier, is_eval=is_eval)
+    if decision is None:
+        decision = plan_routing.decide(model_tier, user_tier=tier, user_id=user_id, is_eval=is_eval)
+    cands = decision.candidates
     return [LLMHandle(c.provider, c.model, (lambda c=c: build_copilot_llm(c, deep=deep)))
             for c in cands]
 
@@ -203,12 +207,24 @@ class CopilotEngine:
         self.account_loader = account_loader
         self.route_classifier = route_classifier
         self.last_route: Optional[copilot_router.Route] = None
+        self.last_registry: Optional[FactRegistry] = None
 
     # ── helpers ──────────────────────────────────────────────────────────────
     def _finish(self, trace: Trace, route: Optional[copilot_router.Route], **log: Any) -> Dict[str, Any]:
         """Finish the trace and write the route decision (copilot_route_events)."""
+        bucket = trace.data.get("plan_bucket")
+        if bucket:
+            model, head = log.get("model"), trace.data.get("chain_head")
+            trace.set(answered_by=model, fallback=bool(model and head and model != head),
+                      postcheck_ok=log.get("postcheck_ok"))
         data = trace.finish()
         self.last_trace = data
+        if bucket and plan_routing.free_model():
+            err = data.get("error")
+            counted = err not in ("quota", "no_llm")
+            failover = bool(data.get("fallback")) and bucket == plan_routing.FREE_MODEL
+            free_brake.record(bucket, answered=bool(not err and log.get("model") and not failover),
+                              postcheck_ok=log.get("postcheck_ok"), error=bool(counted and (err or failover)))
         if route is not None:
             log.setdefault("error", data.get("error"))
             log.setdefault("refusal", data.get("refusal"))
@@ -352,6 +368,7 @@ class CopilotEngine:
         filings_q = req.message if NEEDS_FILINGS.search(req.message or "") else None
         packs: Dict[str, TickerContextPack] = {}
         registry = FactRegistry()
+        self.last_registry = registry
         site_blocks: List[str] = []
         site_actions: List[Dict[str, Any]] = []
         built: List[TickerContextPack] = []
@@ -472,8 +489,13 @@ class CopilotEngine:
         elif self.chain_factory is not None:
             chain = list(self.chain_factory(route.model_tier, deep))
         else:
-            chain = default_llm_chain(deep, tier=_ctx.tier if _ctx else None,
-                                      is_eval=bool(req.eval or (_ctx and _ctx.is_eval)), model_tier=route.model_tier)
+            is_eval_req = bool(req.eval or (_ctx and _ctx.is_eval))
+            decision = plan_routing.decide(route.model_tier or ("deep" if deep else "standard"),
+                                           user_tier=_ctx.tier if _ctx else None, user_id=req.user_id,
+                                           is_eval=is_eval_req)
+            chain = default_llm_chain(deep, tier=_ctx.tier if _ctx else None, is_eval=is_eval_req,
+                                      model_tier=route.model_tier, user_id=req.user_id, decision=decision)
+            trace.set(plan_bucket=decision.bucket, free_model=decision.free_model, free_brake_open=decision.braked)
         if not chain:
             llm_stats.stats.record(provider=None, model=None, ok=False, error="no LLM provider configured")
             top_id = next((fid for fid in registry.facts if fid.startswith("kb:")), None) if site else None
@@ -487,6 +509,7 @@ class CopilotEngine:
             yield "error", {"message": "No LLM provider is configured."}
             trace.set(error="no_llm"); self._finish(trace, route)
             return
+        trace.set(chain_head=chain[0].model)
         yield "route", route.event(chain[0].model)
 
         parts: List[str] = []

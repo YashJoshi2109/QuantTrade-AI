@@ -714,6 +714,24 @@ def _copilot_config(now: float) -> Dict[str, Any]:
     return _LLM_CFG
 
 
+def _free_model_note() -> tuple[Optional[str], Dict[str, Any]]:
+    """(detail sentence, meta) for the plan-aware free-user model; (None, {}) when
+    COPILOT_FREE_MODEL is unset (feature off: the row reads exactly as before)."""
+    from app.services.copilot import free_brake, plan_routing as pr
+    model = pr.free_model()
+    if not model:
+        return None, {}
+    pct = pr.rollout_pct()
+    brake = free_brake.state()
+    text = (f"Free users: {model} for {pct}% (fallback {pr.fallback_mode()})" if pct > 0
+            else f"Free users: {model} configured, rollout 0% (not in use)")
+    if pct > 0 and brake["open"]:
+        text += f" · brake OPEN {max(1, round(brake['seconds_left'] / 60))} min left ({brake['reason']})"
+    elif pct > 0:
+        text += " · brake armed"
+    return text, {"model": model, "rollout_pct": pct, "fallback": pr.fallback_mode(), "brake": brake}
+
+
 def synthetic_interval_s() -> float:
     return max(300.0, _env_float("COPILOT_SYNTHETIC_INTERVAL_S", 300.0))
 
@@ -808,6 +826,12 @@ async def probe_copilot(ctx: ProbeContext) -> ProbeResult:
         head += " · no Copilot traffic since the API started"
     if syn and syn["ok"]:
         head += f" · health check OK {fmt_age(now - syn['at'])} ago ({syn['latency_ms']} ms)"
+    try:
+        free_text, free_meta = _free_model_note()
+    except Exception:  # noqa: BLE001 - the note never changes the status or breaks the probe
+        free_text, free_meta = None, {}
+    if free_text:
+        head += " · " + free_text
     last_ok = s["last_ok_at"]
     lat = s["p50_ms"] if s["p50_ms"] is not None else (syn or {}).get("latency_ms")
     return ProbeResult(status, " · ".join([head] + notes), latency_ms=lat, last_ok_at=last_ok,
@@ -816,7 +840,8 @@ async def probe_copilot(ctx: ProbeContext) -> ProbeResult:
                              "p95_ms": s["p95_ms"], "first_token_p50_ms": s["first_token_p50_ms"],
                              "last_error": s["last_error"],
                              "synthetic": syn, "synthetic_enabled": synthetic_enabled(),
-                             "synthetic_interval_s": synthetic_interval_s()})
+                             "synthetic_interval_s": synthetic_interval_s(),
+                             **({"free_model": free_meta} if free_meta else {})})
 
 
 async def probe_llm_provider(ctx: ProbeContext) -> ProbeResult:

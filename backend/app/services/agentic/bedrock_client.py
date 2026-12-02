@@ -28,6 +28,9 @@ PREFER_OPENAI=1.  All ids are env-configurable:
                              tried FIRST for long multi-part questions from pro / admin users
                              and eval runs, then the normal chain)
   LLM_MAX_TOKENS_DEEP       (output cap for deep answers, default 6144)
+  COPILOT_FREE_MODEL / _ROLLOUT / _FALLBACK
+                            (plan-aware routing, default off: a cheaper direct-API model for free users;
+                             see app/services/copilot/plan_routing.py and docs/copilot-plan-tiers.md)
 
 Claude 5.5 family (claude-sonnet-5-5 / claude-opus-5-5 / claude-haiku-5-5; Bedrock
 profiles us.anthropic.claude-sonnet-5-5, us.anthropic.claude-opus-5-5): opt in with
@@ -246,6 +249,9 @@ def _timeout() -> int:
 _NO_SAMPLING = ("sonnet-5", "opus-5", "haiku-5", "fable-5", "mythos", "opus-4-7", "opus-4-8")
 _ALWAYS_THINKING = ("sonnet-5-5", "opus-5-5", "fable-5", "mythos")      # thinking can't be disabled
 _EFFORT_DEFAULT_MODELS = ("sonnet-5-5", "opus-5-5", "haiku-5-5")          # we always send effort
+# Think unless told otherwise (same list as services/llm/bedrock.py _THINKING_DEFAULT_ON for the 5.5 family):
+# Haiku 5.5 can have thinking turned off, but we send no ``thinking`` param, so it thinks and needs headroom.
+_THINKING_BY_DEFAULT = _ALWAYS_THINKING + ("haiku-5-5",)
 _NO_FORCED_TOOL_CHOICE = ("sonnet-5-5", "opus-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
@@ -259,6 +265,12 @@ def accepts_sampling(model: str) -> bool:
 def thinking_always_on(model: str) -> bool:
     m = (model or "").lower()
     return any(x in m for x in _ALWAYS_THINKING)
+
+
+def thinking_by_default(model: str) -> bool:
+    """True when the model thinks unless told not to (always-on models + Haiku 5.5)."""
+    m = (model or "").lower()
+    return any(x in m for x in _THINKING_BY_DEFAULT)
 
 
 def forced_tool_choice_allowed(model: str) -> bool:
@@ -283,7 +295,7 @@ def copilot_effort(model: str, deep: bool = False) -> str | None:
 def thinking_max_tokens(model: str, cap: int) -> int:
     """Thinking tokens are billed as output and count against max_tokens, so an
     always-thinking model needs headroom above the visible-answer cap."""
-    if not thinking_always_on(model):
+    if not thinking_by_default(model):
         return cap
     try:
         return max(cap, int(os.getenv("LLM_MAX_TOKENS_THINKING", "3072")))
@@ -590,6 +602,9 @@ def configured_model_ids() -> list[str]:
     deep = os.getenv("COPILOT_MODEL_DEEP", "").strip().partition(":")[2]
     if deep:
         ids.append(deep)
+    free = os.getenv("COPILOT_FREE_MODEL", "").strip()      # plan-aware routing (copilot/plan_routing.py)
+    if free:
+        ids.append(free)
     # direct-API background / feature models (stock briefs batch, NL screener)
     try:
         from app.services import nl_screener, stock_briefs
