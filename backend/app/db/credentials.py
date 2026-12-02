@@ -16,6 +16,11 @@ authentication, the hook refreshes once (single flight) and retries once.
 Rules this module keeps:
   * No AWS call in local development, tests or CI (``APP_ENV`` guard, only
     PostgreSQL URLs, only RDS hosts unless an explicit secret id is set).
+  * The connect path never waits on AWS while it holds a usable credential: it
+    uses the cached managed pair (even past its TTL) or the static URL pair.
+    Fetches run in a short-lived daemon thread. Only a login the server REJECTED
+    waits for a fetch, for at most ``AUTH_WAIT_S``. So adding Secrets Manager can
+    not make the database less available than the static URL was.
   * Secret material is never logged, returned or put in an exception message.
     Only the secret's existence, the error class and timestamps are exposed.
   * Any failure falls back to the static credentials in ``DATABASE_URL``.
@@ -34,12 +39,19 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+# At DEBUG, botocore logs parsed response bodies, which include SecretString.
+for _noisy in ("botocore", "boto3", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
 # How long a fetched pair is trusted before the next connect refreshes it.
 CREDENTIAL_TTL_S = 300.0
-# An auth failure may trigger a Secrets Manager call at most this often.
-MIN_REFRESH_INTERVAL_S = 10.0
-# After a failed fetch or discovery, wait this long before trying again.
-FETCH_RETRY_S = 30.0
+# A rejected login may start a forced refresh at most this often.
+MIN_REFRESH_INTERVAL_S = 3.0
+# After failed fetches the background refresh backs off 30 s, 60 s, 2 min, then 5 min.
+FETCH_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
+FETCH_RETRY_S = FETCH_BACKOFF_S[0]
+# Only a rejected login ever waits on AWS, and never longer than this in total.
+AUTH_WAIT_S = 5.0
 # Each kind of log line is emitted at most once per this interval.
 LOG_INTERVAL_S = 60.0
 
@@ -82,13 +94,23 @@ def is_auth_failure(exc: BaseException) -> bool:
     return "authentication failed" in str(e).lower()
 
 
+_NETWORK_HINTS = ("refused", "timeout", "timed out", "could not translate host", "name or service",
+                  "no route to host", "network is unreachable", "connection reset", "could not connect")
+
+
 def classify_db_failure(exc: BaseException) -> str:
-    """``auth_failed`` | ``unreachable`` | ``error`` for status output."""
+    """``auth_failed`` | ``unreachable`` | ``connection_failed`` | ``error``.
+
+    ``unreachable`` is a network-level failure; any other OperationalError
+    (too many clients, pg_hba, SSL) is ``connection_failed``.
+    """
     if is_auth_failure(exc):
         return "auth_failed"
     e = _unwrap(exc)
-    if type(e).__name__ == "OperationalError" or isinstance(e, OSError):
+    if isinstance(e, OSError) or any(h in str(e).lower() for h in _NETWORK_HINTS):
         return "unreachable"
+    if type(e).__name__ == "OperationalError":
+        return "connection_failed"
     return "error"
 
 
@@ -100,8 +122,34 @@ def _iso(epoch: Optional[float]) -> Optional[str]:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds")
 
 
+_providers: "weakref.WeakSet[CredentialProvider]" = weakref.WeakSet()
+
+
+def _reset_providers_after_fork() -> None:
+    for p in list(_providers):
+        p._reset_after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_providers_after_fork)
+
+
+@dataclass
+class _Round:
+    creds: Optional[Credentials] = None
+    version: Optional[str] = None
+    pending: Optional[Credentials] = None
+    error: Optional[str] = None
+    final: Optional[str] = None
+
+
 class CredentialProvider:
-    """Thread-safe cache of the managed secret's (username, password)."""
+    """Thread-safe cache of the managed secret's (username, password).
+
+    All AWS calls happen in a short-lived daemon thread, never in a caller's
+    connect. Callers read the cache (``snapshot``) and only ``rescue`` after a
+    rejected login waits, for at most ``AUTH_WAIT_S``.
+    """
 
     def __init__(self, *, secret_id: Optional[str] = None, db_host: str = "",
                  expected_user: Optional[str] = None, region: Optional[str] = None,
@@ -109,160 +157,217 @@ class CredentialProvider:
                  clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], float] = time.time,
                  ttl_s: float = CREDENTIAL_TTL_S,
-                 min_refresh_s: float = MIN_REFRESH_INTERVAL_S,
-                 retry_s: float = FETCH_RETRY_S):
+                 min_refresh_s: float = MIN_REFRESH_INTERVAL_S):
         self._secret_id = (secret_id or "").strip() or None
         self._host = (db_host or "").strip().lower()
         self._expected_user = expected_user
         self._region = region
         self._client_factory = client_factory or self._default_client_factory
         self._clock, self._wall = clock, wall
-        self._ttl, self._min_refresh, self._retry = ttl_s, min_refresh_s, retry_s
+        self._ttl, self._min_refresh = ttl_s, min_refresh_s
 
-        self._state = threading.Lock()      # guards the fields below
-        self._fetch_lock = threading.Lock()  # single flight for network calls
+        self._cond = threading.Condition(threading.Lock())  # guards every field below
         self._creds: Optional[Credentials] = None
         self._good: Optional[Credentials] = None
+        self._pending: Optional[Credentials] = None
+        self._source = SOURCE_STATIC
         self._version: Optional[str] = None
-        self._generation = 0
+        self._inflight = False
+        self._want_pending = False
+        self._epoch = 0
+        self._next_attempt = 0.0            # clock time of the next background refresh
         self._last_attempt: Optional[float] = None
-        self._last_attempt_ok = True
+        self._fail_n = 0
+        self._final: Optional[str] = None   # set for good: no secret / username mismatch
         self._refreshed_wall: Optional[float] = None
         self._last_error: Optional[str] = None
-        self._no_secret = False             # discovery finished with no match
         self._clients: Dict[str, Any] = {}
         self._log_last: Dict[str, float] = {}
+        _providers.add(self)
 
     # -- public --------------------------------------------------------
-
-    @property
-    def generation(self) -> int:
-        return self._generation
 
     @property
     def last_good(self) -> Optional[Credentials]:
         return self._good
 
-    def current(self) -> Optional[Credentials]:
-        """The pair to try first, or None meaning "use the static URL".
-
-        Refreshes when the TTL has passed. Only one thread does the network
-        call; others keep using the cached pair. Without any cached pair the
-        callers wait for the first fetch (bounded by the client timeouts).
-        """
-        if self._no_secret:
-            return None
-        if self._is_due(self._clock(), forced=False):
-            self._refresh(forced=False, seen_generation=None, blocking=self._creds is None)
-        return self._creds
+    def start(self) -> None:
+        """Begin the first fetch (and discovery) in the background."""
+        with self._cond:
+            self._spawn_locked()
 
     def snapshot(self) -> Tuple[Optional[Credentials], int]:
-        """``current()`` plus the generation it belongs to, read together, so a
-        later auth failure can tell whether someone refreshed in between."""
-        self.current()
-        with self._state:
-            return self._creds, self._generation
+        """The cached pair (None: use the static URL pair) and its epoch. Never
+        waits on AWS. When the TTL or a back-off has elapsed it starts a
+        background refresh and still returns the cached pair (stale-while-revalidate)."""
+        now = self._clock()
+        with self._cond:
+            if not self._inflight and self._final is None and now >= self._next_attempt:
+                self._spawn_locked()
+            return self._creds, self._epoch
 
-    def refresh_after_auth_failure(self, seen_generation: int) -> Optional[Credentials]:
-        """Called by the connect hook after the server rejected a login.
+    def rescue(self, seen_epoch: int) -> list:
+        """After a REJECTED login: the other pairs worth trying, in order
+        (cached current, AWSPENDING, last known good), as ``(Credentials, source)``.
 
-        Threads that failed at the same moment share one fetch: the first does
-        it, the rest see the generation moved on and reuse the result.
-        """
-        self._log("auth_refresh", logging.WARNING,
-                  "db credentials: authentication failure on connect; refreshing from Secrets Manager")
-        self._refresh(forced=True, seen_generation=seen_generation, blocking=True)
-        return self._creds
+        Waits, at most ``AUTH_WAIT_S`` in total, for a refresh that includes AWSPENDING
+        (started here, subject to the ``min_refresh_s`` gate, or already running)."""
+        give_up = time.monotonic() + AUTH_WAIT_S
+        now = self._clock()
+        with self._cond:
+            self._log_locked("auth_refresh", logging.WARNING,
+                             "db credentials: authentication failure on connect; refreshing from Secrets Manager")
+            if self._epoch == seen_epoch and self._final is None:
+                if self._inflight:
+                    self._want_pending = True
+                elif self._last_attempt is None or now - self._last_attempt >= self._min_refresh:
+                    self._want_pending = True
+                    self._spawn_locked()
+            while self._inflight and (self._epoch == seen_epoch or self._want_pending):
+                remaining = give_up - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            out = []
+            if self._creds is not None:
+                out.append((self._creds, self._source))
+            if self._pending is not None:
+                out.append((self._pending, SOURCE_MANAGED))
+            if self._good is not None:
+                out.append((self._good, self._source))
+            return out
 
     def mark_good(self, creds: Credentials) -> None:
-        self._good = creds
+        with self._cond:
+            self._good = creds
+
+    def adopt(self, creds: Credentials, source: str) -> None:
+        """The server accepted this pair: it becomes the cached and last-known-good
+        pair at once. The next background refresh reconciles it with AWSCURRENT."""
+        with self._cond:
+            self._creds = self._good = creds
+            self._source = source
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """Block until no background refresh is running (tests, diagnostics)."""
+        end = time.monotonic() + timeout
+        with self._cond:
+            while self._inflight:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+        return True
 
     def status(self) -> Dict[str, Any]:
-        """Public-safe description. Never contains the secret id or any value."""
-        with self._state:
-            managed = self._creds is not None
+        """Describes the provider without the secret id or any value."""
+        with self._cond:
             return {
-                "source": SOURCE_MANAGED if managed else SOURCE_STATIC,
+                "source": self._source if self._creds is not None else SOURCE_STATIC,
                 "refreshed_at": _iso(self._refreshed_wall),
                 "last_error": self._last_error,
             }
 
-    # -- internals -----------------------------------------------------
+    # -- background refresh -------------------------------------------
 
-    def _is_due(self, now: float, forced: bool) -> bool:
-        with self._state:
-            last = self._last_attempt
-            if last is None:
-                return True
-            age = now - last
-            if forced:
-                return age >= self._min_refresh
-            if self._creds is not None and self._last_attempt_ok:
-                return age >= self._ttl
-            return age >= self._retry
-
-    def _refresh(self, *, forced: bool, seen_generation: Optional[int], blocking: bool) -> None:
-        if not self._fetch_lock.acquire(blocking=blocking):
-            return  # another thread is refreshing; keep the cached pair
+    def _spawn_locked(self) -> None:
+        if self._inflight or self._final is not None:
+            return
+        self._inflight = True
         try:
-            if seen_generation is not None and self._generation != seen_generation:
-                return  # someone refreshed since the caller looked
-            if not self._is_due(self._clock(), forced):
-                return
-            self._fetch()
-        finally:
-            self._fetch_lock.release()
+            threading.Thread(target=self._run, name="db-credentials-refresh", daemon=True).start()
+        except Exception:  # noqa: BLE001 - cannot start a thread: stay on the cache
+            self._inflight = False
 
-    def _fetch(self) -> None:
+    def _run(self) -> None:
         try:
-            secret_id = self._resolve_secret_id()
-            if secret_id is None:
-                self._record_attempt(ok=True)
-                return
-            resp = self._client("secretsmanager").get_secret_value(SecretId=secret_id)
-            data = json.loads(resp["SecretString"])
-            user, password = data["username"], data["password"]
-            if not (isinstance(user, str) and isinstance(password, str) and user and password):
-                raise ValueError("secret has no username/password")
-            version = resp.get("VersionId")
+            while True:
+                with self._cond:
+                    with_pending = self._want_pending
+                result = self._round(with_pending)
+                with self._cond:
+                    self._apply_locked(result, with_pending)
+                    if with_pending:
+                        self._want_pending = False
+                    self._cond.notify_all()
+                    if not (self._want_pending and self._final is None):
+                        self._inflight = False
+                        self._cond.notify_all()
+                        return
+        except BaseException:  # noqa: BLE001
+            with self._cond:
+                self._inflight = False
+                self._epoch += 1
+                self._cond.notify_all()
+
+    def _round(self, with_pending: bool) -> _Round:
+        try:
+            sid = self._resolve_secret_id()
+            if sid is None:
+                return _Round(final="NoMatchingInstance")
+            cur, version = self._fetch(sid, None)
+            if self._expected_user is not None and cur.username != self._expected_user:
+                return _Round(final="UsernameMismatch")
+            pend = None
+            if with_pending:
+                try:   # absent stage ("no such version") is normal: stay quiet
+                    p, pv = self._fetch(sid, "AWSPENDING")
+                    if pv != version and p.username == cur.username:
+                        pend = p
+                except Exception:  # noqa: BLE001
+                    pend = None
+            return _Round(creds=cur, version=version, pending=pend)
         except Exception as e:  # noqa: BLE001 - class name only: messages can carry the secret id
-            self._record_attempt(ok=False, error=type(e).__name__)
-            self._log("failed", logging.WARNING,
-                      "db credentials: refresh failed (%s); keeping previous credentials", type(e).__name__)
-            return
-        if self._expected_user is not None and user != self._expected_user:
-            # The URL's user is not the master user (for example a dedicated app
-            # user): never replace its credentials with the master's.
-            self._record_attempt(ok=False, error="UsernameMismatch")
-            self._log("failed", logging.WARNING,
-                      "db credentials: refresh failed (UsernameMismatch); using static credentials")
-            return
-        creds = Credentials(user, password)
-        with self._state:
-            first = self._creds is None
-            changed = (version != self._version) if version else (self._creds != creds)
-            self._creds, self._version = creds, version
-            self._generation += 1
-        self._record_attempt(ok=True)
-        if first:
-            self._log("changed", logging.INFO, "db credentials: loaded from the managed secret")
-        elif changed:
-            self._log("changed", logging.INFO,
-                      "db credentials changed (secret version change detected); new connections use them")
+            return _Round(error=type(e).__name__)
 
-    def _record_attempt(self, *, ok: bool, error: Optional[str] = None) -> None:
-        with self._state:
-            self._last_attempt = self._clock()
-            self._last_attempt_ok = ok
-            self._last_error = None if ok else error
-            if ok:
-                self._refreshed_wall = self._wall()
+    def _apply_locked(self, r: _Round, with_pending: bool) -> None:
+        now = self._clock()
+        self._epoch += 1
+        self._last_attempt = now
+        if r.final is not None:
+            self._final = r.final
+            self._last_error = r.final
+            msg = ("no RDS instance matched this endpoint, or it has no managed master secret"
+                   if r.final == "NoMatchingInstance"
+                   else "the secret's user differs from the DATABASE_URL user")
+            self._log_locked("final", logging.WARNING,
+                             "db credentials: %s; using the static credentials from DATABASE_URL "
+                             "(they go stale when RDS rotates the master password)", msg)
+            return
+        if r.error is not None:
+            self._fail_n += 1
+            self._last_error = r.error
+            self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
+            self._log_locked("failed", logging.WARNING,
+                             "db credentials: refresh failed (%s); keeping the previous credentials", r.error)
+            return
+        first = self._creds is None
+        changed = r.version != self._version if r.version else self._creds != r.creds
+        self._creds, self._version, self._source = r.creds, r.version, SOURCE_MANAGED
+        if with_pending:
+            self._pending = r.pending
+        self._fail_n, self._last_error = 0, None
+        self._refreshed_wall = self._wall()
+        self._next_attempt = now + self._ttl
+        if first:
+            self._log_locked("changed", logging.INFO, "db credentials: loaded from the managed secret")
+        elif changed:
+            self._log_locked("changed", logging.INFO,
+                             "db credentials changed (secret version change detected); new connections use them")
+
+    def _fetch(self, secret_id: str, stage: Optional[str]) -> Tuple[Credentials, Optional[str]]:
+        kw = {"VersionStage": stage} if stage else {}
+        resp = self._client("secretsmanager").get_secret_value(SecretId=secret_id, **kw)
+        data = json.loads(resp["SecretString"])
+        user, password = data["username"], data["password"]
+        if not (isinstance(user, str) and isinstance(password, str) and user and password):
+            raise ValueError("secret has no username/password")
+        return Credentials(user, password), resp.get("VersionId")
 
     def _resolve_secret_id(self) -> Optional[str]:
         if self._secret_id:
             return self._secret_id
         if not self._host:
-            self._no_secret = True
             return None
         paginator = self._client("rds").get_paginator("describe_db_instances")
         for page in paginator.paginate():
@@ -273,9 +378,8 @@ class CredentialProvider:
                     if arn:
                         self._secret_id = arn
                         return arn
-                    break
-        self._no_secret = True  # a clean "no match" is final; errors above are retried
-        return None
+                    return None
+        return None  # a clean "no match" is final; errors above are retried with back-off
 
     def _client(self, service: str) -> Any:
         c = self._clients.get(service)
@@ -287,17 +391,28 @@ class CredentialProvider:
         import boto3
         from botocore.config import Config
 
-        return boto3.client(service, region_name=self._region or "us-east-2",
-                            config=Config(connect_timeout=3, read_timeout=5,
-                                          retries={"max_attempts": 2, "mode": "standard"}))
+        # A private session (the global default one is not safe to share across threads)
+        # and exactly ONE attempt: this runs beside live traffic, never in front of it.
+        return boto3.session.Session().client(
+            service, region_name=self._region or "us-east-2",
+            config=Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}))
 
-    def _log(self, kind: str, level: int, msg: str, *args: Any) -> None:
+    def _reset_after_fork(self) -> None:
+        """A forked child (Celery prefork) inherits locks and a thread that no longer exist."""
+        self._cond = threading.Condition(threading.Lock())
+        self._inflight = False
+        self._clients = {}
+
+    def log(self, kind: str, level: int, msg: str, *args: Any) -> None:
+        with self._cond:
+            self._log_locked(kind, level, msg, *args)
+
+    def _log_locked(self, kind: str, level: int, msg: str, *args: Any) -> None:
         now = self._clock()
-        with self._state:
-            last = self._log_last.get(kind)
-            if last is not None and now - last < LOG_INTERVAL_S:
-                return
-            self._log_last[kind] = now
+        last = self._log_last.get(kind)
+        if last is not None and now - last < LOG_INTERVAL_S:
+            return
+        self._log_last[kind] = now
         logger.log(level, msg, *args)
 
 
@@ -306,35 +421,47 @@ class CredentialProvider:
 def connect_with_rotation(provider: CredentialProvider, dialect: Any, cargs: Any, cparams: Dict[str, Any]) -> Any:
     """Open one DBAPI connection with the current credentials.
 
-    On an authentication failure: refresh once, retry with the refreshed pair,
-    then with the last pair known to work (the secret can be ahead of the
-    server, or the other way round, while a rotation completes). At most three
-    attempts in total, never a loop; if all are rejected the first error is
-    raised unchanged.
+    No AWS wait: the first attempt uses the cached managed pair, or the static
+    URL pair while nothing is cached. If the server REJECTS the login, the other
+    candidates are tried once each, in this order, skipping pairs already tried:
+    fresh AWSCURRENT, AWSPENDING, the last pair that worked, the static URL pair.
+    The accepted pair becomes the cached pair. If all are rejected the first
+    error is raised unchanged. At most five attempts, never a loop.
+
+    (Because nothing here waits except after a rejected login, and then for at
+    most AUTH_WAIT_S, this path cannot stall the event loop through a healthy or
+    unhealthy Secrets Manager.)
     """
-    creds, generation = provider.snapshot()
-    first = dict(cparams)
-    if creds is not None:
-        first["user"], first["password"] = creds.username, creds.password
+    static = Credentials(cparams.get("user") or "", cparams.get("password") or "")
+    creds, epoch = provider.snapshot()
+    first = creds if creds is not None else static
+
+    def attempt(c: Credentials) -> Any:
+        params = dict(cparams)
+        params["user"], params["password"] = c.username, c.password
+        return dialect.connect(*cargs, **params)
+
     try:
-        conn = dialect.connect(*cargs, **first)
+        conn = attempt(first)
     except Exception as exc:  # noqa: BLE001
         if not is_auth_failure(exc):
             raise
-        tried = {(first.get("user"), first.get("password"))}
-        for cand in (provider.refresh_after_auth_failure(generation), provider.last_good):
-            if cand is None or cand.pair() in tried:
+        tried = {first.pair()}
+        for cand, source in provider.rescue(epoch) + [(static, SOURCE_STATIC)]:
+            if cand.pair() in tried:
                 continue
             tried.add(cand.pair())
-            retry = dict(cparams)
-            retry["user"], retry["password"] = cand.username, cand.password
             try:
-                conn = dialect.connect(*cargs, **retry)
+                conn = attempt(cand)
             except Exception as exc2:  # noqa: BLE001
                 if is_auth_failure(exc2):
                     continue
                 raise
-            provider.mark_good(cand)
+            provider.adopt(cand, source)
+            if source == SOURCE_STATIC:
+                provider.log("static_won", logging.WARNING,
+                             "db credentials: only the static DATABASE_URL credentials were accepted; "
+                             "the managed secret does not match the database")
             return conn
         raise
     if creds is not None:
@@ -412,6 +539,7 @@ def attach_to_engine(engine: Any, database_url: str) -> bool:
         return False
     if _active_provider is None:
         _active_provider = provider
+    # No AWS activity at import: the first connect starts the background fetch.
     return True
 
 

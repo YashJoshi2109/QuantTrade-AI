@@ -934,6 +934,9 @@ async def root():
     }
 
 
+HEALTH_DB_TIMEOUT_S = 5.0
+
+
 @app.get("/health")
 async def health():
     """Production health check — verifies API is up. DB/Redis are informational only.
@@ -944,23 +947,30 @@ async def health():
     """
     checks = {"api": "ok"}
 
-    # Database check (informational)
+    # Database check (informational). It runs in a worker thread with a short
+    # timeout: a slow connect must never freeze the event loop (and with it every
+    # request), which the sync SessionLocal() + SELECT 1 used to do.
+    def _db_check() -> str:
+        if SessionLocal is None:
+            return "not_configured"
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+            return "ok"
+        finally:
+            db.close()
+
     try:
-        if SessionLocal is not None:
-            db = SessionLocal()
-            try:
-                db.execute(text("SELECT 1"))
-                checks["database"] = "ok"
-            finally:
-                db.close()
-        else:
-            checks["database"] = "not_configured"
+        checks["database"] = await asyncio.wait_for(asyncio.to_thread(_db_check), HEALTH_DB_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        checks["database"] = "degraded"
     except Exception as _db_err:
-        # Say whether the database is unreachable or rejected the credentials;
-        # anything else stays "degraded" as before.
+        # Say whether the database is unreachable, refused the connection, or
+        # rejected the credentials; anything else stays "degraded" as before.
         from app.db.credentials import classify_db_failure
 
-        checks["database"] = {"auth_failed": "auth_failed", "unreachable": "unreachable"}.get(
+        checks["database"] = {"auth_failed": "auth_failed", "unreachable": "unreachable",
+                              "connection_failed": "connection_failed"}.get(
             classify_db_failure(_db_err), "degraded")
 
     # Redis check — use existing async connection from lifespan if available

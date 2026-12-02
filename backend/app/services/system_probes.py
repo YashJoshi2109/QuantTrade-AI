@@ -166,16 +166,12 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
 
     from app.db import credentials as db_credentials
 
-    # Public endpoint: only "static" / "managed secret", a timestamp and an error
-    # class. Never the secret id, a URL or any value.
+    # Public endpoint, and there is no admin-only split for probes: show only
+    # "static" / "managed secret". Refresh timestamps and error classes stay in
+    # the backend logs. Never the secret id, a URL or any value.
     cs = db_credentials.describe()
-    cmeta = {"credential_source": cs["source"], "credentials_refreshed_at": cs["refreshed_at"],
-             "last_refresh_error": cs["last_error"]}
+    cmeta = {"credential_source": cs["source"]}
     ctext = f" · credentials: {cs['source']}"
-    if cs["refreshed_at"]:
-        ctext += f" (refreshed {cs['refreshed_at']})"
-    if cs["last_error"]:
-        ctext += f" · last refresh error: {cs['last_error']}"
 
     t0 = time.perf_counter()
     try:
@@ -186,8 +182,11 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
             return ProbeResult(DOWN, "Authentication failed: the database rejected the credentials" + ctext,
                                latency_ms=_ms(t0), meta={**cmeta, "failure": "auth"})
         if kind == "unreachable":
-            return ProbeResult(DOWN, "Database unreachable: could not open a connection" + ctext,
+            return ProbeResult(DOWN, "Database unreachable: the network connection failed" + ctext,
                                latency_ms=_ms(t0), meta={**cmeta, "failure": "unreachable"})
+        if kind == "connection_failed":
+            return ProbeResult(DOWN, "Database connection failed: the server refused it (not a password problem)" + ctext,
+                               latency_ms=_ms(t0), meta={**cmeta, "failure": "connection_failed"})
         return ProbeResult(DOWN, f"SELECT 1 failed: {type(e).__name__}" + ctext, latency_ms=_ms(t0),
                            meta={**cmeta, "failure": "error"})
     pool = ""

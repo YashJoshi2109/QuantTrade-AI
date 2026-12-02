@@ -12,6 +12,8 @@ import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+# At DEBUG botocore logs response bodies, which include SecretString.
+logging.getLogger("botocore").setLevel(logging.WARNING)
 
 _secrets_cache: dict = {"data": None, "expires": 0}
 _CACHE_TTL = 3600  # Re-fetch secrets every hour
