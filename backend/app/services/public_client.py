@@ -217,24 +217,32 @@ def _parse_ts(value) -> Optional[datetime]:
         return None
 
 
+def _now() -> datetime:  # patched in tests
+    return datetime.now(timezone.utc)
+
+
 def reference_session(quote: Dict[str, Any], now: Optional[datetime] = None) -> tuple:
     """(reference close date, session of the print) for one quote.
 
-    The reference close is the last regular-session close at or before the
-    print (market_calendar.last_completed_session). A print in a closed
-    window (after 20:00 ET, before 04:00 ET, weekends, holidays) can only be an
-    overnight-venue trade, so its session is reported as "overnight".
+    The reference close is the close of the REGULAR session the quote's regular price belongs to.
+    A print inside the regular session dates that session itself (its baseline is the prior day,
+    and the closing print at 16:00:00 included). Any other print (pre-market, after-hours, the
+    overnight venue) says nothing about the regular session: Public's ``last_timestamp`` is the last
+    trade of its own extended venue, days old for many names while ``last`` and the previous close
+    in the same response are current. The regular session is then attributed from the time we
+    asked (``now``) and the calendar: the most recent completed session
+    (market_calendar.last_completed_session), which before today's open is still the previous
+    session. The print's session is reported as "overnight" in a closed window (after 20:00 ET,
+    before 04:00 ET, weekends, holidays).
     """
     from app.services import market_calendar as mc
 
     printed = _parse_ts(quote.get("market_time"))
-    at = printed or now or datetime.now(timezone.utc)
-    session = mc.print_session(at) if printed else mc.session_at(at)
-    if session == mc.REGULAR:
-        # Includes the closing print at 16:00:00: its baseline is the prior
-        # session, not the close it just made.
-        return mc.previous_trading_day(mc._to_et(at).date()), session
-    return mc.last_completed_session(at), session
+    asked = now or _now()
+    session = mc.print_session(printed) if printed else mc.session_at(asked)
+    if printed is not None and session == mc.REGULAR:
+        return mc.previous_trading_day(mc._to_et(printed).date()), session
+    return mc.last_completed_session(asked), session
 
 
 def _fetch_previous_closes(symbols, ref_dates: Optional[Dict[str, Any]] = None) -> Dict[str, float]:

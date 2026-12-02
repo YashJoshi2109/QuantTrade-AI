@@ -235,7 +235,8 @@ def _latest_session_share(db, wall: float) -> Optional[Dict[str, Any]]:
     summ = qf.freshness_summary(db, cap=5)
     val = {"share": summ["latest_session_share"], "universe": summ["universe"],
            "latest_session": summ["latest_session"], "buckets": summ["buckets"],
-           "dead_total": summ["dead_total"]}
+           "dead_total": summ["dead_total"], "attribution": summ["attribution"],
+           "contradicted": summ["contradicted"]}
     _latest_share_cache.update(at=wall, value=val)
     return val
 
@@ -297,6 +298,11 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
         status = worst(status, DEGRADED)
         notes.append(f"only {latest['share'] * 100:.0f}% of {latest['universe']} stock-page quotes hold a price "
                      f"from the {latest['latest_session']} session (needs {QUOTE_LATEST_MIN_SHARE * 100:.0f}%)")
+    if latest and latest.get("attribution"):
+        a = latest["attribution"]
+        notes.append(f"regular session attributed: verified {a.get('verified_reference', 0)}, "
+                     f"regular print {a.get('provider_print', 0)}, fetch time {a.get('fetch_time', 0)}, "
+                     f"legacy {a.get('unknown', 0)}; contradicted {latest.get('contradicted', 0)}")
     head = (f"Newest cached quote {fmt_age(age)} old · {fresh or 0} refreshed in 15 min"
             if age is not None else "Quote cache is empty")
     lat = pipe.get("p50_ms")
@@ -305,7 +311,9 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
                        meta={"recent_fetches": n, "recent_ok": ok_n, "sources": pipe["sources"],
                              "newest_quote_age_s": None if age is None else int(age), "fresh_15m": fresh,
                              "latest_session_share": latest["share"] if latest else None,
-                             "print_buckets": latest["buckets"] if latest else None})
+                             "print_buckets": latest["buckets"] if latest else None,
+                             "attribution": latest["attribution"] if latest else None,
+                             "contradicted": latest["contradicted"] if latest else None})
 
 
 async def probe_public(ctx: ProbeContext) -> ProbeResult:

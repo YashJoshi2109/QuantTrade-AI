@@ -23,6 +23,17 @@ quote_snapshots (one row per symbol, shared by every reader):
               session_date when the session is over). Never the fetch time.
     market_time = as_of, session = "regular" (back-compat fields)
     timestamp / fetched_at  when we fetched it
+    print_time  trade time of the provider's own last print. For an extended-hours
+              print it dates ONLY the ``extended`` block: Public.com's last_timestamp
+              is its overnight venue's last trade, days old for many names, while the
+              regular close in the same response is current. The REGULAR block's
+              session is attributed from the fetch time and the market calendar
+              (the session in progress / the most recent completed one), never from
+              that print time.
+    session_source  how the regular session was attributed: "provider_print" (a
+              regular-session trade time), "verified_reference" (the close matches a
+              bars-verified reference for that session) or "fetch_time" (calendar
+              only, nothing to check it against)
     stale     the regular price is older than the latest completed session
     needs_regular  True when this payload could not determine the regular
               price (caller should ask a regular-session provider)
@@ -159,8 +170,7 @@ def canonicalize(q: Optional[Dict[str, Any]], now: Optional[datetime] = None) ->
     extended = None
     reg_time: Optional[datetime] = None
     if session in (mc.PRE_MARKET, mc.AFTER_HOURS, mc.OVERNIGHT):
-        at = printed or now
-        session_date = mc.last_completed_session(at)
+        session_date = mc.last_completed_session(now)   # fetch time, not the extended print's time
         if q.get("reference_close_date"):
             try:
                 session_date = date.fromisoformat(str(q["reference_close_date"]))
@@ -244,6 +254,8 @@ def canonicalize(q: Optional[Dict[str, Any]], now: Optional[datetime] = None) ->
         "print_time": _iso(printed),
         "session": mc.REGULAR,
         "fetched_at": fetched if isinstance(fetched, str) else _iso(parse_ts(fetched)) or _iso(now),
+        "session_source": ("verified_reference" if (extended is not None and _pos(q.get("reference_close")) is not None)
+                           else "provider_print" if (printed is not None and session == mc.REGULAR) else "fetch_time"),
         "stale": session_date < exp_date,
         "needs_regular": needs_regular,
         "quote_version": QUOTE_VERSION,

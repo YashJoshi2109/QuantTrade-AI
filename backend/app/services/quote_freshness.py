@@ -7,11 +7,25 @@ whatever the provider answered, including a Public.com ``last`` that was an old
 overnight-venue print. TTL checks, "stalest first" ordering and audits that read
 ``fetched_at`` then saw an up-to-date row and never refetched it.
 
+Second finding (same day, checked against Yahoo daily closes): Public.com's
+``last_timestamp`` is the last trade of ITS OWN extended/overnight venue (days old for many
+names, tiny volume) while ``last``, the previous close and the one-day change in the same
+response are current. The old code dated the REGULAR session from that print, so a correct
+latest close was labelled with an old session. The regular block is now attributed from the
+fetch time and the calendar (canonical_quote / public_client.reference_session) and the
+extended print dates only the ``extended`` block. Because a provider can also return a
+genuinely old value, an attributed quote is checked against what we already hold (below).
+
 Rules kept here, shared by every writer and reader:
 
-* A quote is current when the trading session of its print (``market_time``) is the
-  current or most recent session (``latest_session_date``). Otherwise it is stale
-  by print, whatever ``fetched_at`` says.
+* "Print time" of a quote is ``market_time`` = ``as_of``: the time of its REGULAR price (the
+  session close, or the regular trade time). A quote is current when that time's session is
+  the current or most recent one (``latest_session_date``); the extended print's own time
+  (payload ``print_time``) never decides this. Otherwise it is stale by print, whatever
+  ``fetched_at`` says.
+* Verification of a Public.com quote against held references (``verify_quote``): verified,
+  contradicted (do not store, send to the fallback chain) or unverifiable (store, attributed
+  by fetch time).
 * ``fetched_at`` advances only for a quote that is current, or that carries a print
   newer than the one stored. An answer that is not newer is NOT stored over the row;
   the attempt is recorded in the payload (``refresh_failures``) instead.
@@ -31,6 +45,12 @@ DEAD_SYMBOL_DAYS = 10
 DEAD_MIN_ATTEMPTS = 3          # real provider attempts that returned nothing newer ...
 DEAD_MIN_ATTEMPT_DAYS = 3      # ... on at least this many different ET dates
 DEAD_RETRY_S = 24 * 3600       # a dead symbol is retried this often
+# Public's previous close must match our own close for the session before the attributed one
+# within this relative tolerance (daily closes agree to the cent; this allows rounding and
+# adjusted-bar differences).
+VERIFY_TOLERANCE = 0.005
+TRUSTED_SESSION_SOURCES = ("provider_print", "verified_reference")
+SESSION_SOURCES = ("provider_print", "verified_reference", "fetch_time", "unknown")
 FAILURE_KEY = "refresh_failures"
 MAX_ATTEMPT_DAYS_KEPT = 10
 
@@ -115,7 +135,8 @@ def last_attempt_at(payload: Optional[Mapping[str, Any]]) -> Optional[datetime]:
     return parse_time(failure_info(payload).get("last_at"))
 
 
-def with_failure(payload: Mapping[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
+def with_failure(payload: Mapping[str, Any], now: Optional[datetime] = None,
+                 contradicted: bool = False) -> Dict[str, Any]:
     """Copy of the stored payload with one more recorded attempt that returned nothing
     newer. Nothing else changes: not the price, not the print time, and not the row's
     fetched_at (that is a column the caller leaves alone)."""
@@ -133,6 +154,8 @@ def with_failure(payload: Mapping[str, Any], now: Optional[datetime] = None) -> 
     if today not in days:
         days.append(today)
     f["days"] = days[-MAX_ATTEMPT_DAYS_KEPT:]
+    if contradicted:
+        f["contradicted_at"] = stamp          # the provider's answer disagreed with what we hold
     out[FAILURE_KEY] = f
     return out
 
@@ -153,6 +176,110 @@ def is_dead(payload: Optional[Mapping[str, Any]], fetched_at: Optional[datetime]
 def dead_retry_due(payload: Optional[Mapping[str, Any]], now: Optional[datetime] = None) -> bool:
     last = last_attempt_at(payload)
     return last is None or ((now or _now()) - last).total_seconds() >= DEAD_RETRY_S
+
+
+# ── verification against what we already hold ─────────────────────────────
+
+def _num(v: Any) -> Optional[float]:
+    try:
+        x = float(v)
+        return x if x == x and x > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def stored_references(payload: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+    """{session date iso: close} held in a stored canonical payload's regular block, but only
+    when that row's session attribution was itself checked (session_source provider_print or
+    verified_reference). Rows written before this rule are mislabelled by up to weeks and are
+    not references."""
+    if not payload or payload.get("session_source") not in TRUSTED_SESSION_SOURCES:
+        return {}
+    r = payload.get("regular") if isinstance(payload.get("regular"), dict) else {}
+    out: Dict[str, float] = {}
+    for d, v in ((r.get("session_date"), r.get("price")), (r.get("previous_session_date"), r.get("previous_close"))):
+        if d and _num(v):
+            out[str(d)] = _num(v)
+    return out
+
+
+def load_references(session_factory, symbols: Sequence[str], now: Optional[datetime] = None,
+                    bar_days: int = 20) -> Dict[str, Dict[str, float]]:
+    """Sync (worker thread), database only, no provider call: {symbol: {session date iso: close}}
+    from verified stored regular blocks and from daily bars in price_bars."""
+    from app.models.price import PriceBar
+    from app.models.quote_snapshot import QuoteSnapshot
+    from app.models.symbol import Symbol
+    from app.services import market_calendar as mc
+
+    now = now or _now()
+    syms = [s.upper() for s in symbols]
+    out: Dict[str, Dict[str, float]] = {s: {} for s in syms}
+    db = session_factory()
+    if db is None:
+        return out
+    try:
+        try:
+            for sym, payload in db.query(QuoteSnapshot.symbol, QuoteSnapshot.payload).filter(QuoteSnapshot.symbol.in_(syms)):
+                out.setdefault(sym, {}).update(stored_references(payload if isinstance(payload, dict) else None))
+        except Exception:  # noqa: BLE001
+            db.rollback()
+        try:
+            since = now - timedelta(days=bar_days)
+            q = (db.query(Symbol.symbol, PriceBar.timestamp, PriceBar.close)
+                 .join(PriceBar, PriceBar.symbol_id == Symbol.id)
+                 .filter(Symbol.symbol.in_(syms), PriceBar.timestamp >= since))
+            for sym, ts, close in q:
+                if close and close > 0 and ts is not None:
+                    d = mc._to_et(aware(ts)).date().isoformat()
+                    out.setdefault(sym, {}).setdefault(d, float(close))   # a verified stored close wins
+        except Exception:  # noqa: BLE001  (no price_bars table: no bar references)
+            db.rollback()
+    finally:
+        db.close()
+    return out
+
+
+VERIFIED, CONTRADICTED, UNVERIFIABLE = "verified", "contradicted", "unverifiable"
+
+
+def verify_quote(q: Mapping[str, Any], refs: Optional[Mapping[str, float]]) -> str:
+    """Is a canonical quote's attributed regular session believable? Only what we hold is used
+    (never bid/ask, no provider call).
+
+    * the quote's own bars-verified reference (session_source verified_reference): verified;
+    * Public's previous close (``public_previous_close``) against our close for the session
+      before the attributed one, within VERIFY_TOLERANCE: match = verified, mismatch =
+      contradicted (the response describes some other session);
+    * no previous-close evidence: a regular price equal to a close we hold for an OLDER
+      session than the attributed one, with that session earlier than the attributed one's
+      previous session, is the old value again: contradicted;
+    * nothing held to compare with: unverifiable (stored, attributed by fetch time)."""
+    if q.get("session_source") == "verified_reference":
+        return VERIFIED
+    r = q.get("regular") if isinstance(q.get("regular"), dict) else None
+    if not r or not r.get("session_date"):
+        return UNVERIFIABLE
+    refs = refs or {}
+    sd, psd = str(r["session_date"]), r.get("previous_session_date")
+    held_prev = _num(refs.get(str(psd))) if psd else None
+    reported_prev = _num(q.get("public_previous_close"))
+    if held_prev is not None and reported_prev is not None:
+        return VERIFIED if abs(reported_prev - held_prev) / held_prev <= VERIFY_TOLERANCE else CONTRADICTED
+    price = _num(r.get("price"))
+    if price is not None:
+        for d, close in refs.items():
+            if d < sd and (psd is None or d < str(psd)) and abs(price - close) / close <= 1e-4 and held_prev is None:
+                # same close as a session older than the previous one, and nothing in the
+                # response shows the newer sessions: the old value, not a flat day
+                return CONTRADICTED
+    return UNVERIFIABLE
+
+
+def mark_verified(q: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(q)
+    out["session_source"] = "verified_reference"
+    return out
 
 
 # ── write rule ─────────────────────────────────────────────────────────────
@@ -182,7 +309,7 @@ def clean_for_store(q: Mapping[str, Any], now: Optional[datetime] = None) -> Dic
 
 
 def apply_to_row(snap: Any, data: Mapping[str, Any], ttl: int, now: Optional[datetime] = None,
-                 record_failure: bool = True) -> bool:
+                 record_failure: bool = True, contradicted: bool = False) -> bool:
     """Write ``data`` onto an existing QuoteSnapshot row under the rule above.
     True when the row now holds ``data`` (fetched_at advanced); False when the stored
     quote was kept and only the attempt was recorded."""
@@ -195,14 +322,15 @@ def apply_to_row(snap: Any, data: Mapping[str, Any], ttl: int, now: Optional[dat
         snap.data_source = data.get("data_source")
         return True
     if record_failure:
-        snap.payload = with_failure(stored, now)
+        snap.payload = with_failure(stored, now, contradicted)
     return False
 
 
-def record_attempts(snap: Any, now: Optional[datetime] = None) -> None:
-    """The provider was asked and returned nothing for this row: record it, keep the rest."""
+def record_attempts(snap: Any, now: Optional[datetime] = None, contradicted: bool = False) -> None:
+    """The provider was asked and returned nothing (or something contradicted) for this row:
+    record it, keep the rest."""
     if snap is not None and snap.payload:
-        snap.payload = with_failure(dict(snap.payload), now)
+        snap.payload = with_failure(dict(snap.payload), now, contradicted)
 
 
 # ── admin read side ────────────────────────────────────────────────────────
@@ -226,6 +354,8 @@ def freshness_summary(db, symbols: Optional[Sequence[str]] = None, now: Optional
                 .filter(QuoteSnapshot.symbol.in_(uni)):
             rows[sym] = (payload if isinstance(payload, dict) else {}, aware(fetched), src)
     buckets = {b: 0 for b in BUCKETS}
+    attribution = {k: 0 for k in SESSION_SOURCES}
+    contradicted = 0
     by_source: Dict[str, Dict[str, int]] = {}
     items: List[Tuple[str, str, Optional[datetime], Optional[str], Dict[str, Any], Optional[datetime]]] = []
     for sym in uni:
@@ -233,6 +363,11 @@ def freshness_summary(db, symbols: Optional[Sequence[str]] = None, now: Optional
         # A row with no payload is "none" even if it has a write time.
         b = bucket_of(payload, fetched if payload else None, now) if payload else "none"
         buckets[b] += 1
+        if payload:
+            ss = payload.get("session_source")
+            attribution[ss if ss in SESSION_SOURCES else "unknown"] += 1
+            if b != "latest_session" and failure_info(payload).get("contradicted_at"):
+                contradicted += 1
         s = (src or (payload or {}).get("data_source") or "none")
         by_source.setdefault(s, {x: 0 for x in BUCKETS})[b] += 1
         items.append((sym, b, print_time(payload, fetched if payload else None), s, payload, fetched))
@@ -242,14 +377,20 @@ def freshness_summary(db, symbols: Optional[Sequence[str]] = None, now: Optional
     worst = []
     for sym, b, pt, s, payload, fetched in behind[:cap]:
         f = failure_info(payload)
+        ext = parse_time((payload or {}).get("print_time"))
         worst.append({"symbol": sym, "bucket": b, "source": s,
                       "print_time": pt.isoformat() if pt else None,
+                      "session_source": (payload or {}).get("session_source"),
+                      "extended_print_time": ext.isoformat() if ext else None,
+                      "extended_age_days": round((now - ext).total_seconds() / 86400, 1) if ext else None,
+                      "contradicted": bool(f.get("contradicted_at")),
                       "age_days": round((now - pt).total_seconds() / 86400, 1) if pt else None,
                       "row_fetched_at": fetched.isoformat() if fetched else None,
                       "attempts": int(f.get("count") or 0), "last_attempt_at": f.get("last_at")})
     dead = sorted(i[0] for i in items if is_dead(i[4], i[5], now))
     return {"as_of": now.isoformat(), "universe": len(uni), "latest_session": latest.isoformat(),
             "buckets": buckets, "by_source": by_source,
+            "attribution": attribution, "contradicted": contradicted,
             "latest_session_share": round(buckets["latest_session"] / len(uni), 4) if uni else 0.0,
             "worst": worst, "worst_total": len(behind),
             "dead": dead[:cap], "dead_total": len(dead)}

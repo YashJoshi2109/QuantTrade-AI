@@ -326,7 +326,8 @@ def _load_cached_quotes(session_factory, symbols: Sequence[str]):
 
 
 def _persist_chunk(session_factory, quotes: Mapping[str, Dict[str, Any]], ttl: int,
-                   tried: Optional[Sequence[str]] = None) -> Tuple[int, int]:
+                   tried: Optional[Sequence[str]] = None,
+                   contradicted: Optional[Sequence[str]] = None) -> Tuple[int, int]:
     """Sync (worker thread): store what the providers answered, in one commit.
 
     Returns (stored, answered). A quote is stored (row fetched_at advances) only when it is current
@@ -350,16 +351,18 @@ def _persist_chunk(session_factory, quotes: Mapping[str, Dict[str, Any]], ttl: i
         }
         now = qf._now()
         stored = 0
+        contra = {s.upper() for s in (contradicted or ())}
         for symbol, q in good.items():
             snap = existing.get(symbol)
             if snap is None:
                 db.add(QuoteSnapshot(symbol=symbol, payload=qf.clean_for_store(q, now), fetched_at=now,
                                      ttl_seconds=ttl, data_source=q.get("data_source")))
                 stored += 1
-            elif qf.apply_to_row(snap, q, ttl, now, record_failure=symbol in tried_set):
+            elif qf.apply_to_row(snap, q, ttl, now, record_failure=symbol in tried_set,
+                                 contradicted=symbol in contra):
                 stored += 1
         for symbol in tried_set - set(good):
-            qf.record_attempts(existing.get(symbol), now)
+            qf.record_attempts(existing.get(symbol), now, contradicted=symbol in contra)
         db.commit()
         return stored, len(good)
     except Exception as e:
@@ -404,6 +407,7 @@ class _PassState:
     batch_failed: bool = False
     fallback_used: int = 0       # per-symbol chains started this pass (batch gaps and stale prints)
     tried: set = field(default_factory=set)   # symbols the whole provider chain was asked about
+    contradicted: set = field(default_factory=set)   # batch answers that disagreed with what we hold
 
 
 def _default_ttl() -> int:
@@ -501,9 +505,18 @@ class MarketSnapshotService:
                     # only dead/unknown symbols answering nothing says nothing about the provider.
                     self._pass.batch_failed = True
                 canon = {s.upper(): canonicalize(q) for s, q in bulk.items()}
+                # The regular session is attributed from fetch time; check it against what we hold
+                # (stored verified closes, daily bars) before trusting it. Database only.
+                refs = await asyncio.to_thread(qf.load_references, self._session_factory, list(canon)) if canon else {}
                 for s, q in canon.items():
                     if not q or q.get("needs_regular") or not _has_baseline(q):
                         continue
+                    verdict = qf.verify_quote(q, refs.get(s))
+                    if verdict == qf.CONTRADICTED:
+                        self._pass.contradicted.add(s)      # not stored; the fallback chain gets the symbol
+                        continue
+                    if verdict == qf.VERIFIED and q.get("session_source") != "verified_reference":
+                        q = qf.mark_verified(q)
                     (stale_batch if qf.is_stale_print(q, None, now) else out)[s] = q
             except Exception as e:
                 self._pass.batch_failed = True
@@ -713,7 +726,8 @@ class MarketSnapshotService:
                     return
                 tried = set(chunk) if self._custom_fetch else (self._pass.tried & set(chunk))
                 stored, answered = await asyncio.to_thread(
-                    _persist_chunk, self._session_factory, quotes or {}, ttl, sorted(tried))
+                    _persist_chunk, self._session_factory, quotes or {}, ttl, sorted(tried),
+                    sorted(self._pass.contradicted & set(chunk)))
                 written += answered        # a provider answered (even with an old print): not a provider failure
                 stamp = qf._now()
                 got = {k.upper() for k, v in (quotes or {}).items() if v and not v.get("unavailable")}

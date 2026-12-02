@@ -224,7 +224,7 @@ export function QuoteFreshnessCard() {
   const sources = d ? Object.entries(d.by_source || {}) as [string, Record<string, number>][] : []
   return (
     <Card title="Stock quote freshness"
-      subtitle={d ? `${fmtInt(d.universe)} tickers · age of each stored price print · latest session ${d.latest_session ?? '—'}` : 'Loading…'}>
+      subtitle={d ? `${fmtInt(d.universe)} tickers · session each stored regular price belongs to · latest session ${d.latest_session ?? '—'}` : 'Loading…'}>
       {q.error && <ErrorBox error={q.error} />}
       {!d ? <CardSkeleton rows={4} className="border-0 p-0" /> : (
         <>
@@ -236,6 +236,13 @@ export function QuoteFreshnessCard() {
               </div>
             ))}
           </dl>
+          {d.attribution && (
+            <p className="mb-3 text-xs text-slate-600 dark:text-slate-300">
+              Session attributed by: verified against a held close {fmtInt(d.attribution.verified_reference)} · regular-session trade {fmtInt(d.attribution.provider_print)} ·
+              fetch time and calendar only {fmtInt(d.attribution.fetch_time)} · stored before this rule {fmtInt(d.attribution.unknown)} ·
+              contradicted by what we hold (refetched) {fmtInt(d.contradicted ?? 0)}
+            </p>
+          )}
           {sources.length > 0 && (
             <TableWrap>
               <thead><tr>{['Source', ...QUOTE_BUCKETS.map(([, l]) => l)].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
@@ -251,9 +258,9 @@ export function QuoteFreshnessCard() {
           )}
           <div className="mt-3" />
           <TableWrap>
-            <thead><tr>{['Ticker', 'Source', 'Price printed', 'Age', 'Attempts', 'Row written'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+            <thead><tr>{['Ticker', 'Source', 'Regular close of', 'Age', 'Overnight/extended print', 'Attributed by', 'Attempts', 'Row written'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-              {d.worst.length === 0 && <tr><td className={td} colSpan={6}>Every ticker has a latest-session price.</td></tr>}
+              {d.worst.length === 0 && <tr><td className={td} colSpan={8}>Every ticker has a latest-session price.</td></tr>}
               {d.worst.map((w: any) => (
                 <tr key={w.symbol}>
                   <td className={`${td} font-mono`}>{w.symbol}</td>
@@ -262,6 +269,8 @@ export function QuoteFreshnessCard() {
                   <td className={cn(td, 'tabular-nums', w.bucket === '10_plus_days' || w.bucket === 'none' ? 'text-red-600 dark:text-red-400' : 'text-amber-700 dark:text-amber-400')}>
                     {w.age_days == null ? 'none' : `${w.age_days} d`}
                   </td>
+                  <td className={td}>{w.extended_print_time ? `${w.extended_print_time.slice(0, 16).replace('T', ' ')} (${w.extended_age_days} d old)` : '—'}</td>
+                  <td className={td}>{(w.session_source || 'before rule').replace(/_/g, ' ')}{w.contradicted ? ' · contradicted' : ''}</td>
                   <td className={`${td} tabular-nums`}>{fmtInt(w.attempts)}</td>
                   <td className={td}>{fmtAgo(w.row_fetched_at)}</td>
                 </tr>
@@ -269,7 +278,7 @@ export function QuoteFreshnessCard() {
             </tbody>
           </TableWrap>
           <p className="mt-2 text-xs text-slate-500">
-            Showing {fmtInt(d.worst.length)} of {fmtInt(d.worst_total)} tickers without a latest-session price, oldest print first. &quot;Row written&quot; is when the database row was last stored, which says nothing about how old the price is.
+            Showing {fmtInt(d.worst.length)} of {fmtInt(d.worst_total)} tickers without a latest-session price, oldest print first. &quot;Regular close of&quot; is the session the regular price belongs to; the overnight/extended print is dated separately and may be days old on a current close. &quot;Row written&quot; says nothing about how old the price is.
           </p>
           {d.dead_total > 0 && (
             <p className="mt-3 text-xs text-slate-600 dark:text-slate-300">

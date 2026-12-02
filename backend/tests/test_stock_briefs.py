@@ -978,3 +978,20 @@ def test_a_timed_out_run_is_recorded_as_a_timeout_with_its_duration(db):
     text = sb._failure_text(asyncio.CancelledError(), started, started + timedelta(minutes=29, seconds=5))
     assert text.startswith("failed: timed out after 29 min 5 s")
     assert sb._failure_text(ValueError("boom"), started, started) == "failed: ValueError: boom"
+
+
+def test_verified_current_close_with_an_old_overnight_print_is_used_with_the_session_close_as_of(db):
+    now = datetime(2026, 12, 2, 3, 21, tzinfo=timezone.utc)
+    db.add(QuoteSnapshot(symbol="YUM", fetched_at=now - timedelta(minutes=10), ttl_seconds=600, data_source="public.com",
+                         payload={"symbol": "YUM", "price": 163.28, "previous_close": 164.62, "change": -1.34,
+                                  "change_percent": -0.81, "quote_version": 3, "data_source": "public.com",
+                                  "market_time": "2026-12-01T21:00:00+00:00", "as_of": "2026-12-01T21:00:00+00:00",
+                                  "print_time": "2026-11-23T06:51:15+00:00", "stale": False, "needs_regular": False,
+                                  "session_source": "fetch_time", "session": "regular",
+                                  "regular": {"price": 163.28, "previous_close": 164.62, "session_date": "2026-12-01",
+                                              "previous_session_date": "2026-11-30", "close_time": "2026-12-01T21:00:00+00:00",
+                                              "live": False},
+                                  "extended": {"price": 160.14, "time": "2026-11-23T06:51:15+00:00", "session": "overnight"}}))
+    db.commit()
+    q = sb.stored_quote_fact("YUM", db=db, now=now)
+    assert q is not None and q.price == 163.28 and q.as_of.startswith("2026-12-01T21:00")

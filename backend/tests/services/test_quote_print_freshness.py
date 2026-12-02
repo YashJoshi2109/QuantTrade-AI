@@ -46,6 +46,26 @@ def _factory(rows):
     return Session
 
 
+def _factory_with_bars(rows, bars):
+    """Like _factory, plus daily bars {symbol: {session date iso: close}} in price_bars."""
+    from app.models.price import PriceBar
+    from app.models.symbol import Symbol
+    Session = _factory(rows)
+    db = Session()
+    Base.metadata.create_all(bind=db.get_bind(), tables=[Symbol.__table__, PriceBar.__table__])
+    for sym, series in bars.items():
+        row = Symbol(symbol=sym, name=sym)
+        db.add(row)
+        db.flush()
+        for d, close in series.items():
+            y, m, dd = (int(x) for x in d.split("-"))
+            db.add(PriceBar(symbol_id=row.id, timestamp=datetime(y, m, dd, 5, tzinfo=timezone.utc),
+                            open=close, high=close, low=close, close=close, volume=1))
+    db.commit()
+    db.close()
+    return Session
+
+
 def _row(session_factory, symbol):
     db = session_factory()
     try:
@@ -129,8 +149,10 @@ async def _none():
 # ── 1. the bug, reproduced ─────────────────────────────────────────────────
 
 def test_old_public_print_answered_again_is_not_stored_as_freshly_fetched(monkeypatch):
-    """Public's batch returns YUM's old overnight `last` (timestamp 2026-11-23) on every pass and no
-    other provider answers. Before the fix the row got fetched_at = now and the same old payload."""
+    """A provider answer that really is an old session's close (reference session 2026-11-20 after
+    the 2026-12-01 session completed) and no other provider has anything newer. Before the fix the
+    row got fetched_at = now and the same old payload. (Public answers whose close is current but
+    whose overnight print is old are a different case: see the attribution tests below.)"""
     fetched = NOW - timedelta(hours=3)
     f = _factory([("YUM", stored_stale(), fetched)])
     Providers(monkeypatch, batch={"YUM": public_overnight()})
@@ -481,3 +503,175 @@ def test_probe_leaves_the_first_30_minutes_after_the_open_alone(monkeypatch):
     open_plus_45 = datetime(2026, 12, 2, 15, 15, tzinfo=timezone.utc)
     monkeypatch.setattr(qf, "_now", lambda: open_plus_45)
     assert _probe(monkeypatch, _probe_rows(0), open_plus_45).status == "degraded"
+
+
+# ── 11. Public's last_timestamp dates only the extended block ──────────────
+# The shapes below are the production payloads of 2026-12-02 03:45 UTC, checked against Yahoo's
+# daily closes: the regular close is the 2026-12-01 session's, only the overnight print is old.
+
+PROD = {
+    # symbol: (last = overnight print, its time, Public previous_close, one_day_change, latest close, close before)
+    "YUM": (160.14, "2026-11-23T06:51:15+00:00", 164.62, -1.34, 163.28, 164.62),
+    "CRM": (194.07, "2026-12-01T08:07:18+00:00", 193.56, 0.93, 194.49, 193.56),
+    "TEAM": (146.13 - 0.5, "2026-11-27T08:47:05+00:00", 144.98, 1.15, 146.13, 144.98),
+}
+
+
+def raw_public(sym):
+    last, ts, prev, odc, _, _ = PROD[sym]
+    return {"instrument": {"symbol": sym}, "outcome": "SUCCESS", "last": last, "last_timestamp": ts,
+            "previous_close": prev, "one_day_change": {"change": odc}, "volume": 65,
+            "bid": 136.54, "ask": 177.96}
+
+
+def public_flow(sym, now=NOW, bars=None):
+    """_parse_quote + the previous-close fill exactly as PublicClient.get_quotes runs them."""
+    from unittest.mock import patch
+    from app.services import public_client as pc
+    q = pc._parse_quote(raw_public(sym))
+    res = {sym: q}
+    with patch.object(pc, "_fetch_previous_closes", return_value=bars or {}), patch.object(pc, "_now", return_value=now):
+        asyncio.run(pc.PublicClient()._fill_previous_closes(res))
+    return res[sym]
+
+
+@pytest.mark.parametrize("sym,ext_time", [("YUM", "2026-11-23T06:51:15+00:00"), ("CRM", "2026-12-01T08:07:18+00:00"),
+                                          ("TEAM", "2026-11-27T08:47:05+00:00")])
+def test_production_public_shapes_are_latest_session_quotes_with_their_own_extended_time(sym, ext_time):
+    c = cq.canonicalize(public_flow(sym), now=NOW)
+    close, prev = PROD[sym][4], PROD[sym][5]
+    assert c["price"] == close and c["previous_close"] == prev
+    assert c["regular"]["session_date"] == "2026-12-01" and c["regular"]["previous_session_date"] == "2026-11-30"
+    assert c["reference_close_date"] == "2026-12-01"
+    assert c["as_of"] == c["market_time"] == "2026-12-01T21:00:00+00:00", "as_of is the session close"
+    assert c["stale"] is False and c["session_source"] == "fetch_time"
+    assert c["extended"]["time"] == ext_time and c["print_time"] == ext_time, "the extended block keeps its own time"
+    assert not qf.is_stale_print(c, None, NOW) and qf.bucket_of(c, None, NOW) == "latest_session"
+
+
+def test_verified_by_a_held_previous_close_is_stored_current_with_verified_source(monkeypatch):
+    f = _factory_with_bars([("YUM", stored_stale(), NOW - timedelta(minutes=5))], {"YUM": {"2026-11-30": 164.62}})
+    pub = public_flow("YUM")
+    Providers(monkeypatch, batch={"YUM": pub})
+    run_pass(make_service(f, [("YUM", "Yum", "C")]), ["YUM"])
+    payload, got = _row(f, "YUM")
+    assert payload["price"] == 163.28 and payload["session_source"] == "verified_reference"
+    assert payload["market_time"] == "2026-12-01T21:00:00+00:00" and payload["stale"] is False
+    assert got == NOW and qf.FAILURE_KEY not in payload
+
+
+def test_contradicted_answer_is_not_advanced_and_goes_to_the_fallback_chain(monkeypatch):
+    """Public returns YUM's OLD close (160.7, previous 159.33) although the 2026-12-01 session is over;
+    we hold the 2026-11-30 close 164.62 and the answer's previous close does not match it."""
+    fetched = NOW - timedelta(minutes=5)
+    f = _factory_with_bars([("YUM", stored_stale(), fetched)], {"YUM": {"2026-11-30": 164.62}})
+    old = public_flow("YUM")
+    old.update(public_previous_close=159.33, public_one_day_change=1.37, reference_close=None, reference_prior_close=None)
+    old["price"] = 160.14
+    p = Providers(monkeypatch, batch={"YUM": old}, chain={})
+    run_pass(make_service(f, [("YUM", "Yum", "C")]), ["YUM"])
+    payload, got = _row(f, "YUM")
+    assert got == fetched, "not advanced"
+    assert payload["price"] == 160.7 and payload[qf.FAILURE_KEY]["count"] == 1 and payload[qf.FAILURE_KEY]["contradicted_at"]
+    assert p.chain_calls == ["YUM"], "the fallback chain is asked"
+
+
+def test_contradicted_answer_is_replaced_by_the_chain_result(monkeypatch):
+    f = _factory_with_bars([("YUM", stored_stale(), NOW - timedelta(minutes=5))], {"YUM": {"2026-11-30": 164.62}})
+    old = public_flow("YUM")
+    old.update(public_previous_close=159.33, public_one_day_change=1.37)
+    Providers(monkeypatch, batch={"YUM": old}, chain={"YUM": yahoo_close("YUM", 163.28)})
+    run_pass(make_service(f, [("YUM", "Yum", "C")]), ["YUM"])
+    payload, got = _row(f, "YUM")
+    assert payload["price"] == 163.28 and payload["data_source"] == "yahoo_direct" and got == NOW
+
+
+def test_unverifiable_answer_is_stored_attributed_by_fetch_time(monkeypatch):
+    f = _factory([("YUM", stored_stale(), NOW - timedelta(minutes=5))])      # no bars, no verified stored regular
+    Providers(monkeypatch, batch={"YUM": public_flow("YUM")})
+    run_pass(make_service(f, [("YUM", "Yum", "C")]), ["YUM"])
+    payload, got = _row(f, "YUM")
+    assert payload["session_source"] == "fetch_time" and payload["price"] == 163.28 and got == NOW
+
+
+def test_bars_for_the_attributed_session_verify_at_the_source():
+    c = cq.canonicalize(public_flow("YUM", bars={"YUM": 163.28}), now=NOW)
+    # the bar fill supplied the session's own close (reference_close): verified without a database
+    from app.services import public_client as pc
+    assert c["session_source"] in ("fetch_time", "verified_reference") and c["price"] == 163.28
+    assert qf.verify_quote({**c, "session_source": "verified_reference"}, None) == qf.VERIFIED
+
+
+def test_stored_regular_blocks_without_verified_attribution_are_not_references():
+    legacy = stored_stale("CRM", "2026-11-30T21:00:00+00:00", price=194.49)        # mislabelled: it is the 12-01 close
+    assert qf.stored_references(legacy) == {}
+    trusted = {**legacy, "session_source": "verified_reference",
+               "regular": {"price": 194.49, "session_date": "2026-12-01", "previous_close": 193.56,
+                           "previous_session_date": "2026-11-30"}}
+    assert qf.stored_references(trusted) == {"2026-12-01": 194.49, "2026-11-30": 193.56}
+
+
+def test_price_equal_to_an_older_held_close_without_new_evidence_is_contradicted():
+    c = cq.canonicalize(public_flow("YUM"), now=NOW)
+    c = {**c, "public_previous_close": None}
+    assert qf.verify_quote(c, {"2026-11-19": 163.28}) == qf.CONTRADICTED
+    assert qf.verify_quote(c, {"2026-11-30": 164.62}) == qf.UNVERIFIABLE      # held previous close, no reported one to compare
+
+
+@pytest.mark.parametrize("now_utc,expected_ref", [
+    (datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc), "2026-12-01"),    # Wed 08:00 ET, before the open: still Tuesday's close
+    (datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), "2026-12-01"),    # Wed 10:00 ET, session running: regular block is a live one against Tuesday
+    (datetime(2026, 12, 5, 15, 0, tzinfo=timezone.utc), "2026-12-04"),    # Saturday: Friday
+    (datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc), "2026-11-25"),   # Thanksgiving: Wednesday
+    (datetime(2026, 12, 2, 22, 0, tzinfo=timezone.utc), "2026-12-02"),    # after Wednesday's close
+])
+def test_regular_session_is_attributed_from_fetch_time_and_the_calendar(now_utc, expected_ref):
+    from app.services import public_client as pc
+    q = {"market_time": "2026-11-23T06:51:15+00:00"}                       # old overnight print
+    assert pc.reference_session(q, now=now_utc)[0].isoformat() == expected_ref
+
+
+def test_a_print_inside_the_regular_session_still_dates_its_own_session():
+    from app.services import public_client as pc
+    ref, session = pc.reference_session({"market_time": "2026-12-01T19:00:00+00:00"}, now=NOW)
+    assert session == "regular" and ref.isoformat() == "2026-11-30"
+
+
+def test_movers_coverage_is_complete_for_a_universe_of_current_closes_with_old_extended_prints():
+    uni = [(f"U{i:03d}", "n", "T") for i in range(727)]
+    quotes = {}
+    for i, (sym, _, _) in enumerate(uni):
+        base = PROD[("YUM", "CRM", "TEAM")[i % 3]]
+        raw = {"instrument": {"symbol": sym}, "outcome": "SUCCESS", "last": base[0], "last_timestamp": base[1],
+               "previous_close": base[2], "one_day_change": {"change": base[3]}, "volume": 10}
+        from unittest.mock import patch
+        from app.services import public_client as pc
+        q = pc._parse_quote(raw)
+        res = {sym: q}
+        with patch.object(pc, "_fetch_previous_closes", return_value={}), patch.object(pc, "_now", return_value=NOW):
+            asyncio.run(pc.PublicClient()._fill_previous_closes(res))
+        quotes[sym] = cq.canonicalize(res[sym], now=NOW)
+    snap = build_snapshot(uni, quotes, {s: NOW - timedelta(minutes=5) for s, _, _ in uni}, now=NOW)
+    assert snap.usable == 727 and snap.coverage == 1.0 and snap.partial is False and snap.stale_session == 0
+
+
+def test_summary_reports_attribution_contradictions_and_the_extended_print_separately():
+    f = _factory([
+        ("YUM", {**cq.canonicalize(public_flow("YUM"), now=NOW)}, NOW),
+        ("CRM", {**stored_stale("CRM"), qf.FAILURE_KEY: {"count": 1, "days": ["2026-12-02"], "last_at": NOW.isoformat(),
+                                                         "contradicted_at": NOW.isoformat()}}, NOW)])
+    db = f()
+    out = qf.freshness_summary(db, ["YUM", "CRM"], now=NOW)
+    db.close()
+    assert out["buckets"]["latest_session"] == 1 and out["attribution"]["fetch_time"] == 1 and out["attribution"]["unknown"] == 1
+    assert out["contradicted"] == 1
+    w = out["worst"][0]
+    assert w["symbol"] == "CRM" and w["contradicted"] is True and "extended_age_days" in w
+
+
+def test_quote_cache_serves_a_verified_current_close_with_an_old_extended_print_as_current():
+    c = cq.canonicalize(public_flow("YUM"), now=NOW)
+    svc, _ = _cache_service([("YUM", c, NOW - timedelta(seconds=30))])
+    got = svc._get_cached_quotes_bulk(["YUM"])["YUM"]
+    assert got is not None and got["as_of"] == "2026-12-01T21:00:00+00:00" and got["stale"] is False
+    assert got["extended"]["time"] == "2026-11-23T06:51:15+00:00"

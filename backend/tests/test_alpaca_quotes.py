@@ -37,7 +37,8 @@ def _keys(monkeypatch):
 
 def test_after_hours_iex_trade_is_extended_and_sip_bar_is_the_session():
     with patch.object(ac, "_data_get", _fake_get(TRADE_AH)), \
-            patch.object(cq, "_now", return_value=THANKSGIVING_NIGHT):
+            patch.object(cq, "_now", return_value=THANKSGIVING_NIGHT), \
+            patch("app.services.public_client._now", return_value=THANKSGIVING_NIGHT):
         q = cq.canonicalize(ac.AlpacaClient().get_quote("NVDA"), now=THANKSGIVING_NIGHT)
     assert q["price"] == 149.30 and q["previous_close"] == 155.38
     assert q["change_percent"] == pytest.approx(-3.913, abs=1e-3)
