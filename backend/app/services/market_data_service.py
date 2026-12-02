@@ -21,6 +21,7 @@ import pandas as pd
 
 from app.config import settings
 from app.services.redis_cache_service import cache_service
+from app.services.yf_guard import run_yf
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +135,7 @@ class MarketDataService:
                     timestamp=datetime.now(timezone.utc).isoformat(),
                     source="yfinance",
                 )
-            return await asyncio.to_thread(_fetch)
+            return await run_yf(_fetch)
         except Exception as e:
             logger.debug(f"yfinance quote failed for {symbol}: {e}")
             return None
@@ -180,7 +181,7 @@ class MarketDataService:
                     except Exception:
                         continue
                 return results
-            return await asyncio.to_thread(_fetch)
+            return await run_yf(_fetch)
         except Exception as e:
             logger.warning(f"yfinance batch failed: {e}")
             return {}
@@ -197,7 +198,7 @@ class MarketDataService:
                 if isinstance(df.columns, pd.MultiIndex):
                     df.columns = df.columns.get_level_values(0)
                 return df
-            return await asyncio.to_thread(_fetch)
+            return await run_yf(_fetch)
         except Exception as e:
             logger.debug(f"yfinance history failed for {symbol}: {e}")
             return None

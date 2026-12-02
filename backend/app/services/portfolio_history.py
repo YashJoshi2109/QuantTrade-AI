@@ -562,7 +562,8 @@ def run_daily_snapshots_sync(db, now: Optional[datetime] = None) -> Dict[str, in
 
     def loader(symbols):
         try:
-            return asyncio.run(fetch_quotes(db, symbols))
+            from app.services.async_bridge import run_async
+            return run_async(fetch_quotes(db, symbols))
         except Exception:
             logger.exception("daily snapshot quote fetch failed")
             return {}

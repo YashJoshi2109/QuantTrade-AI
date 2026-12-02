@@ -162,8 +162,9 @@ EARNINGS_TIMEOUT_S = 8.0
 
 def _run_async(fn, *args, default=None):
     """Call an async helper from this sync route (FastAPI threadpool); never raise."""
+    from app.services.async_bridge import run_async
     try:
-        return anyio.from_thread.run(fn, *args)
+        return run_async(fn, *args)
     except Exception:
         logger.exception("alert suggestions: %s failed", getattr(fn, "__name__", fn))
         return default

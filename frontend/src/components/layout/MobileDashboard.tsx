@@ -38,6 +38,7 @@ import { formatNumber, formatPercent, isNumber } from '@/lib/format'
 import { computeBreadth } from '@/lib/marketBreadth'
 import { formatLevelOrPrice, isIndexLevel } from '@/lib/quoteDisplay'
 import { normalizeMoverRows } from '@/lib/movers'
+import { MoversCoverageNote } from '@/components/MoversCoverageNote'
 import MarketNewsGrid from '@/components/MarketNewsGrid'
 import EconomicCalendarStrip from '@/components/EconomicCalendarStrip'
 import MarketIntelligence from '@/components/dashboard/intel/MarketIntelligence'
@@ -337,6 +338,7 @@ export default function MobileDashboard() {
             <div className="flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-emerald-400" />
               <h3 className="text-[13px] font-semibold text-fg-primary">Top Gainers</h3>
+              <MoversCoverageNote movers={movers} />
             </div>
             <Link href="/markets" className="-my-2 inline-flex min-h-[44px] items-center px-2 text-[12px] font-medium text-sky-700 dark:text-[#00D9FF]">
               View all

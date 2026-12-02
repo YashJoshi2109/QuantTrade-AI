@@ -692,6 +692,15 @@ def priority_symbols(db, limit: int, viewed: Optional[Sequence[str]] = None,
 
 # ── Anthropic client ─────────────────────────────────────────────────────────
 
+async def _aclose(cli) -> None:
+    """Close an Anthropic client this module created, on the loop that used it. The background
+    loop lives for the whole process, so nothing else would ever release its httpx pool."""
+    try:
+        await cli.close()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("stock briefs: closing the Anthropic client failed: %s", e)
+
+
 def _client():
     import anthropic
     from app.config import settings
@@ -873,6 +882,25 @@ def _fail_run(db, run, exc: BaseException, skips: Dict[str, int]) -> None:
         logger.error("stock briefs: could not record failed run: %s", e)
 
 
+def _fail_run_safely(db, own: bool, run, run_id, exc: BaseException, skips: Dict[str, int]) -> None:
+    """Failure bookkeeping. After a timeout or cancellation the build's session may still be in
+    use by work that could not be interrupted, so when we own the session the run is closed with a
+    fresh one; the old session is not touched again (see app.services.async_bridge)."""
+    if own and isinstance(exc, asyncio.CancelledError):
+        from app.models.stock_brief import StockBriefRun
+        fresh = _session()
+        try:
+            r = fresh.get(StockBriefRun, run_id)
+            if r is not None:
+                _fail_run(fresh, r, exc, skips)
+        except Exception as e:  # noqa: BLE001
+            logger.error("stock briefs: could not record failed run: %s", e)
+        finally:
+            fresh.close()
+        return
+    _fail_run(db, run, exc, skips)
+
+
 # ── job: submit ──────────────────────────────────────────────────────────────
 
 async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optional[Callable] = None,
@@ -910,6 +938,7 @@ async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optiona
                             note=_compose_note("building: starting", {}, _now()))
         db.add(run)
         db.commit()
+        run_id = run.id
         skips: Dict[str, int] = {}
         st: Dict[str, Any] = {"res": None, "batch": None}
         try:
@@ -947,7 +976,7 @@ async def submit_nightly(db=None, *, client=None, sources=None, resolve: Optiona
                     return {"status": "submitted", "batch_id": run.batch_id, "submitted": run.submitted,
                             "warning": f"{type(e).__name__} after the batch was created"}
             else:
-                _fail_run(db, run, e, skips)
+                _fail_run_safely(db, own, run, run_id, e, skips)
                 logger.warning("stock brief submit failed: %s: %s", type(e).__name__, e)
             if not isinstance(e, Exception):
                 raise
@@ -964,11 +993,18 @@ async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], 
 
     if resolve is None:
         from app.services.copilot.resolver import TickerResolver, normalize_symbol
-        resolver = TickerResolver(db)
 
         def resolve(sym: str):
-            row = resolver.lookup(sym)
-            return resolver._make(row, normalize_symbol(sym), "explicit") if row is not None else None
+            # Runs in a worker thread, up to CONCURRENCY at once: each hop gets its own short-lived
+            # session. Sharing the build's `db` here meant one psycopg connection used from several
+            # threads at the same time.
+            s = _session()
+            try:
+                resolver = TickerResolver(s)
+                row = resolver.lookup(sym)
+                return resolver._make(row, normalize_symbol(sym), "explicit") if row is not None else None
+            finally:
+                s.close()
     sources = sources or _brief_sources()
     todo = list(symbols) if symbols is not None else priority_symbols(db, max_symbols())
     prev = _latest_published(db, todo)
@@ -1073,8 +1109,8 @@ async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], 
     run.note = _compose_note(f"submitting {len(rows)} briefs", skips, _now())
     db.commit()
     requests = [{"custom_id": f"brief-{row.id}", "params": params} for row, params in rows]
+    cli = client or _client()
     try:
-        cli = client or _client()
         batch = await cli.messages.batches.create(requests=requests)
     except Exception as e:  # noqa: BLE001
         res.release()
@@ -1086,6 +1122,9 @@ async def _build_and_submit(db, run, skips: Dict[str, int], st: Dict[str, Any], 
         db.commit()
         logger.warning("stock brief batch submit failed: %s", e)
         return {"status": "failed", "reason": note_text(run.note)}
+    finally:
+        if client is None:      # never close a client the caller passed in
+            await _aclose(cli)
 
     st["batch"], st["count"] = batch, len(rows)
     run.status = "submitted"
@@ -1164,61 +1203,60 @@ async def collect_results(db=None, *, client=None) -> Dict[str, Any]:
         if client is None and not anthropic_configured():
             return {**out, "status": "no_key"}
         cli = client or _client()
-        for run in runs:
-            try:
-                batch = await cli.messages.batches.retrieve(run.batch_id)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("stock brief batch %s retrieve failed: %s", run.batch_id, e)
-                continue
-            if getattr(batch, "processing_status", None) != "ended":
-                if run.started_at and run.started_at.replace(tzinfo=run.started_at.tzinfo or timezone.utc) \
-                        < _now() - timedelta(hours=STALE_BATCH_H):
-                    try:
-                        await cli.messages.batches.cancel(run.batch_id)
-                    except Exception:  # noqa: BLE001
-                        pass
-                continue
-            rows = {f"brief-{r.id}": r for r in db.query(StockBrief).filter(StockBrief.run_id == run.id,
-                                                                            StockBrief.status == "pending")}
-            tot = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-            results = await cli.messages.batches.results(run.batch_id)
-            async for item in results:
-                row = rows.pop(getattr(item, "custom_id", ""), None)
-                if row is None:
+        try:
+            for run in runs:
+                try:
+                    batch = await cli.messages.batches.retrieve(run.batch_id)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("stock brief batch %s retrieve failed: %s", run.batch_id, e)
                     continue
-                u = apply_result(row, item.result)
-                for k in tot:
-                    tot[k] += u[k]
-            for row in rows.values():          # no result at all
-                row.status, row.reject_reason, row.facts_json = "errored", "no result in batch", None
-            all_rows = db.query(StockBrief).filter(StockBrief.run_id == run.id).all()
-            run.published = sum(1 for r in all_rows if r.status == "published")
-            run.rejected = sum(1 for r in all_rows if r.status == "rejected")
-            run.errored = sum(1 for r in all_rows if r.status == "errored")
-            res = _reservation(run)
-            cost = (res.commit(input_tokens=tot["input"], output_tokens=tot["output"],
-                               cache_read_tokens=tot["cache_read"], cache_write_tokens=tot["cache_write"])
-                    if res is not None else sum(r.cost_usd or 0 for r in all_rows))
-            run.cost_usd = round(cost, 6)
-            run.status, run.finished_at = "ended", _now()
-            db.commit()
-            out["runs"] += 1
-            for k in ("published", "rejected", "errored"):
-                out[k] += getattr(run, k)
-            logger.info("stock briefs batch %s: published %d, rejected %d, errored %d, cost $%.4f",
-                        run.batch_id, run.published, run.rejected, run.errored, cost)
+                if getattr(batch, "processing_status", None) != "ended":
+                    if run.started_at and run.started_at.replace(tzinfo=run.started_at.tzinfo or timezone.utc) \
+                            < _now() - timedelta(hours=STALE_BATCH_H):
+                        try:
+                            await cli.messages.batches.cancel(run.batch_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    continue
+                rows = {f"brief-{r.id}": r for r in db.query(StockBrief).filter(StockBrief.run_id == run.id,
+                                                                                StockBrief.status == "pending")}
+                tot = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+                results = await cli.messages.batches.results(run.batch_id)
+                async for item in results:
+                    row = rows.pop(getattr(item, "custom_id", ""), None)
+                    if row is None:
+                        continue
+                    u = apply_result(row, item.result)
+                    for k in tot:
+                        tot[k] += u[k]
+                for row in rows.values():          # no result at all
+                    row.status, row.reject_reason, row.facts_json = "errored", "no result in batch", None
+                all_rows = db.query(StockBrief).filter(StockBrief.run_id == run.id).all()
+                run.published = sum(1 for r in all_rows if r.status == "published")
+                run.rejected = sum(1 for r in all_rows if r.status == "rejected")
+                run.errored = sum(1 for r in all_rows if r.status == "errored")
+                res = _reservation(run)
+                cost = (res.commit(input_tokens=tot["input"], output_tokens=tot["output"],
+                                   cache_read_tokens=tot["cache_read"], cache_write_tokens=tot["cache_write"])
+                        if res is not None else sum(r.cost_usd or 0 for r in all_rows))
+                run.cost_usd = round(cost, 6)
+                run.status, run.finished_at = "ended", _now()
+                db.commit()
+                out["runs"] += 1
+                for k in ("published", "rejected", "errored"):
+                    out[k] += getattr(run, k)
+                logger.info("stock briefs batch %s: published %d, rejected %d, errored %d, cost $%.4f",
+                            run.batch_id, run.published, run.rejected, run.errored, cost)
+        finally:
+            if client is None:      # never close a client the caller passed in
+                await _aclose(cli)
         return out
     finally:
         if own:
             db.close()
 
 
-def _run_async(coro):
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
+from app.services.async_bridge import run_async as _run_async  # noqa: E402  (one shared loop-safe helper)
 
 
 def job_submit() -> Dict[str, Any]:

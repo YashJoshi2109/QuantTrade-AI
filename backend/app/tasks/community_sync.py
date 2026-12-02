@@ -9,13 +9,7 @@ from app.db.database import SessionLocal
 logger = logging.getLogger(__name__)
 
 
-def _run_async(coro):
-    """Run an async function from sync Celery task."""
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
+from app.services.async_bridge import run_async as _run_async  # noqa: E402
 
 
 @celery_app.task(name="sync_reddit_posts", bind=True, max_retries=2)

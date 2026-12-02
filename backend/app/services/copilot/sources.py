@@ -298,16 +298,12 @@ class LiveSources:
 
         return statement_periods(ticker, await asyncio.to_thread(load))
 
-    # forecast (cache only; a cold fit is kicked off in the background) ────
+    # forecast (cache only: fresh, else the last-good copy; never starts a fit) ────
     async def forecast(self, ticker: str) -> Optional[ForecastFact]:
         from app.api import forecast as fc_api
         from app.services.redis_cache_service import cache_service
-        raw = await cache_service.get(f"forecast:{fc_api._CACHE_VERSION}:{ticker}")
-        if not raw:
-            task = asyncio.create_task(fc_api._get_or_compute(ticker))
-            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-            return None
-        return forecast_fact(ticker, raw)
+        raw = await cache_service.get(fc_api._forecast_key(ticker)) or await cache_service.get(fc_api._last_key(ticker))
+        return forecast_fact(ticker, raw) if raw else None
 
     # technicals ───────────────────────────────────────────────────────────
     async def technicals(self, ticker: str) -> Optional[TechnicalsFact]:

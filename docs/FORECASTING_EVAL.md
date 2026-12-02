@@ -246,3 +246,18 @@ python -m scripts.eval_lstm_vs_rw --ckpt-dir ml/checkpoints --out ../docs/foreca
 
 Free Yahoo data only. Tests: `tests/services/test_forecasting.py`,
 `tests/services/test_model_status.py`.
+
+
+## Serving behaviour (API)
+
+- Fresh forecast per ticker until about 30 min after the close (expiry staggered by up to 25 min per ticker);
+  a "last good" copy lives 4 days and is served at once, marked `stale`/`refreshing`, while a background fit
+  refreshes it. A forecast whose evaluation ran out of budget never replaces a complete last-good copy.
+- A request waits at most 10 s for a fit, then gets HTTP 202 `{"status":"pending"}` (Retry-After 15 s; clients poll).
+  Unknown tickers get 404 with no download; failed or short-history tickers are refused for 12 min (10 min for
+  unknown ones). `?refresh=true` is honoured for admins only.
+- One fit job per ticker, at most 4 for non-popular tickers and 12 for popular ones. Two fit slots with a priority
+  gate: interactive fits first, at most one warm fit at a time, warm fits skipped when the event loop lags over
+  250 ms or the process uses over 1.2 cores, and capped at 900 fit-seconds per hour.
+- Whole-fit budgets: 150 s interactive, 300 s warm, checked between stages; a final fit is not started with less
+  than 5 s left. No new environment variables.

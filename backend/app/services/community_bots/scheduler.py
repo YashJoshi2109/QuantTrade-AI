@@ -17,7 +17,6 @@ from app.services.community_bots import registry
 logger = logging.getLogger(__name__)
 
 TIMEZONE = "America/New_York"
-_loop: Optional[asyncio.AbstractEventLoop] = None
 _lock = threading.Lock()
 _hub = None
 
@@ -32,13 +31,11 @@ def _get_hub():
 
 def run_scheduled(slug: str, slot: str, trigger: str = "schedule"):
     """Blocking entry point for a scheduler thread."""
-    global _loop
+    from app.services.async_bridge import run_async
     from app.services.community_bots.runner import run_bot
     with _lock:
-        if _loop is None or _loop.is_closed():
-            _loop = asyncio.new_event_loop()
         try:
-            return _loop.run_until_complete(run_bot(slug, slot, hub=_get_hub(), trigger=trigger))
+            return run_async(run_bot(slug, slot, hub=_get_hub(), trigger=trigger))
         except Exception as e:  # noqa: BLE001 - a bot must never take the scheduler down
             logger.exception("bots: scheduled run %s/%s crashed: %s", slug, slot, e)
             return None

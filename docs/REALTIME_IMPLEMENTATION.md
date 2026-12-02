@@ -159,3 +159,38 @@ Visit: http://localhost:3001
 ✅ Ready for production use
 
 The UI now reflects real-time market data with automatic updates, data source indicators, and performance metrics visible to users.
+
+
+## Market snapshot (movers, gainers, losers, heatmap, sectors)
+
+`app/services/market_snapshot.py` builds one snapshot of the heatmap universe from `quote_snapshots`.
+
+- One trading session per snapshot. Today's (current or most recent) session is ranked once at least 50% of
+  the live universe has a quote from it; until then (for example just after the 09:30 ET open) the previous
+  session is served and `/market/movers` says so (`previous_session`, `session_date`).
+- Coverage: `usable_quotes`, `coverage`, `partial` (coverage below 90%), `stale_session_quotes`, `restored`,
+  `excluded_symbols` (no print for 10 days: not counted in the denominator).
+- A request never waits on a provider refresh when any snapshot exists. Refresh passes run in the background,
+  two chunks of 100 at a time, stalest symbols first, and the snapshot is rebuilt after every chunk.
+- Provider protection: per-symbol fallback is capped at 8 concurrent chains process-wide; when the batch
+  provider fails in a pass only the 40 stalest symbols get a per-symbol chain; a pass that mostly failed
+  delays the next one 60 s, 2, 4, 8 min, capped at 15 min. `?force_refresh=true` obeys the same gap and backoff.
+- The last complete snapshot is kept in Redis (`qt:market:snapshot:v1`, 3 days, at most 1500 rows) and restored on
+  start with its real build time.
+
+Environment variable:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MARKET_SNAPSHOT_REFRESH_DEADLINE_S` | `240` | Longest a refresh pass keeps starting new chunks; symbols not reached go first in the next pass. |
+| `UVICORN_LOOP` | `asyncio` | Event loop of the API/scheduler gunicorn worker (`app/gunicorn_worker.py`). `uvloop` or `auto` restores uvloop. Stock asyncio turns a loop-bound-object misuse into a loggable Python exception; under uvloop it has crashed the process natively. |
+
+## Background jobs and event loops
+
+Scheduler jobs run their coroutines on one long-lived background loop (`app/services/async_bridge.py`);
+sync routes use the server loop. The jobs loop has a 16-thread default executor and a lag monitor: a stall over
+1 s is logged (at most once a minute) and the last/worst lag is shown on the status page API line. A job's
+default time limit is the scheduler lock TTL minus 60 s (`SCHEDULER_JOB_LOCK_TTL_S`, default 1800). After a
+timeout the caller must not reuse the job's DB session (cancelling cannot stop code running in a thread).
+
+yfinance calls made through `app/services/yf_guard.py` (earnings history, market-data quotes/history, quote cache): at most 4 at once per event loop, 20 s limit including the wait for a slot (a timed-out call keeps its slot until its thread ends), and a breaker that rejects calls for 60 s after 5 consecutive failures (for example Yahoo's 401 Invalid Crumb).

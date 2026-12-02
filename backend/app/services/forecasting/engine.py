@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -117,7 +117,8 @@ def forecast(close: pd.Series, raw: Optional[pd.DataFrame] = None,
              earnings_stamps: Optional[Iterable[pd.Timestamp]] = None,
              horizons: Sequence[int] = HORIZONS, evaluation: Optional[dict] = None,
              n_origins: int = N_ORIGINS, deadline: Optional[float] = None,
-             state: Optional[dict] = None) -> dict:
+             state: Optional[dict] = None,
+             on_evaluation: Optional[Callable[[dict], None]] = None) -> dict:
     """Forecast a daily close series. Returns a JSON-serialisable dict.
 
     ``raw``: optional exog raw frame (columns mkt, sector, vix, tnx) indexed by
@@ -147,6 +148,8 @@ def forecast(close: pd.Series, raw: Optional[pd.DataFrame] = None,
     if ev is None:
         ev = evaluate(y, dates, raw_a, earnings, horizons, n_origins=n_origins, deadline=deadline,
                       future_dates=future)
+        if on_evaluation is not None:
+            on_evaluation(ev)  # lets the caller keep the (slow) evaluation even if the final fit fails
 
     # Final fit on the latest window, with the order chosen in the evaluation.
     w = int(ev["window"])

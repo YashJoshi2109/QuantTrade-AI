@@ -28,9 +28,54 @@ class RedisCacheService:
         self._redis = None  # Set via init_redis()
         self._memory = None  # Lazy import of ttl_cache.cache
         self._inflight = {}  # (loop id, key) -> asyncio.Task, see get_or_fetch
+        self._factory = None      # builds a new async client; lets other loops get their own
+        self._home_loop = None    # loop the registered client was created on
+        self._loop_clients = {}   # loop -> client, for loops other than the home loop
 
-    def init_redis(self, redis_client) -> None:
+    def init_redis(self, redis_client, factory: Optional[Callable[[], Any]] = None) -> None:
+        """Register the async Redis client. It is bound to the running loop (the
+        server's). Background jobs run on another loop (app.services.async_bridge)
+        and must not await it, so with a ``factory`` they get a client of their own."""
         self._redis = redis_client
+        self._factory = factory
+        try:
+            self._home_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._home_loop = None
+
+    def _client(self):
+        """The async Redis client usable from the running loop (None: no Redis)."""
+        if self._redis is None:
+            return None
+        if self._factory is None or self._home_loop is None:
+            return self._redis
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._redis
+        if loop is self._home_loop:
+            return self._redis
+        for dead in [lp for lp in self._loop_clients if lp.is_closed()]:
+            self._loop_clients.pop(dead, None)
+        cli = self._loop_clients.get(loop)
+        if cli is None:
+            cli = self._loop_clients[loop] = self._factory()
+            try:
+                from app.services import async_bridge
+                if loop is getattr(async_bridge, "_loop", None):
+                    async_bridge.on_loop_shutdown(self.aclose_loop_client)
+            except Exception:  # noqa: BLE001
+                pass
+        return cli
+
+    async def aclose_loop_client(self) -> None:
+        """Close the client that belongs to the running (non-home) loop."""
+        cli = self._loop_clients.pop(asyncio.get_running_loop(), None)
+        if cli is not None:
+            try:
+                await (getattr(cli, "aclose", None) or cli.close)()
+            except Exception:  # noqa: BLE001
+                pass
 
     @property
     def _fallback(self):
@@ -45,9 +90,9 @@ class RedisCacheService:
 
     async def get(self, key: str) -> Optional[Any]:
         """Get from Redis, fall back to in-memory."""
-        if self._redis:
+        if (r := self._client()) is not None:
             try:
-                raw = await self._redis.get(key)
+                raw = await r.get(key)
                 if raw is not None:
                     return json.loads(raw)
             except Exception as e:
@@ -58,12 +103,24 @@ class RedisCacheService:
     async def set(self, key: str, value: Any, ttl: int = 60) -> None:
         """Set in both Redis and in-memory cache."""
         serialized = json.dumps(value, default=str)
-        if self._redis:
+        if (r := self._client()) is not None:
             try:
-                await self._redis.setex(key, ttl, serialized)
+                await r.setex(key, ttl, serialized)
             except Exception as e:
                 logger.debug(f"Redis set error: {e}")
         self._fallback.set(key, value, ttl)
+
+    async def set_strict(self, key: str, value: Any, ttl: int = 60) -> bool:
+        """Like set(), but True only when Redis really took the write (set() swallows errors)."""
+        r = self._client()
+        if r is None:
+            return False
+        try:
+            await r.setex(key, ttl, json.dumps(value, default=str))
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Redis set error: {e}")
+            return False
 
     async def get_or_fetch(
         self,
@@ -96,9 +153,9 @@ class RedisCacheService:
         return await asyncio.shield(task)
 
     async def delete(self, key: str) -> None:
-        if self._redis:
+        if (r := self._client()) is not None:
             try:
-                await self._redis.delete(key)
+                await r.delete(key)
             except Exception:
                 pass
         self._fallback.delete(key)
@@ -106,10 +163,10 @@ class RedisCacheService:
     async def invalidate_pattern(self, pattern: str) -> int:
         """Delete all keys matching a pattern."""
         count = 0
-        if self._redis:
+        if (r := self._client()) is not None:
             try:
-                async for key in self._redis.scan_iter(match=pattern):
-                    await self._redis.delete(key)
+                async for key in r.scan_iter(match=pattern):
+                    await r.delete(key)
                     count += 1
             except Exception as e:
                 logger.debug(f"Redis invalidate error: {e}")
@@ -118,17 +175,18 @@ class RedisCacheService:
 
     async def publish(self, channel: str, data: Any) -> None:
         """Publish message to Redis pub/sub channel for WebSocket broadcast."""
-        if self._redis:
+        if (r := self._client()) is not None:
             try:
-                await self._redis.publish(channel, json.dumps(data, default=str))
+                await r.publish(channel, json.dumps(data, default=str))
             except Exception as e:
                 logger.debug(f"Redis publish error: {e}")
 
     async def subscribe(self, channel: str):
         """Subscribe to a Redis pub/sub channel. Returns async generator."""
-        if not self._redis:
+        r = self._client()
+        if r is None:
             return
-        pubsub = self._redis.pubsub()
+        pubsub = r.pubsub()
         await pubsub.subscribe(channel)
         return pubsub
 

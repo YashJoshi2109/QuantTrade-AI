@@ -122,6 +122,7 @@ half-open trial. Shared across workers via the ai_guard cache.
   cache-read and cache-write tokens (global, hourly, provider, system, per-user limits).
 - Per-feature budgets: `LLM_FEATURE_BUDGETS_USD` (`feature:usd,...`); kill switch per feature:
   `LLM_DISABLED_FEATURES` (`*` disables all). `LLM_BEDROCK_ENABLED` (default off) controls Bedrock only for the provider-layer features (moderation, news notes, NL screener) and the router classifier. It does NOT disable Bedrock for the Copilot chat's LangChain loop, which already tries Bedrock first on `origin/main`; that loop is governed by `PREFER_OPENAI` and the shared breaker.
+- `PREFER_OPENAI` (an emergency switch) turns the provider layer's Bedrock off whatever `LLM_BEDROCK_ENABLED` says. If the Secrets Manager secret contains `PREFER_OPENAI=1`, `inject_aws_secrets()` puts it into the process environment at startup unless the container environment already sets the key. To override it without editing the secret, set the repository variable `PREFER_OPENAI` to `0` (deploy writes it into `.env`; an unset variable writes nothing). The status page names the flag that is responsible.
 - Logs: one JSON line per attempt (feature, tier, provider, model, outcome, latency, tokens,
   cost); no prompt text, no user data, errors reduced to class and service code.
 

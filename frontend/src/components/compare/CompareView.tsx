@@ -68,7 +68,7 @@ export default function CompareView({ symbols, variant }: { symbols: string[]; v
   const forecasts = useQueries({
     queries: symbols.map((s) => ({
       queryKey: ['compare', 'forecast', s],
-      queryFn: () => loadForecast(s),
+      queryFn: ({ signal }) => loadForecast(s, signal),
       staleTime: 30 * 60_000,
       retry: 0,
     })),

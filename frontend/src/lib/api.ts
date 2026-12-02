@@ -1118,6 +1118,14 @@ export interface MarketMovers {
   gainers: StockPerformance[]
   losers: StockPerformance[]
   updated_at: string
+  /** Coverage of the universe by usable quotes this session (see lib/moversCoverage). */
+  partial?: boolean
+  usable_quotes?: number
+  universe_size?: number
+  restored?: boolean
+  /** The lists describe the previous trading session (today's is not covered well enough yet). */
+  previous_session?: boolean
+  session_date?: string | null
 }
 
 export interface IpoCalendarEntry {
