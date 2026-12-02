@@ -124,7 +124,6 @@ To get LIVE real-time data (not just database cache), you can:
 
 ### Created:
 - `frontend/src/hooks/useRealtimeQuote.ts` - Real-time quote hook
-- `backend/start_server.sh` - Easy server startup
 
 ### Modified:
 - `frontend/src/lib/api.ts` - Enhanced quote function with Finviz endpoint
@@ -138,7 +137,7 @@ To get LIVE real-time data (not just database cache), you can:
 ### Start Backend:
 ```bash
 cd /Users/yash/Downloads/Finance/backend
-./start_server.sh
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ### Start Frontend:

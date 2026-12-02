@@ -121,3 +121,9 @@ infra/lambdas/*/function.zip
 
 # copilot institutional eval scorecards (scripts/run_institutional_eval.py)
 backend/eval_results/
+
+# Locally uploaded community media (runtime data, never commit)
+backend/storage/
+
+# Generated ML run output (rag/train.py)
+rag/ml_runs/
