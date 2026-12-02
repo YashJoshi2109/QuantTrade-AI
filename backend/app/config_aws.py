@@ -12,6 +12,8 @@ import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+# At DEBUG botocore logs response bodies, which include SecretString.
+logging.getLogger("botocore").setLevel(logging.WARNING)
 
 # In-process cache of the application secret.
 _secrets_cache: dict = {"data": None, "expires": 0}

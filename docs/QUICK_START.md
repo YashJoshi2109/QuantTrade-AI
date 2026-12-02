@@ -5,7 +5,7 @@
 ```bash
 cd /Users/yash/Downloads/Finance/backend
 source .venv/bin/activate
-./setup_enhanced.sh
+python scripts/init_enhanced_database.py
 uvicorn app.main:app --reload
 ```
 

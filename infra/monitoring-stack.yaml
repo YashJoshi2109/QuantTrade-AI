@@ -126,6 +126,26 @@ Resources:
       AlarmActions: [!Ref AlertTopic]
       OKActions: [!Ref AlertTopic]
 
+  RdsConnectionsZero:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${DBInstanceIdentifier}-DatabaseConnections-zero'
+      AlarmDescription: 'CRITICAL: RDS has had zero client connections for 10 minutes. The instance is up but nothing is connected: the app cannot log in (for example after the 7-day master password rotation, outage 2026-12-02) or is down. Check /api/v1/system/status (postgres) and docs/db-credential-rotation.md.'
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DBInstanceIdentifier
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
   RdsReadLatencyHigh:
     Type: AWS::CloudWatch::Alarm
     Properties:
