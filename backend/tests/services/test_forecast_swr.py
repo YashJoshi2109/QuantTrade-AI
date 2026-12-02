@@ -137,23 +137,6 @@ async def test_short_history_still_422(env):
 
 # ── budgets: no orphan threads, partial work kept ────────────────────────
 
-def test_slot_wait_gives_up_at_the_deadline_and_releases_nothing_it_never_held():
-    held = [api._FIT_SLOTS.acquire(timeout=1) for _ in range(api._FIT_SLOT_COUNT)]
-    assert all(held)
-    try:
-        t0 = time.monotonic()
-        with pytest.raises(api.FitTimeout, match="fit slot"):
-            api._compute("AAPL", None, None, deadline=time.monotonic() + 0.6)
-        assert time.monotonic() - t0 < 3
-    finally:
-        for _ in held:
-            api._FIT_SLOTS.release()
-    # both slots are still usable
-    assert api._FIT_SLOTS.acquire(timeout=1) and api._FIT_SLOTS.acquire(timeout=1)
-    api._FIT_SLOTS.release()
-    api._FIT_SLOTS.release()
-
-
 def test_fit_stops_between_stages_when_budget_is_gone(monkeypatch):
     import numpy as np
     import pandas as pd
@@ -592,3 +575,41 @@ async def test_copilot_forecast_reads_last_good_and_starts_no_job(env):
     store[api._last_key("AAPL")] = {**_fc("AAPL"), "horizons": []}
     await src.forecast("AAPL")      # reads the last-good copy (no exception, no job)
     assert api.active_jobs() == [] and calls == []
+
+
+# ── no thread ever waits for a fit slot ───────────────────────────────────
+
+async def test_burst_of_distinct_tickers_never_occupies_more_than_the_fit_slots(env):
+    store, calls, gate, mp = env
+    state = {"now": 0, "max": 0, "threads": set()}
+    lock = threading.Lock()
+
+    def slow(t, evaluation, state_=None, deadline=None, sink=None):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            state["threads"].add(threading.get_ident())
+        time.sleep(0.15)
+        with lock:
+            state["now"] -= 1
+        return _fc(t)
+    mp.setattr(api, "_compute", slow)
+    tickers = list(api.WARM_TICKERS[:api._MAX_POPULAR_JOBS]) + [f"ZQ{i}" for i in range(30)]
+    mp.setattr(api, "_known_ticker", lambda t: True)
+
+    async def one(t):
+        try:
+            return await api._get_or_compute(t, wait_s=0.05)
+        except Exception as e:  # pending / busy: fine
+            return type(e).__name__
+
+    loop = asyncio.get_running_loop()
+    results = await asyncio.gather(*[one(t) for t in tickers])
+    ex = loop._default_executor
+    # fits (<= 2) plus the bounded symbols-table lookups (<= 4); nothing else can occupy the pool
+    assert ex is None or len(ex._threads) <= api._FIT_SLOT_COUNT + api._LOOKUP_SLOTS
+    await asyncio.gather(*[j.task for j in api.active_jobs()], return_exceptions=True)
+    assert state["max"] <= api._FIT_SLOT_COUNT
+    assert len(api.active_jobs()) == 0
+    assert results.count("ForecastBusy") >= 26, "the surplus unpopular tickers were refused, not queued in threads"
+    assert not hasattr(api, "_FIT_SLOTS"), "no threading semaphore is left to block a pool thread"

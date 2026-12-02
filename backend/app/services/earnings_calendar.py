@@ -643,18 +643,24 @@ async def fetch_eps_history(
     finnhub_fn = finnhub_fn or _finnhub_surprises_sync
     yf_fn = yf_fn or _yf_eps_history_sync
 
-    async def run(fn):
+    async def run(fn, guarded=False):
         try:
+            if guarded:     # yfinance: bounded concurrency, timeout and breaker (services/yf_guard.py)
+                from app.services.yf_guard import run_yf
+                return await run_yf(fn, symbol, fail_on_none=True)
             return await asyncio.to_thread(fn, symbol)
-        except Exception:  # noqa: BLE001
-            logger.exception("EPS history lookup failed for %s", symbol)
+        except Exception as exc:  # noqa: BLE001
+            if guarded:
+                logger.info("yfinance EPS history for %s unavailable: %s", symbol, type(exc).__name__)
+            else:
+                logger.exception("EPS history lookup failed for %s", symbol)
             return None
 
     fh = await run(finnhub_fn)
     quarters, source = (fh, "finnhub") if fh else (None, None)
     yf_rows = None
     if not quarters or len(quarters) < EPS_HISTORY_MAX:  # Finnhub free tier: only 4
-        yf_rows = await run(yf_fn)
+        yf_rows = await run(yf_fn, guarded=True)
         if yf_rows and len(yf_rows) > len(quarters or []):
             quarters, source = yf_rows, "yfinance"
     if fh is None and yf_rows is None:

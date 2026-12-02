@@ -57,8 +57,7 @@ _EVAL_TTL_S = 7 * 86400
 _EVAL_PARTIAL_TTL_S = 86400
 _STATE_TTL_S = 45 * 86400
 # Fits are CPU-bound and hold the GIL; on the 2-vCPU host more than two at once
-# just slows every other request.
-_FIT_SLOTS = threading.BoundedSemaphore(2)
+# just slows every other request (the async _Gate below enforces this).
 _FIT_SLOT_COUNT = 2
 
 # How long an interactive request waits for a fit before it gets "pending".
@@ -85,6 +84,7 @@ _NEG_MAX_ENTRIES = 500
 WARM_MAX_LOOP_LAG_MS = 250.0
 WARM_MAX_PROCESS_CPU = 1.2    # cores (the host has 2, shared with the news worker)
 WARM_HOURLY_BUDGET_S = 900.0
+_LOOKUP_SLOTS = 4             # concurrent symbols-table lookups (short DB reads, one thread each)
 _MIN_FINAL_FIT_S = 5.0        # a final fit is not started with less budget than this
 _WARM_BACKOFF_S = (60, 180, 600, 1800)
 _PERMANENT_RETRY_S = 6 * 3600  # short history / delisted: not worth retrying soon
@@ -225,15 +225,11 @@ def _check_deadline(deadline: Optional[float], what: str) -> None:
 
 def _compute(ticker: str, evaluation: Optional[dict], state: Optional[dict] = None,
              deadline: Optional[float] = None, sink: Any = None) -> dict:
-    """Run one fit in the calling (worker) thread, holding a fit slot. Waiting for a
-    slot is bounded by ``deadline``: a fit nobody is waiting for any more gives up
-    instead of queueing forever as an orphan thread."""
-    while not _FIT_SLOTS.acquire(timeout=0.5):
-        _check_deadline(deadline, "while waiting for a fit slot")
-    try:
-        return _compute_unlimited(ticker, evaluation, state, deadline=deadline, sink=sink)
-    finally:
-        _FIT_SLOTS.release()
+    """Run one fit in the calling (worker) thread. Slots are held by the async gate (_Gate) BEFORE a
+    thread is started, so no thread ever waits for a slot: at most _FIT_SLOT_COUNT pool threads are
+    occupied by fits (a blocking threading-semaphore acquire here is what once parked 28 of the 32
+    executor threads)."""
+    return _compute_unlimited(ticker, evaluation, state, deadline=deadline, sink=sink)
 
 
 def forecast_history_problem(ticker: str, closes: pd.Series) -> Optional[str]:
@@ -624,6 +620,20 @@ async def _await_job(job: _Job, wait_s: Optional[float]) -> dict:
     return job.task.result()
 
 
+_lookup_sems: dict[Any, asyncio.Semaphore] = {}
+
+
+async def _lookup_known(t: str) -> bool:
+    loop = asyncio.get_running_loop()
+    sem = _lookup_sems.get(loop)
+    if sem is None:
+        for lp in [lp for lp in _lookup_sems if lp.is_closed()]:
+            _lookup_sems.pop(lp, None)
+        sem = _lookup_sems[loop] = asyncio.Semaphore(_LOOKUP_SLOTS)
+    async with sem:
+        return await asyncio.to_thread(_known_ticker, t)
+
+
 async def _may_start_fit(t: str, priority: str) -> None:
     """Refuse (ForecastRefused) before any download when a fit should not start: a ticker that
     failed a moment ago, or one we do not carry. A running job for the ticker is always joined."""
@@ -633,7 +643,7 @@ async def _may_start_fit(t: str, priority: str) -> None:
         hit = _neg_get(t)
         if hit:
             raise ForecastRefused(*hit)
-        if not await asyncio.to_thread(_known_ticker, t):
+        if not (_is_popular(t) or t in SECTOR_ETF or t in _FUNDS) and not await _lookup_known(t):
             _neg_put(t, 404, f"Unknown ticker {t}", _NEG_UNKNOWN_S)
             raise ForecastRefused(404, f"Unknown ticker {t}")
 

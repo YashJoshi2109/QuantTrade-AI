@@ -36,6 +36,7 @@ import concurrent.futures
 
 from app.models.quote_snapshot import QuoteSnapshot
 from app.config import settings
+from app.services.yf_guard import run_yf
 from app.services.canonical_quote import QUOTE_VERSION, canonicalize
 
 
@@ -171,7 +172,7 @@ class QuoteCacheService:
         try:
             # Run yfinance in thread pool since it's sync
             loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, self._fetch_yfinance_sync, symbol)
+            return await run_yf(self._fetch_yfinance_sync, symbol)
         except Exception as e:
             print(f"yfinance error for {symbol}: {e}")
             return None

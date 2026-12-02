@@ -79,14 +79,15 @@ EXPOSE 8000
 # Keeping it here would wrongly mark celery containers (same image) as unhealthy
 # since they don't serve HTTP.
 
-# Run with gunicorn + uvicorn workers for production.
+# Run with gunicorn + uvicorn workers for production. The worker class
+# (app/gunicorn_worker.py) uses a stock asyncio loop; UVICORN_LOOP=uvloop restores uvloop.
 # Worker count comes from WEB_CONCURRENCY (gunicorn reads it when --workers is
 # not passed). Default 1: two workers OOM on a 2 GB host under heavy imports.
 # Raise it only with RAM to spare; background jobs stay exactly-once either way
 # (app/services/scheduler_guard.py leader lease + per-job locks).
 ENV WEB_CONCURRENCY=1
 CMD ["gunicorn", "app.main:app", \
-     "--worker-class", "uvicorn.workers.UvicornWorker", \
+     "--worker-class", "app.gunicorn_worker.QuantUvicornWorker", \
      "--bind", "0.0.0.0:8000", \
      "--timeout", "300", \
      "--graceful-timeout", "30", \

@@ -183,6 +183,7 @@ Environment variable:
 | Variable | Default | Meaning |
 |---|---|---|
 | `MARKET_SNAPSHOT_REFRESH_DEADLINE_S` | `240` | Longest a refresh pass keeps starting new chunks; symbols not reached go first in the next pass. |
+| `UVICORN_LOOP` | `asyncio` | Event loop of the API/scheduler gunicorn worker (`app/gunicorn_worker.py`). `uvloop` or `auto` restores uvloop. Stock asyncio turns a loop-bound-object misuse into a loggable Python exception; under uvloop it has crashed the process natively. |
 
 ## Background jobs and event loops
 
@@ -191,3 +192,5 @@ sync routes use the server loop. The jobs loop has a 16-thread default executor 
 1 s is logged (at most once a minute) and the last/worst lag is shown on the status page API line. A job's
 default time limit is the scheduler lock TTL minus 60 s (`SCHEDULER_JOB_LOCK_TTL_S`, default 1800). After a
 timeout the caller must not reuse the job's DB session (cancelling cannot stop code running in a thread).
+
+yfinance calls made through `app/services/yf_guard.py` (earnings history, market-data quotes/history, quote cache): at most 4 at once per event loop, 20 s limit including the wait for a slot (a timed-out call keeps its slot until its thread ends), and a breaker that rejects calls for 60 s after 5 consecutive failures (for example Yahoo's 401 Invalid Crumb).
