@@ -9,6 +9,7 @@ import MobileDashboard from '@/components/layout/MobileDashboard'
 import { useNewsFeed } from '@/hooks/useNewsFeed'
 import { feedItemToNewsArticle } from '@/lib/newsFeed'
 import { useClientNow } from '@/lib/use-client-now'
+import { alertBadgeLabel, alertSummary, alertsEmptyText, alertsHeading, isSessionMove, moveText } from '@/lib/predictionAlertCopy'
 import { useAuth } from '@/contexts/AuthContext'
 import { HOME_HEADING } from '@/lib/seo'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -544,7 +545,7 @@ function ExchangeSessionsPopover({ continent }: { continent: Continent }) {
   )
 }
 
-// ─── Prediction Alerts Widget ─────────────────────────────────────────────────
+// ─── Alerts widget (big moves today; model signals only when a model is promoted) ─────────────────────────────────────────────────
 function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<string> }) {
   const alertDirectionUp = (d: string | undefined) =>
     String(d ?? '')
@@ -569,7 +570,7 @@ function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<strin
       <div className="p-4 border-b border-line-subtle flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
           <Target className="w-4 h-4 text-violet-400" />
-          <h3 className="font-bold text-fg-primary text-sm">AI Alerts</h3>
+          <h3 className="font-bold text-fg-primary text-sm">{alertsHeading(alerts)}</h3>
           <span className="px-1.5 py-0.5 text-[9px] bg-violet-500/20 text-violet-400 rounded font-bold">
             LIVE
           </span>
@@ -600,7 +601,7 @@ function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<strin
               return (
                 <div className="flex flex-col items-center justify-center h-full py-8 text-center px-4">
                   <Target className="w-8 h-8 text-fg-muted mb-2" />
-                  <p className="text-fg-muted text-xs">No active alerts above threshold</p>
+                  <p className="text-fg-muted text-xs">{alertsEmptyText(alerts)}</p>
                 </div>
               )
             }
@@ -626,7 +627,7 @@ function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<strin
                       alert.severity
                     )}`}
                   >
-                    {alert.severity.toUpperCase()}
+                    {alertBadgeLabel(alert).toUpperCase()}
                   </span>
                   <span
                     className={`text-[9px] font-bold ${
@@ -634,17 +635,23 @@ function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<strin
                     }`}
                   >
                     {alertDirectionUp(alert.direction) ? '▲' : '▼'}{' '}
-                    {formatPercent(alert.expected_return, 1)}
+                    {isSessionMove(alert)
+                      ? moveText(alert).replace(/^[+-]/, '')
+                      : formatPercent(alert.expected_return, 1)}
                   </span>
                 </div>
-                <p className="text-[10px] text-fg-muted line-clamp-1 mt-0.5">{alert.message}</p>
+                <p className="text-[10px] text-fg-muted line-clamp-1 mt-0.5">
+                  {isSessionMove(alert) ? `${alert.symbol} ${alertSummary(alert)}` : alert.message}
+                </p>
               </div>
-              <div className="text-right shrink-0">
-                <div className="text-xs font-bold font-mono text-violet-400">
-                  {Math.round(alert.confidence * 100)}%
+              {!isSessionMove(alert) && typeof alert.confidence === 'number' && (
+                <div className="text-right shrink-0">
+                  <div className="text-xs font-bold font-mono text-violet-400">
+                    {Math.round(alert.confidence * 100)}%
+                  </div>
+                  <div className="text-[9px] text-fg-muted">conf</div>
                 </div>
-                <div className="text-[9px] text-fg-muted">conf</div>
-              </div>
+              )}
             </Link>
           ))
           })()}

@@ -1,0 +1,69 @@
+"""A realised session move must never be presented as a prediction."""
+import asyncio
+from unittest.mock import patch, MagicMock, AsyncMock
+
+import app.api.enhanced_endpoints as ee
+
+
+def _quote_cache(quotes):
+    cache = MagicMock()
+
+    async def get_quote(sym, force_refresh=False):
+        return quotes.get(sym, {"unavailable": True})
+
+    cache.get_quote = AsyncMock(side_effect=get_quote)
+    return cache
+
+
+def _run(quotes, promoted=False, payload=None):
+    syms = list(quotes)
+    with patch.object(ee, "_alert_symbols_and_names", return_value=(syms, {s: None for s in syms})), \
+         patch.object(ee, "QuoteCacheService", return_value=_quote_cache(quotes)), \
+         patch.object(ee, "ml_model_promoted", return_value=promoted), \
+         patch.object(ee, "fetch_stock_prediction_payload", return_value=payload):
+        return asyncio.run(
+            ee.get_prediction_alerts(
+                min_confidence=0.65, min_abs_return=2.0, max_symbols=12,
+                current_user=None, db=MagicMock(),
+            )
+        )
+
+
+def test_unpromoted_items_are_session_moves_without_forecast_fields():
+    out = _run({"NVDA": {"change_percent": 3.0}, "AAPL": {"change_percent": -1.2}})
+    assert {a.symbol for a in out} == {"NVDA", "AAPL"}
+    for a in out:
+        assert a.kind == "session_move"
+        assert a.confidence is None
+        assert a.expected_return is None
+        assert a.change_percent is not None
+
+
+def test_old_confidence_formula_is_gone():
+    out = _run({"NVDA": {"change_percent": 3.0}})
+    a = out[0]
+    assert a.confidence is None and a.expected_return is None
+    assert a.change_percent == 3.0
+    dumped = a.model_dump() if hasattr(a, "model_dump") else a.dict()
+    assert dumped["confidence"] is None
+    assert "prediction" not in a.message.lower() and "may " not in a.message.lower()
+    assert "up 3.00%" in a.message and "today" in a.message
+
+
+def test_session_moves_sorted_by_severity_then_size():
+    out = _run({"A": {"change_percent": 0.9}, "B": {"change_percent": -3.5}, "C": {"change_percent": 2.0}})
+    assert [a.symbol for a in out] == ["B", "C", "A"]
+
+
+def test_promoted_model_path_unchanged():
+    payload = {"predictions": [
+        {"direction": "up", "expected_return": 4.5, "confidence": 0.85, "timeframe": "7d"},
+        {"direction": "up", "expected_return": 0.5, "confidence": 0.9, "timeframe": "1d"},
+    ]}
+    out = _run({"NVDA": {"change_percent": 3.0}}, promoted=True, payload=payload)
+    assert len(out) == 1
+    a = out[0]
+    assert a.kind == "model"
+    assert a.confidence == 0.85 and a.expected_return == 4.5
+    assert a.severity == "high" and a.direction == "UP"
+    assert "(model)" in a.message

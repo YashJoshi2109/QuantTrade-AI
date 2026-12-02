@@ -472,8 +472,13 @@ class PredictionAlertResponse(BaseModel):
     symbol: str
     timeframe: str
     direction: str
-    expected_return: float
-    confidence: float
+    # "model": a forecast from a promoted ML model (expected_return/confidence set).
+    # "session_move": a move that already happened today (only change_percent set).
+    # Older clients that ignore `kind` still read the factual `message`.
+    kind: str = "model"
+    expected_return: Optional[float] = None
+    confidence: Optional[float] = None
+    change_percent: Optional[float] = None
     severity: str
     message: str
     name: Optional[str] = None
@@ -1365,8 +1370,9 @@ async def get_prediction_alerts(
     db: Session = Depends(get_db),
 ):
     """
-    Hybrid alerts: ML predictions when the prediction service is up, otherwise (or in addition
-    for symbols without ML) live quote “session pulse” from QuoteCacheService.
+    Alerts: ML predictions (kind="model") only when the model is promoted; otherwise the
+    realised session move from QuoteCacheService (kind="session_move"). A session move is a
+    fact, not a forecast: it carries change_percent and never a confidence or expected_return.
 
     Works without authentication by scanning a default liquid universe; signed-in users with
     a watchlist get those symbols first.
@@ -1420,6 +1426,7 @@ async def get_prediction_alerts(
                         symbol=sym_u,
                         timeframe=tf,
                         direction=direction,
+                        kind="model",
                         expected_return=expected_return,
                         confidence=confidence,
                         severity=severity,
@@ -1446,16 +1453,15 @@ async def get_prediction_alerts(
                 severity = "medium"
             else:
                 severity = "low"
-            conf = min(0.92, 0.52 + min(abs(pct) / 8.0, 0.38))
             alerts.append(
                 PredictionAlertResponse(
                     symbol=sym_u,
                     timeframe="1d",
                     direction=direction,
-                    expected_return=round(pct, 2),
-                    confidence=round(conf, 2),
+                    kind="session_move",
+                    change_percent=round(pct, 2),
                     severity=severity,
-                    message=f"{sym_u} session {pct:+.2f}% (live quote)",
+                    message=f"{sym_u} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% today (live quote)",
                     name=name_map.get(sym_u),
                 )
             )
@@ -1463,6 +1469,11 @@ async def get_prediction_alerts(
             continue
 
     alerts.sort(
-        key=lambda a: (a.severity == "high", a.confidence, abs(a.expected_return)), reverse=True
+        key=lambda a: (
+            a.severity == "high",
+            a.confidence or 0.0,
+            abs(a.expected_return if a.expected_return is not None else (a.change_percent or 0.0)),
+        ),
+        reverse=True,
     )
     return alerts[:20]

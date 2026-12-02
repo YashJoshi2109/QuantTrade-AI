@@ -1,5 +1,5 @@
 /**
- * "Seen" bookkeeping for prediction (signal) alerts. Alerts are shown as a
+ * "Seen" bookkeeping for home alerts (big moves today / model signals). Alerts are shown as a
  * badge on a bell, never as an unsolicited toast; opening the list marks the
  * current high-severity alerts as seen so the badge clears.
  */

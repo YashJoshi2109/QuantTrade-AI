@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { Bell, TrendingDown, TrendingUp } from 'lucide-react'
 import { fetchPredictionAlerts, type PredictionAlert } from '@/lib/api'
 import { markAlertsSeen, readSeenAlerts, unseenHighAlerts } from '@/lib/predictionAlertsSeen'
+import { alertBadgeLabel, alertSummary, alertsEmptyText, alertsHeading, isSessionMove } from '@/lib/predictionAlertCopy'
 import { cn } from '@/lib/utils'
 
 const SEVERITY_CHIP: Record<PredictionAlert['severity'], string> = {
@@ -15,8 +16,8 @@ const SEVERITY_CHIP: Record<PredictionAlert['severity'], string> = {
 }
 
 /**
- * Signal alerts behind a bell. A badge counts high-severity alerts the user
- * has not opened yet; nothing pops up on its own (the old toast covered the
+ * Alerts behind a bell: big moves today, or model signals when a model is
+ * promoted. A badge counts high-severity alerts the user has not opened yet; nothing pops up on its own (the old toast covered the
  * header for signed-out visitors and shifted the layout).
  */
 export default function PredictionAlertCenter({ className }: { className?: string }) {
@@ -34,6 +35,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
 
   const topAlerts = useMemo(() => alerts.slice(0, 8), [alerts])
   const unseen = useMemo(() => unseenHighAlerts(topAlerts, seen), [topAlerts, seen])
+  const heading = alertsHeading(topAlerts)
 
   useEffect(() => {
     if (!open) return
@@ -57,7 +59,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-haspopup="true"
-        aria-label={unseen.length ? `Signal alerts, ${unseen.length} new` : 'Signal alerts'}
+        aria-label={unseen.length ? `${heading}, ${unseen.length} new` : heading}
         className="relative flex h-11 w-11 items-center justify-center rounded-full border border-line-subtle bg-surface-raised text-fg-primary active:scale-95 md:h-9 md:w-9"
       >
         <Bell className="h-4 w-4" aria-hidden />
@@ -80,12 +82,12 @@ export default function PredictionAlertCenter({ className }: { className?: strin
         // only because the home app bar is full-bleed (MobileAppBar bleed, the default).
         <div className="fixed inset-x-4 z-50 mt-2 rounded-xl border border-line-default bg-chrome shadow-theme-lg md:absolute md:inset-x-auto md:right-0 md:top-full md:w-80">
           <div className="flex items-center justify-between border-b border-line-subtle px-3 py-2">
-            <span className="text-xs font-semibold text-fg-primary">Signal alerts</span>
+            <span className="text-xs font-semibold text-fg-primary">{heading}</span>
             <span className="text-[11px] text-fg-muted">Updates every 90s</span>
           </div>
           <div className="max-h-80 overflow-y-auto">
             {topAlerts.length === 0 ? (
-              <div className="p-3 text-xs text-fg-muted">No active alerts.</div>
+              <div className="p-3 text-xs text-fg-muted">{alertsEmptyText(topAlerts)}</div>
             ) : (
               topAlerts.map((a, i) => (
                 <Link
@@ -98,7 +100,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-fg-primary">{a.symbol}</span>
                     <span className={cn('rounded px-1.5 py-0.5 text-[11px] capitalize', SEVERITY_CHIP[a.severity] ?? SEVERITY_CHIP.low)}>
-                      {a.severity}
+                      {alertBadgeLabel(a)}
                     </span>
                   </div>
                   <div className="mt-1 flex items-center gap-1 text-[12px] text-fg-secondary">
@@ -107,7 +109,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
                     ) : (
                       <TrendingDown className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" aria-hidden />
                     )}
-                    {a.message}
+                    {isSessionMove(a) ? `${a.symbol} ${alertSummary(a)}` : alertSummary(a)}
                   </div>
                 </Link>
               ))
