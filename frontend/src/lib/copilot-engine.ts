@@ -98,11 +98,13 @@ export interface RiskData {
   enhanced?: {
     sharpe_ratio: number | null
     sharpe_unavailable_reason?: string | null
-    annualized_volatility: number
-    var_95: number
+    sharpe_window_days?: number | null
+    sharpe_risk_free_rate?: number | null
+    annualized_volatility: number | null
+    var_95: number | null
     beta: number | null
     beta_unavailable_reason?: string | null
-    max_drawdown_pct: number
+    max_drawdown_pct: number | null
   }
 }
 

@@ -78,12 +78,20 @@ export interface EnhancedRiskFactors {
   /** null when the stock's return history is too short to measure it. */
   sharpe_ratio: number | null
   sharpe_unavailable_reason?: string | null
-  annualized_volatility: number
-  var_95: number
+  /** Window (daily returns) and annual risk-free rate the Sharpe ratio was computed with. */
+  sharpe_window_days?: number | null
+  sharpe_risk_free_rate?: number | null
+  annualized_volatility: number | null
+  var_95: number | null
   /** null when no benchmark overlap is available; never a placeholder 1.0. */
   beta: number | null
   beta_unavailable_reason?: string | null
-  max_drawdown_pct: number
+  max_drawdown_pct: number | null
+}
+
+export interface RiskUnavailableComponent {
+  component: string
+  reason: string
 }
 
 export interface StockAnalysisData {
@@ -134,27 +142,25 @@ export interface StockAnalysisData {
     avg_volume?: number | null
   }
   risk?: {
-    risk_score: number
+    /** null when any component is unavailable (see unavailable_components). */
+    risk_score: number | null
+    /** 'unavailable' when risk_score is null. */
     risk_level: string
     factors: {
-      volatility: number
-      max_drawdown: number
+      volatility: number | null
+      max_drawdown: number | null
       beta: number | null
       beta_unavailable_reason?: string | null
       rsi: number | null
     }
     breakdown?: {
-      volatility_contribution: number
-      drawdown_contribution: number
+      volatility_contribution: number | null
+      drawdown_contribution: number | null
       beta_contribution: number | null
-      momentum_contribution: number
+      momentum_contribution: number | null
     }
-    /** Which score components were left out (e.g. ["beta"]) and why. */
-    scoring?: {
-      omitted_components: string[]
-      max_points_used: number
-      note: string | null
-    }
+    /** Components that could not be measured, with the reason; empty when the score is complete. */
+    unavailable_components?: RiskUnavailableComponent[]
     enhanced?: EnhancedRiskFactors
   }
   company?: {

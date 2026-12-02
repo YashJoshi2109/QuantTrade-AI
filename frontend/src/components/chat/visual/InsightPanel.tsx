@@ -375,18 +375,21 @@ function RiskRadar({ data }: { data: StockAnalysisData }) {
   if (!risk) return null
 
   const enh = risk.enhanced
-  const metrics = enh
+  const candidates: { label: string; value: number | null }[] = enh
     ? [
-        { label: 'Volatility', value: Math.min(100, enh.annualized_volatility * 2) },
-        { label: 'Drawdown', value: Math.min(100, enh.max_drawdown_pct * 2) },
-        ...(enh.beta != null ? [{ label: 'Beta', value: Math.min(100, Math.abs(enh.beta) * 40) }] : []),
-        { label: 'VaR', value: Math.min(100, Math.abs(enh.var_95) * 20) },
+        { label: 'Volatility', value: enh.annualized_volatility != null ? Math.min(100, enh.annualized_volatility * 2) : null },
+        { label: 'Drawdown', value: enh.max_drawdown_pct != null ? Math.min(100, enh.max_drawdown_pct * 2) : null },
+        { label: 'Beta', value: enh.beta != null ? Math.min(100, Math.abs(enh.beta) * 40) : null },
+        { label: 'VaR', value: enh.var_95 != null ? Math.min(100, Math.abs(enh.var_95) * 20) : null },
       ]
     : [
-        { label: 'Volatility', value: Math.min(100, risk.factors.volatility * 2) },
-        { label: 'Drawdown', value: Math.min(100, risk.factors.max_drawdown * 2) },
-        ...(risk.factors.beta != null ? [{ label: 'Beta', value: Math.min(100, Math.abs(risk.factors.beta) * 40) }] : []),
+        { label: 'Volatility', value: risk.factors.volatility != null ? Math.min(100, risk.factors.volatility * 2) : null },
+        { label: 'Drawdown', value: risk.factors.max_drawdown != null ? Math.min(100, risk.factors.max_drawdown * 2) : null },
+        { label: 'Beta', value: risk.factors.beta != null ? Math.min(100, Math.abs(risk.factors.beta) * 40) : null },
       ]
+  const metrics = candidates.filter((m): m is { label: string; value: number } => m.value != null)
+  // A radar needs at least 3 axes; with fewer, the chips below carry the values.
+  if (metrics.length < 3) return null
 
   const cx = 70, cy = 65, r = 50
   const n = metrics.length
@@ -447,16 +450,29 @@ function RiskPanel({ data }: { data: StockAnalysisData }) {
     return <p className="text-[10px] text-fg-muted">Risk data not available for this symbol</p>
   }
 
-  const riskColor = risk.risk_level === 'Low' ? 'text-emerald-400' : risk.risk_level === 'High' ? 'text-red-400' : 'text-amber-400'
-  const riskPct = Math.min(100, Math.max(0, risk.risk_score))
+  const scoreAvailable = risk.risk_score != null
+  const riskColor = !scoreAvailable ? 'text-fg-muted' : risk.risk_level === 'Low' ? 'text-emerald-400' : risk.risk_level === 'High' ? 'text-red-400' : 'text-amber-400'
+  const riskPct = scoreAvailable ? Math.min(100, Math.max(0, risk.risk_score as number)) : 0
   const enh = risk.enhanced
 
   return (
     <div className="space-y-2.5">
       <div className="flex items-center gap-3">
-        <span className={`text-[11px] font-bold ${riskColor}`}>Risk: {risk.risk_level}</span>
-        <span className="text-[10px] text-fg-muted font-mono">Score: {risk.risk_score.toFixed(0)}/100</span>
+        <span className={`text-[11px] font-bold ${riskColor}`}>Risk: {scoreAvailable ? risk.risk_level : 'Unavailable'}</span>
+        {scoreAvailable && (
+          <span className="text-[10px] text-fg-muted font-mono">Score: {(risk.risk_score as number).toFixed(0)}/100</span>
+        )}
       </div>
+
+      {!scoreAvailable && risk.unavailable_components && risk.unavailable_components.length > 0 && (
+        <ul className="space-y-0.5">
+          {risk.unavailable_components.map((c) => (
+            <li key={c.component} className="text-[9px] text-fg-muted">
+              {c.component.replace('_', ' ')}: {c.reason}
+            </li>
+          ))}
+        </ul>
+      )}
 
       <div className="w-full h-2 bg-white/[0.04] rounded-full overflow-hidden">
         <motion.div
@@ -474,16 +490,24 @@ function RiskPanel({ data }: { data: StockAnalysisData }) {
       <div className="flex flex-wrap gap-1.5">
         {enh ? (
           <>
+            {enh.sharpe_ratio == null && enh.sharpe_unavailable_reason && (
+              <span className="basis-full text-[9px] text-fg-muted">Sharpe unavailable: {enh.sharpe_unavailable_reason}</span>
+            )}
+            {enh.sharpe_ratio != null && enh.sharpe_window_days != null && enh.sharpe_risk_free_rate != null && (
+              <span className="basis-full text-[9px] text-fg-muted">
+                Sharpe over {enh.sharpe_window_days} daily returns, risk-free {(enh.sharpe_risk_free_rate * 100).toFixed(1)}% (assumed)
+              </span>
+            )}
             <Chip label="Sharpe" value={enh.sharpe_ratio != null ? enh.sharpe_ratio.toFixed(2) : 'N/A'} color={enh.sharpe_ratio == null ? 'text-fg-muted' : enh.sharpe_ratio > 1 ? 'text-emerald-400' : enh.sharpe_ratio > 0 ? 'text-fg-muted' : 'text-red-400'} />
-            <Chip label="Vol" value={`${enh.annualized_volatility.toFixed(1)}%`} color="text-fg-muted" />
-            <Chip label="VaR 95" value={`${enh.var_95.toFixed(1)}%`} color="text-red-400" />
-            <Chip label="Max DD" value={`${enh.max_drawdown_pct.toFixed(1)}%`} color="text-red-400" />
+            <Chip label="Vol" value={enh.annualized_volatility != null ? `${enh.annualized_volatility.toFixed(1)}%` : 'N/A'} color="text-fg-muted" />
+            <Chip label="VaR 95" value={enh.var_95 != null ? `${enh.var_95.toFixed(1)}%` : 'N/A'} color="text-red-400" />
+            <Chip label="Max DD" value={enh.max_drawdown_pct != null ? `${enh.max_drawdown_pct.toFixed(1)}%` : 'N/A'} color="text-red-400" />
             <Chip label="Beta" value={enh.beta != null ? enh.beta.toFixed(2) : 'N/A'} color="text-fg-muted" />
           </>
         ) : (
           <>
-            <Chip label="Volatility" value={`${risk.factors.volatility.toFixed(1)}%`} color="text-fg-muted" />
-            <Chip label="Max DD" value={`${risk.factors.max_drawdown.toFixed(1)}%`} color="text-red-400" />
+            <Chip label="Volatility" value={risk.factors.volatility != null ? `${risk.factors.volatility.toFixed(1)}%` : 'N/A'} color="text-fg-muted" />
+            <Chip label="Max DD" value={risk.factors.max_drawdown != null ? `${risk.factors.max_drawdown.toFixed(1)}%` : 'N/A'} color="text-red-400" />
             <Chip label="Beta" value={risk.factors.beta != null ? risk.factors.beta.toFixed(2) : 'N/A'} color="text-fg-muted" />
           </>
         )}
@@ -513,10 +537,6 @@ function RiskPanel({ data }: { data: StockAnalysisData }) {
         </div>
       )}
 
-      {risk.scoring?.note && (
-        <p className="text-[9px] text-fg-muted">{risk.scoring.note}</p>
-      )}
-
       <VolumeProfileChart symbol={data.symbol} />
     </div>
   )
@@ -543,8 +563,8 @@ export default function InsightPanel({ data }: Props) {
   } : undefined
 
   const riskBadge = data.risk ? {
-    text: data.risk.risk_level,
-    color: data.risk.risk_level === 'Low' ? 'text-emerald-400 bg-emerald-500/10' : data.risk.risk_level === 'High' ? 'text-red-400 bg-red-500/10' : 'text-amber-400 bg-amber-500/10'
+    text: data.risk.risk_score != null ? data.risk.risk_level : 'Unavailable',
+    color: data.risk.risk_score == null ? 'text-fg-muted bg-white/[0.04]' : data.risk.risk_level === 'Low' ? 'text-emerald-400 bg-emerald-500/10' : data.risk.risk_level === 'High' ? 'text-red-400 bg-red-500/10' : 'text-amber-400 bg-amber-500/10'
   } : undefined
 
   return (

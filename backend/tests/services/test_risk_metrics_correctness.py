@@ -99,66 +99,152 @@ def test_beta_no_overlap_is_none(monkeypatch):
     assert beta is None and reason
 
 
-def test_risk_score_omits_beta_component_and_discloses(monkeypatch):
-    monkeypatch.setattr(RiskScorer, "calculate_volatility", staticmethod(lambda *a, **k: 10.0))
-    monkeypatch.setattr(RiskScorer, "calculate_max_drawdown", staticmethod(lambda *a, **k: 10.0))
+def _patch_components(monkeypatch, vol=(10.0, None), dd=(10.0, None), beta=(1.5, None), rsi=50):
+    monkeypatch.setattr(RiskScorer, "calculate_volatility_with_reason", staticmethod(lambda *a, **k: vol))
+    monkeypatch.setattr(RiskScorer, "calculate_max_drawdown_with_reason", staticmethod(lambda *a, **k: dd))
+    monkeypatch.setattr(RiskScorer, "calculate_beta_with_reason", staticmethod(lambda *a, **k: beta))
     monkeypatch.setattr(
-        RiskScorer, "calculate_beta_with_reason",
-        staticmethod(lambda *a, **k: (None, "insufficient overlapping history")),
+        rs.IndicatorService, "get_all_indicators", staticmethod(lambda db, sid: {"rsi": rsi})
     )
-    monkeypatch.setattr(
-        rs.IndicatorService, "get_all_indicators", staticmethod(lambda db, sid: {"rsi": 50})
-    )
-    out = RiskScorer.calculate_risk_score(MagicMock(), 1)
-    assert out["factors"]["beta"] is None
-    assert out["factors"]["beta_unavailable_reason"] == "insufficient overlapping history"
-    assert out["breakdown"]["beta_contribution"] is None
-    assert out["scoring"]["omitted_components"] == ["beta"]
-    assert out["scoring"]["max_points_used"] == 80
-    # vol 20 + dd 15 + momentum 0 = 35 of 80 -> rescaled to 43.75
-    assert out["risk_score"] == pytest.approx(43.75, abs=0.01)
 
 
-def test_risk_score_with_beta_unchanged(monkeypatch):
-    monkeypatch.setattr(RiskScorer, "calculate_volatility", staticmethod(lambda *a, **k: 10.0))
-    monkeypatch.setattr(RiskScorer, "calculate_max_drawdown", staticmethod(lambda *a, **k: 10.0))
-    monkeypatch.setattr(
-        RiskScorer, "calculate_beta_with_reason", staticmethod(lambda *a, **k: (1.5, None))
-    )
-    monkeypatch.setattr(
-        rs.IndicatorService, "get_all_indicators", staticmethod(lambda db, sid: {"rsi": 50})
-    )
+def test_risk_score_with_all_components(monkeypatch):
+    _patch_components(monkeypatch)
     out = RiskScorer.calculate_risk_score(MagicMock(), 1)
     assert out["risk_score"] == pytest.approx(40.0)  # 20 + 15 + 5 + 0
-    assert out["scoring"]["omitted_components"] == []
+    assert out["risk_level"] == "Medium"  # 40 is the Medium threshold
+    assert out["unavailable_components"] == []
 
 
-def test_portfolio_route_reaches_portfolio_handler():
+@pytest.mark.parametrize(
+    "kw,name",
+    [
+        ({"beta": (None, "no benchmark")}, "beta"),
+        ({"vol": (None, "short history")}, "volatility"),
+        ({"dd": (None, "no bars")}, "max_drawdown"),
+        ({"rsi": None}, "rsi"),
+    ],
+)
+def test_risk_score_unavailable_when_any_component_missing(monkeypatch, kw, name):
+    _patch_components(monkeypatch, **kw)
+    out = RiskScorer.calculate_risk_score(MagicMock(), 1)
+    assert out["risk_score"] is None
+    assert out["risk_level"] == "unavailable"
+    assert [c["component"] for c in out["unavailable_components"]] == [name]
+    assert out["unavailable_components"][0]["reason"]
+    # measured components are still returned
+    measured = {"volatility", "max_drawdown", "beta", "rsi"} - {name}
+    for m in measured:
+        assert out["factors"][m] is not None
+    assert out["factors"][name] is None
+    assert out["breakdown"][{"rsi": "momentum", "max_drawdown": "drawdown"}.get(name, name) + "_contribution"] is None
+
+
+def test_beta_component_capped_at_20(monkeypatch):
+    _patch_components(monkeypatch, vol=(0.0, None), dd=(0.0, None), beta=(5.0, None))
+    out = RiskScorer.calculate_risk_score(MagicMock(), 1)
+    assert out["breakdown"]["beta_contribution"] == 20.0
+    assert out["risk_score"] == pytest.approx(20.0)
+    _patch_components(monkeypatch, vol=(0.0, None), dd=(0.0, None), beta=(-3.0, None))
+    assert RiskScorer.calculate_risk_score(MagicMock(), 1)["breakdown"]["beta_contribution"] == 20.0
+
+
+def test_volatility_and_drawdown_none_when_data_missing(monkeypatch):
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe", staticmethod(lambda db, sid, limit=500: pd.DataFrame())
+    )
+    v, vr = RiskScorer.calculate_volatility_with_reason(MagicMock(), 1)
+    d, dr = RiskScorer.calculate_max_drawdown_with_reason(MagicMock(), 1)
+    assert v is None and vr and d is None and dr
+    assert RiskScorer.calculate_volatility(MagicMock(), 1) is None
+    assert RiskScorer.calculate_max_drawdown(MagicMock(), 1) is None
+    dates, market, _ = _series(20)
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe",
+        staticmethod(lambda db, sid, limit=500: _frame(dates, market)),
+    )
+    assert RiskScorer.calculate_volatility(MagicMock(), 1) is None  # 20 < 30 bars
+
+
+@pytest.mark.parametrize("bad", [0.0, -5.0, float("inf"), float("nan")])
+@pytest.mark.parametrize("where", ["stock", "market"])
+def test_beta_ignores_bad_prices(monkeypatch, bad, where):
+    dates, market, mret = _series(150)
+    stock = 50 * np.cumprod(1 + 1.7 * mret)
+    stock_px, market_px = stock.copy(), market.copy()
+    (stock_px if where == "stock" else market_px)[70] = bad
+    db = _patch_prices(monkeypatch, _frame(dates, stock_px), _frame(dates, market_px))
+    beta, reason = RiskScorer.calculate_beta_with_reason(db, 1)
+    # the bad bar is dropped; returns across the dropped bar are not paired
+    assert beta == pytest.approx(1.7, abs=1e-3) and reason is None
+
+
+def test_beta_none_when_not_finite(monkeypatch):
+    dates, market, mret = _series(60)
+    stock = 50 * np.cumprod(1 + 1.7 * mret)
+    stock[:] = np.nan
+    db = _patch_prices(monkeypatch, _frame(dates, stock), _frame(dates, market))
+    beta, reason = RiskScorer.calculate_beta_with_reason(db, 1)
+    assert beta is None and reason
+
+
+def test_portfolio_route_is_501_and_does_not_run_symbol_handler():
     app = FastAPI()
     app.include_router(risk_api.router, prefix="/api/v1")
     db = MagicMock()
-    db.query.return_value.filter.return_value.first.return_value = None
     app.dependency_overrides[get_db] = lambda: db
     client = TestClient(app)
     r = client.get("/api/v1/risk/portfolio?user_id=u1")
-    assert r.status_code == 200
-    assert r.json()["user_id"] == "u1"
-    assert "portfolio_risk_score" in r.json()
+    assert r.status_code == 501
+    assert "not implemented" in r.json()["detail"].lower()
+    assert "u1" not in r.text and "portfolio_risk_score" not in r.text
     db.query.assert_not_called()  # the symbol handler would have queried Symbol
 
 
-def test_sharpe_not_fabricated_from_capm():
-    base = {"factors": {"volatility": 20.0, "max_drawdown": 10.0, "beta": 1.2}}
-    out = ca._compute_enhanced_risk(base, {}, annualized_return=None)["enhanced"]
-    assert out["sharpe_ratio"] is None
-    assert out["sharpe_unavailable_reason"]
-    measured = ca._compute_enhanced_risk(base, {}, annualized_return=0.143)["enhanced"]
-    assert measured["sharpe_ratio"] == pytest.approx((0.143 - 0.043) / 0.20, abs=0.01)
+def _closes(n, daily):
+    """n+1 closes whose simple returns are `daily` (cycled)."""
+    r = np.resize(np.asarray(daily, float), n)
+    return pd.Series(100 * np.cumprod(np.insert(1 + r, 0, 1.0)))
 
 
-def test_enhanced_risk_beta_unavailable_passthrough():
+def test_sharpe_hand_computed():
+    # returns alternate +1% / -0.5%, 252 of them
+    c = _closes(252, [0.01, -0.005])
+    out = ca.compute_sharpe(c)
+    r = np.resize([0.01, -0.005], 252)
+    expected = ((r - ca.RISK_FREE_RATE / 252).mean() / r.std(ddof=1)) * np.sqrt(252)
+    assert out["value"] == pytest.approx(expected, abs=0.005)  # value is rounded to 2 dp
+    assert out["value"] == 4.92  # (0.0025 - 0.043/252) / (0.0075*sqrt(252/251)) * sqrt(252)
+    assert out["window_days"] == 252
+    assert out["risk_free_rate"] == ca.RISK_FREE_RATE
+    assert out["reason"] is None
+
+
+def test_sharpe_none_for_short_history():
+    out = ca.compute_sharpe(_closes(150, [0.01, -0.005]))
+    assert out["value"] is None and "200" in out["reason"]
+    assert out["window_days"] == 150
+
+
+def test_sharpe_none_for_zero_variance_and_bad_closes():
+    out = ca.compute_sharpe(_closes(250, [0.0]))
+    assert out["value"] is None and out["reason"]
+    c = _closes(250, [0.01, -0.005])
+    c.iloc[100] = np.nan
+    c.iloc[101] = -3.0
+    out = ca.compute_sharpe(c)  # 2 bad bars dropped, still >= 200 returns
+    assert out["value"] is not None and np.isfinite(out["value"])
+
+
+def test_enhanced_risk_carries_sharpe_and_unavailable_fields():
     base = {"factors": {"volatility": 20.0, "max_drawdown": 10.0, "beta": None,
                         "beta_unavailable_reason": "no benchmark"}}
-    enh = ca._compute_enhanced_risk(base, {}, annualized_return=0.1)["enhanced"]
-    assert enh["beta"] is None
-    assert enh["beta_unavailable_reason"] == "no benchmark"
+    sh = {"value": None, "window_days": 150, "risk_free_rate": 0.043, "reason": "need 200"}
+    enh = ca._compute_enhanced_risk(base, {}, sh)["enhanced"]
+    assert enh["sharpe_ratio"] is None and enh["sharpe_unavailable_reason"] == "need 200"
+    assert enh["beta"] is None and enh["beta_unavailable_reason"] == "no benchmark"
+    assert enh["sharpe_window_days"] == 150 and enh["sharpe_risk_free_rate"] == 0.043
+    none_vol = {"factors": {"volatility": None, "max_drawdown": None, "beta": 1.0}}
+    enh = ca._compute_enhanced_risk(none_vol, {}, sh)["enhanced"]
+    assert enh["annualized_volatility"] is None and enh["var_95"] is None
+    assert enh["max_drawdown_pct"] is None
