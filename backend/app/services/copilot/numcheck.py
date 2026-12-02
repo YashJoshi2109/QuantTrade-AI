@@ -91,6 +91,9 @@ class NumCheckResult:
         return [f.figure for f in self.findings if f.kind == "uncited"]
 
 
+_LOSS_LEVEL = re.compile(r"\b(?:loss|losses|deficit|outflows?|burn|shortfall)\b(?:\W+[A-Za-z]+){0,6}?\W+to(?:\W+(?:about|roughly|approximately|around|nearly|almost|just|only|some))*\W*$", re.I)
+
+
 def _implied_negative(masked: str, m: "re.Match", percent: bool, currency: bool, scaled: bool) -> bool:
     """Prose and accounting conventions that write a negative figure without a minus sign:
     "net loss of $1.2B", "down 2.16%", "a deficit of 3M", "($1.2B)" (currency in parentheses on its own).
@@ -99,6 +102,9 @@ def _implied_negative(masked: str, m: "re.Match", percent: bool, currency: bool,
     before = masked[max(0, m.start() - 48):m.start()]
     after = masked[m.end():m.end() + 2]
     if currency and before.rstrip().endswith("(") and after.lstrip().startswith(")"):
+        return True
+    clause = re.split(r"[.;:!?\n]", before)[-1]
+    if _LOSS_LEVEL.search(clause):          # "loss narrowed to $0.3B", "the deficit widened to 2B": a negative LEVEL
         return True
     d = _DOWN.search(before)
     if not d:

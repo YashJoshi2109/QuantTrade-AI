@@ -33,7 +33,7 @@ def _run_engine(monkeypatch, models, decision, user_tier="free", user_id=7):
     events = []
     route_log.set_sink(events.append)
     monkeypatch.setattr(pr, "decide", lambda *a, **k: decision)
-    monkeypatch.setattr(bc, "build_copilot_llm", lambda cand, max_tokens=None, deep=False: models[cand.model])
+    monkeypatch.setattr(bc, "build_copilot_llm", lambda cand, max_tokens=None, deep=False, **kw: models[cand.model])
 
     async def go():
         ai_guard.set_context(ai_guard.GuardContext(feature="copilot", user_id=user_id, tier=user_tier))
@@ -139,7 +139,7 @@ def test_routing_exception_falls_back_to_todays_chain(monkeypatch, caplog):
     monkeypatch.setattr(pr, "decide", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.setenv("COPILOT_BEDROCK", "0")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
-    monkeypatch.setattr(bc, "build_copilot_llm", lambda cand, max_tokens=None, deep=False: evalkit.ScriptedLLM(case["script"]))
+    monkeypatch.setattr(bc, "build_copilot_llm", lambda cand, max_tokens=None, deep=False, **kw: evalkit.ScriptedLLM(case["script"]))
 
     async def go():
         ai_guard.set_context(ai_guard.GuardContext(feature="copilot", user_id=3, tier="free"))
@@ -213,7 +213,7 @@ def test_real_selection_path_only_the_model_client_is_faked(monkeypatch):
     case = next(c for c in evalkit.load_golden() if c["id"] == "Q03")
     built = []
 
-    def fake_build(cand, max_tokens=None, deep=False):
+    def fake_build(cand, max_tokens=None, deep=False, **kw):
         built.append(cand.model)
         return evalkit.ScriptedLLM(case["script"])
     monkeypatch.setattr(bc, "build_copilot_llm", fake_build)

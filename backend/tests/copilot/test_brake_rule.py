@@ -369,3 +369,147 @@ def test_a_real_gap_is_caught_within_the_week():
         rows = brake_sim.detection(20, gap)
         assert [r["p_trip_in_week"] for r in rows if r["free_per_day"] >= 100] == [1.0, 1.0]
         assert rows[0]["p_trip_in_week"] >= (0.5 if gap >= 0.20 else 0.3)       # 20 answers a day: slow by nature
+
+
+# ── the durable hold marker (admin_audit_log) ───────────────────────────────
+@pytest.fixture
+def audit_db(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db import database
+    from app.models.admin import AdminAuditLog
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    AdminAuditLog.__table__.create(eng)
+    factory = sessionmaker(bind=eng)
+    monkeypatch.setattr(database, "SessionLocal", factory)
+    return factory
+
+
+def _go_permanent():
+    for _ in range(4):
+        trip_it()
+        if not fb.state()["permanent"]:
+            fb._clock[0] += fb.COOLOFF_STAGES_S[-1] + 5
+    assert fb.state()["permanent"]
+
+
+def test_a_missing_state_key_after_a_permanent_off_restores_the_hold(monkeypatch, audit_db):
+    from app.models.admin import AdminAuditLog
+    r = FakeRedis()
+    monkeypatch.setattr(fb, "_client", lambda: r)
+    _go_permanent()
+    s = audit_db()
+    assert s.query(AdminAuditLog).filter(AdminAuditLog.action == fb.HELD_ACTION).count() == 1   # written once, at the 4th trip
+    s.close()
+    r.kv.pop(fb._KEY_STATE)                                            # the key is lost (flush, eviction, new Redis)
+    fb.reset_for_tests(readable=False)                                 # and the process restarts
+    fb._refresh_from_shared()
+    st = fb.state()
+    assert st["permanent"] and st["available"] and fb.is_open() and st["stage"] == 4
+    assert json.loads(r.kv[fb._KEY_STATE])["permanent"] is True       # written back
+
+
+def test_a_later_reset_ends_the_hold_so_a_missing_key_reads_armed(monkeypatch, audit_db):
+    from app.models.admin import AdminAuditLog
+    r = FakeRedis()
+    monkeypatch.setattr(fb, "_client", lambda: r)
+    _go_permanent()
+    s = audit_db()
+    s.add(AdminAuditLog(actor_user_id=1, action=fb.RESET_ACTION, reason="operator"))
+    s.commit()
+    s.close()
+    r.kv.pop(fb._KEY_STATE)
+    fb.reset_for_tests(readable=False)
+    fb._refresh_from_shared()
+    assert not fb.state()["permanent"] and not fb.is_open()
+
+
+def test_a_fresh_install_with_no_marker_is_armed_and_the_marker_is_never_read_on_the_request_path(monkeypatch, audit_db):
+    r = FakeRedis()
+    monkeypatch.setattr(fb, "_client", lambda: r)
+    fb.reset_for_tests(readable=False)
+    fb._refresh_from_shared()
+    assert not fb.state()["permanent"] and not fb.is_open()
+    calls = []
+    monkeypatch.setattr(fb, "_restore_from_marker", lambda: calls.append(1) or False)
+    monkeypatch.setattr(fb, "_run", lambda fn: None)                   # no worker: only the request-path call remains
+    for _ in range(5):
+        fb.is_open()
+        fb.state()
+    assert calls == []                                                 # is_open / state never touch the database
+
+
+def test_an_unreadable_marker_never_releases_a_hold(monkeypatch):
+    from app.db import database
+
+    def boom():
+        raise ConnectionError("db down")
+    r = FakeRedis()
+    monkeypatch.setattr(fb, "_client", lambda: r)
+    monkeypatch.setattr(database, "SessionLocal", boom)
+    fb.reset_for_tests(readable=False)
+    fb._refresh_from_shared()                                          # swallowed: falls to armed only because nothing says held
+    assert fb.state()["permanent"] is False
+
+
+# ── operator reset must not claim success when Redis cannot be written ───────
+def test_operator_reset_raises_and_changes_nothing_when_redis_fails(monkeypatch):
+    r = FakeRedis()
+    monkeypatch.setattr(fb, "_client", lambda: r)
+    _go_permanent()
+
+    def fail(*a, **k):
+        raise ConnectionError("redis down")
+    monkeypatch.setattr(r, "set", fail)
+    with pytest.raises(fb.BrakeStoreError):
+        fb.operator_reset()
+    assert fb.state()["permanent"] and fb.is_open()                    # still held
+    monkeypatch.setattr(fb, "_client", lambda: None)
+    with pytest.raises(fb.BrakeStoreError):
+        fb.operator_reset()
+
+
+# ── baseline age and size ───────────────────────────────────────────────────
+def test_a_stale_or_small_baseline_means_the_floor_only_and_the_card_says_so(monkeypatch):
+    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "100")
+    now = fb.time.time()
+    fb._baseline.update({"fail_rate": 0.02, "n": 300, "at": now - fb.BASELINE_MAX_AGE_S - 86400})     # 31 days old
+    feed(fb.FREE, 60, 0.10)
+    st = fb.state()
+    assert st["baseline_stale"] and "baseline stale" in st["relative_skipped"] and not fb.is_open()
+    feed(fb.FREE, 120, 0.40)                                           # below the floor: trips by the floor alone
+    assert fb.is_open() and "absolute floor" in fb.state()["reason"]
+    fb.reset_for_tests()
+    fb._baseline.update({"fail_rate": 0.02, "n": fb.BASELINE_MIN_N - 1, "at": fb.time.time()})        # too few answers
+    feed(fb.FREE, 60, 0.10)
+    assert fb.state()["baseline_stale"] and "baseline stale" in fb.state()["relative_skipped"]
+    fb.reset_for_tests()
+    fb._baseline.update({"fail_rate": 0.02, "n": 300, "at": fb.time.time() - 29 * 86400})             # 29 days: fresh
+    feed(fb.FREE, 60, 0.30)
+    assert not fb.state()["baseline_stale"] and fb.state()["relative_skipped"] is None and (fb.state()["confirming"] or fb.state()["cooling_off"])
+
+
+def test_a_baseline_is_only_stored_with_enough_answers(monkeypatch):
+    feed(fb.CONTROL, 90, 0.05)
+    assert fb.baseline() is None
+    feed(fb.CONTROL, 30, 0.05)
+    b = fb.baseline()
+    assert b and b["n"] >= fb.BASELINE_MIN_N and b["at"] > 0
+
+
+def test_every_threshold_counts_the_same_answers():
+    """30 site-help answers that did not fail are `requests` but not `counted`: neither the first look nor the
+    confirmation may act on them, and they cannot disagree."""
+    feed(fb.CONTROL, 300, 0.05)
+    feed(fb.FREE, 40, 0.0, applicable=False)
+    assert fb.stats()[fb.FREE]["requests"] >= 30 and fb.stats()[fb.FREE]["counted"] == 0
+    assert not fb.state()["confirming"] and not fb.is_open()
+    feed(fb.FREE, 29, 0.9)                                              # 29 counted bad answers: still under the minimum
+    assert not fb.state()["confirming"]
+    feed(fb.FREE, 1, 0.9)
+    assert fb.state()["confirming"]
+    feed(fb.FREE, 40, 0.0, applicable=False)                            # a confirmation of site-help noise never confirms
+    assert fb.state()["confirming"] and not fb.is_open()
+    feed(fb.FREE, 40, 0.9)
+    assert fb.is_open()

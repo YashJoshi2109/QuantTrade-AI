@@ -172,3 +172,23 @@ def test_a_line_without_a_citation_is_its_own_bucket():
     r = check("The price is $123.45 and it moved 2%.", Q("AAA", 10.0))
     assert r.figures == [] and r.uncited == ["$123.45", "2%"]
     assert {f.kind for f in r.findings} == {"uncited"}
+
+
+@pytest.mark.parametrize("text", [
+    "AAPL's loss narrowed to $0.3B [quote:AAPL].",
+    "The loss widened to $0.3B [quote:AAPL].",
+    "The net loss narrowed to about $0.3B [quote:AAPL].",
+    "The deficit narrowed to $0.3B [quote:AAPL].",
+    "Net outflows grew to $0.3B [quote:AAPL].",
+])
+def test_a_level_after_to_for_a_loss_noun_is_negative(text):
+    assert check(text, _ni(-0.3e9)).findings == [], text
+    assert check(text, _ni(0.3e9)).figures == ["$0.3B"], text          # against a positive fact it is flagged
+
+
+def test_a_level_for_other_subjects_keeps_its_sign():
+    assert check("Revenue fell to $114B [quote:AAPL].", _ni(114e9)).findings == []
+    assert check("Revenue fell to $114B [quote:AAPL].", _ni(-114e9)).figures == ["$114B"]
+    assert check("Revenue rose to $114B [quote:AAPL].", _ni(114e9)).findings == []
+    # the loss noun in an earlier sentence does not leak into this one
+    assert check("There was a loss last year. Revenue rose to $114B [quote:AAPL].", _ni(114e9)).findings == []

@@ -63,8 +63,27 @@ def SL(monkeypatch):
     return factory
 
 
+class _MiniRedis:
+    """Enough Redis for the free-model brake reset endpoint (a string store)."""
+    def __init__(self):
+        self.kv = {}
+
+    def get(self, k):
+        return self.kv.get(k)
+
+    def set(self, k, v, **kw):
+        self.kv[k] = v
+        return True
+
+    def delete(self, k):
+        self.kv.pop(k, None)
+
+
 @pytest.fixture
 def client(SL, monkeypatch):
+    from app.services.copilot import free_brake
+    _mini = _MiniRedis()
+    monkeypatch.setattr(free_brake, "_client", lambda: _mini)
     monkeypatch.setattr(settings, "ADMIN_EMAILS", f"{ADMIN_EMAIL},unverified-admin@example.test")
     monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
     monkeypatch.setattr(auth_mod, "LOGIN_NOTIFY_AVAILABLE", False)
@@ -582,5 +601,23 @@ def test_operator_reset_of_the_free_model_brake_is_audited_and_admin_only(client
     s = SL()
     row = s.query(AdminAuditLog).filter(AdminAuditLog.action == "ai.free_brake_reset").one()
     assert row.reason == REASON["reason"] and row.details["permanent_before"] is True
+    s.close()
+    free_brake.reset_for_tests()
+
+
+def test_operator_reset_returns_503_and_audits_the_failed_attempt_when_redis_is_down(client, SL, monkeypatch):
+    from app.models.admin import AdminAuditLog
+    from app.services.copilot import free_brake
+    free_brake.reset_for_tests()
+    monkeypatch.setattr(free_brake, "_client", lambda: None)             # the shared store cannot be written
+    free_brake.trip("test", free_brake.time.time())
+    r = client.post("/api/v1/admin/ai/plan-routing/reset-brake", json=REASON, headers=client.admin)
+    assert r.status_code == 503
+    detail = r.json()["detail"]
+    assert "nothing was changed" in detail and "Traceback" not in r.text and "BrakeStoreError" not in r.text
+    assert free_brake.state()["cooling_off"]                              # still tripped: no false success
+    s = SL()
+    assert s.query(AdminAuditLog).filter(AdminAuditLog.action == "ai.free_brake_reset_failed").count() == 1
+    assert s.query(AdminAuditLog).filter(AdminAuditLog.action == "ai.free_brake_reset").count() == 0
     s.close()
     free_brake.reset_for_tests()

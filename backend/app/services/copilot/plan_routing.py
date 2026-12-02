@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -120,11 +121,20 @@ class ChainDecision:
     detail: dict = field(default_factory=dict)
 
 
+_last_brake_warning = 0.0
+
+
 def _braked() -> bool:
+    """True = do not use the free model.  If the brake cannot answer, fail safe: today's chain (one WARNING a minute)."""
+    global _last_brake_warning
     try:
         return bool(free_brake.is_open())
-    except Exception:  # noqa: BLE001 - the brake never blocks a request
-        return False
+    except Exception as exc:  # noqa: BLE001 - the brake never blocks a request
+        now = time.monotonic()
+        if now - _last_brake_warning >= 60.0:
+            _last_brake_warning = now
+            logger.warning("free-model brake check failed (%s); free users stay on the normal chain", type(exc).__name__)
+        return True
 
 
 def decide(model_tier: Optional[str], *, user_tier: Optional[str], user_id: Optional[int] = None,

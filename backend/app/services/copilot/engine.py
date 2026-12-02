@@ -112,8 +112,15 @@ def default_llm_chain(deep: bool = False, tier: Optional[str] = None, is_eval: b
     if decision is None:
         decision = plan_routing.decide(model_tier, user_tier=tier, user_id=user_id, is_eval=is_eval)
     cands = decision.candidates
-    return [LLMHandle(c.provider, c.model, (lambda c=c: build_copilot_llm(c, deep=deep)))
-            for c in cands]
+    first_is_free = (decision.bucket == plan_routing.FREE_MODEL and bool(cands) and decision.free_model is not None
+                     and cands[0].model == decision.free_model)
+
+    def make(c, i):
+        # the free-model token cap follows the routing decision, not the model id: a paid request, or a fallback
+        # candidate that happens to be the same model, never gets it
+        extra = {"free_cap": True} if (i == 0 and first_is_free) else {}
+        return lambda: build_copilot_llm(c, deep=deep, **extra)
+    return [LLMHandle(c.provider, c.model, make(c, i)) for i, c in enumerate(cands)]
 
 
 def deep_token_cap(base_cap: int) -> int:

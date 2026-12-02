@@ -23,7 +23,7 @@ export type PlanRoutingData = {
   feature: { on: boolean; model: string | null; rollout_pct: number; fallback: string }
   brake: {
     open: boolean; seconds_left?: number; reason?: string | null; permanent?: boolean; stage?: number
-    stage_known?: boolean; relative_skipped?: string | null; available?: boolean; cooling_off?: boolean; confirming?: boolean
+    stage_known?: boolean; relative_skipped?: string | null; available?: boolean; cooling_off?: boolean; confirming?: boolean; baseline_stale?: boolean
   }
 }
 
@@ -37,6 +37,7 @@ export const BUCKET_LABEL: Record<string, string> = {
 export function brakeText(b: PlanRoutingData['brake']): string {
   if (b?.available === false) return 'state unavailable (Redis not readable): free users stay on the normal chain'
   const extra = [
+    b?.baseline_stale ? 'baseline stale: the absolute floor applies' : null,
     b?.confirming ? 'confirming a possible problem on fresh answers' : null,
     b?.relative_skipped || null,
   ].filter(Boolean).join('; ')

@@ -601,15 +601,16 @@ def free_model_max_tokens() -> int:
     return FREE_MODEL_MAX_TOKENS_DEFAULT
 
 
-def build_copilot_llm(candidate: LLMCandidate, max_tokens: int | None = None, deep: bool = False):
+def build_copilot_llm(candidate: LLMCandidate, max_tokens: int | None = None, deep: bool = False,
+                      free_cap: bool = False):
     """Guarded chat model for one chain entry.  No temperature is sent to
     Claude: Sonnet 5 rejects sampling parameters.  ``deep`` raises the output
     cap to LLM_MAX_TOKENS_DEEP (structured multi-section answers).  5.5-family
-    models get an explicit effort and room for thinking (model_traits)."""
+    models get an explicit effort and room for thinking (model_traits).  ``free_cap`` (passed only by
+    engine.default_llm_chain for the free-model bucket's first candidate) applies COPILOT_FREE_MODEL_MAX_TOKENS."""
     cap = deep_max_tokens() if deep else _caps()["max_tokens_sonnet"]
     cap = thinking_max_tokens(candidate.model, cap)
-    free = os.getenv("COPILOT_FREE_MODEL", "").strip()
-    if free and candidate.model == free:
+    if free_cap:       # set by the routing decision: this request is in the free-model bucket AND this is the free model
         cap = free_model_max_tokens()            # exact cap for the free model's answers (lowers as well as raises)
     mt = min(max_tokens or cap, cap)
     effort = copilot_effort(candidate.model, deep=deep)

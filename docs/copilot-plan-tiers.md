@@ -23,7 +23,7 @@ automatically if it degrades (brake), and reversible (unset one variable).
 | `COPILOT_FREE_MODEL_ROLLOUT` | 0-100, share of free users who get it | 0 (setting the model alone changes nothing) |
 | `COPILOT_FREE_FALLBACK` | `paid`: when the free model fails, the normal chain answers. `none`: only the free model is tried | `paid` |
 | `COPILOT_FREE_MODEL_DEEP` | `0` keeps free users who can reach the deep tier on the deep chain | on |
-| `COPILOT_FREE_MODEL_MAX_TOKENS` | exact output cap (answer + thinking tokens) of the free model only, 512 to 16384 (junk: the default with one warning); it can lower as well as raise | 3072 |
+| `COPILOT_FREE_MODEL_MAX_TOKENS` | exact output cap (answer + thinking tokens) of the free model only, 512 to 16384 (junk: the default with one warning); it can lower as well as raise. **A low value truncates answers**: the model's thinking tokens count against it, and the brake counts empty or truncated answers as failures, so a value that is too low trips the brake | 3072 |
 
 `deploy.yml` passes them through like `COPILOT_BEDROCK`: an unset variable writes nothing to `.env`.
 
@@ -87,8 +87,17 @@ refusal, failover to the fallback), empty or truncated answers, post-check failu
 never reaches it; answers where the post-check does not apply (site help) are left out of the pass-rate denominator
 in both groups (their errors and truncations still count).
 
-**Sample.** The free-model sample is its latest 60 answers from the last 7 days, the control sample its latest 300
-(a count window, so 20 answers a day still fill one in about two days; a "last hour" window would never fill).
+**Sample and how long it takes to fill.** The free-model sample is its latest 60 answers from the last 7 days, the
+control sample its latest 300 (a count window; a "last hour" window would never fill at low volume). The first look
+needs 30 free-model answers and the confirmation 30 more, so the earliest trip comes after 60 answers:
+
+| Free-model answers a day | 30 answers (first look) | 60 answers (earliest trip) |
+|---|---|---|
+| 20 | 1.5 days | 3 days |
+| 100 | 7 hours | 14 hours |
+| 500 | 1.4 hours | 3 hours |
+
+This is the one statement of those times; the simulation below shows the effect on detection.
 
 **Condition**, checked after every free-model answer, needs 30 free-model answers:
 
@@ -114,10 +123,29 @@ minutes) free users are routed to today's chain and the admin card and status pr
 restart during an outage therefore never silently re-enables a model that was held off. Routing reads in-process state
 only, so a request never waits on Redis.
 
-**Operator reset.** `POST /admin/ai/plan-routing/reset-brake` with a reason (admin only, audited as
+**Operator reset.** `POST /api/v1/admin/ai/plan-routing/reset-brake` with a reason (admin only, audited as
 `ai.free_brake_reset`) clears the trip count, a cool-off or a permanent hold in Redis and in the process that serves
-the call; other workers follow within 10 seconds. Changing `COPILOT_FREE_MODEL` or `COPILOT_FREE_MODEL_ROLLOUT` and
-redeploying also lifts a permanent hold.
+the call; other workers follow within 10 seconds. Example (the token is a placeholder: use your own admin session
+token and never paste a real one into a ticket or a chat):
+
+```
+curl -X POST https://<your-host>/api/v1/admin/ai/plan-routing/reset-brake \
+  -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/json" \
+  -d '{"reason": "Haiku regression fixed in the prompt, re-enabling"}'
+```
+
+If Redis cannot be written the call answers 503 ("nothing was changed") and the failed attempt is audited as
+`ai.free_brake_reset_failed`; it never reports success. Changing `COPILOT_FREE_MODEL` or
+`COPILOT_FREE_MODEL_ROLLOUT` and redeploying also lifts a permanent hold.
+
+**A permanent hold is also kept in the audit log.** When the brake goes permanent it writes an append-only
+`admin_audit_log` row (`ai.free_brake_held`, actor 0). If the Redis state key is ever missing, a background refresh
+(never the request path) looks for the latest of that row and a reset row (`ai.free_brake_reset`): if the hold is the
+latest, it is restored and written back to Redis; if a reset came later, or there is no row, the brake reads armed.
+
+**Stored baseline.** The pre-rollout baseline (used at rollout 100) is kept with its n and date, and is only stored
+when built from at least 100 answers. If it is older than 30 days or has under 100 answers the rollout-100 check uses
+the absolute floor only, and the admin card says "baseline stale".
 
 ### Simulated false-trip rate and power
 
@@ -150,15 +178,20 @@ Power with a real gap (free model truly fails 15 or 20 points more than a 10% co
 | 100 | 25% | 100% | 0.9 | 100% | 0.7 |
 | 500 | 100% | 100% | 0.15 | 100% | 0.13 |
 
-At 20 answers a day the brake is slow by nature (30 answers, then 30 fresh ones): a regression can run for days at
-that rollout. Raise the rollout in steps and watch the card.
+At 20 answers a day the brake is slow by nature (see the fill times above): a regression can run for days at that
+rollout. Raise the rollout in steps and watch the card.
 
 ## Rollout plan
 
 1. Run the evaluation below (live, from the production container). Do not continue unless the pass bar passes.
 2. Set `COPILOT_FREE_MODEL=claude-haiku-5-5` and `COPILOT_FREE_MODEL_ROLLOUT=5`, redeploy.
-3. Watch the admin card for a day: post-check pass rate of `free_model` vs `free_control`, fallbacks, latency, cost.
-4. Raise to 25, watch, then 100.
+3. Watch the admin card **daily** at 5%: post-check pass rate of `free_model` vs `free_control`, fallbacks, empty or
+   cut answers, latency, cost, and the brake line. At 5% the brake needs about three days to fill (table above), so do
+   not rely on it alone.
+4. Raise to 25, watch daily, then plan 100.
+5. **Before going to 100, check the baseline is fresh** (the card must not say "baseline stale"; the pre-rollout
+   control needs at least 100 answers and under 30 days of age). At 100 there is no same-model control, so a stale
+   baseline leaves only the absolute floor.
 
 ## Turn it off
 

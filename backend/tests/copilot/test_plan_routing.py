@@ -215,14 +215,21 @@ def test_open_brake_sends_free_users_to_the_paid_chain(monkeypatch):
     assert d.candidates == router.tier_candidates("standard", "free")
 
 
-def test_brake_failure_never_breaks_routing(monkeypatch):
+def test_brake_failure_fails_safe_to_todays_chain_with_a_rate_limited_warning(monkeypatch, caplog):
+    import logging
     _on(monkeypatch, "100")
 
     def boom():
         raise RuntimeError("redis down")
     monkeypatch.setattr(pr.free_brake, "is_open", boom)
-    d = pr.decide("standard", user_tier="free", user_id=1)
-    assert d.bucket == pr.FREE_MODEL and not d.braked
+    monkeypatch.setattr(pr, "_last_brake_warning", 0.0)
+    with caplog.at_level(logging.WARNING, logger=pr.logger.name):
+        for uid in range(20):
+            d = pr.decide("standard", user_tier="free", user_id=uid)
+            assert d.braked and d.bucket == pr.PAID_CHAIN_FREE_USER
+            assert d.candidates == router.tier_candidates("standard", "free")
+    assert sum("brake check failed" in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records) == 1
+    assert pr.decide("standard", user_tier="pro", user_id=1).bucket == pr.PAID          # paid users are unaffected
 
 
 # ── request shape for the free model ────────────────────────────────────────
@@ -312,10 +319,10 @@ def test_deploy_wiring_has_every_new_variable():
         assert v in envs
 
 
-def _built_cap(monkeypatch, model):
+def _built_cap(monkeypatch, model, free_cap=True):
     seen = {}
     monkeypatch.setattr(bc, "_anthropic_llm", lambda m, mt, t, streaming=False, effort=None: seen.update(mt=mt) or object())
-    bc.build_copilot_llm(bc.LLMCandidate("anthropic", model))
+    bc.build_copilot_llm(bc.LLMCandidate("anthropic", model), free_cap=free_cap)
     return seen["mt"]
 
 
@@ -328,7 +335,7 @@ def test_free_model_output_cap_is_an_exact_bounded_setting(monkeypatch, caplog):
     assert _built_cap(monkeypatch, FREE) == 6000                       # raises
     monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "1024")
     assert _built_cap(monkeypatch, FREE) == 1024                       # and lowers: exact, not a floor
-    assert _built_cap(monkeypatch, "claude-sonnet-5") != 1024          # only the free model
+    assert _built_cap(monkeypatch, "claude-sonnet-5", free_cap=False) != 1024      # only when the decision says so
     lo, hi = bc.FREE_MODEL_MAX_TOKENS_RANGE
     monkeypatch.setattr(bc, "_warned_free_cap", False)
     with caplog.at_level(logging.WARNING, logger=bc.logger.name):
@@ -342,13 +349,13 @@ def test_free_model_output_cap_is_an_exact_bounded_setting(monkeypatch, caplog):
 
 
 def test_the_cap_setting_has_no_effect_with_the_feature_off(monkeypatch):
-    base = {m: _built_cap(monkeypatch, m) for m in ("claude-sonnet-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001",
-                                                    "claude-sonnet-5-5")}
+    base = {m: _built_cap(monkeypatch, m, free_cap=False) for m in ("claude-sonnet-5", "claude-haiku-5-5",
+                                                                    "claude-haiku-4-5-20251001", "claude-sonnet-5-5")}
     monkeypatch.delenv("COPILOT_FREE_MODEL", raising=False)
     monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "700")
-    assert {m: _built_cap(monkeypatch, m) for m in base} == base       # every existing model keeps its cap
+    assert {m: _built_cap(monkeypatch, m, free_cap=False) for m in base} == base       # every existing model keeps its cap
     monkeypatch.setenv("COPILOT_FREE_MODEL", "claude-haiku-4-5-20251001")
-    assert _built_cap(monkeypatch, "claude-sonnet-5") == base["claude-sonnet-5"]    # and with it on, only the free model moves
+    assert _built_cap(monkeypatch, "claude-haiku-4-5-20251001", free_cap=False) == base["claude-haiku-4-5-20251001"]   # id alone does nothing
 
 
 def test_rollout_overflow_and_garbage_are_zero_with_one_warning(monkeypatch, caplog):
@@ -378,3 +385,33 @@ def test_llm_status_adds_no_queries_when_the_feature_is_off(monkeypatch):
     monkeypatch.setattr(api, "_rerank_mode", lambda: "off")
     out = api.llm_status(user=SimpleNamespace(id=1), db=None)
     assert out["answer_chain"] == [{"provider": c.provider, "model": c.model} for c in bc.copilot_llm_candidates()]
+
+
+def test_the_free_cap_follows_the_routing_decision_not_the_model_id(monkeypatch):
+    """The same model id is the free model AND the head of the standard chain: a paid request keeps today's cap,
+    a free-bucket request gets the exact cap, and only the first (free) candidate does."""
+    from app.services.copilot import engine
+    monkeypatch.setenv("COPILOT_MODEL_ANTHROPIC", FREE)
+    monkeypatch.setattr(bc, "COPILOT_MODEL_ANTHROPIC", FREE)
+    _on(monkeypatch, "100")
+    monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "700")
+    caps = []
+    monkeypatch.setattr(bc, "_anthropic_llm", lambda m, mt, t, streaming=False, effort=None: caps.append((m, mt)) or object())
+    assert bc.copilot_llm_candidates()[0].model == FREE                          # the id really is in the standard chain
+    paid = pr.decide("standard", user_tier="pro", user_id=1)
+    for h in engine.default_llm_chain(model_tier="standard", decision=paid):
+        h.make()
+    assert caps and all(mt != 700 for _m, mt in caps), caps                       # today's cap
+    caps.clear()
+    free = pr.decide("standard", user_tier="free", user_id=1)
+    assert free.bucket == pr.FREE_MODEL
+    handles = engine.default_llm_chain(model_tier="standard", decision=free)
+    for h in handles:
+        h.make()
+    assert caps[0] == (FREE, 700)
+    caps.clear()
+    ctl = pr.decide("standard", user_tier="free", user_id=1)
+    ctl.bucket = pr.PAID_CHAIN_FREE_USER                                          # a free user outside the rollout / braked
+    for h in engine.default_llm_chain(model_tier="standard", decision=ctl):
+        h.make()
+    assert all(mt != 700 for _m, mt in caps)

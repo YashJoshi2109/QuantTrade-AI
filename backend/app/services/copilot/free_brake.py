@@ -69,6 +69,11 @@ COOLOFF_STAGES_S = (1800, 7200, 21600)     # 30 min, 2 h, 6 h; the next trip sta
 HEALTHY_RESET_S = 86400            # no trip for this long after a cool-off: the trip count starts again
 REFRESH_S = 10.0                   # how often routing re-reads the shared state
 SHARED_STALE_S = 1800              # state not read from Redis for this long: treated as unavailable (fail safe)
+BASELINE_MAX_AGE_S = 30 * 86400    # a stored pre-rollout baseline older than this is stale: the absolute floor applies
+BASELINE_MIN_N = 100               # ... and so is one built from fewer answers
+HELD_ACTION = "ai.free_brake_held"         # admin_audit_log marker written when the brake goes permanent
+RESET_ACTION = "ai.free_brake_reset"       # written by the operator reset endpoint; a later reset ends the hold
+MARKER_ACTOR = 0                           # system actor of the marker rows
 
 FREE, CONTROL, PAID = "free_model", "free_control", "paid"
 _KEY_STATE = "copilot:freebrake:state"         # JSON {until, reason, at, trips, permanent, fingerprint, reset}
@@ -86,7 +91,7 @@ _baseline: Dict[str, Any] = {}
 def _fresh_state() -> Dict[str, Any]:
     return {"until": 0.0, "reason": None, "at": None, "reset": 0.0, "refreshed": 0.0, "trips": 0,
             "permanent": False, "fingerprint": None, "shared_at": None, "relative_skipped": None,
-            "control_events": 0, "pending_at": None}
+            "control_events": 0, "pending_at": None, "baseline_stale": False}
 
 
 _state.update(_fresh_state())
@@ -203,7 +208,7 @@ def _rates(rows: List[Any]) -> Dict[str, Any]:
             "fail_rate": (len(failed) / len(counted)) if counted else None,
             "pass_rate": (1 - len(failed) / len(counted)) if counted else None,
             "errors": sum(1 for f in flag_list if "e" in f),
-            "error_rate": (sum(1 for f in flag_list if "e" in f) / len(flag_list)) if flag_list else None,
+            "error_rate": (sum(1 for f in flag_list if "e" in f) / len(counted)) if counted else None,
             "truncated": sum(1 for f in flag_list if "t" in f)}
 
 
@@ -234,7 +239,7 @@ def _update_baseline(now: float) -> None:
     if plan_routing.rollout_pct() >= 100:
         return
     ctl = _rates(_read_events(CONTROL, now, 0.0, CONTROL_WINDOW_N))
-    if ctl["counted"] < MIN_CONTROL_SAMPLE:
+    if ctl["counted"] < BASELINE_MIN_N:
         return
     b = {"fail_rate": ctl["fail_rate"], "n": ctl["counted"], "at": now}
     with _lock:
@@ -260,19 +265,37 @@ def baseline() -> Optional[Dict[str, Any]]:
         return dict(_baseline) if _baseline else None
 
 
+def baseline_status(b: Optional[Dict[str, Any]], now: float) -> str:
+    """"missing" | "stale" (too old or built from too few answers) | "ok"."""
+    if not b:
+        return "missing"
+    if int(b.get("n") or 0) < BASELINE_MIN_N or now - float(b.get("at") or 0) > BASELINE_MAX_AGE_S:
+        return "stale"
+    return "ok"
+
+
 def _condition(free: Dict[str, Any], rollout_pct: int, now: float, z_limit: float) -> Tuple[Optional[str], Optional[str]]:
-    """(reason the free model should be braked or None, why the relative check was skipped or None)."""
+    """(reason the free model should be braked or None, why the relative check was skipped or None).
+    Every threshold counts the same answers (``counted``: site-help answers that did not fail are left out)."""
+    if free["counted"] < MIN_SAMPLE:
+        return None, None
     if free["error_rate"] is not None and free["error_rate"] > ERROR_RATE_MAX:
         return (f"free-model hard-error rate {free['error_rate']:.1%} > {ERROR_RATE_MAX:.0%} "
                 f"over {free['requests']} answers"), None
-    if free["counted"] < MIN_SAMPLE:
-        return None, None
     skipped = None
     ctl_f = ctl_n = None
+    with _lock:
+        _state["baseline_stale"] = False
     if rollout_pct >= 100:
         b = baseline()
-        if b and b.get("n", 0) >= MIN_CONTROL_SAMPLE:
+        status = baseline_status(b, now)
+        if status == "ok":
             ctl_f, ctl_n = round(b["fail_rate"] * b["n"]), int(b["n"])
+        elif status == "stale":
+            with _lock:
+                _state["baseline_stale"] = True
+            skipped = (f"relative check skipped: baseline stale (n={int(b.get('n') or 0)}, "
+                       f"{(now - float(b.get('at') or 0)) / 86400:.0f} days old); the absolute floor applies")
         else:
             skipped = "relative check skipped: rollout is 100 and no stored pre-rollout baseline"
     else:
@@ -314,7 +337,7 @@ def evaluate(now: Optional[float] = None, rollout_pct: Optional[int] = None) -> 
         pending = None
     if pending is None:
         free = _rates(_read_events(FREE, now, reset, FREE_WINDOW_N))
-        if free["requests"] < MIN_SAMPLE:
+        if free["counted"] < MIN_SAMPLE:
             return None
         reason, skipped = _condition(free, rollout_pct, now, CONFIDENCE_Z)
         with _lock:
@@ -324,7 +347,7 @@ def evaluate(now: Optional[float] = None, rollout_pct: Optional[int] = None) -> 
         return None
     fresh_rows = [r for r in _read_events(FREE, now, max(reset, float(pending))) if r[0] > float(pending)]
     fresh = _rates(fresh_rows[-FREE_WINDOW_N:])
-    if fresh["requests"] < MIN_SAMPLE:
+    if fresh["counted"] < MIN_SAMPLE:
         return None
     reason, skipped = _condition(fresh, rollout_pct, now, CONFIRM_Z)
     with _lock:
@@ -436,31 +459,93 @@ def trip(reason: str, now: Optional[float] = None) -> None:
         return
     off = cooloff_for(new["trips"])
     if off == _FOREVER:
+        _run(lambda: _write_marker(new, reason))
         logger.warning("copilot free-model brake OPEN until an operator resets it (trip %d): %s", new["trips"], reason)
     else:
         logger.warning("copilot free-model brake OPEN for %d min (trip %d of %d stages): %s",
                        int(off // 60), new["trips"], len(COOLOFF_STAGES_S), reason)
 
 
+class BrakeStoreError(RuntimeError):
+    """The brake's shared store (Redis) could not be written; nothing was changed."""
+
+
 def operator_reset(now: Optional[float] = None) -> Dict[str, Any]:
     """Operator re-enable (admin endpoint): clears the trip count and any hold, in Redis and in this process.
-    Other workers pick it up at their next refresh (REFRESH_S)."""
+    Other workers pick it up at their next refresh (REFRESH_S).  If Redis cannot be written nothing is changed
+    and BrakeStoreError is raised: a reset that only this process knows about would be lost at the next restart."""
     now = time.time() if now is None else now
     cleared = {"until": 0.0, "reason": None, "at": None, "trips": 0, "permanent": False,
                "fingerprint": _settings_fingerprint(), "reset": now}
+    c = _client()
+    if c is None:
+        raise BrakeStoreError("the brake store (Redis) is not available")
     try:
-        c = _client()
-        if c is not None:
-            c.set(_KEY_STATE, _encode(cleared))
-            c.delete(_KEY_EV.format(bucket=FREE))
-    except Exception:  # noqa: BLE001
-        pass
+        c.set(_KEY_STATE, _encode(cleared))
+        c.delete(_KEY_EV.format(bucket=FREE))
+    except Exception as exc:  # noqa: BLE001
+        raise BrakeStoreError(f"the brake store (Redis) could not be written ({type(exc).__name__})") from exc
     with _lock:
         _state.update(cleared)
-        _state.update(pending_at=None, refreshed=0.0)
+        _state.update(pending_at=None, refreshed=0.0, shared_at=now)
         _events[FREE].clear()
     logger.warning("copilot free-model brake reset by an operator")
     return state()
+
+
+def _write_marker(new: Dict[str, Any], reason: str) -> None:
+    """Durable second record of a permanent hold: an append-only admin_audit_log row (worker thread only)."""
+    try:
+        from app.db import database
+        from app.models.admin import AdminAuditLog
+        if database.SessionLocal is None:
+            return
+        db = database.SessionLocal()
+        try:
+            db.add(AdminAuditLog(actor_user_id=MARKER_ACTOR, action=HELD_ACTION, target_type="free_model_brake",
+                                 reason=(reason or "")[:2000],
+                                 details={"trips": new.get("trips"), "fingerprint": new.get("fingerprint"),
+                                          "at": new.get("at")}))
+            db.commit()
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("free-model brake: could not write the durable hold marker (%s)", type(exc).__name__)
+
+
+def _restore_from_marker() -> bool:
+    """The Redis state key is absent.  If the audit log says the brake went permanent and no operator reset came
+    after it, restore the hold (and write it back to Redis).  Worker thread only, never on the request path."""
+    try:
+        from app.db import database
+        from app.models.admin import AdminAuditLog
+        if database.SessionLocal is None:
+            return False
+        db = database.SessionLocal()
+        try:
+            row = (db.query(AdminAuditLog).filter(AdminAuditLog.action.in_((HELD_ACTION, RESET_ACTION)))
+                   .order_by(AdminAuditLog.id.desc()).first())
+            if row is None or row.action != HELD_ACTION:
+                return False
+            d = row.details or {}
+            reason = row.reason
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("free-model brake: could not read the durable hold marker (%s)", type(exc).__name__)
+        return False
+    with _lock:
+        _state.update(until=_FOREVER, reason=reason, at=d.get("at"), trips=int(d.get("trips") or len(COOLOFF_STAGES_S) + 1),
+                      permanent=True, fingerprint=d.get("fingerprint"))
+        snap = dict(_state)
+    try:
+        c = _client()
+        if c is not None:
+            c.set(_KEY_STATE, _encode(snap))
+    except Exception:  # noqa: BLE001
+        pass
+    logger.warning("copilot free-model brake: hold restored from the audit log (state key was missing)")
+    return True
 
 
 def _open_until() -> float:
@@ -488,8 +573,14 @@ def _refresh_from_shared() -> None:
                 _state.update(until=d["until"], reason=d["reason"], at=d["at"], trips=d["trips"],
                               permanent=d["permanent"], fingerprint=d["fingerprint"],
                               reset=max(float(_state.get("reset") or 0), d["reset"]))
-            else:
-                _state.update(until=0.0, trips=0, permanent=False)
+        if not raw:                                      # key absent: ask the durable marker before reading "armed"
+            if not _restore_from_marker():
+                with _lock:
+                    _state.update(until=0.0, trips=0, permanent=False)
+        braw = c.get(_KEY_BASE)
+        if braw:
+            with _lock:
+                _baseline.update(json.loads(braw))
     except Exception:  # noqa: BLE001
         pass
 
@@ -531,7 +622,8 @@ def state() -> Dict[str, Any]:
             "reason": (reason if cooling else None) or (None if readable else "brake state unavailable"),
             "last_tripped_at": at, "trips": trips, "stage": stage,
             "stage_known": readable, "confirming": pending is not None,
-            "relative_skipped": skipped,
+            "relative_skipped": skipped, "baseline_stale": bool(_state.get("baseline_stale")),
+            "baseline": ({"n": _baseline.get("n"), "at": _baseline.get("at")} if _baseline else None),
             "free_window_n": FREE_WINDOW_N, "min_sample": MIN_SAMPLE, "min_control_sample": MIN_CONTROL_SAMPLE,
             "gap_margin": GAP_MARGIN, "confidence_z": CONFIDENCE_Z, "confirm_z": CONFIRM_Z,
             "abs_pass_floor": ABS_PASS_FLOOR, "error_rate_max": ERROR_RATE_MAX,

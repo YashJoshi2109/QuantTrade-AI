@@ -67,6 +67,7 @@ describe('PlanRoutingCard', () => {
     expect(brakeText({ open: true, permanent: true, reason: 'x' })).toBe('OFF until an operator resets it: x')
     expect(brakeText({ open: true, available: false })).toContain('state unavailable')
     expect(brakeText({ open: false, confirming: true })).toContain('confirming')
+    expect(brakeText({ open: false, baseline_stale: true })).toContain('baseline stale')
     expect(brakeText({ open: false, relative_skipped: 'relative check skipped: control n=4' })).toContain('control n=4')
   })
 })

@@ -353,10 +353,16 @@ def reset_free_model_brake(body: ReasonBody, request: Request, admin: User = Dep
     The free-model settings themselves are unchanged; audited."""
     from app.services.copilot import free_brake
     before = free_brake.state()
-    after = free_brake.operator_reset()
-    audit(db, admin, request, "ai.free_brake_reset", "free_model_brake", None, body.reason,
-          {"trips_before": before.get("trips"), "permanent_before": before.get("permanent"),
-           "reason_before": before.get("reason")})
+    info = {"trips_before": before.get("trips"), "permanent_before": before.get("permanent"),
+            "reason_before": before.get("reason")}
+    try:
+        after = free_brake.operator_reset()
+    except free_brake.BrakeStoreError as exc:
+        audit(db, admin, request, "ai.free_brake_reset_failed", "free_model_brake", None, body.reason,
+              {**info, "error": str(exc)[:200]})
+        raise HTTPException(status_code=503, detail="Could not reset the brake: its shared store (Redis) is not "
+                                                    "available right now, so nothing was changed. Try again shortly.")
+    audit(db, admin, request, free_brake.RESET_ACTION, "free_model_brake", None, body.reason, info)
     return {"brake": after}
 
 
