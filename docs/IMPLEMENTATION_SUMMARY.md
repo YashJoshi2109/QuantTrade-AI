@@ -104,11 +104,10 @@ backend/app/api/
 └── enhanced_endpoints.py      # 15 new endpoints (400 lines)
 ```
 
-### New Scripts (2 files)
+### New Scripts (1 file)
 ```
 backend/scripts/
-├── init_enhanced_database.py  # Database setup with verification
-└── setup_enhanced.sh          # Automated setup script
+└── init_enhanced_database.py  # Database setup with verification
 ```
 
 ### Modified Files (3 files)
@@ -157,8 +156,8 @@ GET  /api/v1/enhanced/portfolio/{id}/transactions
 ### 1. Setup (One-Time)
 ```bash
 cd backend
-source .venv/bin/activate  # Or activate_venv.sh
-./setup_enhanced.sh        # Installs deps + creates DB
+source .venv/bin/activate
+python scripts/init_enhanced_database.py        # Creates DB
 ```
 
 ### 2. Start Server
