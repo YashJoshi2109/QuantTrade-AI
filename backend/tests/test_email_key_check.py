@@ -137,3 +137,52 @@ def test_probe_email_maps_states(monkeypatch, brevo, resend, status, needle):
     _answers(monkeypatch, brevo, resend)
     res = asyncio.run(probe_email(ProbeContext(meter={}, daily={})))
     assert res.status == status and needle in res.detail
+
+
+# A rejected fallback key used to hide behind an accepted primary: the row read
+# "Brevo + Resend key accepted" while Resend answered HTTP 400 "API key is invalid".
+_RESEND_INVALID = R(400, {"name": "validation_error", "message": "API key is invalid"})
+
+
+def test_probe_reports_a_rejected_fallback_key(monkeypatch):
+    _answers(monkeypatch, R(200, {}), _RESEND_INVALID)
+    res = asyncio.run(probe_email(ProbeContext(meter={}, daily={})))
+    assert res.status == DEGRADED
+    assert "Brevo key accepted" in res.detail
+    assert "Resend key rejected (HTTP 400 validation_error)" in res.detail
+    assert "Brevo + Resend key accepted" not in res.detail
+    assert "API key is invalid" not in res.detail  # provider message stays in the server log
+    assert res.meta == {"providers": {"brevo": "HTTP 200", "resend": "HTTP 400 validation_error"}}
+
+
+def test_probe_does_not_show_last_ok_for_a_rejected_provider(monkeypatch):
+    _answers(monkeypatch, R(200, {}), _RESEND_INVALID)
+    ctx = ProbeContext(meter={"brevo": {"last_ok_at": 0.0}, "resend": {"last_ok_at": 0.0}}, daily={})
+    ctx.meter["brevo"]["last_ok_at"] = ctx.now() - 60
+    ctx.meter["resend"]["last_ok_at"] = ctx.now() - 60
+    res = asyncio.run(probe_email(ctx))
+    assert "brevo last OK" in res.detail and "resend last OK" not in res.detail
+
+
+def test_probe_stays_ok_when_the_other_provider_was_only_unreachable(monkeypatch):
+    _answers(monkeypatch, R(200, {}), httpx.ConnectTimeout("t"))
+    res = asyncio.run(probe_email(ProbeContext(meter={}, daily={})))
+    assert res.status == OK
+    assert "Brevo key accepted" in res.detail and "Resend could not be reached" in res.detail
+
+
+def test_health_state_is_still_ok_with_one_accepted_key(monkeypatch):
+    # /health gates the deploy check: mail can still go out through Brevo.
+    _answers(monkeypatch, R(200, {}), _RESEND_INVALID)
+    assert es.email_provider_status() == "ok"
+    assert es.email_provider_verdicts() == {"brevo": es.KEY_OK, "resend": es.KEY_REJECTED}
+
+
+@pytest.mark.parametrize("provider,status,ok", [
+    ("resend", 400, False), ("resend", 422, False), ("brevo", 400, False),
+    ("resend", 200, True), ("brevo", 201, True),
+    ("finnhub", 400, True), ("yahoo", 404, True),  # an unknown symbol is not an outage
+])
+def test_meter_counts_a_refused_email_call_as_failed(provider, status, ok):
+    from app.services.provider_meter import classify
+    assert classify(provider, status)[0] is ok
