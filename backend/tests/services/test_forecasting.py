@@ -276,6 +276,8 @@ LEGACY_ROW = {"h", "date", "point", "exp_return_pct", "prob_up", "bands", "sigma
 @pytest.fixture
 def api_env(monkeypatch, rw_returns):
     from app.api import forecast as api
+    import time as _time
+    api._warm_state["last_fit"] = _time.monotonic()
 
     close = _close(rw_returns)
     calls = {"closes": 0, "evals_passed": []}

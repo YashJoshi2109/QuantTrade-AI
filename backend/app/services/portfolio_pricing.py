@@ -48,4 +48,5 @@ def to_quote(q: dict | None) -> Quote:
         price=_num(q.get("price")),
         change_percent=_num(q.get("change_percent")),
         previous_close=_num(q.get("previous_close")),
+        stale=bool(q.get("stale")),
     )

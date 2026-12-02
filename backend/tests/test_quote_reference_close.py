@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, timezone
+from datetime import timedelta, date, datetime, timezone
 from unittest.mock import patch
 
 import pandas as pd
@@ -57,7 +57,9 @@ def test_print_session_labels_closed_window_prints_overnight():
     ("2026-11-25T17:00:00+00:00", date(2026, 11, 24), "regular"),
 ])
 def test_reference_session_of_a_print(printed, ref, session):
-    assert pc.reference_session({"market_time": printed}) == (ref, session)
+    # asked a minute after the print: the fetch-time attribution equals the print-time one
+    fetched = datetime.fromisoformat(printed) + timedelta(minutes=1)
+    assert pc.reference_session({"market_time": printed}, now=fetched) == (ref, session)
 
 
 def test_quotes_api_session_label():
@@ -89,7 +91,8 @@ def test_public_overnight_print_is_rebased_on_the_prior_close():
         seen.update(ref_dates or {})
         return {"AAPL": 355.58}
 
-    with patch.object(pc, "_fetch_previous_closes", side_effect=fake_fetch):
+    with patch.object(pc, "_fetch_previous_closes", side_effect=fake_fetch), \
+            patch.object(pc, "_now", return_value=datetime(2026, 11, 27, 2, 30, tzinfo=timezone.utc)):
         results = {"AAPL": q}
         asyncio.run(pc.PublicClient()._fill_previous_closes(results))
     q = results["AAPL"]

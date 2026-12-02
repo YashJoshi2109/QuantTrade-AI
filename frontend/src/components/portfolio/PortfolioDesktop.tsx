@@ -124,6 +124,11 @@ export default function PortfolioDesktop() {
 
                 {s.simulated && <SimulatedBanner />}
                 <KpiGrid s={s} />
+                {(s.delayed_quotes?.length ?? 0) > 0 && (
+                  <p className="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                    <AlertTriangle className="h-3.5 w-3.5" /> Delayed price (an earlier session&apos;s close) for {s.delayed_quotes!.join(', ')}.
+                  </p>
+                )}
                 {s.stale_quotes.length > 0 && (
                   <p className="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400">
                     <AlertTriangle className="h-3.5 w-3.5" /> No live price for {s.stale_quotes.join(', ')}. Those holdings are left out of value and P&amp;L until a quote is available.

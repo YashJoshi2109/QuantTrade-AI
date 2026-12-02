@@ -390,7 +390,8 @@ def _aware(dt: Optional[datetime]) -> Optional[datetime]:
 
 def stored_quote_fact(symbol: str, db=None, now: Optional[datetime] = None):
     """QuoteFact from the stored quote_snapshots row, or None when there is no
-    row, it is older than QUOTE_FALLBACK_MAX_AGE_H, or it cannot be read as a
+    row, it was fetched more than QUOTE_FALLBACK_MAX_AGE_H ago, its PRICE printed more than
+    that long ago in a session before the latest one, or it cannot be read as a
     regular-session price. The fact keeps the quote's own as-of time (never "now")
     and says in freshness_note that it came from the stored snapshot."""
     from app.models.quote_snapshot import QuoteSnapshot
@@ -427,6 +428,11 @@ def stored_quote_fact(symbol: str, db=None, now: Optional[datetime] = None):
     from app.services import market_calendar as mc
     from app.services.copilot.sources import _parse_ts
     printed = _parse_ts(fact.quote_time or fact.as_of) or fetched
+    from app.services import quote_freshness as qf
+    if (now - printed).total_seconds() / 3600 > QUOTE_FALLBACK_MAX_AGE_H and qf.is_stale_print(payload, fetched, now):
+        # The row was written recently but holds an OLD print (a provider answered with a price from a
+        # session days back). fetched_at says nothing about that: judge it by when the price printed.
+        return None
     day = printed.astimezone(mc.ET).date()
     closing = printed >= datetime.combine(day, mc.close_time(day), tzinfo=mc.ET)
     # The note is written from scratch: the generic quote note describes a live fetch (and
@@ -869,14 +875,28 @@ def catchup_due(db, now: Optional[datetime] = None) -> Tuple[bool, str]:
     return True, "no run reached submitted tonight"
 
 
+def _failure_text(exc: BaseException, started_at: Optional[datetime], now: datetime) -> str:
+    """Why a run failed, for its note. A cancellation here is the async bridge's job time limit
+    (it cancels the task and raises TimeoutError in the caller; the coroutine itself only sees a
+    message-less CancelledError, which used to be recorded as "CancelledError: ")."""
+    if isinstance(exc, asyncio.CancelledError):
+        started = _aware(started_at)
+        if started is None:
+            return "failed: timed out (job cancelled at the scheduler time limit)"
+        secs = max(0, int((now - started).total_seconds()))
+        return f"failed: timed out after {secs // 60} min {secs % 60} s (job cancelled at the scheduler time limit)"
+    return f"failed: {type(exc).__name__}: {exc}"
+
+
 def _fail_run(db, run, exc: BaseException, skips: Dict[str, int]) -> None:
     try:
         db.rollback()
     except Exception:  # noqa: BLE001
         pass
     try:
-        run.status, run.finished_at = "failed", _now()
-        run.note = _compose_note(f"failed: {type(exc).__name__}: {exc}"[:300], skips)
+        now = _now()
+        run.status, run.finished_at = "failed", now
+        run.note = _compose_note(_failure_text(exc, getattr(run, "started_at", None), now)[:300], skips)
         db.commit()
     except Exception as e:  # noqa: BLE001
         logger.error("stock briefs: could not record failed run: %s", e)

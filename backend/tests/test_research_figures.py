@@ -46,7 +46,8 @@ def _public_nvda(with_bars=True):
         "Volume": [300e6, 280e6, 366_571_900],
     }, index=idx)
     results = {"NVDA": q}
-    with patch("yfinance.download", return_value=frame if with_bars else pd.DataFrame()):
+    with patch("yfinance.download", return_value=frame if with_bars else pd.DataFrame()), \
+            patch.object(pc, "_now", return_value=THANKSGIVING_NIGHT):      # the fetch time
         asyncio.run(pc.PublicClient()._fill_previous_closes(results))
     _clear()
     return results["NVDA"]

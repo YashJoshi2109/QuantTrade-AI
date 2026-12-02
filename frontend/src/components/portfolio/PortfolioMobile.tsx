@@ -128,6 +128,11 @@ export default function PortfolioMobile() {
 
               {s.simulated && <SimulatedBanner />}
               <KpiGrid s={s} cols={2} />
+              {(s.delayed_quotes?.length ?? 0) > 0 && (
+                <p className="flex items-start gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> Delayed price (an earlier session&apos;s close) for {s.delayed_quotes!.join(', ')}.
+                </p>
+              )}
               {s.stale_quotes.length > 0 && (
                 <p className="flex items-start gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> No live price for {s.stale_quotes.join(', ')}; excluded from value until a quote is available.

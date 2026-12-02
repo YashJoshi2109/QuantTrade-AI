@@ -435,6 +435,20 @@ def data_statements(db: Session = Depends(get_db)):
                 "never_checked": 0, "briefs": None, "error": type(e).__name__}
 
 
+@router.get("/data/quotes")
+def data_quotes(db: Session = Depends(get_db)):
+    """How old the stored price PRINTS are across the stock-page universe (not when rows were
+    written): counts by print-time bucket and source, the worst symbols, and the dead ones by name.
+    Database read only."""
+    from app.services import quote_freshness
+    try:
+        return quote_freshness.freshness_summary(db)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("admin quote freshness failed: %s", e)
+        return {"universe": 0, "buckets": {}, "by_source": {}, "worst": [], "worst_total": 0,
+                "dead": [], "dead_total": 0, "error": type(e).__name__}
+
+
 class JobRunBody(BaseModel):
     job: str = Field(..., min_length=3, max_length=64)
     session_date: Optional[str] = Field(None, description="YYYY-MM-DD; NYSE trading day, default: last session")

@@ -59,12 +59,10 @@ def _public_amd(bars=True):
     pc._prior_close_cache.clear()
     frame = _bars([("2026-11-21", 401.10), ("2026-11-24", 413.27), ("2026-11-25", 406.03)])
     results = {"AMD": q}
-    if bars:
-        with patch("yfinance.download", return_value=frame):
-            asyncio.run(pc.PublicClient()._fill_previous_closes(results))
-    else:
-        with patch("yfinance.download", return_value=pd.DataFrame()):
-            asyncio.run(pc.PublicClient()._fill_previous_closes(results))
+    # the fetch time is Thanksgiving evening (patched and restored by the context manager)
+    with patch.object(pc, "_now", return_value=THANKSGIVING_NIGHT), \
+            patch("yfinance.download", return_value=frame if bars else pd.DataFrame()):
+        asyncio.run(pc.PublicClient()._fill_previous_closes(results))
     pc._prev_close_cache.clear()
     pc._prior_close_cache.clear()
     return results["AMD"]
@@ -182,8 +180,10 @@ def test_cache_service_takes_regular_from_yahoo_when_public_cannot(monkeypatch):
     assert q["source"] == "yahoo_direct (+public.com extended)"
 
 
-def test_legacy_cache_rows_are_a_miss():
+def test_legacy_cache_rows_are_a_miss(monkeypatch):
     """A pre-contract row (overnight print as `price`) must not be served."""
+    from app.services import quote_freshness as qf
+    monkeypatch.setattr(qf, "_now", lambda: THANKSGIVING_NIGHT)   # the fixtures' prints are Thanksgiving-era
     engine, db = _db()
     from app.models.quote_snapshot import QuoteSnapshot
     db.add(QuoteSnapshot(symbol="AMD", payload={"symbol": "AMD", "price": 423.01, "previous_close": 413.27,
@@ -214,6 +214,8 @@ def _db():
 
 
 def test_all_surfaces_agree(monkeypatch):
+    from app.services import quote_freshness as qf
+    monkeypatch.setattr(qf, "_now", lambda: THANKSGIVING_NIGHT)   # the cached print is Thanksgiving-era
     from app.api import enhanced_endpoints, quotes
     from app.db.database import get_db
     from app.models.price import PriceBar

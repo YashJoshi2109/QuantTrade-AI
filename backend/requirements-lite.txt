@@ -3,7 +3,7 @@
 
 # Core Framework
 fastapi>=0.115.0,<0.166.0
-uvicorn[standard]>=0.32.0
+uvicorn[standard]==0.55.0
 pydantic>=2.7.4
 pydantic-settings>=2.1.0
 
