@@ -22,7 +22,7 @@ export const ROUTE_SEO = {
   '/about': {
     title: 'About QuantTrade AI: Team, Data & Method',
     description:
-      'Who builds QuantTrade AI, which data providers feed it (Finnhub, Polygon, SEC EDGAR, FRED, GDELT) and how the AI analysis is produced.',
+      'Who builds QuantTrade AI, which data providers feed it (Finnhub, SEC EDGAR, FRED, GDELT) and how the AI analysis is produced.',
   },
   '/markets': {
     title: 'Stock Market Today: Indices & Sector Heatmap',
