@@ -25,11 +25,11 @@ class R:
 
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
-    es._key_check_cache.update(at=0.0, result=None, details={})
+    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
     monkeypatch.setattr(es.settings, "BREVO_API_KEY", "xkeysib-test", raising=False)
     monkeypatch.setattr(es.settings, "RESEND_API_KEY", "re_test", raising=False)
     yield
-    es._key_check_cache.update(at=0.0, result=None, details={})
+    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
 
 
 def _answers(monkeypatch, brevo, resend):
@@ -61,7 +61,7 @@ def test_cloudflare_1010_is_a_client_block_not_a_rejected_key(monkeypatch):
     _answers(monkeypatch, R(200, {}), R(403, text="error code: 1010", headers={"server": "cloudflare"}))
     assert es.email_provider_status() == "ok"
     assert es.email_provider_details()["resend"] == "HTTP 403 blocked by CDN (1010)"
-    es._key_check_cache.update(at=0.0, result=None, details={})
+    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
     _answers(monkeypatch, httpx.ConnectTimeout("t"), R(403, text="error code: 1010"))
     assert es.email_provider_status() == "unreachable"
 
@@ -186,3 +186,28 @@ def test_health_state_is_still_ok_with_one_accepted_key(monkeypatch):
 def test_meter_counts_a_refused_email_call_as_failed(provider, status, ok):
     from app.services.provider_meter import classify
     assert classify(provider, status)[0] is ok
+
+
+def test_snapshot_values_come_from_one_check(monkeypatch):
+    _answers(monkeypatch, R(200, {}), _RESEND_INVALID)
+    state, verdicts, details = es.email_provider_snapshot()
+    assert state == "ok" and verdicts == {"brevo": es.KEY_OK, "resend": es.KEY_REJECTED}
+    assert details == {"brevo": "HTTP 200", "resend": "HTTP 400 validation_error"}
+
+
+def test_an_unreachable_fallback_is_rechecked_after_a_minute(monkeypatch):
+    seen = _answers(monkeypatch, R(200, {}), httpx.ConnectTimeout("t"))
+    assert es.email_provider_status() == "ok"
+    first = len(seen)
+    es._key_check_cache["at"] -= es._KEY_RETRY_TTL + 1
+    es.email_provider_status()
+    assert len(seen) > first  # not held for the 15 minute TTL
+
+
+def test_two_definite_answers_are_held_for_the_long_ttl(monkeypatch):
+    seen = _answers(monkeypatch, R(200, {}), _RESEND_INVALID)
+    es.email_provider_status()
+    first = len(seen)
+    es._key_check_cache["at"] -= es._KEY_RETRY_TTL + 1
+    es.email_provider_status()
+    assert len(seen) == first

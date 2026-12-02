@@ -237,18 +237,15 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
 
 async def probe_email(ctx: ProbeContext) -> ProbeResult:
     from app.config import settings
-    from app.services.email_service import (KEY_OK, KEY_REJECTED, KEY_UNREACHABLE, email_provider_details,
-                                            email_provider_status, email_provider_verdicts)
+    from app.services.email_service import KEY_OK, KEY_REJECTED, KEY_UNREACHABLE, email_provider_snapshot
     configured = [n for n, k in (("Brevo", settings.BREVO_API_KEY), ("Resend", settings.RESEND_API_KEY))
                   if k and k.strip()]
     if not configured:
         return ProbeResult(NOT_CONFIGURED, "No email provider key (BREVO_API_KEY / RESEND_API_KEY)")
-    state = await asyncio.to_thread(email_provider_status)
+    state, verdicts, details = await asyncio.to_thread(email_provider_snapshot)
     if state == "ok":
         # 'ok' only means one key was accepted. Report each provider, so a
         # rejected fallback key is not hidden behind a working primary.
-        verdicts = await asyncio.to_thread(email_provider_verdicts)
-        details = await asyncio.to_thread(email_provider_details)
         accepted = [n for n in ("brevo", "resend") if verdicts.get(n) == KEY_OK]
         rejected = [n for n in ("brevo", "resend") if verdicts.get(n) == KEY_REJECTED]
         unreachable = [n for n in ("brevo", "resend") if verdicts.get(n) == KEY_UNREACHABLE]
@@ -265,7 +262,6 @@ async def probe_email(ctx: ProbeContext) -> ProbeResult:
         return ProbeResult(DEGRADED if rejected else OK, " · ".join(parts + sends),
                            meta={"providers": details} if (rejected or unreachable) else {})
     names = " + ".join(configured)
-    details = await asyncio.to_thread(email_provider_details)
     why = " · ".join(f"{n.capitalize()} {d}" for n, d in sorted(details.items()) if d)
     meta = {"providers": details}
     if state == "unreachable":

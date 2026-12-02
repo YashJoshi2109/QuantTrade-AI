@@ -172,13 +172,21 @@ def email_provider_details() -> dict[str, str]:
     return dict(_key_check_cache.get("details") or {})
 
 
-def email_provider_verdicts() -> dict[str, str]:
-    """Per-provider verdict of the last key check: KEY_OK, KEY_REJECTED or
-    KEY_UNREACHABLE for each configured provider. email_provider_status() is
-    'ok' as soon as one key is accepted, so it cannot show a rejected fallback
-    key; the status page reads this instead."""
+def email_provider_snapshot() -> Tuple[str, dict[str, str], dict[str, str]]:
+    """(state, verdicts, details) of one key check.
+
+    email_provider_status() is 'ok' as soon as one key is accepted, so it
+    cannot show a rejected fallback key; the status page reads the
+    per-provider verdicts (KEY_OK, KEY_REJECTED, KEY_UNREACHABLE) from here.
+    All three values come from one copy of the cache: three separate calls
+    could straddle a refresh and describe different checks."""
     email_provider_status()
-    return dict(_key_check_cache.get("verdicts") or {})
+    snap = dict(_key_check_cache)
+    return snap["result"], dict(snap.get("verdicts") or {}), dict(snap.get("details") or {})
+
+
+def email_provider_verdicts() -> dict[str, str]:
+    return email_provider_snapshot()[1]
 
 
 def email_provider_status() -> str:
@@ -194,7 +202,10 @@ def email_provider_status() -> str:
 
     now = time.monotonic()
     cached = _key_check_cache["result"]
-    ttl = _KEY_RETRY_TTL if cached == "unreachable" else _KEY_CHECK_TTL
+    # Retry soon while any provider could not be reached, also when the other
+    # one accepted its key: "could not be reached" must not stay up for 15 min.
+    waiting = cached == "unreachable" or KEY_UNREACHABLE in (_key_check_cache.get("verdicts") or {}).values()
+    ttl = _KEY_RETRY_TTL if waiting else _KEY_CHECK_TTL
     if cached is not None and now - _key_check_cache["at"] < ttl:
         return cached
     keys = {
