@@ -188,25 +188,61 @@ def _num(v: Any) -> Optional[float]:
         return None
 
 
-def stored_references(payload: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+# A stored session close is a reference only once the row was written this long after the close
+# (the closing prints and the official close settle within minutes).
+SETTLE_AFTER_CLOSE_S = 30 * 60
+# Daily bars in price_bars are yfinance bars stamped at ET midnight (04:00 or 05:00 UTC); anything
+# else (Alpha Vantage naive midnight, 00:00 UTC) maps to the wrong ET date and is ignored.
+BAR_UTC_HOURS = (4, 5)
+# yfinance bars are dividend-adjusted (auto_adjust): the bar of a session before an ex-dividend date
+# is LOWER than the unadjusted close Public reports. Provider previous close above the bar by up to
+# this share is "unverifiable", not contradicted.
+DIVIDEND_ADJUST_MAX = 0.12
+# A previous close that differs by a common split factor (either way) is a split adjustment.
+SPLIT_FACTORS = (2.0, 3.0, 4.0, 5.0, 10.0, 20.0)
+SPLIT_TOLERANCE = 0.01
+
+
+def stored_references(payload: Optional[Mapping[str, Any]],
+                      fetched_at: Optional[datetime] = None) -> Dict[str, float]:
     """{session date iso: close} held in a stored canonical payload's regular block, but only
     when that row's session attribution was itself checked (session_source provider_print or
     verified_reference). Rows written before this rule are mislabelled by up to weeks and are
-    not references."""
+    not references. The session's own close counts only when that session is finished (not live,
+    close_time present) and the row was written at least SETTLE_AFTER_CLOSE_S after the close: an
+    intraday price is not a close. The previous close of that session is a reference for the
+    session before it, under the same trust rule."""
     if not payload or payload.get("session_source") not in TRUSTED_SESSION_SOURCES:
         return {}
     r = payload.get("regular") if isinstance(payload.get("regular"), dict) else {}
     out: Dict[str, float] = {}
-    for d, v in ((r.get("session_date"), r.get("price")), (r.get("previous_session_date"), r.get("previous_close"))):
-        if d and _num(v):
-            out[str(d)] = _num(v)
+    if r.get("previous_session_date") and _num(r.get("previous_close")):
+        out[str(r["previous_session_date"])] = _num(r["previous_close"])
+    close_t = parse_time(r.get("close_time"))
+    written = aware(fetched_at)
+    if (r.get("session_date") and _num(r.get("price")) and not r.get("live") and close_t is not None
+            and written is not None and written >= close_t + timedelta(seconds=SETTLE_AFTER_CLOSE_S)):
+        out[str(r["session_date"])] = _num(r["price"])
     return out
 
 
-def load_references(session_factory, symbols: Sequence[str], now: Optional[datetime] = None,
-                    bar_days: int = 20) -> Dict[str, Dict[str, float]]:
-    """Sync (worker thread), database only, no provider call: {symbol: {session date iso: close}}
-    from verified stored regular blocks and from daily bars in price_bars."""
+def stored_pair(payload: Optional[Mapping[str, Any]]) -> Optional[tuple]:
+    """(session date iso, regular price, regular previous close) of a stored row, used only as
+    NEGATIVE evidence (replay detection); any session_source."""
+    if not payload:
+        return None
+    r = payload.get("regular") if isinstance(payload.get("regular"), dict) else {}
+    if r.get("session_date") and _num(r.get("price")) and _num(r.get("previous_close")):
+        return (str(r["session_date"]), _num(r["price"]), _num(r["previous_close"]))
+    return None
+
+
+def load_evidence(session_factory, symbols: Sequence[str], now: Optional[datetime] = None,
+                  bar_days: int = 20) -> tuple:
+    """Sync (worker thread), database only, no provider call. Returns
+    ({symbol: {session date iso: close}}, {symbol: stored_pair}): references from verified
+    stored regular blocks and from ET-midnight daily bars in price_bars, and the stored rows'
+    (session, price, previous close) pairs."""
     from app.models.price import PriceBar
     from app.models.quote_snapshot import QuoteSnapshot
     from app.models.symbol import Symbol
@@ -215,13 +251,19 @@ def load_references(session_factory, symbols: Sequence[str], now: Optional[datet
     now = now or _now()
     syms = [s.upper() for s in symbols]
     out: Dict[str, Dict[str, float]] = {s: {} for s in syms}
+    pairs: Dict[str, tuple] = {}
     db = session_factory()
     if db is None:
-        return out
+        return out, pairs
     try:
         try:
-            for sym, payload in db.query(QuoteSnapshot.symbol, QuoteSnapshot.payload).filter(QuoteSnapshot.symbol.in_(syms)):
-                out.setdefault(sym, {}).update(stored_references(payload if isinstance(payload, dict) else None))
+            for sym, payload, fetched in db.query(QuoteSnapshot.symbol, QuoteSnapshot.payload,
+                                                  QuoteSnapshot.fetched_at).filter(QuoteSnapshot.symbol.in_(syms)):
+                pl = payload if isinstance(payload, dict) else None
+                out.setdefault(sym, {}).update(stored_references(pl, fetched))
+                pr = stored_pair(pl)
+                if pr:
+                    pairs[sym] = pr
         except Exception:  # noqa: BLE001
             db.rollback()
         try:
@@ -230,31 +272,51 @@ def load_references(session_factory, symbols: Sequence[str], now: Optional[datet
                  .join(PriceBar, PriceBar.symbol_id == Symbol.id)
                  .filter(Symbol.symbol.in_(syms), PriceBar.timestamp >= since))
             for sym, ts, close in q:
-                if close and close > 0 and ts is not None:
-                    d = mc._to_et(aware(ts)).date().isoformat()
-                    out.setdefault(sym, {}).setdefault(d, float(close))   # a verified stored close wins
+                if not (close and close > 0 and ts is not None):
+                    continue
+                utc = aware(ts).astimezone(timezone.utc)
+                if utc.hour not in BAR_UTC_HOURS or utc.minute or utc.second:
+                    continue                 # not an ET-midnight stamp: its ET date would be wrong
+                d = mc._to_et(utc).date().isoformat()
+                out.setdefault(sym, {}).setdefault(d, float(close))   # a verified stored close wins
         except Exception:  # noqa: BLE001  (no price_bars table: no bar references)
             db.rollback()
     finally:
         db.close()
-    return out
+    return out, pairs
+
+
+def load_references(session_factory, symbols: Sequence[str], now: Optional[datetime] = None,
+                    bar_days: int = 20) -> Dict[str, Dict[str, float]]:
+    return load_evidence(session_factory, symbols, now, bar_days)[0]
 
 
 VERIFIED, CONTRADICTED, UNVERIFIABLE = "verified", "contradicted", "unverifiable"
 
 
-def verify_quote(q: Mapping[str, Any], refs: Optional[Mapping[str, float]]) -> str:
+def _explained_by_adjustment(reported: float, held: float) -> bool:
+    """A mismatch that a dividend-adjusted bar or a split explains."""
+    ratio = reported / held
+    if 1.0 < ratio <= 1.0 + DIVIDEND_ADJUST_MAX:
+        return True
+    return any(abs(ratio - f) / f <= SPLIT_TOLERANCE or abs(ratio - 1.0 / f) * f <= SPLIT_TOLERANCE
+               for f in SPLIT_FACTORS)
+
+
+def verify_quote(q: Mapping[str, Any], refs: Optional[Mapping[str, float]],
+                 stored: Optional[tuple] = None) -> str:
     """Is a canonical quote's attributed regular session believable? Only what we hold is used
     (never bid/ask, no provider call).
 
-    * the quote's own bars-verified reference (session_source verified_reference): verified;
-    * Public's previous close (``public_previous_close``) against our close for the session
-      before the attributed one, within VERIFY_TOLERANCE: match = verified, mismatch =
-      contradicted (the response describes some other session);
-    * no previous-close evidence: a regular price equal to a close we hold for an OLDER
-      session than the attributed one, with that session earlier than the attributed one's
-      previous session, is the old value again: contradicted;
-    * nothing held to compare with: unverifiable (stored, attributed by fetch time)."""
+    * session_source verified_reference (bars for that very session): verified;
+    * Public's previous close against our close for the session before the attributed one,
+      within VERIFY_TOLERANCE: match = verified; a mismatch is contradicted unless a dividend-
+      adjusted bar (provider higher by up to DIVIDEND_ADJUST_MAX) or a split factor explains it
+      (then unverifiable);
+    * only when BOTH previous-close signals are missing (none reported, none held): the replay
+      check. If the stored row holds an OLDER session with exactly the same regular price and
+      previous close (to the cent), the provider is repeating that old answer: contradicted;
+    * otherwise unverifiable (stored, attributed by fetch time)."""
     if q.get("session_source") == "verified_reference":
         return VERIFIED
     r = q.get("regular") if isinstance(q.get("regular"), dict) else None
@@ -265,14 +327,15 @@ def verify_quote(q: Mapping[str, Any], refs: Optional[Mapping[str, float]]) -> s
     held_prev = _num(refs.get(str(psd))) if psd else None
     reported_prev = _num(q.get("public_previous_close"))
     if held_prev is not None and reported_prev is not None:
-        return VERIFIED if abs(reported_prev - held_prev) / held_prev <= VERIFY_TOLERANCE else CONTRADICTED
-    price = _num(r.get("price"))
-    if price is not None:
-        for d, close in refs.items():
-            if d < sd and (psd is None or d < str(psd)) and abs(price - close) / close <= 1e-4 and held_prev is None:
-                # same close as a session older than the previous one, and nothing in the
-                # response shows the newer sessions: the old value, not a flat day
-                return CONTRADICTED
+        if abs(reported_prev - held_prev) / held_prev <= VERIFY_TOLERANCE:
+            return VERIFIED
+        return UNVERIFIABLE if _explained_by_adjustment(reported_prev, held_prev) else CONTRADICTED
+    if held_prev is None and reported_prev is None and stored:
+        old_sd, old_price, old_prev = stored
+        price, prev = _num(r.get("price")), _num(r.get("previous_close"))
+        if (old_sd < sd and price is not None and prev is not None
+                and round(price, 2) == round(old_price, 2) and round(prev, 2) == round(old_prev, 2)):
+            return CONTRADICTED
     return UNVERIFIABLE
 
 
@@ -324,6 +387,18 @@ def apply_to_row(snap: Any, data: Mapping[str, Any], ttl: int, now: Optional[dat
     if record_failure:
         snap.payload = with_failure(stored, now, contradicted)
     return False
+
+
+def mark_contradicted(snap: Any, now: Optional[datetime] = None) -> None:
+    """A provider answer disagreed with what we hold but the whole chain has not been asked:
+    note it for the admin view WITHOUT counting an attempt (only a full chain that returned nothing
+    newer counts toward dead)."""
+    if snap is not None and snap.payload:
+        p = copy.deepcopy(dict(snap.payload))
+        f = dict(failure_info(p))
+        f["contradicted_at"] = (now or _now()).astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        p[FAILURE_KEY] = f
+        snap.payload = p
 
 
 def record_attempts(snap: Any, now: Optional[datetime] = None, contradicted: bool = False) -> None:

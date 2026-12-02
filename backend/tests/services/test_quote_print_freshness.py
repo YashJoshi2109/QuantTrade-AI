@@ -604,18 +604,193 @@ def test_bars_for_the_attributed_session_verify_at_the_source():
 
 def test_stored_regular_blocks_without_verified_attribution_are_not_references():
     legacy = stored_stale("CRM", "2026-11-30T21:00:00+00:00", price=194.49)        # mislabelled: it is the 12-01 close
-    assert qf.stored_references(legacy) == {}
-    trusted = {**legacy, "session_source": "verified_reference",
-               "regular": {"price": 194.49, "session_date": "2026-12-01", "previous_close": 193.56,
-                           "previous_session_date": "2026-11-30"}}
-    assert qf.stored_references(trusted) == {"2026-12-01": 194.49, "2026-11-30": 193.56}
+    assert qf.stored_references(legacy, NOW) == {}
+    closed = {**legacy, "session_source": "verified_reference",
+              "regular": {"price": 194.49, "session_date": "2026-12-01", "previous_close": 193.56,
+                          "previous_session_date": "2026-11-30", "close_time": "2026-12-01T21:00:00+00:00", "live": False}}
+    # written after close + settling margin: the session's close counts, and so does its previous close
+    assert qf.stored_references(closed, datetime(2026, 12, 1, 21, 40, tzinfo=timezone.utc)) == {
+        "2026-12-01": 194.49, "2026-11-30": 193.56}
+    # written right after the close (inside the margin): only the previous close is a reference
+    assert qf.stored_references(closed, datetime(2026, 12, 1, 21, 5, tzinfo=timezone.utc)) == {"2026-11-30": 193.56}
 
 
-def test_price_equal_to_an_older_held_close_without_new_evidence_is_contradicted():
+def test_a_live_intraday_regular_price_is_never_a_reference_close():
+    live = {"session_source": "provider_print", "regular": {
+        "price": 101.0, "session_date": "2026-12-01", "previous_close": 99.0, "previous_session_date": "2026-11-30",
+        "close_time": None, "live": True}}
+    assert qf.stored_references(live, NOW) == {"2026-11-30": 99.0}
+    live["regular"]["close_time"] = "2026-12-01T21:00:00+00:00"          # a close time but still marked live
+    live["regular"]["live"] = True
+    assert "2026-12-01" not in qf.stored_references(live, NOW)
+
+
+def _canon_yum(**over):
     c = cq.canonicalize(public_flow("YUM"), now=NOW)
-    c = {**c, "public_previous_close": None}
-    assert qf.verify_quote(c, {"2026-11-19": 163.28}) == qf.CONTRADICTED
-    assert qf.verify_quote(c, {"2026-11-30": 164.62}) == qf.UNVERIFIABLE      # held previous close, no reported one to compare
+    return {**c, **over}
+
+
+def test_replay_of_an_older_stored_pair_is_contradicted_only_when_both_previous_close_signals_are_missing():
+    c = _canon_yum(public_previous_close=None)
+    stored = ("2026-11-20", 163.28, 164.62)                       # the same (price, previous close) for an older session
+    assert qf.verify_quote(c, {}, stored) == qf.CONTRADICTED
+    assert qf.verify_quote(c, {}, ("2026-11-20", 163.29, 164.62)) == qf.UNVERIFIABLE, "exact to the cent"
+    assert qf.verify_quote(c, {}, ("2026-12-01", 163.28, 164.62)) == qf.UNVERIFIABLE, "not an OLDER session"
+    # Public reported a previous close: no replay rule (no previous-close evidence held either way)
+    assert qf.verify_quote(_canon_yum(), {}, stored) == qf.UNVERIFIABLE
+    # we hold the previous session's close: that decides, not the replay pair
+    assert qf.verify_quote(c, {"2026-11-30": 164.62}, stored) == qf.UNVERIFIABLE
+    # a low-volatility fund close within 1e-4 of an older close is NOT enough
+    assert qf.verify_quote(c, {"2026-11-19": 163.28}, None) == qf.UNVERIFIABLE
+
+
+def test_dividend_adjusted_bars_and_splits_are_unverifiable_not_contradicted():
+    # KO-like: the bar of the session before an ex-dividend date is adjusted DOWN; Public reports the raw close
+    ko = _canon_yum(public_previous_close=95.94 * 1.006)
+    assert qf.verify_quote(ko, {"2026-11-30": 95.94}) == qf.UNVERIFIABLE
+    big_div = _canon_yum(public_previous_close=95.94 * 1.10)
+    assert qf.verify_quote(big_div, {"2026-11-30": 95.94}) == qf.UNVERIFIABLE
+    too_big = _canon_yum(public_previous_close=95.94 * 1.20)
+    assert qf.verify_quote(too_big, {"2026-11-30": 95.94}) == qf.CONTRADICTED
+    lower = _canon_yum(public_previous_close=95.94 * 0.97)          # provider LOWER than the bar: not an adjustment
+    assert qf.verify_quote(lower, {"2026-11-30": 95.94}) == qf.CONTRADICTED
+    for f in (2, 3, 4, 5, 10, 20):
+        assert qf.verify_quote(_canon_yum(public_previous_close=95.94 * f * 1.005), {"2026-11-30": 95.94}) == qf.UNVERIFIABLE
+        assert qf.verify_quote(_canon_yum(public_previous_close=95.94 / f * 0.995), {"2026-11-30": 95.94}) == qf.UNVERIFIABLE
+    assert qf.verify_quote(_canon_yum(public_previous_close=95.94), {"2026-11-30": 95.94}) == qf.VERIFIED
+
+
+def test_only_et_midnight_bars_are_references_mapped_by_et_date():
+    from app.models.price import PriceBar
+    from app.models.symbol import Symbol
+    f = _factory_with_bars([], {})
+    db = f()
+    Base.metadata.create_all(bind=db.get_bind(), tables=[Symbol.__table__, PriceBar.__table__])
+    sym = Symbol(symbol="KO", name="Coca-Cola")
+    db.add(sym)
+    db.flush()
+    for ts, close in [(datetime(2026, 11, 30, 5, tzinfo=timezone.utc), 95.94),      # Mon 11-30 ET midnight (EST)
+                      (datetime(2026, 11, 27, 5, tzinfo=timezone.utc), 97.40),      # Friday after Thanksgiving
+                      (datetime(2026, 11, 25, 5, tzinfo=timezone.utc), 97.59),
+                      (datetime(2026, 11, 26, 0, tzinfo=timezone.utc), 111.11),     # 00:00 UTC: ignored
+                      (datetime(2026, 11, 24, 14, 30, tzinfo=timezone.utc), 99.99)]:  # not midnight: ignored
+        db.add(PriceBar(symbol_id=sym.id, timestamp=ts, open=close, high=close, low=close, close=close, volume=1))
+    db.commit()
+    db.close()
+    refs = qf.load_references(f, ["KO"], now=NOW)["KO"]
+    assert refs == {"2026-11-30": 95.94, "2026-11-27": 97.40, "2026-11-25": 97.59}, "weekend and the holiday are simply absent"
+
+
+def test_a_contradicted_answer_alone_never_counts_toward_dead(monkeypatch):
+    monkeypatch.setattr(ms, "FALLBACK_STALEST_LIMIT", 0)           # the chain is not asked at all this pass
+    fetched = NOW - timedelta(minutes=5)
+    f = _factory_with_bars([("YUM", stored_stale(), fetched)], {"YUM": {"2026-11-30": 164.62}})
+    old = public_flow("YUM")
+    old.update(public_previous_close=159.33, public_one_day_change=1.37)
+    Providers(monkeypatch, batch={"YUM": old}, chain={})
+    run_pass(make_service(f, [("YUM", "Yum", "C")]), ["YUM"])
+    payload, got = _row(f, "YUM")
+    assert got == fetched and payload[qf.FAILURE_KEY]["contradicted_at"]
+    assert not payload[qf.FAILURE_KEY].get("count") and not payload[qf.FAILURE_KEY].get("days")
+
+
+# ── live-session paths (issue: intraday price must not become the previous close) ──
+
+LIVE = datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)            # Tue 12:00 ET, regular session
+
+
+def _live_raw(last_ts="2026-11-27T20:30:00+00:00"):
+    return {"instrument": {"symbol": "YUM"}, "outcome": "SUCCESS", "last": 100.0, "last_timestamp": last_ts,
+            "previous_close": 99.0, "one_day_change": {"change": 1.0}, "volume": 65}
+
+
+def _flow_at(now, bars=None, raw=None):
+    from unittest.mock import patch
+    from app.services import public_client as pc
+    res = {"YUM": pc._parse_quote(raw or _live_raw())}
+    with patch.object(pc, "_fetch_previous_closes", return_value=bars or {}), patch.object(pc, "_now", return_value=now):
+        asyncio.run(pc.PublicClient()._fill_previous_closes(res))
+    return res["YUM"]
+
+
+def test_live_session_old_extended_print_without_bars_needs_the_chain_and_is_not_a_prior_close():
+    c = cq.canonicalize(_flow_at(LIVE), now=LIVE)
+    assert c["needs_regular"] is True, "public_previous_close + one_day_change is today's live price, not a regular close"
+    assert c["regular"] is None and c["price"] is None
+
+
+def test_live_session_with_bars_does_not_file_todays_last_as_an_old_overnight_print():
+    c = cq.canonicalize(_flow_at(LIVE, bars={"YUM": 99.0}), now=LIVE)
+    assert c["regular"]["session_date"] == "2026-11-30" and c["price"] == 99.0 and c["stale"] is True
+    assert c["extended"] is None, "cannot tell what the old-stamped last is: not shown as an overnight print"
+    # a pre-market print from TODAY is legitimate extended trading and is kept
+    today_pre = _flow_at(LIVE, bars={"YUM": 99.0}, raw=_live_raw("2026-12-01T13:00:00+00:00"))
+    assert cq.canonicalize(today_pre, now=LIVE)["extended"]["session"] == "pre-market"
+
+
+def test_not_live_the_public_close_is_still_used_when_bars_are_missing():
+    c = cq.canonicalize(public_flow("YUM"), now=NOW)               # market closed: Public's own close is current
+    assert c["price"] == 163.28 and c["needs_regular"] is False
+
+
+# ── steady-state load ──────────────────────────────────────────────────────
+
+def test_a_universe_that_stays_stale_cannot_exceed_the_chain_caps(monkeypatch):
+    """727 stale symbols, a chain that never finds anything newer, a pass every minute for 30 minutes of
+    regular hours. Bound: per symbol one chain per 20 min (so at most 2 in 30 min), per pass 40, per hour 800."""
+    n = 727
+    uni = [(f"Z{i:03d}", "n", "T") for i in range(n)]
+    start = datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc)       # Wed 10:00 ET
+    clock = {"t": start}
+    monkeypatch.setattr(qf, "_now", lambda: clock["t"])
+    monkeypatch.setattr(cq, "_now", lambda: clock["t"])
+    f = _factory([(s, stored_stale(s, OLD_CLOSE), start - timedelta(minutes=5)) for s, _, _ in uni])
+    p = Providers(monkeypatch, batch={}, chain={})
+    mono = {"t": 0.0}
+    svc = make_service(f, uni, refresh_chunk=400, refresh_concurrency=1, ttl_fn=lambda: 60, clock=lambda: mono["t"])
+
+    async def go():
+        await svc._rebuild()
+        for _ in range(30):
+            clock["t"] += timedelta(seconds=60)
+            mono["t"] += 60.0
+            svc._backoff_until = -1e9
+            t = svc._maybe_schedule_refresh()
+            if t is not None:
+                await t
+    asyncio.run(go())
+    assert len(p.chain_calls) <= ms.FALLBACK_HOURLY_LIMIT
+    assert max(p.chain_calls.count(s) for s in set(p.chain_calls)) <= 2, "20 min retry interval, 30 minutes"
+    assert svc._recovery_passes <= ms.RECOVERY_MAX_PASSES
+
+
+def test_recovery_gap_ends_when_the_stale_count_stops_falling(monkeypatch):
+    svc = make_service(_factory([]), [("A", "a", "T")])
+    svc._pass = ms._PassState(fallback_used=ms.FALLBACK_STALEST_LIMIT)
+    svc._stale_now = 100
+    svc._decide_recovery(120)
+    assert svc._recovering is True
+    svc._pass = ms._PassState(fallback_used=ms.FALLBACK_STALEST_LIMIT)
+    svc._stale_now = 100                                          # no progress
+    svc._decide_recovery(100)
+    assert svc._recovering is False
+    svc._prev_stale = None
+    for i in range(ms.RECOVERY_MAX_PASSES + 3):                   # keeps falling, but capped
+        svc._pass = ms._PassState(fallback_used=ms.FALLBACK_STALEST_LIMIT)
+        svc._stale_now = 1000 - i
+        svc._decide_recovery(0)
+    assert svc._recovering is False and svc._recovery_passes == ms.RECOVERY_MAX_PASSES
+
+
+def test_pass_log_line_has_the_counts(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="app.services.market_snapshot")
+    f = _factory([("YUM", stored_stale(), NOW - timedelta(minutes=5))])
+    Providers(monkeypatch, batch={"YUM": public_flow("YUM")})
+    run_pass(make_service(f, [("YUM", "Yum", "C")]), ["YUM"])
+    line = next(r.getMessage() for r in caplog.records if "market_snapshot: pass stale=" in r.getMessage())
+    for key in ("stale=", "answered_by_batch=", "verified=", "unverifiable=", "contradicted=", "chained=", "still_stale="):
+        assert key in line
 
 
 @pytest.mark.parametrize("now_utc,expected_ref", [
@@ -675,3 +850,72 @@ def test_quote_cache_serves_a_verified_current_close_with_an_old_extended_print_
     got = svc._get_cached_quotes_bulk(["YUM"])["YUM"]
     assert got is not None and got["as_of"] == "2026-12-01T21:00:00+00:00" and got["stale"] is False
     assert got["extended"]["time"] == "2026-11-23T06:51:15+00:00"
+
+
+# ── minors ─────────────────────────────────────────────────────────────────
+
+def test_merged_regular_quote_older_than_the_stale_public_one_is_not_returned(monkeypatch):
+    from app.services.quote_cache import QuoteCacheService, _newer_regular
+    newer = cq.canonicalize({**yahoo_close("A"), "market_time": LATEST_CLOSE}, now=NOW)
+    older = cq.canonicalize({**yahoo_close("A"), "market_time": OLD_CLOSE}, now=NOW)
+    assert _newer_regular(newer, older) and not _newer_regular(older, newer)
+    svc = QuoteCacheService(None)
+    stale_pub = cq.canonicalize(public_overnight("YUM"), now=NOW)       # session 2026-11-20
+
+    async def pub(symbol):
+        return public_overnight(symbol)
+
+    async def yahoo(symbol):
+        return {**yahoo_close(symbol), "market_time": "2026-11-10T21:00:00+00:00"}    # even older
+    monkeypatch.setattr(svc, "_fetch_from_public", pub)
+    monkeypatch.setattr(svc, "_fetch_from_yahoo_direct", yahoo)
+    q = asyncio.run(svc._fetch_quote_chain("YUM"))
+    assert q["market_time"] == stale_pub["market_time"], "the newer (Public) print is kept"
+
+
+def test_a_bar_for_a_session_that_just_closed_is_not_cached(monkeypatch):
+    from unittest.mock import patch
+    import pandas as pd
+    from app.services import public_client as pc
+    pc._prev_close_cache.clear()
+    idx = pd.to_datetime(["2026-11-30", "2026-12-01"])
+    frame = pd.DataFrame({"Close": [164.62, 163.28], "Open": [1, 1], "High": [1, 1], "Low": [1, 1], "Volume": [1, 1]}, index=idx)
+    frame.columns = pd.MultiIndex.from_product([["YUM"], frame.columns])
+    ref = datetime(2026, 12, 1).date()
+    for now, cached in [(datetime(2026, 12, 1, 21, 10, tzinfo=timezone.utc), False),      # 16:10 ET: 10 minutes after the close
+                        (datetime(2026, 12, 1, 22, 0, tzinfo=timezone.utc), True)]:       # 17:00 ET
+        pc._prev_close_cache.clear()
+        with patch.object(pc, "_now", return_value=now), patch("yfinance.download", return_value=frame):
+            out = pc._fetch_previous_closes(["YUM"], {"YUM": ref})
+        assert out == {"YUM": 163.28}, "the value is still returned"
+        assert (("YUM", ref) in pc._prev_close_cache) is cached
+    pc._prev_close_cache.clear()
+
+
+def test_a_print_stamped_in_the_future_is_clamped_to_now():
+    from app.services import public_client as pc
+    ref, session = pc.reference_session({"market_time": "2026-12-03T14:00:00+00:00"}, now=NOW)
+    assert ref.isoformat() == "2026-12-01" and session == "overnight"
+
+
+def test_payload_timestamp_is_the_fetch_time_and_market_time_the_trade_time():
+    from app.services import public_client as pc
+    q = pc._parse_quote(raw_public("YUM"))
+    assert q["market_time"] == "2026-11-23T06:51:15+00:00"
+    assert q["timestamp"] != q["market_time"] and q["timestamp"].startswith(datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    c = cq.canonicalize(public_flow("YUM"), now=NOW)
+    assert c["fetched_at"] == c["timestamp"] and c["print_time"] == "2026-11-23T06:51:15+00:00"
+
+
+def test_portfolio_lists_delayed_priced_symbols_separately_from_missing_quotes():
+    from app.services import portfolio_pricing as pp
+    from app.services.portfolio_ledger import Quote
+    q = pp.to_quote({"price": 163.28, "previous_close": 164.62, "change_percent": -0.8, "stale": True})
+    assert q.stale is True and pp.to_quote({"price": 1.0}).stale is False
+
+
+def test_requirements_pin_gunicorn_and_the_image_still_installs_it():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[2]
+    assert "gunicorn==27.0.1" in (root / "requirements.txt").read_text()
+    assert "gunicorn==27.0.1" in (root / "Dockerfile").read_text()

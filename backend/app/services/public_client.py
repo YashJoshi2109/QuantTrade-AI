@@ -221,6 +221,19 @@ def _now() -> datetime:  # patched in tests
     return datetime.now(timezone.utc)
 
 
+BAR_SETTLE_S = 30 * 60
+
+
+def _bar_settled(ref) -> bool:
+    """A daily bar is cached only once its session closed at least BAR_SETTLE_S ago: the bar of a
+    session that just ended can still be provisional, and the cache lives until restart."""
+    if ref is None:
+        return True
+    from app.services import market_calendar as mc
+    close = datetime.combine(ref, mc.close_time(ref), tzinfo=mc.ET)
+    return (_now() - close).total_seconds() >= BAR_SETTLE_S
+
+
 def reference_session(quote: Dict[str, Any], now: Optional[datetime] = None) -> tuple:
     """(reference close date, session of the print) for one quote.
 
@@ -237,8 +250,10 @@ def reference_session(quote: Dict[str, Any], now: Optional[datetime] = None) -> 
     """
     from app.services import market_calendar as mc
 
-    printed = _parse_ts(quote.get("market_time"))
     asked = now or _now()
+    printed = _parse_ts(quote.get("market_time"))
+    if printed is not None and printed > asked:
+        printed = asked                    # a print stamped in the future is "now" (canonicalize clamps the same way)
     session = mc.print_session(printed) if printed else mc.session_at(asked)
     if printed is not None and session == mc.REGULAR:
         return mc.previous_trading_day(mc._to_et(printed).date()), session
@@ -298,7 +313,8 @@ def _fetch_previous_closes(symbols, ref_dates: Optional[Dict[str, Any]] = None) 
                     val = float(closes.iloc[-1])
                     if val > 0:
                         out[sym] = val
-                        _prev_close_cache[(sym, ref if ref is not None else today)] = val
+                        if _bar_settled(ref):
+                            _prev_close_cache[(sym, ref if ref is not None else today)] = val
                         if ref is not None:
                             bar = frame.loc[closes.index[-1]]
                             figs = {}
@@ -310,7 +326,7 @@ def _fetch_previous_closes(symbols, ref_dates: Optional[Dict[str, Any]] = None) 
                                     continue
                                 if v == v and v > 0:
                                     figs[key] = v
-                            if figs:
+                            if figs and _bar_settled(ref):
                                 _ref_bar_cache[(sym, ref)] = figs
                         if ref is not None and len(closes) >= 2:
                             from app.services import market_calendar as mc
@@ -350,8 +366,9 @@ def _fill_from_alpaca(symbols, ref_dates, today, out: Dict[str, float]) -> None:
             continue
         out[sym] = c
         key = (sym, ref if ref is not None else today)
-        _prev_close_cache[key] = c
-        if ref is not None:
+        if _bar_settled(ref):
+            _prev_close_cache[key] = c
+        if ref is not None and _bar_settled(ref):
             _ref_bar_cache[key] = {k: x for k, x in (("volume", v), ("open", o), ("high", h), ("low", l)) if x > 0}
             if len(rows) >= 2 and rows[-2][0] == mc.previous_trading_day(ref) and rows[-2][4] > 0:
                 _prior_close_cache[key] = rows[-2][4]
@@ -437,7 +454,8 @@ def _parse_quote(raw) -> Optional[Dict[str, Any]]:
 
         ts = _get(raw, "last_timestamp", None) or _get(raw, "lastTimestamp", None)
         market_time = ts.isoformat() if hasattr(ts, "isoformat") else (str(ts) if ts else None)
-        ts_str = market_time or datetime.now(timezone.utc).isoformat()
+        # `timestamp` is when WE fetched the quote; the trade time is `market_time` (never mixed up)
+        ts_str = datetime.now(timezone.utc).isoformat()
 
         # Public's own baseline, kept verbatim for the canonical quote. The SDK
         # model's __dict__ uses snake_case (previous_close / one_day_change);

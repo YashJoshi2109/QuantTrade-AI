@@ -159,6 +159,7 @@ class Quote:
     price: Optional[float]
     change_percent: Optional[float] = None
     previous_close: Optional[float] = None
+    stale: bool = False           # priced, but the price is an earlier session's close (not the latest)
 
 
 def _r(x: Optional[float], nd: int = 2) -> Optional[float]:
@@ -188,6 +189,7 @@ def summarize(
     open_cost = 0.0
     day_change = 0.0
     stale: List[str] = []
+    delayed: List[str] = []       # valued at a price from an earlier session than the latest
 
     for lot in sorted(state.open_lots(), key=lambda l: l.symbol):
         q = quotes.get(lot.symbol) or Quote(price=None)
@@ -207,6 +209,8 @@ def summarize(
                 dchg = (price - prev) * lot.quantity
             if dchg is not None:
                 day_change += dchg
+            if q.stale:
+                delayed.append(lot.symbol)
         else:
             stale.append(lot.symbol)
         holdings.append({
@@ -274,4 +278,5 @@ def summarize(
         "holdings": holdings,
         "allocation": allocation,
         "stale_quotes": stale,
+        "delayed_quotes": sorted(set(delayed)),
     }

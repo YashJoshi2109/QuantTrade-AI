@@ -92,6 +92,15 @@ def _canonical_or_none(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return c
 
 
+def _newer_regular(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Is quote ``a`` newer than ``b``: by regular session first, then by print time?"""
+    from datetime import datetime as _dt
+    floor = _dt.min.replace(tzinfo=timezone.utc)
+    ka = (qf.print_session_date(a) or floor.date(), qf.print_time(a) or floor)
+    kb = (qf.print_session_date(b) or floor.date(), qf.print_time(b) or floor)
+    return ka > kb
+
+
 class QuoteCacheService:
     """
     Service for fetching and caching real-time quotes.
@@ -531,6 +540,8 @@ class QuoteCacheService:
                 if reg and reg.get('price'):
                     merged = attach_extended(reg, public)
                     if merged and not merged.get('needs_regular'):
+                        if stale_public is not None and not _newer_regular(merged, stale_public):
+                            return stale_public
                         return merged
             if quote and quote.get('regular'):
                 return quote  # regular price known, baseline unknown: change 0
@@ -538,10 +549,7 @@ class QuoteCacheService:
         provider = await self._fetch_from_regular_providers(symbol)
         found = canonicalize(provider) if provider else None
         if stale_public is not None:
-            newer = found and not found.get('unavailable') and (
-                qf.print_time(found) or datetime.min.replace(tzinfo=timezone.utc)
-            ) > (qf.print_time(stale_public) or datetime.min.replace(tzinfo=timezone.utc))
-            return found if newer else stale_public
+            return found if (found and not found.get('unavailable') and _newer_regular(found, stale_public)) else stale_public
         return found
 
     async def _fetch_from_regular_providers(self, symbol: str) -> Optional[Dict[str, Any]]:

@@ -171,7 +171,8 @@ function StockSheetBody({
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-fg-muted">
-                Regular session{quote.stale ? ' · delayed' : ''}
+                Regular session{quote.as_of ? ` · as of ${new Date(quote.as_of).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''}
+                {quote.stale ? ' · delayed' : ''}
                 {ext && (
                   <span className="ml-2 tabular-nums">
                     · {ext.label} {ext.price.toFixed(2)}{' '}

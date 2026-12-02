@@ -52,9 +52,6 @@ def _bars(rows):
     return pd.DataFrame({"Close": [c for _, c in rows]}, index=idx)
 
 
-_REAL_NOW = pc._now
-
-
 def _public_amd(bars=True):
     """Public.com parse + #118's reference-close rebase, as get_quotes runs it."""
     q = pc._parse_quote(AMD_RAW)
@@ -62,16 +59,12 @@ def _public_amd(bars=True):
     pc._prior_close_cache.clear()
     frame = _bars([("2026-11-21", 401.10), ("2026-11-24", 413.27), ("2026-11-25", 406.03)])
     results = {"AMD": q}
-    pc._now = lambda: THANKSGIVING_NIGHT          # the fetch time, Thanksgiving evening
-    if bars:
-        with patch("yfinance.download", return_value=frame):
-            asyncio.run(pc.PublicClient()._fill_previous_closes(results))
-    else:
-        with patch("yfinance.download", return_value=pd.DataFrame()):
-            asyncio.run(pc.PublicClient()._fill_previous_closes(results))
+    # the fetch time is Thanksgiving evening (patched and restored by the context manager)
+    with patch.object(pc, "_now", return_value=THANKSGIVING_NIGHT), \
+            patch("yfinance.download", return_value=frame if bars else pd.DataFrame()):
+        asyncio.run(pc.PublicClient()._fill_previous_closes(results))
     pc._prev_close_cache.clear()
     pc._prior_close_cache.clear()
-    pc._now = _REAL_NOW
     return results["AMD"]
 
 

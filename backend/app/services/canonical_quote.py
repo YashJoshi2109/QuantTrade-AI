@@ -125,12 +125,16 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat() if dt else None
 
 
-def _regular_from_extended(q: Dict[str, Any], ref: date) -> tuple:
+def _regular_from_extended(q: Dict[str, Any], ref: date, allow_public_close: bool = True) -> tuple:
     """(regular close, its previous close) for a payload whose price is an
     extended-hours print. Bars-verified figures (public_client
     reference_close / reference_prior_close) win; Public's own
     previous_close + one_day_change (a regular-session change) is the
-    fallback and is also used to cross-check."""
+    fallback and is also used to cross-check. While the regular session is in
+    progress (``allow_public_close`` False) Public's previous close + one-day
+    change is yesterday's close plus TODAY's intraday move, i.e. the live price,
+    not a regular close: it is never used then, and without bars the quote goes
+    back to the chain (needs_regular)."""
     close = _pos(q.get("reference_close"))
     prior = _pos(q.get("reference_prior_close"))
     raw_prev = _pos(q.get("public_previous_close"))
@@ -140,6 +144,8 @@ def _regular_from_extended(q: Dict[str, Any], ref: date) -> tuple:
     # An odc of exactly 0 with prev+odc == the extended print means Public
     # already rolled its baseline onto the print: it is not a regular close.
     if pub_close is not None and price is not None and abs(pub_close - price) < 0.005 and not odc:
+        pub_close = None
+    if not allow_public_close:
         pub_close = None
     if close is None and pub_close is not None:
         close = pub_close
@@ -168,6 +174,7 @@ def canonicalize(q: Optional[Dict[str, Any]], now: Optional[datetime] = None) ->
     exp_date, live_now = expected_session(now)
 
     extended = None
+    ext_branch = False
     reg_time: Optional[datetime] = None
     if session in (mc.PRE_MARKET, mc.AFTER_HOURS, mc.OVERNIGHT):
         session_date = mc.last_completed_session(now)   # fetch time, not the extended print's time
@@ -176,10 +183,16 @@ def canonicalize(q: Optional[Dict[str, Any]], now: Optional[datetime] = None) ->
                 session_date = date.fromisoformat(str(q["reference_close_date"]))
             except ValueError:
                 pass
-        reg_price, reg_prev = _regular_from_extended(q, session_date)
+        ext_branch = True
+        reg_price, reg_prev = _regular_from_extended(q, session_date, allow_public_close=not live_now)
         extended = {"price": round(price, 4), "time": _iso(printed), "session": session}
         if _pos(q.get("volume")) is not None:
             extended["volume"] = int(q["volume"])
+        if live_now and (printed is None or printed < datetime.combine(mc._to_et(now).date(), mc.PRE_OPEN, tzinfo=mc.ET)):
+            # The regular session is running and this print is older than today's pre-market: it
+            # cannot be today's extended trading, and Public's `last` may well be today's value.
+            # We cannot tell what it is, so it is not shown as an "overnight" print.
+            extended = None
         reg_time = _close_dt(session_date)
         # The payload's volume / open / high / low belong to the extended
         # print's venue (overnight volume is ~0.5% of a regular day). The
@@ -212,7 +225,7 @@ def canonicalize(q: Optional[Dict[str, Any]], now: Optional[datetime] = None) ->
     needs_regular = reg_price is None or reg_prev is None
 
     out = {k: v for k, v in q.items() if k not in ("cached", "cache_age_seconds", "reference_bar")}
-    if extended is not None:
+    if ext_branch:
         out.update({
             "volume": int(reg_bar["volume"]) if reg_bar["volume"] else None,
             "open": reg_bar["open"], "high": reg_bar["high"], "low": reg_bar["low"],
@@ -254,7 +267,7 @@ def canonicalize(q: Optional[Dict[str, Any]], now: Optional[datetime] = None) ->
         "print_time": _iso(printed),
         "session": mc.REGULAR,
         "fetched_at": fetched if isinstance(fetched, str) else _iso(parse_ts(fetched)) or _iso(now),
-        "session_source": ("verified_reference" if (extended is not None and _pos(q.get("reference_close")) is not None)
+        "session_source": ("verified_reference" if (ext_branch and _pos(q.get("reference_close")) is not None)
                            else "provider_print" if (printed is not None and session == mc.REGULAR) else "fetch_time"),
         "stale": session_date < exp_date,
         "needs_regular": needs_regular,
