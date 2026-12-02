@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PredictionAlert } from '@/lib/api'
-import { alertBadgeLabel, alertSummary, alertsHeading, alertsEmptyText, isSessionMove, moveText } from '@/lib/predictionAlertCopy'
+import { alertBadgeLabel, alertChipClass, alertSummary, alertsHeading, alertsEmptyText, isSessionMove, moveText } from '@/lib/predictionAlertCopy'
 
 const move = (symbol: string, change: number): PredictionAlert => ({
   symbol,
@@ -28,7 +28,7 @@ describe('prediction alert copy', () => {
   it('describes a session move as something that happened, with no forecast wording', () => {
     expect(alertSummary(move('NVDA', 3.1))).toBe('up 3.1% today')
     expect(alertSummary(move('AMD', -2.04))).toBe('down 2.0% today')
-    const text = [alertSummary(move('NVDA', 3.1)), alertsHeading([move('NVDA', 3.1)]), alertsEmptyText([]), alertBadgeLabel(move('NVDA', 3.1))].join(' ').toLowerCase()
+    const text = [alertSummary(move('NVDA', 3.1)), alertsHeading([move('NVDA', 3.1)]), alertsEmptyText(), alertBadgeLabel(move('NVDA', 3.1))].join(' ').toLowerCase()
     for (const banned of ['confidence', 'conf', 'expected', 'may ', 'predict', 'signal', 'forecast']) {
       expect(text).not.toContain(banned)
     }
@@ -36,9 +36,18 @@ describe('prediction alert copy', () => {
 
   it('titles the section truthfully', () => {
     expect(alertsHeading([move('NVDA', 3)])).toBe('Big moves today')
-    expect(alertsHeading([])).toBe('Big moves today')
+    expect(alertsHeading([])).toBe('Alerts')
+    expect(alertsEmptyText()).toBe('Nothing to show right now.')
     expect(alertsHeading([model])).toBe('Signal alerts')
     expect(alertsHeading([model, move('AMD', 3)])).toBe('Alerts')
+  })
+
+  it('does not colour a move good or bad against its direction', () => {
+    for (const sev of ['high', 'medium', 'low'] as const) {
+      const cls = alertChipClass({ ...move('NVDA', 4), severity: sev })
+      expect(cls).not.toMatch(/red|emerald|green|amber|yellow/)
+    }
+    expect(alertChipClass(model)).toMatch(/red/)
   })
 
   it('keeps model alerts as forecasts', () => {

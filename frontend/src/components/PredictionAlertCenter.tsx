@@ -5,15 +5,9 @@ import { useQuery } from '@tanstack/react-query'
 import Link from 'next/link'
 import { Bell, TrendingDown, TrendingUp } from 'lucide-react'
 import { fetchPredictionAlerts, type PredictionAlert } from '@/lib/api'
-import { markAlertsSeen, readSeenAlerts, unseenHighAlerts } from '@/lib/predictionAlertsSeen'
-import { alertBadgeLabel, alertSummary, alertsEmptyText, alertsHeading, isSessionMove } from '@/lib/predictionAlertCopy'
+import { markAlertsSeen, readLegacyCutoff, readSeenAlerts, unseenHighAlerts, usMarketDate } from '@/lib/predictionAlertsSeen'
+import { alertBadgeLabel, alertChipClass, alertSummary, alertsEmptyText, alertsHeading, isSessionMove } from '@/lib/predictionAlertCopy'
 import { cn } from '@/lib/utils'
-
-const SEVERITY_CHIP: Record<PredictionAlert['severity'], string> = {
-  high: 'bg-red-500/15 text-red-700 dark:text-red-300',
-  medium: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
-  low: 'bg-surface-raised text-fg-secondary',
-}
 
 /**
  * Alerts behind a bell: big moves today, or model signals when a model is
@@ -31,15 +25,23 @@ export default function PredictionAlertCenter({ className }: { className?: strin
     staleTime: 45000,
   })
 
-  useEffect(() => setSeen(readSeenAlerts()), [])
+  const [today, setToday] = useState<string | undefined>(undefined)
+  const [legacyCutoff, setLegacyCutoff] = useState<string | null>(null)
+  useEffect(() => {
+    const d = usMarketDate()
+    setToday(d)
+    setLegacyCutoff(readLegacyCutoff(d))
+    setSeen(readSeenAlerts())
+  }, [])
 
   const topAlerts = useMemo(() => alerts.slice(0, 8), [alerts])
-  const unseen = useMemo(() => unseenHighAlerts(topAlerts, seen), [topAlerts, seen])
-  const heading = alertsHeading(topAlerts)
+  const unseen = useMemo(() => unseenHighAlerts(topAlerts, seen, { today, legacyCutoff }), [topAlerts, seen, today, legacyCutoff])
+  // Same input as the home widget (the full fetched list) so the two titles agree.
+  const heading = alertsHeading(alerts)
 
   useEffect(() => {
     if (!open) return
-    setSeen((s) => markAlertsSeen(s, topAlerts))
+    setSeen((s) => markAlertsSeen(s, topAlerts, today))
     const onDown = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
     }
@@ -50,7 +52,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
       document.removeEventListener('pointerdown', onDown)
       document.removeEventListener('keydown', onKey)
     }
-  }, [open, topAlerts])
+  }, [open, topAlerts, today])
 
   return (
     <div ref={ref} className={cn('relative', className)}>
@@ -87,7 +89,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
           </div>
           <div className="max-h-80 overflow-y-auto">
             {topAlerts.length === 0 ? (
-              <div className="p-3 text-xs text-fg-muted">{alertsEmptyText(topAlerts)}</div>
+              <div className="p-3 text-xs text-fg-muted">{alertsEmptyText()}</div>
             ) : (
               topAlerts.map((a, i) => (
                 <Link
@@ -99,7 +101,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-fg-primary">{a.symbol}</span>
-                    <span className={cn('rounded px-1.5 py-0.5 text-[11px] capitalize', SEVERITY_CHIP[a.severity] ?? SEVERITY_CHIP.low)}>
+                    <span className={cn('rounded px-1.5 py-0.5 text-[11px] capitalize', alertChipClass(a))}>
                       {alertBadgeLabel(a)}
                     </span>
                   </div>

@@ -8,6 +8,7 @@ from typing import List, Optional
 from datetime import datetime
 from pydantic import BaseModel
 import asyncio
+import math
 from functools import partial
 
 from app.db.database import get_db
@@ -479,6 +480,8 @@ class PredictionAlertResponse(BaseModel):
     expected_return: Optional[float] = None
     confidence: Optional[float] = None
     change_percent: Optional[float] = None
+    # US-market trading day (YYYY-MM-DD) a session_move belongs to.
+    session_date: Optional[str] = None
     severity: str
     message: str
     name: Optional[str] = None
@@ -1361,6 +1364,27 @@ def _alert_symbols_and_names(db: Session, user_id: Optional[int], max_symbols: i
     return symbols, name_map
 
 
+def _session_move_date(q: dict) -> str:
+    """Trading day (ET, YYYY-MM-DD) of a quote's move: the last-trade date when the
+    quote carries one, else today during the regular session, else the last completed one."""
+    from datetime import timezone
+    from app.services import market_calendar as mc
+
+    mt = q.get("market_time")
+    if mt:
+        try:
+            dt = datetime.fromisoformat(str(mt).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(mc.ET).date().isoformat()
+        except Exception:
+            pass
+    now = datetime.now(timezone.utc)
+    if mc.session_at(now) == mc.REGULAR:
+        return now.astimezone(mc.ET).date().isoformat()
+    return mc.last_completed_session(now).isoformat()
+
+
 @router.get("/alerts/predictions", response_model=List[PredictionAlertResponse])
 async def get_prediction_alerts(
     min_confidence: float = Query(0.65, ge=0.0, le=1.0),
@@ -1444,7 +1468,7 @@ async def get_prediction_alerts(
             if q.get("unavailable"):
                 continue
             pct = float(q.get("change_percent") or 0.0)
-            if abs(pct) < min_pulse_pct:
+            if not math.isfinite(pct) or abs(pct) < min_pulse_pct:
                 continue
             direction = "UP" if pct > 0 else "DOWN"
             if abs(pct) >= 3.0:
@@ -1460,6 +1484,7 @@ async def get_prediction_alerts(
                     direction=direction,
                     kind="session_move",
                     change_percent=round(pct, 2),
+                    session_date=_session_move_date(q),
                     severity=severity,
                     message=f"{sym_u} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% today (live quote)",
                     name=name_map.get(sym_u),

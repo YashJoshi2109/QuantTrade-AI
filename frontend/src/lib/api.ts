@@ -376,6 +376,8 @@ export interface PredictionAlert {
   confidence?: number | null
   /** Realised session move in percent: only present for kind 'session_move'. */
   change_percent?: number | null
+  /** US-market trading day (YYYY-MM-DD) of a session move. */
+  session_date?: string | null
   severity: 'high' | 'medium' | 'low'
   message: string
   name?: string | null

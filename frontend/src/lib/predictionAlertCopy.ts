@@ -32,15 +32,39 @@ export function alertSummary(a: PredictionAlert): string {
   return `${v >= 0 ? 'up' : 'down'} ${Math.abs(v).toFixed(1)}% today`
 }
 
-/** Section title that is true for what the list holds. */
+/**
+ * Section title that is true for what the list holds. Compute it from the full
+ * fetched list on every surface so the widget and the bell cannot disagree.
+ */
 export function alertsHeading(alerts: PredictionAlert[]): string {
+  if (alerts.length === 0) return 'Alerts'
   const moves = alerts.filter(isSessionMove).length
   if (moves === alerts.length) return 'Big moves today'
   return moves === 0 ? 'Signal alerts' : 'Alerts'
 }
 
-export function alertsEmptyText(alerts: PredictionAlert[]): string {
-  return alerts.length > 0 && !alerts.every(isSessionMove) ? 'No active alerts.' : 'No big moves today.'
+/** True whether the list is empty because nothing moved or because no model fired. */
+export function alertsEmptyText(): string {
+  return 'Nothing to show right now.'
+}
+
+/**
+ * Chip colour. A move's size is neutral emphasis (a +4% rally must not get a
+ * red chip beside a green arrow); forecast severity keeps its red/amber scale.
+ */
+export function alertChipClass(a: PredictionAlert): string {
+  if (isSessionMove(a)) {
+    return a.severity === 'high'
+      ? 'bg-surface-raised text-fg-primary border-line-default'
+      : a.severity === 'medium'
+        ? 'bg-surface-raised text-fg-secondary border-line-subtle'
+        : 'bg-surface-raised text-fg-muted border-line-subtle'
+  }
+  return a.severity === 'high'
+    ? 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/20'
+    : a.severity === 'medium'
+      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/20'
+      : 'bg-surface-raised text-fg-secondary border-line-subtle'
 }
 
 /** Chip text: a move's size bucket, or a forecast's severity. */

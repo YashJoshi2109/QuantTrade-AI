@@ -9,7 +9,7 @@ import MobileDashboard from '@/components/layout/MobileDashboard'
 import { useNewsFeed } from '@/hooks/useNewsFeed'
 import { feedItemToNewsArticle } from '@/lib/newsFeed'
 import { useClientNow } from '@/lib/use-client-now'
-import { alertBadgeLabel, alertSummary, alertsEmptyText, alertsHeading, isSessionMove, moveText } from '@/lib/predictionAlertCopy'
+import PredictionAlertsWidget from '@/components/PredictionAlertsWidget'
 import { useAuth } from '@/contexts/AuthContext'
 import { HOME_HEADING } from '@/lib/seo'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -23,7 +23,6 @@ import {
   BarChart3,
   RefreshCw,
   Globe,
-  Target,
   ShieldAlert,
   Minus,
   Eye,
@@ -36,7 +35,6 @@ import {
 import {
   fetchSectorPerformance,
   fetchMarketMovers,
-  fetchPredictionAlerts,
   fetchQuote,
   fetchFinnhubQuote,
   getWatchlist,
@@ -541,121 +539,6 @@ function ExchangeSessionsPopover({ continent }: { continent: Continent }) {
         </div>
       </div>
       )}
-    </div>
-  )
-}
-
-// ─── Alerts widget (big moves today; model signals only when a model is promoted) ─────────────────────────────────────────────────
-function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<string> }) {
-  const alertDirectionUp = (d: string | undefined) =>
-    String(d ?? '')
-      .trim()
-      .toLowerCase() === 'up'
-
-  const { data: alerts = [], isLoading } = useQuery({
-    queryKey: ['predictionAlerts'],
-    queryFn: () => fetchPredictionAlerts(0.65, 2.0),
-    refetchInterval: 90_000,
-    staleTime: 45_000,
-    placeholderData: keepPreviousData,
-  })
-
-  const severityColor = (s: string) =>
-    s === 'high' ? 'text-red-400 bg-red-500/10 border-red-500/20' :
-    s === 'medium' ? 'text-yellow-400 bg-yellow-500/10 border-yellow-500/20' :
-    'text-fg-muted bg-line-default border-line-subtle'
-
-  return (
-    <div className="hud-panel h-full flex flex-col">
-      <div className="p-4 border-b border-line-subtle flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2">
-          <Target className="w-4 h-4 text-violet-400" />
-          <h3 className="font-bold text-fg-primary text-sm">{alertsHeading(alerts)}</h3>
-          <span className="px-1.5 py-0.5 text-[9px] bg-violet-500/20 text-violet-400 rounded font-bold">
-            LIVE
-          </span>
-        </div>
-        <Link
-          href="/research"
-          className="text-[10px] text-violet-400 hover:text-fg-primary font-medium transition-colors"
-        >
-          Research →
-        </Link>
-      </div>
-
-      <div className="flex-1 overflow-y-auto divide-y divide-line-subtle">
-        {isLoading ? (
-          <div className="p-4 space-y-3">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-10 rounded bg-surface-hover animate-pulse" />
-            ))}
-          </div>
-        ) : (() => {
-            const scoped =
-              contextSymbols?.size && contextSymbols.size > 0
-                ? alerts.filter((a) => contextSymbols.has(a.symbol))
-                : alerts
-            const display =
-              contextSymbols?.size && contextSymbols.size > 0 && scoped.length === 0 ? alerts : scoped
-            if (display.length === 0) {
-              return (
-                <div className="flex flex-col items-center justify-center h-full py-8 text-center px-4">
-                  <Target className="w-8 h-8 text-fg-muted mb-2" />
-                  <p className="text-fg-muted text-xs">{alertsEmptyText(alerts)}</p>
-                </div>
-              )
-            }
-            return display.slice(0, 6).map((alert, idx) => (
-            <Link prefetch={false}
-              key={`${alert.symbol}-${idx}`}
-              href={`/research?symbol=${alert.symbol}`}
-              className="flex items-start gap-2.5 p-3 hover:bg-surface-hover transition-colors group"
-            >
-              <TickerLogo
-                symbol={alert.symbol}
-                companyName={alert.name}
-                size={24}
-                className="mt-0.5 shrink-0"
-              />
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-bold text-fg-primary text-xs group-hover:text-violet-400 transition-colors font-mono">
-                    {alert.symbol}
-                  </span>
-                  <span
-                    className={`px-1 py-0.5 text-[8px] font-bold rounded border ${severityColor(
-                      alert.severity
-                    )}`}
-                  >
-                    {alertBadgeLabel(alert).toUpperCase()}
-                  </span>
-                  <span
-                    className={`text-[9px] font-bold ${
-                      alertDirectionUp(alert.direction) ? 'text-emerald-400' : 'text-red-400'
-                    }`}
-                  >
-                    {alertDirectionUp(alert.direction) ? '▲' : '▼'}{' '}
-                    {isSessionMove(alert)
-                      ? moveText(alert).replace(/^[+-]/, '')
-                      : formatPercent(alert.expected_return, 1)}
-                  </span>
-                </div>
-                <p className="text-[10px] text-fg-muted line-clamp-1 mt-0.5">
-                  {isSessionMove(alert) ? `${alert.symbol} ${alertSummary(alert)}` : alert.message}
-                </p>
-              </div>
-              {!isSessionMove(alert) && typeof alert.confidence === 'number' && (
-                <div className="text-right shrink-0">
-                  <div className="text-xs font-bold font-mono text-violet-400">
-                    {Math.round(alert.confidence * 100)}%
-                  </div>
-                  <div className="text-[9px] text-fg-muted">conf</div>
-                </div>
-              )}
-            </Link>
-          ))
-          })()}
-      </div>
     </div>
   )
 }
@@ -1829,7 +1712,7 @@ function DesktopHome() {
               </motion.div>
             </div>
 
-            {/* AI Prediction Alerts */}
+            {/* Alerts: big moves today (model signals only when a model is promoted) */}
             <div className="col-span-12 sm:col-span-6 md:col-span-6 lg:col-span-4 flex">
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
