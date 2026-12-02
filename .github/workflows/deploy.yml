@@ -289,7 +289,6 @@ jobs:
           LLM_TIER_FALLBACK: ${{ vars.LLM_TIER_FALLBACK || '' }}
           # Set to 0 to override a stale PREFER_OPENAI=1 in Secrets Manager (which disables Bedrock).
           PREFER_OPENAI: ${{ vars.PREFER_OPENAI || '' }}
-          # Copilot chat only (docs/llm-provider.md): COPILOT_BEDROCK=0 keeps Bedrock out of the chat. Unset writes nothing.
           COPILOT_BEDROCK: ${{ vars.COPILOT_BEDROCK || '' }}
           COPILOT_MODEL_PRIMARY: ${{ vars.COPILOT_MODEL_PRIMARY || '' }}
           COPILOT_MODEL_FALLBACK: ${{ vars.COPILOT_MODEL_FALLBACK || '' }}
