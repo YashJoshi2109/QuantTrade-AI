@@ -44,11 +44,21 @@ usable credential.
    the old password valid. A dead connection is replaced by `pool_pre_ping`, and
    the replacement goes through the hook.
 
-Worst time one connection attempt spends in this hook (beyond the database's own
-connect time): healthy, none; Secrets Manager down with a valid cached pair, none;
-Secrets Manager down at startup with a valid static pair, none; during a rotation
-window, one rejected login plus up to 5 s waiting for the fetch plus at most four
-more login attempts. Nothing in the hook sleeps or polls.
+Worst time one connection attempt spends in this hook, beyond the database's own
+connect time (the engine now sets a libpq `connect_timeout` of 5 s, `DB_CONNECT_TIMEOUT_S`,
+0 disables; every candidate attempt inherits it):
+
+| Situation | Time in the hook |
+| --- | --- |
+| Healthy | none; the hook only reads the cache |
+| Secrets Manager down, valid cached pair | none; the cached pair is used |
+| Secrets Manager down at startup, valid static pair | none; the static pair is used |
+| Rotation window (login rejected) | the rejected attempt (returns at once), up to 5 s waiting for the fetch, then up to four more attempts. A rejected password returns at once, so about 5 s; if the network also fails, one more attempt may take up to 5 s (connect timeout) and ends the sequence, so at most about 10 s |
+| Database network black hole | up to 5 s (the connect timeout); no retries, a network error is not an auth failure |
+
+A fetch thread that hangs longer than 30 s is abandoned (at most 3 are ever
+abandoned; then fetching stops until restart and one ERROR is logged). A thread
+that dies with an exception backs off like a failed fetch.
 
 The managed secret is found in this order: `DB_CREDENTIALS_SECRET_ID` (ARN or
 name); otherwise `rds:DescribeDBInstances`, matching the instance whose endpoint
@@ -103,6 +113,7 @@ A test fails if a new `create_engine(` or `psycopg.connect(` appears under
 | Setting | Meaning |
 | --- | --- |
 | `DB_DYNAMIC_CREDENTIALS` | `0`, `false`, `off` or `no` forces the static `DATABASE_URL` credentials (kill switch). Blank or unset means on. |
+| `DB_CONNECT_TIMEOUT_S` | libpq connect timeout in seconds for the app engine (default 5; blank is the default; 0 disables). Read at start-up, not a deploy variable. |
 | `DB_CREDENTIALS_SECRET_ID` | Optional ARN or name of the managed secret. Blank means discover it from the RDS endpoint. |
 
 Both are GitHub repository variables written to `.env` by `deploy.yml` only when
@@ -121,8 +132,8 @@ containers are recreated), not instantly. The EC2 role needs
   (`failure: unreachable`, a network problem) or `Database connection failed ...`
   (`failure: connection_failed`, for example too many clients or pg_hba).
   `/health` reports `database` as `ok`, `auth_failed`, `unreachable`,
-  `connection_failed` or `degraded` (also used when the check exceeds 5 s; the
-  check runs in a worker thread and cannot block the event loop).
+  `connection_failed` or `degraded` (also used when the check exceeds 5 s). One check runs at a time in a worker
+  thread; calls that arrive meanwhile get the last known value with `database_age_s`.
 - Backend logs, each at most once a minute:
   `db credentials changed (secret version change detected)`;
   `db credentials: authentication failure on connect; refreshing from Secrets Manager`;
@@ -141,6 +152,21 @@ within 5 minutes by TTL, and within seconds after any rejected login. There is n
 refresh endpoint; the only faster cut-over is restarting the `backend` and
 `news-worker` containers.
 
+## Post-deploy checklist
+
+After the deploy that contains this change, check all of these:
+
+1. The status page `postgres` row reads `credentials: managed secret`.
+2. `/health` `database` is `ok`.
+3. Logs show the managed secret was loaded (`db credentials: loaded from the managed
+   secret`) and no `refresh failed` and no static-fallback WARNING.
+
+If it reads `static`, the rotation on 2026-12-09 WILL repeat the outage. Check: the
+instance role has `rds:DescribeDBInstances` and `secretsmanager:GetSecretValue` on the
+managed secret; or set the repository variable `DB_CREDENTIALS_SECRET_ID` to the secret's
+ARN and redeploy. The log line says which case it is (`refresh failed (<ErrorClass>)`,
+`no RDS instance matched ...`).
+
 ## Rehearsal (do this before 2026-12-09, safely)
 
 A failed rehearsal on production is a repeat of the 2026-12-02 incident (database
@@ -152,9 +178,9 @@ endpoints return 503) until it is recovered by hand. Rehearse like this:
 2. On production, start only when `/api/v1/system/status` already shows
    `credentials: managed secret` for `postgres`, and in a quiet hour.
 3. The OWNER runs the rotation (an assistant must not rotate production secrets).
-   Either use the RDS console (the instance, Configuration, the master credentials
-   secret, then rotate immediately), or run
-   `aws secretsmanager rotate-secret --secret-id <the rds!db-... secret> --region us-east-2`.
+   Use the RDS console (the instance, Configuration, the master credentials secret,
+   then rotate immediately); this is the documented path. `aws secretsmanager
+   rotate-secret` may not be accepted for an RDS-managed secret.
 4. Watch for about 10 minutes: `/api/v1/system/status` and `/health` stay `ok`;
    backend logs show `db credentials changed (secret version change detected)`
    and possibly one `authentication failure on connect; refreshing` line; no 503s.

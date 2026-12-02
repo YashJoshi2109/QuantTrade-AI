@@ -50,6 +50,11 @@ MIN_REFRESH_INTERVAL_S = 3.0
 # After failed fetches the background refresh backs off 30 s, 60 s, 2 min, then 5 min.
 FETCH_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
 FETCH_RETRY_S = FETCH_BACKOFF_S[0]
+# A fetch thread in flight longer than this is presumed hung and abandoned (it is a daemon).
+FETCH_WATCHDOG_S = 30.0
+# After this many abandoned threads fetching stops until restart, so a permanently
+# hanging DNS or network cannot leak threads without bound.
+MAX_ABANDONED_THREADS = 3
 # Only a rejected login ever waits on AWS, and never longer than this in total.
 AUTH_WAIT_S = 5.0
 # Each kind of log line is emitted at most once per this interval.
@@ -173,6 +178,10 @@ class CredentialProvider:
         self._source = SOURCE_STATIC
         self._version: Optional[str] = None
         self._inflight = False
+        self._inflight_since = 0.0
+        self._run_id = 0
+        self._abandoned = 0
+        self._last_with_pending = False
         self._want_pending = False
         self._epoch = 0
         self._next_attempt = 0.0            # clock time of the next background refresh
@@ -192,9 +201,11 @@ class CredentialProvider:
         return self._good
 
     def start(self) -> None:
-        """Begin the first fetch (and discovery) in the background."""
+        """Begin the first fetch (and discovery) in the background. Never waits.
+        Does nothing once any attempt has been made (the TTL schedule takes over)."""
         with self._cond:
-            self._spawn_locked()
+            if self._last_attempt is None:
+                self._spawn_locked()
 
     def snapshot(self) -> Tuple[Optional[Credentials], int]:
         """The cached pair (None: use the static URL pair) and its epoch. Never
@@ -202,25 +213,35 @@ class CredentialProvider:
         background refresh and still returns the cached pair (stale-while-revalidate)."""
         now = self._clock()
         with self._cond:
+            if self._inflight and now - self._inflight_since > FETCH_WATCHDOG_S:
+                self._abandon_locked(now)
             if not self._inflight and self._final is None and now >= self._next_attempt:
                 self._spawn_locked()
             return self._creds, self._epoch
 
-    def rescue(self, seen_epoch: int) -> list:
+    def rescue(self, seen_epoch: int, rejected: Optional[set] = None) -> list:
         """After a REJECTED login: the other pairs worth trying, in order
         (cached current, AWSPENDING, last known good), as ``(Credentials, source)``.
 
-        Waits, at most ``AUTH_WAIT_S`` in total, for a refresh that includes AWSPENDING
-        (started here, subject to the ``min_refresh_s`` gate, or already running)."""
+        ``rejected`` holds the pairs this connect attempt already had refused. Waits, at
+        most ``AUTH_WAIT_S`` in total, for a refresh that includes AWSPENDING (started
+        here, subject to the ``min_refresh_s`` gate, or already running)."""
         give_up = time.monotonic() + AUTH_WAIT_S
         now = self._clock()
         with self._cond:
             self._log_locked("auth_refresh", logging.WARNING,
                              "db credentials: authentication failure on connect; refreshing from Secrets Manager")
-            if self._epoch == seen_epoch and self._final is None:
+            # A refresh may have landed between the connect's snapshot() and now. If the
+            # cached pair is one this attempt already had refused and the last round did
+            # not look at AWSPENDING, ask for a pending-enabled round anyway.
+            raced = (self._epoch != seen_epoch and not self._last_with_pending
+                     and self._creds is not None and self._creds.pair() in (rejected or ()))
+            if (self._epoch == seen_epoch or raced) and self._final is None:
+                if raced:
+                    seen_epoch = self._epoch
                 if self._inflight:
                     self._want_pending = True
-                elif self._last_attempt is None or now - self._last_attempt >= self._min_refresh:
+                elif raced or self._last_attempt is None or now - self._last_attempt >= self._min_refresh:
                     self._want_pending = True
                     self._spawn_locked()
             while self._inflight and (self._epoch == seen_epoch or self._want_pending):
@@ -274,18 +295,47 @@ class CredentialProvider:
         if self._inflight or self._final is not None:
             return
         self._inflight = True
+        self._inflight_since = self._clock()
+        self._run_id += 1
         try:
-            threading.Thread(target=self._run, name="db-credentials-refresh", daemon=True).start()
+            threading.Thread(target=self._run, args=(self._run_id,),
+                             name="db-credentials-refresh", daemon=True).start()
         except Exception:  # noqa: BLE001 - cannot start a thread: stay on the cache
             self._inflight = False
 
-    def _run(self) -> None:
+    def _abandon_locked(self, now: float) -> None:
+        """The in-flight fetch has hung: forget it (its thread is a daemon and its
+        late result is discarded) and allow a new one after a back-off."""
+        self._run_id += 1
+        self._inflight = False
+        self._abandoned += 1
+        self._epoch += 1
+        self._fail_n += 1
+        self._last_attempt = now
+        self._last_error = "FetchHung"
+        self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
+        if self._abandoned >= MAX_ABANDONED_THREADS:
+            self._final = "FetchHung"
+            logger.error("db credentials: %d fetch threads hung; Secrets Manager/RDS fetching is stopped "
+                         "until restart and the static credentials from DATABASE_URL are used",
+                         self._abandoned)
+        else:
+            self._log_locked("failed", logging.WARNING,
+                             "db credentials: a fetch hung for over %d s and was abandoned", int(FETCH_WATCHDOG_S))
+        self._cond.notify_all()
+
+    def _run(self, rid: int) -> None:
         try:
             while True:
                 with self._cond:
+                    if rid != self._run_id:
+                        return          # abandoned while starting
                     with_pending = self._want_pending
+                    self._inflight_since = self._clock()
                 result = self._round(with_pending)
                 with self._cond:
+                    if rid != self._run_id:
+                        return          # abandoned: discard the late result, touch nothing
                     self._apply_locked(result, with_pending)
                     if with_pending:
                         self._want_pending = False
@@ -296,8 +346,14 @@ class CredentialProvider:
                         return
         except BaseException:  # noqa: BLE001
             with self._cond:
-                self._inflight = False
-                self._epoch += 1
+                if rid == self._run_id:
+                    now = self._clock()
+                    self._inflight = False
+                    self._epoch += 1
+                    self._last_attempt = now
+                    self._fail_n += 1
+                    self._last_error = "ThreadError"
+                    self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
                 self._cond.notify_all()
 
     def _round(self, with_pending: bool) -> _Round:
@@ -324,6 +380,7 @@ class CredentialProvider:
         now = self._clock()
         self._epoch += 1
         self._last_attempt = now
+        self._last_with_pending = with_pending
         if r.final is not None:
             self._final = r.final
             self._last_error = r.final
@@ -392,10 +449,13 @@ class CredentialProvider:
         from botocore.config import Config
 
         # A private session (the global default one is not safe to share across threads)
-        # and exactly ONE attempt: this runs beside live traffic, never in front of it.
+        # and exactly ONE attempt. "max_attempts": 0 means zero retries in every botocore
+        # that has the retries option, including the one pulled in by boto3 1.34.0
+        # ("total_max_attempts" is newer and could not be confirmed there). A test counts
+        # the requests botocore really sends. This runs beside live traffic, never in front of it.
         return boto3.session.Session().client(
             service, region_name=self._region or "us-east-2",
-            config=Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}))
+            config=Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 0}))
 
     def _reset_after_fork(self) -> None:
         """A forked child (Celery prefork) inherits locks and a thread that no longer exist."""
@@ -447,7 +507,7 @@ def connect_with_rotation(provider: CredentialProvider, dialect: Any, cargs: Any
         if not is_auth_failure(exc):
             raise
         tried = {first.pair()}
-        for cand, source in provider.rescue(epoch) + [(static, SOURCE_STATIC)]:
+        for cand, source in provider.rescue(epoch, rejected=set(tried)) + [(static, SOURCE_STATIC)]:
             if cand.pair() in tried:
                 continue
             tried.add(cand.pair())
@@ -541,6 +601,13 @@ def attach_to_engine(engine: Any, database_url: str) -> bool:
         _active_provider = provider
     # No AWS activity at import: the first connect starts the background fetch.
     return True
+
+
+def warm() -> None:
+    """Start the first background fetch early (app startup). Never waits; a no-op
+    without a provider or once any attempt has been made."""
+    if _active_provider is not None:
+        _active_provider.start()
 
 
 def describe() -> Dict[str, Any]:

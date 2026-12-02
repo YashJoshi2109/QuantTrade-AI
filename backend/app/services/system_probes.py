@@ -149,6 +149,9 @@ async def probe_api(ctx: ProbeContext) -> ProbeResult:
                                                                  "uptime_s": int(uptime), "version": version})
 
 
+_PG_FLIGHT: dict = {}
+
+
 async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     from app.db import database
     if database.SessionLocal is None:
@@ -173,9 +176,20 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     cmeta = {"credential_source": cs["source"]}
     ctext = f" · credentials: {cs['source']}"
 
+    # Single flight: a check that outlives the probe timeout keeps its worker thread
+    # (wait_for cannot stop it). Do not start another one on top of it.
+    loop = asyncio.get_running_loop()
+    prev = _PG_FLIGHT.get("task")
+    if prev is not None and not prev.done() and _PG_FLIGHT.get("loop") is loop:
+        return ProbeResult(DEGRADED, "Previous database check is still running (slow or stuck connect)" + ctext,
+                           meta={**cmeta, "failure": "slow"})
+    task = loop.create_task(asyncio.to_thread(_q))
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())   # never "unretrieved"
+    _PG_FLIGHT["task"], _PG_FLIGHT["loop"] = task, loop
+
     t0 = time.perf_counter()
     try:
-        ms = await asyncio.to_thread(_q)
+        ms = await asyncio.shield(task)
     except Exception as e:
         kind = db_credentials.classify_db_failure(e)
         if kind == "auth_failed":

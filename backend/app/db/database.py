@@ -6,6 +6,36 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from app.config import settings
 
+# libpq connect timeout (seconds) so a black-holed network cannot hold a connection
+# attempt (and the thread behind it) for the OS TCP timeout. DB_CONNECT_TIMEOUT_S
+# overrides it (blank = default, 0 = none).
+DEFAULT_CONNECT_TIMEOUT_S = 5
+
+
+def build_connect_args(database_url: str, env=None) -> dict:
+    """Driver connect args for the app engine. PostgreSQL URLs only."""
+    import os
+
+    env = os.environ if env is None else env
+    args: dict = {}
+    if not database_url.startswith("postgresql"):
+        return args
+    # Server-side cap per statement (ms; 0 disables). One runaway query must not
+    # pin a pooled connection for minutes while every other request queues.
+    stmt_timeout_ms = int(env.get("DB_STATEMENT_TIMEOUT_MS", "60000") or 0)
+    # PgBouncer-style poolers (Neon "-pooler" hosts) reject the `options` startup parameter.
+    if stmt_timeout_ms > 0 and "pooler" not in database_url:
+        args["options"] = f"-c statement_timeout={stmt_timeout_ms}"
+    raw = (env.get("DB_CONNECT_TIMEOUT_S") or "").strip()
+    try:
+        timeout = int(raw) if raw else DEFAULT_CONNECT_TIMEOUT_S
+    except ValueError:
+        timeout = DEFAULT_CONNECT_TIMEOUT_S
+    if timeout > 0:
+        args["connect_timeout"] = timeout
+    return args
+
+
 # Lazily create engine only when DATABASE_URL is set (allows /health to work without DB)
 engine = None
 SessionLocal = None
@@ -33,13 +63,7 @@ if settings.DATABASE_URL:
             "or set ALLOW_REMOTE_DB=1 if you really mean it."
         )
 
-    _connect_args = {}
-    # Server-side cap per statement (ms; 0 disables). One runaway query must not
-    # pin a pooled connection for minutes while every other request queues.
-    _stmt_timeout_ms = int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "60000") or 0)
-    # PgBouncer-style poolers (Neon "-pooler" hosts) reject the `options` startup parameter.
-    if _stmt_timeout_ms > 0 and database_url.startswith("postgresql") and "pooler" not in database_url:
-        _connect_args["options"] = f"-c statement_timeout={_stmt_timeout_ms}"
+    _connect_args = build_connect_args(database_url)
     engine = create_engine(
         database_url,
         pool_pre_ping=True,

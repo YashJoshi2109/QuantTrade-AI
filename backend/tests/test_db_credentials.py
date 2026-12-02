@@ -56,12 +56,13 @@ class FakeServer:
     def __init__(self, *accepted):
         self.accepted = {(USER, p) for p in accepted}
         self.attempts, self.error, self._lock = [], None, threading.Lock()
-        self.conns = []
+        self.conns, self.params = [], []
 
     def connect(self, *cargs, **cparams):
         pair = (cparams.get("user"), cparams.get("password"))
         with self._lock:
             self.attempts.append(pair)
+            self.params.append(dict(cparams))
         if self.error is not None:
             raise self.error
         if pair not in self.accepted:
@@ -87,9 +88,12 @@ class FakeSecrets:
         self.calls = 0            # AWSCURRENT fetches
         self.pending_calls = 0
         self.fail, self.delay, self.hang = None, 0.0, None
+        self.entered = 0          # calls that reached the fake, even if they then hang
         self._lock = threading.Lock()
 
     def get_secret_value(self, SecretId, VersionStage=None, **kw):
+        with self._lock:
+            self.entered += 1
         if self.hang is not None:
             self.hang.wait(10)
         if self.delay:
@@ -501,15 +505,45 @@ def test_auth_failure_detection():
     assert not cred.is_auth_failure(psycopg.OperationalError("connection failed: timeout expired"))
 
 
-def test_boto3_client_makes_exactly_one_attempt_and_uses_short_timeouts(monkeypatch):
+def test_boto3_client_makes_exactly_one_attempt_by_botocores_own_retry_logic(monkeypatch):
+    """Not a config assertion: a stubbed HTTP layer answers 500 and we count how many
+    times botocore sends the request. Zero retries means one attempt."""
+    import io
+    from botocore.awsrequest import AWSResponse
+    from botocore.exceptions import ClientError
+
     for k, v in {"AWS_ACCESS_KEY_ID": "AKIAFAKE", "AWS_SECRET_ACCESS_KEY": "fake",
                  "AWS_EC2_METADATA_DISABLED": "true"}.items():
         monkeypatch.setenv(k, v)
     provider = cred.CredentialProvider(secret_id=SECRET_ID, db_host=HOST)
-    client = provider._default_client_factory("secretsmanager")     # builds a client; no network call
+    client = provider._default_client_factory("secretsmanager")
     cfg = client.meta.config
-    assert cfg.retries.get("total_max_attempts") == 1
     assert (cfg.connect_timeout, cfg.read_timeout) == (2, 3)
+
+    sent = []
+
+    class Raw:
+        def stream(self, *a, **k):
+            yield b'{"__type":"InternalFailure","message":"x"}'
+
+    def stub(request, **kw):
+        sent.append(1)
+        return AWSResponse(request.url, 500, {"content-type": "application/x-amz-json-1.1"}, Raw())
+
+    client.meta.events.register("before-send.secretsmanager.GetSecretValue", stub)
+    with pytest.raises(ClientError):
+        client.get_secret_value(SecretId="x")
+    assert len(sent) == 1
+    # Control: the default config really would have retried (so the check above means something).
+    from botocore.config import Config
+    import boto3
+    default = boto3.session.Session().client("secretsmanager", region_name="us-east-2",
+                                             config=Config(connect_timeout=2, read_timeout=3))
+    sent.clear()
+    default.meta.events.register("before-send.secretsmanager.GetSecretValue", stub)
+    with pytest.raises(ClientError):
+        default.get_secret_value(SecretId="x")
+    assert len(sent) > 1
 
 
 def test_noisy_loggers_are_pinned_to_warning():
@@ -524,6 +558,92 @@ def test_fork_reset_unblocks_a_provider_whose_thread_did_not_survive():
     assert provider._inflight is False
     provider.start()
     assert provider.wait_idle() and provider.snapshot()[0].password == A
+
+
+# ── watchdog, race, early start ──────────────────────────────────────────
+
+def test_hung_fetch_thread_is_abandoned_then_capped(caplog):
+    caplog.set_level(logging.DEBUG)
+    secrets = FakeSecrets(A)
+    secrets.hang = threading.Event()
+    provider, clock = make_provider(secrets)
+    try:
+        provider.start()
+        deadline = time.monotonic() + 2
+        while secrets.entered < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        clock.t += cred.FETCH_WATCHDOG_S - 1
+        provider.snapshot()
+        assert secrets.entered == 1                       # not yet considered dead
+        for _ in range(10):                               # abandon, back off, respawn, ...
+            clock.t += 1000
+            provider.snapshot()
+            time.sleep(0.05)
+        assert secrets.entered == cred.MAX_ABANDONED_THREADS        # bounded leak
+        before = secrets.entered
+        clock.t += 1000
+        provider.snapshot()
+        time.sleep(0.05)
+        assert secrets.entered == before                  # stopped until restart
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1 and "restart" in errors[0].getMessage()
+    finally:
+        secrets.hang.set()
+    time.sleep(0.2)
+    assert provider.snapshot()[0] is None                 # abandoned results are discarded
+
+
+def test_a_thread_that_dies_with_an_exception_backs_off_instead_of_respawning(monkeypatch):
+    secrets = FakeSecrets(A)
+    provider, clock = make_provider(secrets)
+
+    def boom(*a, **k):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(provider, "_apply_locked", boom)
+    provider.start()
+    assert provider.wait_idle()
+    assert provider._next_attempt - clock() >= cred.FETCH_BACKOFF_S[0]
+    n = secrets.entered
+    for _ in range(5):                                    # every connect calls snapshot()
+        provider.snapshot()
+    assert provider.wait_idle() and secrets.entered == n
+
+
+def test_rescue_still_asks_for_awspending_when_a_refresh_landed_between_snapshot_and_rescue():
+    secrets = FakeSecrets(A)
+    provider, clock = primed(secrets)
+    cached, epoch = provider.snapshot()                   # the connect looked here (A) ...
+    clock.t += cred.CREDENTIAL_TTL_S + 1
+    provider.snapshot()                                   # ... then a TTL refresh landed
+    assert provider.wait_idle() and provider.snapshot()[1] != epoch
+    secrets.pending = B                                   # W1: pending holds the new password
+    pending_before = secrets.pending_calls
+    out = provider.rescue(epoch, rejected={cached.pair()})   # A was already rejected on this connect
+    assert secrets.pending_calls == pending_before + 1
+    assert cred.Credentials(USER, B) in [c for c, _ in out]
+
+
+def test_warm_starts_the_background_fetch_without_waiting(monkeypatch):
+    secrets = FakeSecrets(A)
+    secrets.hang = threading.Event()
+    provider, _ = make_provider(secrets)
+    monkeypatch.setattr(cred, "_active_provider", provider)
+    try:
+        t0 = time.monotonic()
+        cred.warm()
+        assert time.monotonic() - t0 < 0.5
+        deadline = time.monotonic() + 2
+        while secrets.entered < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert secrets.entered == 1
+        cred.warm()                                       # idempotent
+        time.sleep(0.05)
+        assert secrets.entered == 1
+    finally:
+        secrets.hang.set()
+    assert provider.wait_idle()
+    cred.warm()
+    assert provider.wait_idle() and secrets.entered == 1  # an attempt was made: warm() does not repeat it
 
 
 # ── configuration and discovery ──────────────────────────────────────────
@@ -695,8 +815,8 @@ def test_health_classification_helper():
 
 
 @pytest.mark.asyncio
-async def test_health_database_check_never_blocks_the_event_loop(monkeypatch):
-    from app import main
+async def test_health_database_check_never_blocks_the_event_loop(fresh_health_state, monkeypatch):
+    main = fresh_health_state
 
     def slow_session():
         time.sleep(1.0)
@@ -740,7 +860,8 @@ class _Driver:
 def _real_engine(monkeypatch, provider, server):
     driver = _Driver(server)
     monkeypatch.setattr(psycopg, "connect", driver)
-    eng = create_engine(URL, pool_pre_ping=True, pool_size=2, max_overflow=2)
+    eng = create_engine(URL, pool_pre_ping=True, pool_size=2, max_overflow=2,
+                        connect_args={"connect_timeout": 5})
     monkeypatch.setattr(eng.dialect, "initialize", lambda c: None)
     monkeypatch.setattr(eng.dialect, "do_ping", lambda dbc: dbc.alive)
     assert cred.install_dynamic_credentials(eng, provider)
@@ -764,6 +885,7 @@ def test_real_engine_first_connect_rotation_preping_and_dispose(monkeypatch):
     c2 = eng.connect()
     assert [p for p in server.attempts][-2:] == [(USER, A), (USER, B)]
     assert secrets.calls == 2
+    assert all(p.get("connect_timeout") == 5 for p in server.params)   # every attempt is bounded
     first_raw, second_raw = driver.conns[0], driver.conns[1]
     assert second_raw.pair == (USER, B)
     c1.close()
@@ -837,16 +959,173 @@ ENGINE_ALLOWLIST = {
 }
 
 
+def _engine_sites(source: str):
+    """Engine/connection creation sites found in real code (comments and docstrings are ignored)."""
+    import ast
+    sites = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+            owner = f.value.id if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) else ""
+            if name in ("create_engine", "create_async_engine"):
+                sites.append(name)
+            elif name == "connect" and owner in ("psycopg", "psycopg2", "asyncpg"):
+                sites.append(f"{owner}.connect")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod.split(".")[0] in ("psycopg_pool", "psycopg2", "asyncpg") and mod != "psycopg2.extras":
+                sites.append(f"from {mod}")
+            if mod == "psycopg" and any(a.name in ("connect", "AsyncConnection") for a in node.names):
+                sites.append("from psycopg import connect")
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] in ("psycopg_pool", "asyncpg"):
+                    sites.append(f"import {a.name}")
+    return sites
+
+
+def test_engine_scan_sees_real_sites_and_ignores_comments_and_docstrings():
+    assert _engine_sites("create_engine(u)\nsqlalchemy.create_async_engine(u)") == ["create_engine", "create_async_engine"]
+    assert _engine_sites("import psycopg\npsycopg.connect(x)") == ["psycopg.connect"]
+    assert _engine_sites("from psycopg import connect") == ["from psycopg import connect"]
+    assert _engine_sites("import psycopg_pool") == ["import psycopg_pool"]
+    assert _engine_sites('"""create_engine(x)"""\n# create_engine(y)\nx = 1') == []
+
+
 def test_every_engine_under_backend_app_is_hooked_or_allowlisted():
     root = BACKEND / "app"
     found = {}
     for path in root.rglob("*.py"):
-        text = path.read_text()
-        if re.search(r"\bcreate_engine\(|\bpsycopg\.connect\(|\bpsycopg2\.connect\(", text):
-            found[path.relative_to(BACKEND).as_posix()] = text
+        sites = _engine_sites(path.read_text())
+        if sites:
+            found[path.relative_to(BACKEND).as_posix()] = sites
     unexpected = sorted(set(found) - set(ENGINE_ALLOWLIST))
     assert not unexpected, f"new engine without the credential hook or an allowlist reason: {unexpected}"
-    assert "attach_to_engine(engine" in found["app/db/database.py"]
+    assert found["app/db/database.py"] == ["create_engine"]           # exactly one, and it is hooked
+    assert "attach_to_engine(engine" in (root / "db/database.py").read_text()
     for rel, reason in ENGINE_ALLOWLIST.items():
         assert reason, rel
     assert "from app.db.database import engine" in (root / "services/news_intel/worker.py").read_text()
+
+
+# ── /health single flight, connect timeout ───────────────────────────────
+
+@pytest.fixture
+def fresh_health_state():
+    from app import main
+    main._HEALTH_DB.reset()
+    yield main
+    main._HEALTH_DB.reset()
+
+
+@pytest.mark.asyncio
+async def test_40_concurrent_health_calls_start_exactly_one_database_check(fresh_health_state, monkeypatch):
+    main = fresh_health_state
+    started, release = [], threading.Event()
+
+    def blocking_session():
+        started.append(1)
+        release.wait(5)
+        return mock.MagicMock()
+
+    monkeypatch.setattr(main, "SessionLocal", blocking_session)
+    monkeypatch.setattr(main, "HEALTH_DB_TIMEOUT_S", 0.3)
+    t0 = time.monotonic()
+    try:
+        results = await asyncio.gather(*[main.health() for _ in range(40)])
+    finally:
+        release.set()
+    assert len(started) == 1
+    assert time.monotonic() - t0 < 1.5
+    assert all(json.loads(r.body)["checks"]["database"] == "degraded" for r in results)
+    await asyncio.sleep(0.1)                           # the one check finishes
+    body = json.loads((await main.health()).body)
+    assert body["checks"]["database"] == "ok" and len(started) == 2
+
+
+@pytest.mark.asyncio
+async def test_health_returns_last_known_status_with_age_while_a_check_is_running(fresh_health_state, monkeypatch):
+    main = fresh_health_state
+    session = mock.MagicMock()
+    monkeypatch.setattr(main, "SessionLocal", lambda: session)
+    assert json.loads((await main.health()).body)["checks"]["database"] == "ok"
+
+    release = threading.Event()
+
+    def blocking_session():
+        release.wait(5)
+        return session
+
+    monkeypatch.setattr(main, "SessionLocal", blocking_session)
+    monkeypatch.setattr(main, "HEALTH_DB_TIMEOUT_S", 0.3)
+    try:
+        first = asyncio.create_task(main.health())     # starts the slow check
+        await asyncio.sleep(0.05)
+        t0 = time.monotonic()
+        body = json.loads((await main.health()).body)  # in flight, under the timeout: last known, at once
+        assert time.monotonic() - t0 < 0.1
+        assert body["checks"]["database"] == "ok" and body["database_age_s"] >= 0
+        await first                                    # times out at 0.3 s
+        body = json.loads((await main.health()).body)  # in flight longer than the timeout
+        assert body["checks"]["database"] == "degraded" and "database_age_s" in body
+    finally:
+        release.set()
+
+
+def test_connect_args_carry_a_connect_timeout_for_postgres_only():
+    from app.db import database
+    pg = "postgresql+psycopg://u:p@h/x"
+    assert database.build_connect_args(pg, {})["connect_timeout"] == database.DEFAULT_CONNECT_TIMEOUT_S == 5
+    assert database.build_connect_args(pg, {"DB_CONNECT_TIMEOUT_S": "9"})["connect_timeout"] == 9
+    assert database.build_connect_args(pg, {"DB_CONNECT_TIMEOUT_S": "  "})["connect_timeout"] == 5
+    assert database.build_connect_args(pg, {"DB_CONNECT_TIMEOUT_S": "junk"})["connect_timeout"] == 5
+    assert "connect_timeout" not in database.build_connect_args(pg, {"DB_CONNECT_TIMEOUT_S": "0"})
+    both = database.build_connect_args(pg, {})
+    assert both["options"] == "-c statement_timeout=60000"          # merged with the existing option
+    assert database.build_connect_args("sqlite:///x.db", {}) == {}
+    assert database.build_connect_args("postgresql://u:p@pool-pooler.h/x", {}) == {"connect_timeout": 5}
+
+
+def test_psycopg_accepts_connect_timeout_as_a_connect_keyword():
+    from psycopg.conninfo import make_conninfo
+    assert "connect_timeout=5" in make_conninfo(host="h", connect_timeout=5)
+
+
+def test_production_engine_is_created_with_the_connect_timeout():
+    code = ("import psycopg\n"
+            "seen = {}\n"
+            "def fake(*a, **k):\n    seen.update(k); raise psycopg.OperationalError('stop')\n"
+            "psycopg.connect = fake\n"
+            "import app.db.database as d\n"
+            "try:\n    d.engine.connect()\nexcept Exception: pass\n"
+            "print('CT=%s' % seen.get('connect_timeout'))")
+    r = _run(code, DATABASE_URL=f"postgresql://quantadmin:pw@{HOST}/q", DB_DYNAMIC_CREDENTIALS="0")
+    assert r.returncode == 0, r.stderr
+    assert "CT=5" in r.stdout
+
+
+@pytest.mark.asyncio
+async def test_status_probe_does_not_stack_checks_while_one_is_stuck(monkeypatch):
+    from app.db import database
+    from app.services import system_probes as sp
+
+    sp._PG_FLIGHT.clear()
+    started, release = [], threading.Event()
+
+    def stuck_session():
+        started.append(1)
+        release.wait(5)
+        return mock.MagicMock()
+
+    monkeypatch.setattr(database, "SessionLocal", stuck_session)
+    try:
+        first = asyncio.create_task(sp.probe_postgres(object()))
+        await asyncio.sleep(0.05)
+        first.cancel()                                   # the collector's timeout
+        res = await sp.probe_postgres(object())
+        assert res.status == "degraded" and res.meta["failure"] == "slow" and len(started) == 1
+    finally:
+        release.set()
+        await asyncio.sleep(0.1)
+        sp._PG_FLIGHT.clear()
