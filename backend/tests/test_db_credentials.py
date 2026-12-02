@@ -562,35 +562,201 @@ def test_fork_reset_unblocks_a_provider_whose_thread_did_not_survive():
 
 # ── watchdog, race, early start ──────────────────────────────────────────
 
-def test_hung_fetch_thread_is_abandoned_then_capped(caplog):
+def _wait_entered(secrets, n, timeout=2.0):
+    end = time.monotonic() + timeout
+    while secrets.entered < n and time.monotonic() < end:
+        time.sleep(0.01)
+
+
+def _hang_until_capped(provider, clock, secrets):
+    """Drive the provider until MAX_ABANDONED_THREADS fetch threads are hung and abandoned."""
+    for _ in range(40):                      # 130 s steps: past the watchdog and every back-off, inside the cool-off
+        clock.t += 130
+        provider.snapshot()
+        time.sleep(0.03)
+        if provider._abandoned >= cred.MAX_ABANDONED_THREADS:
+            break
+    assert provider._abandoned == cred.MAX_ABANDONED_THREADS
+
+
+def test_hung_fetch_threads_are_abandoned_capped_and_fetching_resumes(caplog):
     caplog.set_level(logging.DEBUG)
     secrets = FakeSecrets(A)
     secrets.hang = threading.Event()
     provider, clock = make_provider(secrets)
+    release = secrets.hang
     try:
         provider.start()
-        deadline = time.monotonic() + 2
-        while secrets.entered < 1 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        _wait_entered(secrets, 1)
         clock.t += cred.FETCH_WATCHDOG_S - 1
         provider.snapshot()
         assert secrets.entered == 1                       # not yet considered dead
-        for _ in range(10):                               # abandon, back off, respawn, ...
-            clock.t += 1000
-            provider.snapshot()
-            time.sleep(0.05)
+        _hang_until_capped(provider, clock, secrets)
         assert secrets.entered == cred.MAX_ABANDONED_THREADS        # bounded leak
-        before = secrets.entered
-        clock.t += 1000
+        clock.t += 100
         provider.snapshot()
         time.sleep(0.05)
-        assert secrets.entered == before                  # stopped until restart
+        assert secrets.entered == cred.MAX_ABANDONED_THREADS        # paused while 3 are still hung
         errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert len(errors) == 1 and "restart" in errors[0].getMessage()
+        assert len(errors) == 1
+        assert provider._final is None                    # NOT a permanent state
+        assert provider.health()["refresh"] == "paused"
+        # Cool-off: with the threads still hung, one new fetch is allowed after 10 minutes.
+        clock.t += cred.HUNG_COOLOFF_S + 1
+        provider.snapshot()
+        _wait_entered(secrets, cred.MAX_ABANDONED_THREADS + 1)
+        assert secrets.entered == cred.MAX_ABANDONED_THREADS + 1
     finally:
-        secrets.hang.set()
+        secrets.hang = None
+        release.set()
+    time.sleep(0.3)                                       # stale threads exit
+    assert provider._abandoned <= 1                       # the cool-off thread may still be flagged
+    # Recovery without a restart: fetching resumes as soon as the count is below the cap.
+    clock.t += 5000
+    provider.snapshot()
+    assert provider.wait_idle()
+    assert provider.snapshot()[0].password == A
+    assert provider.health()["refresh"] == "ok"
+
+
+def test_a_successful_round_resets_the_hung_count():
+    secrets = FakeSecrets(A)
+    secrets.hang = threading.Event()
+    release = secrets.hang
+    provider, clock = make_provider(secrets)
+    try:
+        provider.start()
+        _wait_entered(secrets, 1)
+        clock.t += 1000
+        provider.snapshot()                               # abandoned once
+        assert provider._abandoned == 1
+        secrets.hang = None                               # the network is back
+        clock.t += 1000
+        provider.snapshot()
+        assert provider.wait_idle()
+        assert provider._abandoned == 0 and provider.snapshot()[0].password == A
+    finally:
+        release.set()
+    time.sleep(0.1)
+    assert provider._abandoned == 0                       # late exits never go negative
+
+
+def test_with_the_cap_hit_a_rejected_login_still_succeeds_without_waiting():
+    secrets = FakeSecrets(A)
+    provider, clock = primed(secrets)
+    secrets.hang = threading.Event()
+    release = secrets.hang
+    try:
+        _hang_until_capped(provider, clock, secrets)
+        server = FakeServer(STATIC)                       # cached A is now rejected
+        t0 = time.monotonic()
+        assert connect_via(provider, server).pair == (USER, STATIC)      # last candidate: static
+        assert time.monotonic() - t0 < 0.5
+        provider.adopt(cred.Credentials(USER, A), "managed secret")
+        provider._pending = cred.Credentials(USER, B)
+        server = FakeServer(B)                            # pending is accepted
+        t0 = time.monotonic()
+        assert connect_via(provider, server).pair == (USER, B)
+        assert time.monotonic() - t0 < 0.5
+        provider.adopt(cred.Credentials(USER, A), "managed secret")
+        provider._pending = None
+        server = FakeServer(C)
+        provider._good = cred.Credentials(USER, C)        # last known good
+        assert connect_via(provider, server).pair == (USER, C)
+    finally:
+        secrets.hang = None
+        release.set()
     time.sleep(0.2)
-    assert provider.snapshot()[0] is None                 # abandoned results are discarded
+
+
+def test_rotation_is_survived_after_three_historical_hangs():
+    secrets = FakeSecrets(A)
+    provider, clock = primed(secrets)
+    secrets.hang = threading.Event()
+    release = secrets.hang
+    try:
+        _hang_until_capped(provider, clock, secrets)
+    finally:
+        secrets.hang = None
+        release.set()
+    time.sleep(0.3)                                       # the three hung fetches have finished
+    assert provider._abandoned == 0
+    server = FakeServer(B)                                # a rotation happens now
+    secrets.password, secrets.version = B, "v2"
+    clock.t += 5000
+    assert connect_via(provider, server).pair == (USER, B)
+
+
+@pytest.mark.asyncio
+async def test_probe_shows_paused_and_failing_refresh_and_returns_to_ok(monkeypatch):
+    from sqlalchemy import create_engine as ce
+    from sqlalchemy.orm import sessionmaker
+    from app.db import database
+    from app.services import system_probes as sp
+
+    secrets = FakeSecrets(A)
+    provider, clock = primed(secrets)
+    monkeypatch.setattr(cred, "_active_provider", provider)
+    eng = ce("sqlite://")
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=eng))
+    monkeypatch.setattr(database, "engine", eng)
+    sp._PG_FLIGHT.clear()
+
+    res = await sp.probe_postgres(object())
+    assert res.status == "ok" and res.meta["credential_refresh"] == "ok"
+
+    # failing for longer than the bound
+    secrets.fail = RuntimeError("down")
+    for _ in range(12):
+        tick(provider, clock, max(provider._next_attempt - clock(), 1))
+        if provider.health()["degraded"]:
+            break
+    res = await sp.probe_postgres(object())
+    assert res.status == "degraded" and res.meta["credential_refresh"] == "failing"
+    assert "failing" in res.detail and "30 minutes" in res.detail
+    for needle in (A, STATIC, SECRET_ID, "RuntimeError"):
+        assert needle not in json.dumps({"d": res.detail, "m": res.meta})
+    secrets.fail = None
+    tick(provider, clock, max(provider._next_attempt - clock(), 1))
+    res = await sp.probe_postgres(object())
+    assert res.status == "ok" and res.meta["credential_refresh"] == "ok"
+
+    # paused for hung fetches
+    secrets.hang = threading.Event()
+    release = secrets.hang
+    try:
+        _hang_until_capped(provider, clock, secrets)
+        res = await sp.probe_postgres(object())
+        assert res.status == "degraded" and res.meta["credential_refresh"] == "paused"
+        assert "paused" in res.detail
+    finally:
+        secrets.hang = None
+        release.set()
+    time.sleep(0.3)
+    clock.t += 5000
+    provider.snapshot()
+    assert provider.wait_idle()
+    res = await sp.probe_postgres(object())
+    assert res.status == "ok" and res.meta["credential_refresh"] == "ok"
+
+
+def test_an_abandoned_thread_does_not_write_provider_caches():
+    secrets = FakeSecrets(A)
+    secrets.hang = threading.Event()
+    release = secrets.hang
+    clock = Clock()
+    rds = FakeRds([rds_instance()])
+    provider = cred.CredentialProvider(secret_id=None, db_host=HOST, expected_user=USER,
+                                       client_factory=factory_for(secrets, rds), clock=clock, wall=clock)
+    provider.start()
+    _wait_entered(secrets, 1)
+    clock.t += 1000
+    provider.snapshot()                                   # abandoned; _want_pending must be cleared
+    assert provider._want_pending is False
+    secrets.hang = None
+    release.set()
+    time.sleep(0.2)
+    assert provider._creds is None and provider._epoch == 1   # the late result changed nothing
 
 
 def test_a_thread_that_dies_with_an_exception_backs_off_instead_of_respawning(monkeypatch):
@@ -782,9 +948,9 @@ async def test_probe_reports_credential_source_and_distinguishes_failures(monkey
     monkeypatch.setattr(database, "engine", eng)
     res = await sp.probe_postgres(object())
     assert res.status == "ok" and "managed secret" in res.detail
-    assert res.meta == {"credential_source": "managed secret"}      # public: nothing else
+    assert res.meta == {"credential_source": "managed secret", "credential_refresh": "ok"}   # public: nothing else
     out = json.dumps({"detail": res.detail, "meta": res.meta})
-    for needle in (A, STATIC, URL, SECRET_ID, "rds!db", "refresh", "RuntimeError"):
+    for needle in (A, STATIC, URL, SECRET_ID, "rds!db", "refreshed", "RuntimeError"):
         assert needle not in out
 
     def failing(exc):
@@ -1129,3 +1295,24 @@ async def test_status_probe_does_not_stack_checks_while_one_is_stuck(monkeypatch
         release.set()
         await asyncio.sleep(0.1)
         sp._PG_FLIGHT.clear()
+
+
+@pytest.mark.asyncio
+async def test_health_timeout_path_also_reports_the_age_of_the_remembered_value(fresh_health_state, monkeypatch):
+    main = fresh_health_state
+    session = mock.MagicMock()
+    monkeypatch.setattr(main, "SessionLocal", lambda: session)
+    await main.health()                                   # remembers "ok"
+    release = threading.Event()
+
+    def blocking():
+        release.wait(5)
+        return session
+
+    monkeypatch.setattr(main, "SessionLocal", blocking)
+    monkeypatch.setattr(main, "HEALTH_DB_TIMEOUT_S", 0.1)
+    try:
+        body = json.loads((await main.health()).body)     # starts the check, times out waiting for it
+    finally:
+        release.set()
+    assert body["checks"]["database"] == "degraded" and "database_age_s" in body

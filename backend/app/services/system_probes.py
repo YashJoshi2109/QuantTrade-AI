@@ -173,8 +173,14 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     # "static" / "managed secret". Refresh timestamps and error classes stay in
     # the backend logs. Never the secret id, a URL or any value.
     cs = db_credentials.describe()
-    cmeta = {"credential_source": cs["source"]}
+    cmeta = {"credential_source": cs["source"], "credential_refresh": cs["refresh"]}
     ctext = f" · credentials: {cs['source']}"
+    refresh_note = ""
+    if cs["degraded"]:
+        refresh_note = (" · credential refresh is paused because fetches hung; new logins use the cached credentials"
+                        if cs["refresh"] == "paused" else
+                        " · credential refresh has been failing for over 30 minutes; "
+                        "a password rotation would lock the app out")
 
     # Single flight: a check that outlives the probe timeout keeps its worker thread
     # (wait_for cannot stop it). Do not start another one on top of it.
@@ -210,7 +216,9 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     except Exception:
         pass
     status = OK if ms < 500 else DEGRADED
-    detail = f"SELECT 1 in {ms:.0f} ms{pool}" + ("" if status == OK else " (slow)") + ctext
+    detail = f"SELECT 1 in {ms:.0f} ms{pool}" + ("" if status == OK else " (slow)") + ctext + refresh_note
+    if refresh_note:
+        status = DEGRADED
     return ProbeResult(status, detail, latency_ms=ms, meta=cmeta)
 
 

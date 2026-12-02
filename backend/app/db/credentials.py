@@ -52,9 +52,13 @@ FETCH_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
 FETCH_RETRY_S = FETCH_BACKOFF_S[0]
 # A fetch thread in flight longer than this is presumed hung and abandoned (it is a daemon).
 FETCH_WATCHDOG_S = 30.0
-# After this many abandoned threads fetching stops until restart, so a permanently
-# hanging DNS or network cannot leak threads without bound.
+# While this many abandoned fetch threads are still alive (hung), no NEW background
+# fetch starts, so a hanging DNS or network cannot leak threads without bound.
 MAX_ABANDONED_THREADS = 3
+# With the cap hit and the threads still hung, one new background fetch is allowed this often.
+HUNG_COOLOFF_S = 600.0
+# Refreshes failing for longer than this make the status probe report "degraded".
+REFRESH_DEGRADED_AFTER_S = 1800.0
 # Only a rejected login ever waits on AWS, and never longer than this in total.
 AUTH_WAIT_S = 5.0
 # Each kind of log line is emitted at most once per this interval.
@@ -180,14 +184,16 @@ class CredentialProvider:
         self._inflight = False
         self._inflight_since = 0.0
         self._run_id = 0
-        self._abandoned = 0
+        self._abandoned = 0                 # abandoned fetch threads that are still alive
+        self._paused_since: Optional[float] = None
+        self._failing_since: Optional[float] = None
         self._last_with_pending = False
         self._want_pending = False
         self._epoch = 0
         self._next_attempt = 0.0            # clock time of the next background refresh
         self._last_attempt: Optional[float] = None
         self._fail_n = 0
-        self._final: Optional[str] = None   # set for good: no secret / username mismatch
+        self._final: Optional[str] = None   # permanent only: no secret / username mismatch
         self._refreshed_wall: Optional[float] = None
         self._last_error: Optional[str] = None
         self._clients: Dict[str, Any] = {}
@@ -231,6 +237,9 @@ class CredentialProvider:
         with self._cond:
             self._log_locked("auth_refresh", logging.WARNING,
                              "db credentials: authentication failure on connect; refreshing from Secrets Manager")
+            if self._abandoned >= MAX_ABANDONED_THREADS:
+                # Cap hit at this instant: no new thread, no waiting. Remaining candidates only.
+                return self._candidates_locked()
             # A refresh may have landed between the connect's snapshot() and now. If the
             # cached pair is one this attempt already had refused and the last round did
             # not look at AWSPENDING, ask for a pending-enabled round anyway.
@@ -249,14 +258,28 @@ class CredentialProvider:
                 if remaining <= 0:
                     break
                 self._cond.wait(remaining)
-            out = []
-            if self._creds is not None:
-                out.append((self._creds, self._source))
-            if self._pending is not None:
-                out.append((self._pending, SOURCE_MANAGED))
-            if self._good is not None:
-                out.append((self._good, self._source))
-            return out
+            return self._candidates_locked()
+
+    def _candidates_locked(self) -> list:
+        out = []
+        if self._creds is not None:
+            out.append((self._creds, self._source))
+        if self._pending is not None:
+            out.append((self._pending, SOURCE_MANAGED))
+        if self._good is not None:
+            out.append((self._good, self._source))
+        return out
+
+    def health(self) -> Dict[str, Any]:
+        """Non-secret refresh state for status output: ok | failing | paused."""
+        now = self._clock()
+        with self._cond:
+            paused = self._abandoned >= MAX_ABANDONED_THREADS
+            failing = self._failing_since is not None
+            long_failing = failing and now - self._failing_since > REFRESH_DEGRADED_AFTER_S
+            managed = self._creds is not None and self._source == SOURCE_MANAGED
+            return {"refresh": "paused" if paused else "failing" if failing else "ok",
+                    "degraded": bool(managed and (paused or long_failing))}
 
     def mark_good(self, creds: Credentials) -> None:
         with self._cond:
@@ -294,6 +317,13 @@ class CredentialProvider:
     def _spawn_locked(self) -> None:
         if self._inflight or self._final is not None:
             return
+        if self._abandoned >= MAX_ABANDONED_THREADS:
+            now = self._clock()
+            if self._paused_since is None:
+                self._paused_since = now
+            if now - self._paused_since < HUNG_COOLOFF_S:
+                return                      # paused while the hung threads are still alive
+            self._paused_since = now        # cool-off over: one more attempt per window
         self._inflight = True
         self._inflight_since = self._clock()
         self._run_id += 1
@@ -308,20 +338,32 @@ class CredentialProvider:
         late result is discarded) and allow a new one after a back-off."""
         self._run_id += 1
         self._inflight = False
+        self._want_pending = False
         self._abandoned += 1
         self._epoch += 1
-        self._fail_n += 1
-        self._last_attempt = now
-        self._last_error = "FetchHung"
-        self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
+        self._note_failure_locked(now, "FetchHung")
         if self._abandoned >= MAX_ABANDONED_THREADS:
-            self._final = "FetchHung"
-            logger.error("db credentials: %d fetch threads hung; Secrets Manager/RDS fetching is stopped "
-                         "until restart and the static credentials from DATABASE_URL are used",
-                         self._abandoned)
+            self._paused_since = now
+            logger.error("db credentials: %d fetch threads are hung; background fetching is paused until "
+                         "one of them returns or %d minutes pass (the cached or static credentials keep "
+                         "being used; if this persists check DNS and the instance role, then restart)",
+                         self._abandoned, int(HUNG_COOLOFF_S // 60))
         else:
             self._log_locked("failed", logging.WARNING,
                              "db credentials: a fetch hung for over %d s and was abandoned", int(FETCH_WATCHDOG_S))
+        self._cond.notify_all()
+
+    def _note_failure_locked(self, now: float, error: str) -> None:
+        self._last_attempt = now
+        self._fail_n += 1
+        self._last_error = error
+        if self._failing_since is None:
+            self._failing_since = now
+        self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
+
+    def _stale_exit_locked(self) -> None:
+        """An abandoned thread has finally returned: it no longer counts as leaked."""
+        self._abandoned = max(0, self._abandoned - 1)
         self._cond.notify_all()
 
     def _run(self, rid: int) -> None:
@@ -329,12 +371,14 @@ class CredentialProvider:
             while True:
                 with self._cond:
                     if rid != self._run_id:
+                        self._stale_exit_locked()
                         return          # abandoned while starting
                     with_pending = self._want_pending
                     self._inflight_since = self._clock()
-                result = self._round(with_pending)
+                result = self._round(with_pending, rid)
                 with self._cond:
                     if rid != self._run_id:
+                        self._stale_exit_locked()
                         return          # abandoned: discard the late result, touch nothing
                     self._apply_locked(result, with_pending)
                     if with_pending:
@@ -347,27 +391,25 @@ class CredentialProvider:
         except BaseException:  # noqa: BLE001
             with self._cond:
                 if rid == self._run_id:
-                    now = self._clock()
                     self._inflight = False
                     self._epoch += 1
-                    self._last_attempt = now
-                    self._fail_n += 1
-                    self._last_error = "ThreadError"
-                    self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
+                    self._note_failure_locked(self._clock(), "ThreadError")
+                else:
+                    self._stale_exit_locked()
                 self._cond.notify_all()
 
-    def _round(self, with_pending: bool) -> _Round:
+    def _round(self, with_pending: bool, rid: int) -> _Round:
         try:
-            sid = self._resolve_secret_id()
+            sid = self._resolve_secret_id(rid)
             if sid is None:
                 return _Round(final="NoMatchingInstance")
-            cur, version = self._fetch(sid, None)
+            cur, version = self._fetch(sid, None, rid)
             if self._expected_user is not None and cur.username != self._expected_user:
                 return _Round(final="UsernameMismatch")
             pend = None
             if with_pending:
                 try:   # absent stage ("no such version") is normal: stay quiet
-                    p, pv = self._fetch(sid, "AWSPENDING")
+                    p, pv = self._fetch(sid, "AWSPENDING", rid)
                     if pv != version and p.username == cur.username:
                         pend = p
                 except Exception:  # noqa: BLE001
@@ -392,9 +434,7 @@ class CredentialProvider:
                              "(they go stale when RDS rotates the master password)", msg)
             return
         if r.error is not None:
-            self._fail_n += 1
-            self._last_error = r.error
-            self._next_attempt = now + FETCH_BACKOFF_S[min(self._fail_n - 1, len(FETCH_BACKOFF_S) - 1)]
+            self._note_failure_locked(now, r.error)
             self._log_locked("failed", logging.WARNING,
                              "db credentials: refresh failed (%s); keeping the previous credentials", r.error)
             return
@@ -404,6 +444,9 @@ class CredentialProvider:
         if with_pending:
             self._pending = r.pending
         self._fail_n, self._last_error = 0, None
+        self._failing_since = None
+        self._abandoned = 0             # the network works again: hung threads will drain
+        self._paused_since = None
         self._refreshed_wall = self._wall()
         self._next_attempt = now + self._ttl
         if first:
@@ -412,36 +455,42 @@ class CredentialProvider:
             self._log_locked("changed", logging.INFO,
                              "db credentials changed (secret version change detected); new connections use them")
 
-    def _fetch(self, secret_id: str, stage: Optional[str]) -> Tuple[Credentials, Optional[str]]:
+    def _fetch(self, secret_id: str, stage: Optional[str], rid: int) -> Tuple[Credentials, Optional[str]]:
         kw = {"VersionStage": stage} if stage else {}
-        resp = self._client("secretsmanager").get_secret_value(SecretId=secret_id, **kw)
+        resp = self._client("secretsmanager", rid).get_secret_value(SecretId=secret_id, **kw)
         data = json.loads(resp["SecretString"])
         user, password = data["username"], data["password"]
         if not (isinstance(user, str) and isinstance(password, str) and user and password):
             raise ValueError("secret has no username/password")
         return Credentials(user, password), resp.get("VersionId")
 
-    def _resolve_secret_id(self) -> Optional[str]:
+    def _resolve_secret_id(self, rid: int) -> Optional[str]:
         if self._secret_id:
             return self._secret_id
         if not self._host:
             return None
-        paginator = self._client("rds").get_paginator("describe_db_instances")
+        paginator = self._client("rds", rid).get_paginator("describe_db_instances")
         for page in paginator.paginate():
             for inst in page.get("DBInstances", []):
                 address = ((inst.get("Endpoint") or {}).get("Address") or "").lower()
                 if address == self._host:
                     arn = (inst.get("MasterUserSecret") or {}).get("SecretArn")
                     if arn:
-                        self._secret_id = arn
+                        with self._cond:
+                            if rid == self._run_id:     # an abandoned thread must not write caches
+                                self._secret_id = arn
                         return arn
                     return None
         return None  # a clean "no match" is final; errors above are retried with back-off
 
-    def _client(self, service: str) -> Any:
-        c = self._clients.get(service)
+    def _client(self, service: str, rid: int) -> Any:
+        with self._cond:
+            c = self._clients.get(service)
         if c is None:
-            c = self._clients[service] = self._client_factory(service)
+            c = self._client_factory(service)
+            with self._cond:
+                if rid == self._run_id:                 # an abandoned thread must not write caches
+                    self._clients[service] = c
         return c
 
     def _default_client_factory(self, service: str) -> Any:
@@ -613,5 +662,6 @@ def warm() -> None:
 def describe() -> Dict[str, Any]:
     """Public-safe credential status for probes. Never includes secret values or ids."""
     if _active_provider is None:
-        return {"source": SOURCE_STATIC, "refreshed_at": None, "last_error": None}
-    return _active_provider.status()
+        return {"source": SOURCE_STATIC, "refreshed_at": None, "last_error": None,
+                "refresh": "ok", "degraded": False}
+    return {**_active_provider.status(), **_active_provider.health()}

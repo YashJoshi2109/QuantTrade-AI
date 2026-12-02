@@ -56,9 +56,14 @@ connect time (the engine now sets a libpq `connect_timeout` of 5 s, `DB_CONNECT_
 | Rotation window (login rejected) | the rejected attempt (returns at once), up to 5 s waiting for the fetch, then up to four more attempts. A rejected password returns at once, so about 5 s; if the network also fails, one more attempt may take up to 5 s (connect timeout) and ends the sequence, so at most about 10 s |
 | Database network black hole | up to 5 s (the connect timeout); no retries, a network error is not an auth failure |
 
-A fetch thread that hangs longer than 30 s is abandoned (at most 3 are ever
-abandoned; then fetching stops until restart and one ERROR is logged). A thread
-that dies with an exception backs off like a failed fetch.
+A fetch thread that hangs longer than 30 s is abandoned (it is a daemon thread).
+The count is of abandoned threads still alive, not a lifetime total: it drops when
+a stale thread returns and resets on any successful refresh. While 3 are alive no
+new background fetch starts and one ERROR is logged; it resumes by itself as soon as
+one returns, or one fetch is allowed every 10 minutes regardless. A rejected login
+may still make its one bounded 5 s attempt unless the cap is hit at that instant, in
+which case it goes straight to pending, last-known-good and static. A thread that
+dies with an exception backs off like a failed fetch.
 
 The managed secret is found in this order: `DB_CREDENTIALS_SECRET_ID` (ARN or
 name); otherwise `rds:DescribeDBInstances`, matching the instance whose endpoint
@@ -144,6 +149,17 @@ containers are recreated), not instantly. The EC2 role needs
 - CloudWatch alarm `quanttrade-prod-DatabaseConnections-zero` (monitoring stack)
   fires when the database has no connections for 10 minutes. It is a backstop: it
   only fires after the pools have drained.
+
+## "degraded" with a credential refresh note
+
+The `postgres` probe meta has `credential_refresh`: `ok`, `failing` or `paused`. The
+probe reports `degraded` when the source is the managed secret and refreshes are
+paused (fetch threads hung) or have been failing for more than 30 minutes. The
+database still works on the cached credentials, but a password rotation in that state
+would lock the app out. What to do: check DNS from the host and the instance role
+(`rds:DescribeDBInstances`, `secretsmanager:GetSecretValue`), look for
+`refresh failed (<ErrorClass>)` or the `fetch threads are hung` ERROR in the backend
+logs, and if it does not clear, restart the `backend` and `news-worker` containers.
 
 ## Forcing a refresh
 

@@ -1005,7 +1005,7 @@ class _HealthDbCheck:
         try:
             return await asyncio.wait_for(asyncio.shield(self.task), HEALTH_DB_TIMEOUT_S), None
         except asyncio.TimeoutError:
-            return "degraded", None
+            return "degraded", (time.monotonic() - self.last_at) if self.last_at else None
 
 
 _HEALTH_DB = _HealthDbCheck()
