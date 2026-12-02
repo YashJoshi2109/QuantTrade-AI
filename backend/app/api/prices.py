@@ -16,6 +16,7 @@ from pydantic import BaseModel
 import asyncio
 import httpx
 import logging
+from app.logging_setup import exc_summary
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -150,7 +151,7 @@ def get_prices(
     except Exception as e:
         # Upstream failure: serve whatever is stored rather than erroring.
         db.rollback()
-        logger.error(f"Error syncing price data for {symbol_upper}: {e}", exc_info=True)
+        logger.error(f"Error syncing price data for {symbol_upper}: {exc_summary(e)}", exc_info=True)
 
     if synced:
         bars = _query_bars(db, db_symbol.id, start, end, limit)
@@ -182,7 +183,7 @@ def _clean_response_bars(db: Session, symbol_upper: str, bars: list) -> list:
                 logger.info("Repaired %d null daily bars for %s from Alpaca SIP", len(fixes), symbol_upper)
         except Exception as e:
             db.rollback()
-            logger.warning("SIP repair failed for %s: %s", symbol_upper, e)
+            logger.warning("SIP repair failed for %s: %s", symbol_upper, exc_summary(e))
     return [PriceBarResponse(**b) for b in clean_bar_dicts(bars)]
 
 
@@ -265,7 +266,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
             logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via yfinance")
             return bars
     except Exception as e:
-        logger.debug(f"yfinance intraday failed for {symbol_upper}: {e}")
+        logger.debug(f"yfinance intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 2. Alpaca (free historical bars)
     try:
@@ -295,7 +296,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
             logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpaca")
             return bars
     except Exception as e:
-        logger.debug(f"Alpaca intraday failed for {symbol_upper}: {e}")
+        logger.debug(f"Alpaca intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 3. Twelve Data (800 credits/day)
     if settings.TWELVEDATA_API_KEY:
@@ -324,7 +325,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
                     logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Twelve Data")
                     return bars
         except Exception as e:
-            logger.debug(f"Twelve Data intraday failed for {symbol_upper}: {e}")
+            logger.debug(f"Twelve Data intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 4. Finnhub stock candles (60 calls/min)
     if settings.FINNHUB_API_KEY:
@@ -362,7 +363,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
                     logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Finnhub")
                     return bars
         except Exception as e:
-            logger.debug(f"Finnhub intraday failed for {symbol_upper}: {e}")
+            logger.debug(f"Finnhub intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 5. Alpha Vantage TIME_SERIES_INTRADAY (25 calls/day — last resort)
     if settings.ALPHA_VANTAGE_API_KEY:
@@ -397,7 +398,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
                     logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpha Vantage")
                     return bars
         except Exception as e:
-            logger.debug(f"Alpha Vantage intraday failed for {symbol_upper}: {e}")
+            logger.debug(f"Alpha Vantage intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     return bars
 
@@ -436,7 +437,7 @@ def sync_prices(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error syncing price data for {symbol}: {e}", exc_info=True)
+        logger.error(f"Error syncing price data for {symbol}: {exc_summary(e)}", exc_info=True)
         logger.exception("Failed to sync price data")
         raise HTTPException(status_code=500, detail="Failed to sync price data")
 

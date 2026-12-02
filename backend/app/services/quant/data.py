@@ -35,8 +35,8 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from app.services.backtesting.data import PriceSeries, load_prices, validate_ohlcv
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
@@ -84,7 +84,7 @@ def _db_prices(symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
                 .filter(Symbol.symbol == symbol, PriceBar.timestamp >= start, PriceBar.timestamp <= end + timedelta(days=1))
                 .order_by(PriceBar.timestamp).all())
     except Exception as e:  # noqa: BLE001
-        logger.info("quant DB price read failed for %s: %s", symbol, e)
+        logger.info("quant DB price read failed for %s: %s", symbol, exc_summary(e))
         return pd.DataFrame()
     finally:
         db.close()
@@ -170,14 +170,14 @@ class LiveQuantData(QuantData):
             if sym_row and sym_row[0]:
                 return {"sector": sym_row[0], "industry": None, "source": "symbols table"}
         except Exception as e:  # noqa: BLE001
-            logger.info("quant sector DB lookup failed for %s: %s", symbol, e)
+            logger.info("quant sector DB lookup failed for %s: %s", symbol, exc_summary(e))
         try:
             import yfinance as yf
             info = yf.Ticker(symbol.replace(".", "-")).info or {}
             if info.get("sector"):
                 return {"sector": info["sector"], "industry": info.get("industry"), "source": "yfinance info"}
         except Exception as e:  # noqa: BLE001
-            logger.info("quant sector yfinance lookup failed for %s: %s", symbol, e)
+            logger.info("quant sector yfinance lookup failed for %s: %s", symbol, exc_summary(e))
         return None
 
 
@@ -217,7 +217,7 @@ def _yf_events(symbol: str, n: int) -> List[dict]:
         import yfinance as yf
         df = yf.Ticker(symbol.replace(".", "-")).get_earnings_dates(limit=n + 12)
     except Exception as e:  # noqa: BLE001
-        logger.info("quant yfinance earnings dates %s failed: %s", symbol, e)
+        logger.info("quant yfinance earnings dates %s failed: %s", symbol, exc_summary(e))
         return []
     if df is None or not hasattr(df, "iterrows"):
         return []

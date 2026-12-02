@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from app.config import settings
+from app.logging_setup import mask_email
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 

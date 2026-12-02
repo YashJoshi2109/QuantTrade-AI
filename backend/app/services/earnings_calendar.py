@@ -34,8 +34,8 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tup
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 NY = ZoneInfo("America/New_York")
@@ -469,7 +469,7 @@ def _yf_next_sync(symbol: str, start: str, end: str) -> Optional[List[dict]]:
     try:
         df = yf.Ticker(symbol).get_earnings_dates(limit=8)
     except Exception as exc:  # noqa: BLE001
-        logger.info("yfinance next earnings %s failed: %s", symbol, exc)
+        logger.info("yfinance next earnings %s failed: %s", symbol, exc_summary(exc))
         return None
     return yf_upcoming_rows(symbol, df, start, end)
 
@@ -606,7 +606,7 @@ def _yf_eps_history_sync(symbol: str) -> Optional[List[dict]]:
     try:
         df = yf.Ticker(symbol).get_earnings_dates(limit=16)
     except Exception as exc:  # noqa: BLE001
-        logger.info("yfinance earnings dates %s failed: %s", symbol, exc)
+        logger.info("yfinance earnings dates %s failed: %s", symbol, exc_summary(exc))
         return None
     if df is None or not hasattr(df, "iterrows"):
         return []
@@ -622,7 +622,7 @@ def _yf_eps_history_sync(symbol: str) -> Optional[List[dict]]:
                                   "eps_actual": actual, "eps_estimate": est,
                                   "surprise_pct": surprise_pct(actual, est)}
     except Exception as exc:  # noqa: BLE001
-        logger.info("yfinance earnings dates %s parse failed: %s", symbol, exc)
+        logger.info("yfinance earnings dates %s parse failed: %s", symbol, exc_summary(exc))
         return None
     return [out[k] for k in sorted(out)]
 

@@ -33,8 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.services import ai_guard
 from app.services import screener_service as svc
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger("nl_screener")
 
 FEATURE = "nl_screener"

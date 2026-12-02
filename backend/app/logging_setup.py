@@ -36,14 +36,19 @@ QUIET_LOGGERS = (
 # RedactingFilter first: provider keys, tokens, passwords, database credentials and email addresses
 # never reach the container log, whatever a call site interpolates (exception text included).
 MASK = "***"
-_NAME = r"[\w.\-]*?(?:api[_\-]?key|apikey|access[_\-]?token|auth[_\-]?token|token|secret|passwd|password|signature|key)"
-_RE_PARAM = re.compile(r"(?<![\w\-.])(" + _NAME + r")(\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s&\"'<>,;)\]]+)", re.I)
-_RE_JSON = re.compile(r"([\"'])(" + _NAME + r")\1(\s*:\s*)(?:\"[^\"]*\"|'[^']*')", re.I)
-_RE_BEARER = re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I)
-_RE_PREFIX = re.compile(r"(?<![A-Za-z0-9])((?:sk-ant-|sk-|pk_live_|sk_live_|rk_live_|whsec_)[A-Za-z0-9_\-]{8,})")
-_RE_AWS = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[A-Z0-9]{12,})")
-_RE_DBURL = re.compile(r"\b([a-z][a-z0-9+.\-]*://[^\s:/@\"']+):([^\s@/\"']+)@", re.I)
-_RE_EMAIL = re.compile(r"\b([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]*@([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,})")
+# Every quantifier is bounded, so the cost of a scan is linear in the text: a hostile message (one huge line of
+# "a.a.a.a...@" or "a-a-a-...key") cannot hold the event loop. Text beyond MAX_SCAN_CHARS is cut.
+MAX_SCAN_CHARS = 16 * 1024
+_NAME = (r"[\w.\-]{0,40}?(?:api[_\-]?key|apikey|access[_\-]?token|auth[_\-]?token|token|secret|passwd|password"
+         r"|signature|key)")
+_RE_PARAM = re.compile(r"(?<![\w\-.])(" + _NAME + r")(\s*=\s*)(?:\"[^\"]{0,512}\"|'[^']{0,512}'|[^\s&\"'<>,;)\]]{1,512})", re.I)
+_RE_JSON = re.compile(r"([\"'])(" + _NAME + r")\1(\s*:\s*)(?:\"[^\"]{0,512}\"|'[^']{0,512}')", re.I)
+_RE_BEARER = re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=\-]{6,512}", re.I)
+_RE_PREFIX = re.compile(r"(?<![A-Za-z0-9])((?:sk-ant-|sk-|pk_live_|sk_live_|rk_live_|whsec_)[A-Za-z0-9_\-]{8,200})")
+_RE_AWS = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[A-Z0-9]{12,40})")
+_RE_DBURL = re.compile(r"\b([a-z][a-z0-9+.\-]{0,15}://[^\s:/@\"']{1,128}):([^\s@/\"']{1,128})@", re.I)
+_RE_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{0,63}@"
+                       r"([A-Za-z0-9\-]{1,63}(?:\.[A-Za-z0-9\-]{1,63}){0,6}\.[A-Za-z]{2,24})")
 # A message with none of these (case-insensitive) cannot contain anything the patterns look for.
 _TRIGGERS = ("key", "token", "secret", "password", "passwd", "signature", "bearer", "sk-", "pk_live", "sk_live",
              "rk_live", "whsec_", "akia", "asia", "://", "@")
@@ -53,6 +58,8 @@ def redact(text: str) -> str:
     """Mask credentials and email addresses in ``text``; unchanged when there is nothing to mask."""
     if not text:
         return text
+    if len(text) > MAX_SCAN_CHARS:
+        return redact(text[:MAX_SCAN_CHARS]) + f" ...[truncated {len(text) - MAX_SCAN_CHARS} chars]"
     low = text.lower()
     if not any(t in low for t in _TRIGGERS):
         return text

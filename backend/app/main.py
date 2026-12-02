@@ -64,6 +64,7 @@ from app.api import research as research_api
 from app.api import bans
 from app.api import ws as ws_api
 from app.db.database import engine, Base
+from app.logging_setup import configure_logging
 
 # Import all models to ensure they're registered with SQLAlchemy
 from app.models import (
@@ -431,6 +432,31 @@ def _env_int(name: str, default: int) -> int:
     return v if v > 0 else default
 
 
+def _start_snapshot_tick():
+    """Create the market snapshot tick task on the running (server) loop; None if it cannot start. A failure
+    is logged with its traceback and recorded on the service, so the status probe shows it as degraded."""
+    try:
+        from app.api.market import market_snapshots
+        from app.services import scheduler_guard as _sgt
+        from app.services.market_snapshot import tick_gate_mode, tick_loop
+
+        _gate = tick_gate_mode()
+
+        async def _snapshot_tick():
+            await asyncio.to_thread(_sgt.wait_decided, 15.0)
+            await tick_loop(market_snapshots, leads=_sgt.leads, gate=_gate)
+
+        return asyncio.create_task(_snapshot_tick(), name="market-snapshot-tick")
+    except Exception as e:
+        logging.getLogger("app.main").exception("Market snapshot tick not started: %s", type(e).__name__)
+        try:    # the status probe shows it (degraded) instead of "not running in this process"
+            from app.api.market import market_snapshots as _ms
+            _ms.note_tick(False, f"{type(e).__name__}", failed=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     import os
@@ -588,25 +614,12 @@ async def lifespan(app: FastAPI):
     snapshot_tick_task = None
     if (background_jobs and os.environ.get("MARKET_SNAPSHOT_TICK", "1") != "0"
             and "pytest" not in sys.modules):
-        try:
-            from app.api.market import market_snapshots
-            from app.services import scheduler_guard as _sgt
-            from app.services.market_snapshot import tick_gate_mode, tick_loop
-
-            _gate = tick_gate_mode()
-
-            async def _snapshot_tick():
-                await asyncio.to_thread(_sgt.wait_decided, 15.0)
-                await tick_loop(market_snapshots, leads=_sgt.leads, gate=_gate)
-
-            snapshot_tick_task = asyncio.create_task(_snapshot_tick(), name="market-snapshot-tick")
-        except Exception as e:
-            logging.getLogger("app.main").exception("Market snapshot tick not started: %s", type(e).__name__)
-            try:    # the status probe shows it (degraded) instead of "not running in this process"
-                from app.api.market import market_snapshots as _ms
-                _ms.note_tick(False, f"{type(e).__name__}", failed=True)
-            except Exception:  # noqa: BLE001
-                pass
+        snapshot_tick_task = _start_snapshot_tick()
+    try:    # a dev-only OTP logging flag left on in production is reported once, and ignored
+        from app.services.otp_service import check_dev_otp_config
+        check_dev_otp_config()
+    except Exception:  # noqa: BLE001
+        pass
 
     # News intelligence ingestion runs in the separate news-worker container
     # (python -m app.services.news_intel.worker) so the API never loads the
@@ -687,7 +700,6 @@ async def lifespan(app: FastAPI):
 
 # LOG_LEVEL was read by settings and by nothing else: without this the root logger stays at WARNING
 # and every INFO line from app.* is dropped (see app/logging_setup.py).
-from app.logging_setup import configure_logging
 configure_logging()
 
 app = FastAPI(

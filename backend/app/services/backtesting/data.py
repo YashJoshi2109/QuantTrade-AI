@@ -28,8 +28,8 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 OHLCV = ["open", "high", "low", "close", "volume"]
@@ -133,7 +133,7 @@ def fetch_yfinance(ticker: str, start: datetime, end: datetime) -> pd.DataFrame:
             return pd.DataFrame()
         return df
     except Exception as e:  # network / parsing
-        logger.info("backtest yfinance fetch failed for %s: %s", ticker, e)
+        logger.info("backtest yfinance fetch failed for %s: %s", ticker, exc_summary(e))
         return pd.DataFrame()
 
 
@@ -149,7 +149,7 @@ def fetch_alpaca(ticker: str, start: datetime, end: datetime) -> pd.DataFrame:
             df = alpaca_client.get_historical_bars(ticker, start, end, adjustment="all")
         return df
     except Exception as e:
-        logger.info("backtest alpaca fetch failed for %s: %s", ticker, e)
+        logger.info("backtest alpaca fetch failed for %s: %s", ticker, exc_summary(e))
         return pd.DataFrame()
 
 

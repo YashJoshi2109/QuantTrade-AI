@@ -3,6 +3,7 @@ OTP (One-Time Password) service for email verification.
 Uses Redis when available, with an in-memory fallback for local dev.
 Email delivery via Brevo with optional Resend fallback / dual send for account deletion.
 """
+import os
 import secrets
 import string
 import time
@@ -14,6 +15,7 @@ import logging
 import redis
 
 from app.config import settings
+from app.logging_setup import mask_email
 
 # OTP config
 OTP_LENGTH = 6
@@ -35,8 +37,31 @@ _memory_delete_otp_store: Dict[str, Tuple[str, float]] = {}
 DELETE_OTP_REDIS_PREFIX = "acct_del_otp:"
 DELETE_OTP_EXPIRY_MINUTES = 15
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger("otp_service")
+
+
+_DEV_ENVS = {"development", "dev", "local", "test"}
+
+
+def _is_production() -> bool:
+    """APP_ENV is the app environment (see app/db/database.py, config_aws.py): anything that is not an
+    explicit development / local / test value is production, so an unset variable fails closed."""
+    return (os.environ.get("APP_ENV") or "").strip().lower() not in _DEV_ENVS
+
+
+def _dev_otp_logging_allowed() -> bool:
+    """The one-time code may be written to the log only in local development, with both flags on."""
+    return (bool(getattr(settings, "DEBUG", False)) and bool(getattr(settings, "EMAIL_DEV_LOG_OTP", False))
+            and not _is_production())
+
+
+def check_dev_otp_config() -> bool:
+    """Startup check: True (and one WARNING) when EMAIL_DEV_LOG_OTP is on in production, where it is ignored."""
+    if getattr(settings, "EMAIL_DEV_LOG_OTP", False) and _is_production():
+        logger.warning("EMAIL_DEV_LOG_OTP is enabled but APP_ENV is not a development value: it is ignored and "
+                       "one-time codes are never logged")
+        return True
+    return False
 
 
 def _get_redis() -> Optional[redis.Redis]:
@@ -250,7 +275,7 @@ def send_otp_email(email: str, otp: str) -> tuple[bool, str]:
     if ok:
         return True, ""
     # Local dev: Brevo not configured or failing — log OTP to terminal and allow flow to continue
-    if getattr(settings, "DEBUG", False) and getattr(settings, "EMAIL_DEV_LOG_OTP", False):
+    if _dev_otp_logging_allowed():
         logger.warning(
             "[EMAIL_DEV_LOG_OTP] OTP for %s: %s (mail error was: %s)",
             mask_email(email),
@@ -341,7 +366,7 @@ def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
     )
     if ok:
         return True, ""
-    if getattr(settings, "DEBUG", False) and getattr(settings, "EMAIL_DEV_LOG_OTP", False):
+    if _dev_otp_logging_allowed():
         logger.warning("[EMAIL_DEV_LOG_OTP] Delete-account OTP for %s: %s", mask_email(email), otp)
         return True, ""
     return False, err

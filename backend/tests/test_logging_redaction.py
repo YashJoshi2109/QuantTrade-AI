@@ -309,3 +309,111 @@ def test_no_log_call_interpolates_a_credential_or_email_without_masking():
                      "an ALLOW entry with a reason:\n" + "\n".join(f"  {f}:{hits[(f, c)]}  {c}" for f, c in new))
     stale = sorted(k for k in ALLOW if k not in hits)
     assert not stale, "stale ALLOW entries (the call changed or went away):\n" + "\n".join(map(str, stale))
+
+
+# ── N2: bounded cost ──
+
+def _best_ms(fn, text, n=3):
+    import time
+    best = 1e9
+    for _ in range(n):
+        t = time.perf_counter()
+        fn(text)
+        best = min(best, (time.perf_counter() - t) * 1000)
+    return best
+
+
+REDACT_BOUND_MS = 50
+
+
+@pytest.mark.parametrize("text", [
+    "a." * 100_000 + "@",
+    "a-" * 100_000 + "key",
+    "a" * 200_000 + "@",
+    "x" * 200_000 + "://",
+    "a.a:" * 50_000 + "@",
+    ("token=" + "z" * 50) * 4000,
+    "Bearer " + "A" * 200_000,
+])
+def test_redaction_cost_is_bounded_on_pathological_input(text):
+    assert _best_ms(redact, text) < REDACT_BOUND_MS
+
+
+def test_text_beyond_the_scan_cap_is_truncated_not_passed_unmasked():
+    from app.logging_setup import MAX_SCAN_CHARS
+    text = "ok " * 10 + "api_key=SECRET1234 " + "filler " * 10_000 + "tail jane@example.com"
+    out = redact(text)
+    assert "SECRET1234" not in out and "jane@" not in out
+    assert len(out) < MAX_SCAN_CHARS + 200 and "truncated" in out
+    assert redact("short api_key=ABC") == "short api_key=***"
+
+
+# ── N6: exceptions in files that put credentials in URLs ──
+
+# Files whose outbound URLs carry a credential in the query string (FRED api_key, Finnhub / Twelve Data /
+# Alpha Vantage token, Guardian api-key): the text of an exception raised by httpx / requests contains it.
+CREDENTIAL_URL_FILES = (
+    "services/quant/data.py", "services/backtesting/data.py", "services/valuation/data.py",
+    "services/community_bots/data.py", "services/finnhub_fetcher.py", "api/monitor_extended.py", "api/prices.py",
+    "services/ipo_calendar.py", "services/earnings_calendar.py", "services/dividend_calendar.py",
+)
+ALLOW_EXC: dict = {}
+
+
+def _exc_hits():
+    root = os.path.join(BACKEND, "app")
+    hits = {}
+    for rel in CREDENTIAL_URL_FILES:
+        path = os.path.join(root, rel)
+        with open(path, encoding="utf8") as fh:
+            tree = ast.parse(fh.read())
+        for h in ast.walk(tree):
+            if not (isinstance(h, ast.ExceptHandler) and h.name):
+                continue
+            for c in ast.walk(h):
+                if not (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in _LEVELS
+                        and re.search(r"(log|logger|logging)$", ast.unparse(c.func.value), re.I)):
+                    continue
+                found = []
+
+                def walk(n):
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in {"type", "exc_summary", "len"}:
+                        return
+                    if isinstance(n, ast.Name) and n.id == h.name:
+                        found.append(n.id)
+                    for k in ast.iter_child_nodes(n):
+                        walk(k)
+                for a in c.args:
+                    walk(a)
+                if found:
+                    hits[(rel, ast.unparse(c))] = c.lineno
+    return hits
+
+
+def test_credential_url_files_never_log_a_bare_exception():
+    hits = _exc_hits()
+    new = sorted(k for k in hits if k not in ALLOW_EXC)
+    assert not new, ("log exc_summary(exc) (class and status), not the exception: its text carries the request URL:\n"
+                     + "\n".join(f"  {f}:{hits[(f, c)]}  {c}" for f, c in new))
+    stale = sorted(k for k in ALLOW_EXC if k not in hits)
+    assert not stale, stale
+
+
+def test_unused_log_helpers_are_not_imported():
+    root = os.path.join(BACKEND, "app")
+    bad = []
+    for dp, _d, files in os.walk(root):
+        for f in files:
+            if not f.endswith(".py") or f == "logging_setup.py":
+                continue
+            p = os.path.join(dp, f)
+            src = open(p, encoding="utf8").read()
+            m = re.search(r"^from app\.logging_setup import ([^\n]+)", src, re.M)
+            if not m:
+                continue
+            if "noqa" in m.group(0):
+                bad.append((f, "noqa on the import"))
+            for name in [n.strip() for n in m.group(1).split("#")[0].split(",")]:
+                if len(re.findall(r"\b" + name + r"\b", src)) < 2:
+                    bad.append((f, name))
+    assert not bad, bad

@@ -99,6 +99,7 @@ BOUNDARY_MIN_GAP_S = 15.0
 # most BOUNDARY_RETRY_WINDOW_S after the bell, until the forced whole-universe pass has started.
 BOUNDARY_RETRY_S = 5.0
 BOUNDARY_RETRY_WINDOW_S = 120.0
+BOUNDARY_HOLD_MARGIN_S = 30.0      # the pending hold expires on its own this long after the retry window
 # While the served ranking is the previous session during the regular session the failure backoff is
 # at most this long, and a session boundary starts a fresh failure streak.
 BACKOFF_PREVIOUS_SESSION_CAP_S = 120.0
@@ -558,6 +559,7 @@ class MarketSnapshotService:
         self._tick_logged: Optional[str] = None
         self._finishing = False      # the pass body is over but its closing rebuild is still running
         self._boundary_pending = False   # a forced session-boundary pass is wanted and has not started yet
+        self._boundary_deadline = -1e9   # ... and the hold expires by itself at this monotonic time
         self._rebuild_seq = 0            # a rebuild whose DB read started earlier never overwrites a later one
         self._applied_seq = 0
         self._backoff_set_mono = -1e9
@@ -797,7 +799,9 @@ class MarketSnapshotService:
         if task.cancelled() or task.exception() is not None:
             return
         if self._boundary_pending:
-            return      # a forced whole-universe pass is waiting for this rebuild: it decides, not this
+            if self._clock() < self._boundary_deadline:
+                return      # a forced whole-universe pass is waiting for this rebuild: it decides, not this
+            self._boundary_pending = False      # nobody cleared the hold: it never outlives its retry window
         try:
             self._maybe_schedule_refresh(source="rebuild")
         except Exception as e:  # noqa: BLE001
@@ -1002,8 +1006,9 @@ class MarketSnapshotService:
             wait = min(BACKOFF_CAP_S, BACKOFF_FIRST_S * 2 ** (self._fail_streak - 1))
             self._backoff_until = self._clock() + wait
             self._backoff_set_mono = self._clock()
+            effective = max(0.0, self._effective_backoff_until() - self._clock())
             logger.warning("market_snapshot: pass mostly failed (%d/%d quotes); next pass in %.0fs",
-                           written, attempted, wait)
+                           written, attempted, effective)
         elif attempted:
             self._fail_streak = 0
             self._backoff_until = -1e9
@@ -1070,6 +1075,8 @@ class MarketSnapshotService:
         tick_at = self._tick_last_at = qf._now()
         if force and not self._boundary_pending:
             self._fail_streak, self._backoff_until = 0, -1e9      # failures before the bell say nothing about now
+        if force and (not self._boundary_pending or self._clock() >= self._boundary_deadline):
+            self._boundary_deadline = self._clock() + BOUNDARY_RETRY_WINDOW_S + BOUNDARY_HOLD_MARGIN_S
         self._boundary_pending = force
         try:
             try:
@@ -1104,9 +1111,12 @@ class MarketSnapshotService:
         from app.services import market_calendar as mc
         snap = self._snapshot
         at = qf._now()
-        return (snap is not None and mc.session_at(at) == mc.CLOSED and not snap.partial
+        if not (snap is not None and mc.session_at(at) == mc.CLOSED and not snap.partial
                 and not snap.previous_session and not snap.restored and self._stale_now == 0
-                and snap.session_date == latest_session_date(at))
+                and snap.session_date == latest_session_date(at)):
+            return False
+        # a symbol that has no stored quote (and is not a known dead / never-quoting one) still needs a pass
+        return all(sym in self._have_payload or self._not_live(sym) for sym in self.symbols)
 
     def note_tick(self, enabled: bool = True, note: Optional[str] = None, ran: bool = True,
                   failed: bool = False, lease: Optional[bool] = None, gate: Optional[str] = None) -> None:
@@ -1143,7 +1153,7 @@ class MarketSnapshotService:
             "last_success_at": self._last_success_at,
             "last_success_ago_s": ago(self._last_success_at),
             "running": self._alive_any(),
-            "backoff_left_s": round(max(0.0, self._backoff_until - now), 1),
+            "backoff_left_s": round(max(0.0, self._effective_backoff_until() - now), 1),
             "fail_streak": self._fail_streak,
             "recovering": self._recovering,
             "tick_enabled": self._tick_enabled,
@@ -1196,7 +1206,8 @@ def tick_cadence_s(at: Optional[datetime] = None) -> float:
 
 
 def seconds_to_next_boundary(at: Optional[datetime] = None) -> float:
-    """Seconds until TICK_BOUNDARY_DELAY_S after the next regular-session open or close."""
+    """Seconds until TICK_BOUNDARY_DELAY_S after the next open, regular close or end of the extended
+    session (20:00 ET, also on half days)."""
     from app.services import market_calendar as mc
 
     at = _aware(at or qf._now())
@@ -1205,7 +1216,7 @@ def seconds_to_next_boundary(at: Optional[datetime] = None) -> float:
         day = d + timedelta(days=k)
         if not mc.is_trading_day(day):
             continue
-        for t in (mc.OPEN, mc.close_time(day)):
+        for t in (mc.OPEN, mc.close_time(day), mc.POST_CLOSE):
             target = datetime.combine(day, t, tzinfo=mc.ET) + timedelta(seconds=TICK_BOUNDARY_DELAY_S)
             if target > at:
                 return (target - at).total_seconds()
@@ -1264,6 +1275,7 @@ async def tick_loop(svc: MarketSnapshotService, *, leads: Optional[Callable[[], 
             lease = leads() if leads is not None else None
             if gate != "always" and lease is False:
                 boundary, boundary_since = False, None
+                svc.cancel_boundary()       # a pending hold must not outlive the lease
                 svc.note_tick(True, "not the scheduler leader", ran=False, lease=lease, gate=gate)
             else:
                 res = await svc.tick(force=boundary)

@@ -38,7 +38,6 @@ from app.services.auth_validation import (
     username_error,
 )
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 try:

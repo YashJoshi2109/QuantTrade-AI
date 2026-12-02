@@ -14,8 +14,8 @@ from typing import Any, Optional, Tuple
 import httpx
 
 from app.config import settings
+from app.logging_setup import mask_email
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger("email_service")
 
 BREVO_SEND_URL = "https://api.brevo.com/v3/smtp/email"

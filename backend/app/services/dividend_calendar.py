@@ -39,8 +39,8 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tup
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 NY = ZoneInfo("America/New_York")
@@ -262,7 +262,7 @@ def _yf_history_sync(symbol: str) -> Optional[dict]:
         t = yf.Ticker(symbol)
         s = t.dividends
     except Exception as exc:  # noqa: BLE001
-        logger.info("yfinance dividends %s failed: %s", symbol, exc)
+        logger.info("yfinance dividends %s failed: %s", symbol, exc_summary(exc))
         return None
     # Some yfinance versions return a one-column DataFrame instead of a Series.
     if hasattr(s, "columns"):
@@ -278,7 +278,7 @@ def _yf_history_sync(symbol: str) -> Optional[dict]:
             if d and d >= cutoff and a and a > 0:
                 divs.append((d.isoformat(), a))
     except Exception as exc:  # noqa: BLE001
-        logger.info("yfinance dividends %s parse failed: %s", symbol, exc)
+        logger.info("yfinance dividends %s parse failed: %s", symbol, exc_summary(exc))
     nxt_ex = nxt_pay = None
     if divs:
         try:
@@ -288,7 +288,7 @@ def _yf_history_sync(symbol: str) -> Optional[dict]:
             nxt_ex = ex.isoformat() if isinstance(ex, date) else None
             nxt_pay = pay.isoformat() if isinstance(pay, date) else None
         except Exception as exc:  # noqa: BLE001 - calendar is optional (ETFs have none)
-            logger.debug("yfinance calendar %s failed: %s", symbol, exc)
+            logger.debug("yfinance calendar %s failed: %s", symbol, exc_summary(exc))
     return {"dividends": sorted(divs), "next_ex_date": nxt_ex, "next_pay_date": nxt_pay}
 
 
@@ -348,7 +348,7 @@ def _yf_last_closes_sync(symbols: List[str]) -> Dict[str, Optional[float]]:
             df = yf.download(chunk, period="5d", interval="1d", progress=False,
                              auto_adjust=False, threads=True, group_by="ticker")
         except Exception as exc:  # noqa: BLE001
-            logger.info("yfinance batch close failed: %s", exc)
+            logger.info("yfinance batch close failed: %s", exc_summary(exc))
             continue
         if df is None or getattr(df, "empty", True):
             continue

@@ -856,6 +856,7 @@ def test_after_rebuild_does_not_preempt_a_pending_boundary_pass(monkeypatch):
         def exception(self):
             return None
     svc._boundary_pending = True
+    svc._boundary_deadline = sim.mono() + 100
     svc._after_rebuild(T())
     assert started == []
     svc._boundary_pending = False
@@ -1203,3 +1204,165 @@ def test_junk_refresh_deadline_env_cannot_break_construction(monkeypatch, junk):
     assert svc.refresh_deadline == 240.0
     monkeypatch.setenv("MARKET_SNAPSHOT_REFRESH_DEADLINE_S", "90")
     assert MarketSnapshotService(UNIVERSE[:2], session_factory=lambda: None, store=NoStore()).refresh_deadline == 90.0
+
+
+# ══ second review round: N1, N4, effective backoff, tick start failure ═══════════════════════════════════
+
+def test_lease_lost_during_a_pending_boundary_releases_the_hold(monkeypatch):
+    """N1: a forced pass that did not start, then the lease goes: _boundary_pending must not stay set."""
+    start = datetime(2026, 12, 2, 14, 29, 50, tzinfo=UTC)
+    sim = Sim(monkeypatch, start)
+    Providers(monkeypatch, sim)
+    old = start - timedelta(minutes=10)
+    svc = make_service(sim, make_db([(s, _stored_payload(s, old), old, 300) for s in SYMS[:20]]), universe=UNIVERSE[:20])
+    state = {"lease": True}
+    real = svc.tick
+
+    async def blocked(force=False):
+        res = await real(force=False)
+        if force:
+            svc._boundary_pending = True
+            svc._boundary_deadline = sim.mono() + 150
+            return {"started": False, "reason": ms.R_ALREADY_RUNNING, "retry_in_s": None}
+        return res
+    svc.tick = blocked
+
+    async def run():
+        n = {"i": 0}
+
+        async def fake_sleep(s):
+            n["i"] += 1
+            if n["i"] == 3:
+                state["lease"] = False               # the lease is lost while the boundary pass is pending
+            if n["i"] > 5:
+                raise asyncio.CancelledError
+            await settle(svc)
+            sim.advance(s)
+        try:
+            await tick_loop(svc, leads=lambda: state["lease"], gate="leader", initial_delay=0, sleep=fake_sleep)
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(run())
+    assert svc._boundary_pending is False
+
+
+def test_a_stuck_boundary_hold_expires_by_itself(monkeypatch):
+    sim = Sim(monkeypatch, OPEN_UTC + timedelta(minutes=20))
+    Providers(monkeypatch, sim)
+    start = sim.wall - timedelta(minutes=10)
+    svc = make_service(sim, make_db([(s, _stored_payload(s, start), start, 60) for s in SYMS[:20]]), universe=UNIVERSE[:20])
+    rec = instrument(svc, sim)
+
+    async def run():
+        await svc._rebuild()                           # a snapshot exists, so requests only schedule rebuilds
+        svc._built_mono = -1e9
+        svc._boundary_pending = True
+        svc._boundary_deadline = sim.mono() + ms.BOUNDARY_RETRY_WINDOW_S + 30
+        await svc.get()                                # request-triggered rebuild while the hold is fresh
+        await settle(svc)
+        held = len(rec["starts"])
+        sim.advance(ms.BOUNDARY_RETRY_WINDOW_S + 31)    # nobody ever cleared it
+        svc._built_mono = -1e9
+        await svc.get()
+        await settle(svc)
+        return held
+    held = asyncio.run(run())
+    assert held == 0, "inside its window the hold keeps requests from pre-empting the forced pass"
+    assert len(rec["starts"]) == 1 and svc._boundary_pending is False, "after it, a request-triggered rebuild starts a pass"
+
+
+def test_status_and_warning_show_the_effective_backoff(monkeypatch, caplog):
+    sim = Sim(monkeypatch, OPEN_UTC + timedelta(minutes=20))
+    Providers(monkeypatch, sim)
+    old = sim.wall - timedelta(minutes=10)
+    svc = make_service(sim, make_db([]), universe=UNIVERSE[:5])
+    quotes = {s: _stored_payload(s, old) for s in SYMS[:5]}
+    svc._snapshot = build_snapshot(UNIVERSE[:5], quotes, {s: old for s in SYMS[:5]}, now=sim.wall)
+    assert svc._snapshot.previous_session
+    svc._fail_streak = 3                                   # the next failure would be 4 -> 480 s
+    caplog.set_level(logging.WARNING)
+    svc._note_pass_result(10, 0)
+    assert svc.status()["backoff_left_s"] == ms.BACKOFF_PREVIOUS_SESSION_CAP_S
+    assert "next pass in 120s" in caplog.text
+
+
+def test_boundary_resets_the_failure_streak_exactly(monkeypatch):
+    sim = Sim(monkeypatch, OPEN_UTC + timedelta(seconds=10))
+    Providers(monkeypatch, sim)
+    svc = make_service(sim, make_db([]), universe=UNIVERSE[:5])
+    svc._fail_streak, svc._backoff_until = 5, sim.mono() + 900
+
+    async def run():
+        await svc.tick(force=True)
+        seen = (svc._fail_streak, svc._backoff_until)      # before the pass has run
+        await settle(svc)
+        return seen, svc._fail_streak
+    seen, after = asyncio.run(run())
+    assert seen == (0, -1e9) and after == 0
+
+
+def test_a_tick_start_that_raises_is_logged_and_degrades_the_probe(monkeypatch, caplog):
+    from app.services.system_status import DEGRADED
+    import app.main as main
+    at = OPEN_UTC + timedelta(minutes=60)
+    sim = Sim(monkeypatch, at)
+    svc = _fresh_service(sim)
+    import app.api.market as market
+    monkeypatch.setattr(market, "market_snapshots", svc)
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot start")
+    monkeypatch.setattr(ms, "tick_gate_mode", boom)
+    caplog.set_level(logging.ERROR)
+
+    async def go():
+        return main._start_snapshot_tick()
+    assert asyncio.run(go()) is None
+    assert "Market snapshot tick not started" in caplog.text
+    r = _probe(monkeypatch, svc, at)
+    assert r.status == DEGRADED and "tick failed to start" in r.detail and r.meta["tick_failed"] is True
+
+
+def test_closed_market_is_not_current_while_a_symbol_has_never_been_stored(monkeypatch):
+    sat = datetime(2026, 12, 5, 15, 0, tzinfo=UTC)
+    sim = Sim(monkeypatch, sat)
+    Providers(monkeypatch, sim)
+    fri = datetime(2026, 12, 4, 22, 0, tzinfo=UTC)
+    rows = [(s, _stored_payload(s, fri, close_day=date(2026, 12, 4)), fri, 600) for s in SYMS[:49]]   # T049 has no row
+    svc = make_service(sim, make_db(rows), universe=UNIVERSE[:50])
+
+    async def run():
+        await svc._rebuild()
+        assert svc._snapshot.coverage >= ms.PARTIAL_COVERAGE_THRESHOLD       # 98%: "complete" by coverage
+        before = svc._market_closed_and_current()
+        svc._nothing_count["T049"] = ms.UNKNOWN_AFTER_ATTEMPTS               # known never-quoting symbol
+        after = svc._market_closed_and_current()
+        return before, after
+    before, after = asyncio.run(run())
+    assert before is False and after is True
+
+
+def test_next_boundary_includes_the_end_of_the_extended_session():
+    at = lambda *a: datetime(*a, tzinfo=UTC)
+    # 19:59:30 ET on a normal day (01:00 UTC next day is 20:00 ET) -> 20:00:10 ET
+    assert ms.seconds_to_next_boundary(at(2026, 12, 3, 0, 59, 30)) == pytest.approx(40)
+    # half day 2026-11-27: close 13:00 ET, extended session still ends 20:00 ET
+    assert ms.seconds_to_next_boundary(at(2026, 11, 27, 18, 1)) == pytest.approx(7 * 3600 - 60 + 10)
+    # Friday evening: Monday's open is next only after the 20:00 boundary has passed
+    assert ms.seconds_to_next_boundary(at(2026, 12, 5, 1, 0, 11)) > 24 * 3600
+
+
+def test_forced_pass_ten_seconds_after_the_extended_session_ends(monkeypatch):
+    start = datetime(2026, 12, 3, 0, 58, tzinfo=UTC)         # 19:58 ET Wednesday
+    sim = Sim(monkeypatch, start)
+    prov = Providers(monkeypatch, sim)
+    rows = _live_rows(prov, start, SYMS[:50], ttl=300)       # every row fresh: only a forced pass refreshes them
+    svc = make_service(sim, make_db(rows), universe=UNIVERSE[:50])
+    rec = instrument(svc, sim)
+
+    async def run():
+        await svc._rebuild()
+        await drive(svc, sim, until=datetime(2026, 12, 3, 1, 5, tzinfo=UTC))
+    asyncio.run(run())
+    after = [(t, n) for t, n in rec["starts"] if t >= datetime(2026, 12, 3, 1, 0, tzinfo=UTC)]
+    assert after and after[0][0] <= datetime(2026, 12, 3, 1, 0, 30, tzinfo=UTC) and after[0][1] == 50

@@ -29,8 +29,8 @@ from pydantic import BaseModel, Field
 from app.services.outlook import earnings_moves, hedge as hedge_math, options_math as om, scenario as sc
 from app.services.redis_cache_service import cache_service
 from app.services.ticker_lifecycle import is_retired
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 router = APIRouter()
 

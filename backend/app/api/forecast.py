@@ -47,8 +47,8 @@ from app.services.forecasting.summary import summarize_forecast
 from app.services.model_status import EXPERIMENTAL_LABEL, annotate_forecast
 from app.services import provider_meter
 from app.services.redis_cache_service import cache_service
+from app.logging_setup import exc_summary
 
-from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
