@@ -103,7 +103,7 @@ ROUTE_CASES = [
     ("POST", "/users/2/unsuspend", REASON), ("POST", "/users/2/ai-quota", {**REASON, "reset_today": True}),
     ("POST", "/users/2/plan", {**REASON, "plan": "pro"}),
     ("POST", "/users/2/conversations/c1/view", REASON),
-    ("GET", "/ai", None), ("GET", "/ai/plan-routing", None), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
+    ("GET", "/ai", None), ("GET", "/ai/plan-routing", None), ("POST", "/ai/plan-routing/reset-brake", REASON), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
     ("GET", "/activity", None), ("GET", "/data/tables", None), ("GET", "/data/tables/users", None),
     ("GET", "/data/freshness", None), ("GET", "/data/statements", None), ("GET", "/data/quotes", None), ("GET", "/data/verification", None), ("GET", "/audit", None), ("GET", "/security", None),
     ("GET", "/jobs", None), ("POST", "/jobs/run", {**REASON, "job": "not_a_job"}),
@@ -565,3 +565,22 @@ def test_plan_routing_summary_shows_the_brake(client, monkeypatch):
     free_brake.reset_for_tests()
     assert j["brake"]["open"] is True and "gap too wide" in j["brake"]["reason"] and j["brake"]["seconds_left"] > 1700
     assert j["groups"] == [] and j["feature"]["on"] is False
+
+
+def test_operator_reset_of_the_free_model_brake_is_audited_and_admin_only(client, SL):
+    from app.models.admin import AdminAuditLog
+    from app.services.copilot import free_brake
+    free_brake.reset_for_tests()
+    for _ in range(4):
+        free_brake.trip("test", free_brake.time.time() + 30000 * _)
+    assert free_brake.state()["permanent"]
+    assert client.post("/api/v1/admin/ai/plan-routing/reset-brake", json={"reason": "x"}, headers=client.admin).status_code == 422
+    assert client.post("/api/v1/admin/ai/plan-routing/reset-brake", json=REASON, headers=client.user).status_code in (401, 403, 404)
+    assert free_brake.state()["permanent"]                                   # a non-admin changed nothing
+    r = client.post("/api/v1/admin/ai/plan-routing/reset-brake", json=REASON, headers=client.admin)
+    assert r.status_code == 200 and r.json()["brake"]["permanent"] is False and r.json()["brake"]["trips"] == 0
+    s = SL()
+    row = s.query(AdminAuditLog).filter(AdminAuditLog.action == "ai.free_brake_reset").one()
+    assert row.reason == REASON["reason"] and row.details["permanent_before"] is True
+    s.close()
+    free_brake.reset_for_tests()

@@ -23,7 +23,7 @@ export type PlanRoutingData = {
   feature: { on: boolean; model: string | null; rollout_pct: number; fallback: string }
   brake: {
     open: boolean; seconds_left?: number; reason?: string | null; permanent?: boolean; stage?: number
-    stage_known?: boolean; relative_skipped?: string | null
+    stage_known?: boolean; relative_skipped?: string | null; available?: boolean; cooling_off?: boolean; confirming?: boolean
   }
 }
 
@@ -35,12 +35,13 @@ export const BUCKET_LABEL: Record<string, string> = {
 
 /** Brake wording shared by the table and its tests. */
 export function brakeText(b: PlanRoutingData['brake']): string {
+  if (b?.available === false) return 'state unavailable (Redis not readable): free users stay on the normal chain'
   const extra = [
-    b?.stage_known === false ? 'trip history unknown (Redis unavailable since restart)' : null,
+    b?.confirming ? 'confirming a possible problem on fresh answers' : null,
     b?.relative_skipped || null,
   ].filter(Boolean).join('; ')
   if (!b?.open) return `armed${extra ? ` (${extra})` : ''}`
-  if (b.permanent) return `OFF until an operator re-enables it${b.reason ? `: ${b.reason}` : ''}${extra ? ` (${extra})` : ''}`
+  if (b.permanent) return `OFF until an operator resets it${b.reason ? `: ${b.reason}` : ''}${extra ? ` (${extra})` : ''}`
   const min = Math.max(1, Math.round((b.seconds_left || 0) / 60))
   return `OPEN, ${min} min left, stage ${b.stage ?? 1}${b.reason ? `: ${b.reason}` : ''}${extra ? ` (${extra})` : ''}`
 }
@@ -57,7 +58,7 @@ export function PlanRoutingCard() {
         right={data ? (
           <StatusPill
             status={!f?.on ? 'not_configured' : data.brake.open ? 'down' : 'ok'}
-            label={!f?.on ? 'Off' : data.brake.open ? (data.brake.permanent ? 'Brake: off until re-enabled' : 'Brake open') : `On · ${f.rollout_pct}%`}
+            label={!f?.on ? 'Off' : data.brake.available === false ? 'Brake state unavailable' : data.brake.open ? (data.brake.permanent ? 'Brake: off until reset' : 'Brake open') : `On · ${f.rollout_pct}%`}
           />
         ) : undefined}
       >
@@ -119,7 +120,7 @@ export function PlanRoutingCard() {
                 </ul>
               </>
             )}
-            <Note>The brake stops new free requests going to the cheaper model when its failure rate (post-check, errors, failovers, empty or cut answers) is significantly above the control by at least 5 points, or above 10% hard errors, or under 85% passing when no control is available. Cool-off grows 30 min, 2 h, 6 h, then stays off until the settings change (at least 30 answers in the last hour).</Note>
+            <Note>The brake stops new free requests going to the cheaper model when its failure rate (post-check, errors, failovers, empty or cut answers) is significantly above the control by at least 5 points, or above 10% hard errors, or under 85% passing when no control is available. Needs 30 answers and a second, fresh sample to confirm. Cool-off grows 30 min, 2 h, 6 h, then stays off until an operator resets it. If the brake state cannot be read, free users stay on the normal chain.</Note>
           </>
         )}
       </Card>

@@ -230,7 +230,9 @@ def test_degraded_candidate_fails_with_side_by_side_answers(cases, tmp_path):
     q = next(x for x in regs if x["case_id"] == "QT02")
     assert "$512.30" in q["baseline_answer"] and "$512.90" in q["candidate_answer"]
     v = r.verdicts()[HAIKU]
-    assert not v.passed and any("not in the facts" in x for x in v.reasons) and any("tool-call validity" in x for x in v.reasons)
+    assert not v.passed and any("tool-call validity" in x for x in v.reasons)
+    # one drifted figure in 57 answers is inside the relative margin: it is a regression, not a pass-bar failure by itself
+    assert not any("not in any cited fact" in x for x in v.reasons)
     md = me.render_markdown(r)
     assert "#### QT02" in md and "| Baseline `claude-sonnet-5` | Candidate `claude-haiku-5-5` |" in md
     assert "$512.30" in md and "$512.90" in md
@@ -256,8 +258,13 @@ def test_comparison_uses_only_cases_every_model_finished(cases):
 
 
 # ── pass bar ────────────────────────────────────────────────────────────────
+def _ug(nic=0, de=0, uncited=0, answers=50, cases=()):
+    return {"count": len(cases), "cases": list(cases), "by_kind": {"not_in_cited_fact": nic, "different_entity": de},
+            "figures": {"not_in_cited_fact": nic, "different_entity": de, "uncited": uncited}, "answers": answers}
+
+
 def _s(**kw):
-    base = {"tool_validity": {"rate": 1.0}, "postcheck": {"rate": 0.97}, "ungrounded_passed": {"count": 0, "cases": []},
+    base = {"tool_validity": {"rate": 1.0}, "postcheck": {"rate": 0.97}, "ungrounded_passed": _ug(),
             "ttft_ms": {"p95": 900.0}, "cost_per_answer_usd": 0.004}
     for k, v in kw.items():
         base[k] = v
@@ -277,7 +284,8 @@ def test_pass_bar_passes_a_good_candidate():
     (_s(tool_validity={"rate": None}), "tool-call validity has no data"),
     (_s(postcheck={"rate": 0.93}), "4.0 points below the baseline"),
     (_s(postcheck={"rate": 0.89}), "below the 90% floor"),
-    (_s(ungrounded_passed={"count": 1, "cases": ["QT01"]}), "1 case(s) let a number that is not in the facts past the post-check: QT01"),
+    (_s(ungrounded_passed=_ug(nic=2, cases=["QT01"])), "figures not in any cited fact that passed the post-check: candidate 2 (0.040/answer) vs baseline 0 (0.000/answer)"),
+    (_s(ungrounded_passed=_ug(de=1, cases=["CM03"])), "figures matching a DIFFERENT entity's fact: candidate 1 vs baseline 0"),
     (_s(ttft_ms={"p95": 2400.0}), "p95 time to first token 2400 ms exceeds 2000 ms"),
     (_s(ttft_ms={"p95": None}), "p95 time to first token has no data"),
     (_s(cost_per_answer_usd=0.010), "of the baseline"),
@@ -299,13 +307,38 @@ def test_pass_bar_boundaries_are_inclusive():
 
 def test_pass_bar_collects_every_reason():
     v = me.pass_bar(_s(tool_validity={"rate": 0.5}, postcheck={"rate": 0.5}, ttft_ms={"p95": 9000.0},
-                       cost_per_answer_usd=0.05, ungrounded_passed={"count": 2, "cases": ["a", "b"]}), BASE)
-    assert not v.passed and len(v.reasons) == 6 and sum(not c["ok"] for c in v.checks.values()) == 6
+                       cost_per_answer_usd=0.05, ungrounded_passed=_ug(nic=3, de=2, cases=["a", "b"])), BASE)
+    assert not v.passed and len(v.reasons) == 7 and sum(not c["ok"] for c in v.checks.values()) == 7
 
 
 def test_named_thresholds_match_the_brief():
-    assert (me.TOOL_VALIDITY_MIN, me.POSTCHECK_MAX_DROP_PP, me.POSTCHECK_FLOOR, me.UNGROUNDED_PASSED_MAX,
-            me.TTFT_P95_MAX_MS, me.COST_RATIO_MAX) == (0.98, 3.0, 0.90, 0, 2000, 0.25)
+    assert (me.TOOL_VALIDITY_MIN, me.POSTCHECK_MAX_DROP_PP, me.POSTCHECK_FLOOR, me.UNGROUNDED_PER_ANSWER_MARGIN,
+            me.TTFT_P95_MAX_MS, me.COST_RATIO_MAX) == (0.98, 3.0, 0.90, 0.02, 2000, 0.25)
+
+
+def test_ungrounded_criterion_is_relative_to_the_baseline():
+    base = _s(cost_per_answer_usd=0.034, ungrounded_passed=_ug(nic=3, de=1, uncited=9, answers=50))
+    # the candidate has the same prose-style flags as the baseline: not a failure
+    same = me.pass_bar(_s(ungrounded_passed=_ug(nic=3, de=1, uncited=30, answers=50)), base)
+    assert same.passed, same.reasons
+    assert same.checks["ungrounded_not_in_cited_fact"]["value"] == {"candidate": 3, "baseline": 3, "per_answer": [0.06, 0.06]}
+    # inside the margin (one extra figure in 50 answers)
+    assert me.pass_bar(_s(ungrounded_passed=_ug(nic=4, de=1, answers=50)), base).passed
+    # beyond it
+    assert not me.pass_bar(_s(ungrounded_passed=_ug(nic=5, de=1, answers=50)), base).passed
+    # a different-entity figure beyond the baseline is a hard failure even with no margin
+    v = me.pass_bar(_s(ungrounded_passed=_ug(nic=0, de=2, answers=50)), base)
+    assert not v.passed and any("DIFFERENT entity" in r for r in v.reasons)
+    # uncited figures never fail anything
+    assert me.pass_bar(_s(ungrounded_passed=_ug(nic=3, de=1, uncited=500, answers=50)), base).passed
+
+
+def test_report_prints_both_models_ungrounded_counts_side_by_side(clean_run):
+    md = me.render_markdown(clean_run)
+    assert md.count("Figures not in any cited fact that passed the post-check") == 2        # one row per model
+    assert md.count("Figures matching a different entity's fact") == 2
+    assert md.count("Figures on lines with no citation (separate bucket, not a failure)") == 2
+    assert "ungrounded_not_in_cited_fact" in md and "ungrounded_different_entity" in md
 
 
 # ── live guard ──────────────────────────────────────────────────────────────
@@ -429,12 +462,16 @@ def test_a_correct_refusal_is_not_a_truncation(cases):
 
 
 # ── fast tier, repeat, sample size ──────────────────────────────────────────
-def test_fast_tier_cases_are_in_the_set_and_run_on_the_fast_lanes(cases):
+def test_fast_tier_cases_are_in_the_set_and_really_run_on_the_fast_tier(cases):
     fast = [c for c in cases if c["category"] == "fast_tier"]
     assert len(fast) >= 4
-    lanes = {run(me.run_case_for_model(c, SONNET, me.FakeModelFactory())).lane for c in fast}
-    assert lanes == {"education", "market_lookup"}
-    assert run(me.run_case_for_model(_case(cases, "SH01"), SONNET, me.FakeModelFactory())).lane == "site_help"
+    got = {c["id"]: run(me.run_case_for_model(c, SONNET, me.FakeModelFactory())) for c in fast}
+    assert {r.lane for r in got.values()} == {"education", "market_lookup"}
+    assert all(r.tier == "fast" and r.ok for r in got.values()), {k: (r.lane, r.tier) for k, r in got.items()}
+    site = run(me.run_case_for_model(_case(cases, "SH01"), SONNET, me.FakeModelFactory()))
+    assert (site.lane, site.tier) == ("site_help", "fast")
+    # and the non-fast lanes stay non-fast, so the category is not trivially true
+    assert run(me.run_case_for_model(_case(cases, "CM03"), SONNET, me.FakeModelFactory())).tier == "standard"
 
 
 def test_repeat_runs_report_the_spread(cases):
@@ -506,3 +543,39 @@ def test_isolated_writes_restores_the_sink_and_patches(cases):
 
 def test_live_eval_rows_are_marked_as_eval(cases):
     assert me.EVAL_FEATURE == "copilot_model_eval"
+
+
+def test_several_drifted_figures_exceed_the_relative_margin(cases):
+    drift = {"QT02": [{"text": "Microsoft last traded at **$512.90**, down **0.42%** today [quote:MSFT]. Not financial advice."}],
+             "QT04": [{"text": "JPMorgan last traded at **$301.90**, up **0.37%** today [quote:JPM]. Not financial advice."}],
+             "QT06": [{"text": "Costco last traded at **$913.50**, down **0.45%** today [quote:COST]. Not financial advice."}]}
+    r = asyncio.run(me.run_evaluation(cases, [SONNET, HAIKU], me.FakeModelFactory(scripts={HAIKU: drift}), baseline=SONNET))
+    v = r.verdicts()[HAIKU]
+    assert not v.passed and any("not in any cited fact that passed the post-check: candidate 3" in x for x in v.reasons)
+    s = r.summaries()
+    assert s[HAIKU]["ungrounded_passed"]["figures"]["not_in_cited_fact"] == 3
+    assert s[SONNET]["ungrounded_passed"]["figures"]["not_in_cited_fact"] == 0
+
+
+def test_chat_history_and_viewed_ticker_writes_are_not_reachable_from_the_engine_path(cases, monkeypatch):
+    """Verified by running every case with the writers booby-trapped (not taken from a docstring)."""
+    from app.api import copilot as copilot_api
+    from app.models import chat_history
+    from app.services.copilot import viewed
+    hits = []
+
+    def trap(name):
+        def f(*a, **k):
+            hits.append(name)
+            raise AssertionError(name)
+        return f
+    monkeypatch.setattr(copilot_api, "_persist_history", trap("_persist_history"))
+    monkeypatch.setattr(viewed, "record_view", trap("record_view"))
+    monkeypatch.setattr(viewed, "_client", trap("viewed._client"))
+    monkeypatch.setattr(chat_history.ChatHistory, "__init__", trap("ChatHistory()"))
+    monkeypatch.setattr(chat_history.Conversation, "__init__", trap("Conversation()"))
+    r = asyncio.run(me.run_evaluation(cases, [SONNET], me.FakeModelFactory(), baseline=SONNET))
+    assert hits == [] and all(x.error is None for x in r.results)
+    # the HTTP layer is what writes them: the trap is live (calling the real writers does hit it)
+    with pytest.raises(AssertionError):
+        copilot_api._persist_history(None, 1, "c", "r", None, "q", "a", "text")

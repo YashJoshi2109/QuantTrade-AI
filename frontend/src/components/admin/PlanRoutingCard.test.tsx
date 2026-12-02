@@ -64,8 +64,9 @@ describe('PlanRoutingCard', () => {
   it('brakeText', () => {
     expect(brakeText({ open: false })).toBe('armed')
     expect(brakeText({ open: true, seconds_left: 30 })).toBe('OPEN, 1 min left, stage 1')
-    expect(brakeText({ open: true, permanent: true, reason: 'x' })).toBe('OFF until an operator re-enables it: x')
-    expect(brakeText({ open: false, stage_known: false, relative_skipped: 'relative check skipped: control n=4' })).toContain('trip history unknown')
+    expect(brakeText({ open: true, permanent: true, reason: 'x' })).toBe('OFF until an operator resets it: x')
+    expect(brakeText({ open: true, available: false })).toContain('state unavailable')
+    expect(brakeText({ open: false, confirming: true })).toContain('confirming')
     expect(brakeText({ open: false, relative_skipped: 'relative check skipped: control n=4' })).toContain('control n=4')
   })
 })

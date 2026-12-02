@@ -6,28 +6,38 @@ when the answer was empty or cut by the token cap, or when the post-check did no
 post-check does not apply (site help) and that did not fail otherwise are left out of the pass-rate
 denominator in every group.  A correct canned / policy refusal never reaches this module.
 
-Decision (over a rolling WINDOW_S, evaluated after each free-model event):
+SAMPLE.  The free-model sample is its most recent FREE_WINDOW_N answers from the last WINDOW_MAX_S (24 h); the
+control sample is its most recent CONTROL_WINDOW_N.  A count-based window (not "the last hour") keeps the brake
+working at low volume: 20 free answers a day still fill a window in about three days instead of never.
 
-  * hard-error rate of the free model above ERROR_RATE_MAX                       -> trip
-  * relative check: one-sided two-proportion z-test (pooled) that the free model's failure rate is higher
-    than the control's, at CONFIDENCE_Z (one-sided 99.5%), AND the observed gap is at least GAP_MARGIN
-    (a gap too small to matter never trips).  Needs MIN_SAMPLE free-model and MIN_CONTROL_SAMPLE control events.
-      - rollout below 100: control = free users still on the normal chain (free_control)
-      - rollout 100: no same-model control exists, so the stored PRE-ROLLOUT baseline is used (the last
-        free_control failure rate recorded with at least MIN_CONTROL_SAMPLE events, with its n and date)
-  * when the relative check cannot run (control too small, or no stored baseline) it is reported as skipped
-    ("relative check skipped: control n=X") and the ABSOLUTE floor applies instead: trip when the free model's
-    pass rate is below ABS_PASS_FLOOR with at least MIN_SAMPLE events.
+CONDITION (checked after each free-model answer, needs MIN_SAMPLE free-model answers):
 
-Cool-off grows with repeated trips: COOLOFF_STAGES_S (30 min, 2 h, 6 h); a fourth trip keeps the model off
-until an operator changes COPILOT_FREE_MODEL or COPILOT_FREE_MODEL_ROLLOUT and redeploys.  The trip count
-resets after HEALTHY_RESET_S without a trip.  The trip state survives restarts in Redis; with Redis down at
-start the brake starts closed and the stage is reported unknown.  Free-model events recorded before a trip are
-dropped, so the next evaluation needs MIN_SAMPLE fresh answers.
+  * hard-error rate of the free model above ERROR_RATE_MAX; or
+  * relative: one-sided pooled two-proportion z-test that the free model's failure rate is higher than the
+    control's at CONFIDENCE_Z, AND an observed gap of at least GAP_MARGIN.  Control = free users still on the
+    normal chain (needs MIN_CONTROL_SAMPLE).  At rollout 100 there is no same-model control, so the stored
+    PRE-ROLLOUT baseline is used (the last free_control failure rate recorded with at least MIN_CONTROL_SAMPLE
+    answers, with its n and date); or
+  * absolute floor when the relative check cannot run ("relative check skipped: control n=X" / no baseline):
+    pass rate below ABS_PASS_FLOOR.
 
-Redis (the ai_guard store's client) with an in-process fallback.  Nothing blocks a request: routing reads
-in-process state only (refreshed from Redis in the background), writes run on a worker thread, every failure is
-swallowed.
+CONFIRMATION.  The first time the condition holds it only starts a confirmation: the brake needs MIN_SAMPLE
+FRESH free-model answers (recorded after that moment, an independent sample) on which the condition holds again
+at the lower CONFIRM_Z.  A condition that fails on the fresh sample, or a confirmation not completed within
+CONFIRM_TIMEOUT_S, is dropped.  This is what keeps the false-trip rate low over a week of continuous looking
+(see docs/copilot-plan-tiers.md for the simulated table).
+
+COOL-OFF grows with repeated trips: COOLOFF_STAGES_S (30 min, 2 h, 6 h); the next trip keeps the model off
+until an operator calls reset (admin endpoint) or changes COPILOT_FREE_MODEL / COPILOT_FREE_MODEL_ROLLOUT and
+redeploys.  The trip count resets after HEALTHY_RESET_S without a trip.  Trips are counted atomically in Redis
+(WATCH / MULTI compare-and-set on the stored state): two workers tripping together advance one stage, not two.
+
+FAIL SAFE.  When the brake state cannot be read (Redis unreachable since start, or not read for SHARED_STALE_S)
+free users are routed to today's chain (is_open() is True) and the admin card says "brake state unavailable";
+a restart during an outage can therefore never silently re-enable a model that is held off.
+
+Nothing blocks a request: routing reads in-process state only (refreshed from Redis in the background), writes
+run on a worker thread, every failure is swallowed.
 """
 from __future__ import annotations
 
@@ -44,16 +54,21 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-WINDOW_S = 3600                    # rolling window
-MIN_SAMPLE = 30                    # free-model events (counted) before any check may trip
-MIN_CONTROL_SAMPLE = 30            # control (or stored baseline) events before the relative check may run
-CONFIDENCE_Z = 2.576               # one-sided 99.5% (many looks at one stream: stricter than a single-look 95%)
+FREE_WINDOW_N = 60                 # most recent free-model answers examined
+CONTROL_WINDOW_N = 300             # most recent control answers examined
+WINDOW_MAX_S = 604800              # ... and never older than 7 days (20 answers a day still fill a window in 1.5 days)
+MIN_SAMPLE = 30                    # free-model answers (counted) before any check may fire
+MIN_CONTROL_SAMPLE = 30            # control (or stored baseline) answers before the relative check may run
+CONFIDENCE_Z = 2.326               # one-sided 99% on the first look
+CONFIRM_Z = 2.054                  # one-sided 98% on the fresh confirmation sample
+CONFIRM_TIMEOUT_S = 604800         # a confirmation not completed in 7 days is dropped
 GAP_MARGIN = 0.05                  # observed failure-rate gap that matters, absolute (5 percentage points)
 ERROR_RATE_MAX = 0.10              # hard-error rate of the free model
-ABS_PASS_FLOOR = 0.85              # absolute floor on the free model's pass rate when no relative check is possible
+ABS_PASS_FLOOR = 0.85              # absolute pass-rate floor when no relative check is possible
 COOLOFF_STAGES_S = (1800, 7200, 21600)     # 30 min, 2 h, 6 h; the next trip stays off until an operator re-enables
 HEALTHY_RESET_S = 86400            # no trip for this long after a cool-off: the trip count starts again
 REFRESH_S = 10.0                   # how often routing re-reads the shared state
+SHARED_STALE_S = 1800              # state not read from Redis for this long: treated as unavailable (fail safe)
 
 FREE, CONTROL, PAID = "free_model", "free_control", "paid"
 _KEY_STATE = "copilot:freebrake:state"         # JSON {until, reason, at, trips, permanent, fingerprint, reset}
@@ -70,8 +85,8 @@ _baseline: Dict[str, Any] = {}
 
 def _fresh_state() -> Dict[str, Any]:
     return {"until": 0.0, "reason": None, "at": None, "reset": 0.0, "refreshed": 0.0, "trips": 0,
-            "permanent": False, "fingerprint": None, "shared_ok": False, "relative_skipped": None,
-            "control_events": 0}
+            "permanent": False, "fingerprint": None, "shared_at": None, "relative_skipped": None,
+            "control_events": 0, "pending_at": None}
 
 
 _state.update(_fresh_state())
@@ -93,13 +108,16 @@ def _client():
         return None
 
 
-def reset_for_tests() -> None:
+def reset_for_tests(readable: bool = True) -> None:
+    """Clear everything.  ``readable=False`` leaves the brake state "unavailable" (as at a restart with Redis down)."""
     with _lock:
         for d in _events.values():
             d.clear()
         _state.clear()
         _state.update(_fresh_state())
         _baseline.clear()
+        if readable:
+            _state["shared_at"] = _FOREVER
 
 
 def _settings_fingerprint() -> str:
@@ -140,8 +158,8 @@ def record(bucket: Optional[str], *, answered: bool, postcheck_ok: Optional[bool
             if c is not None:
                 key = _KEY_EV.format(bucket=bucket)
                 c.zadd(key, {f"{uuid.uuid4().hex[:12]}|{flags}": now})
-                c.zremrangebyscore(key, 0, now - WINDOW_S)
-                c.expire(key, WINDOW_S * 2)
+                c.zremrangebyscore(key, 0, now - WINDOW_MAX_S)
+                c.expire(key, WINDOW_MAX_S * 2)
         except Exception as exc:  # noqa: BLE001
             logger.debug("free brake redis write skipped: %s", exc)
         try:
@@ -155,21 +173,30 @@ def record(bucket: Optional[str], *, answered: bool, postcheck_ok: Optional[bool
     _run(_write)
 
 
-def _read_events(bucket: str, now: float, since: float) -> List[str]:
-    """Flags of the events of one bucket in [max(now-WINDOW_S, since), now]."""
-    lo = max(now - WINDOW_S, since)
+def _read_events(bucket: str, now: float, since: float = 0.0, last_n: Optional[int] = None) -> List[Tuple[float, str]]:
+    """(ts, flags) of one bucket since max(now - WINDOW_MAX_S, since), oldest first, optionally the last N."""
+    lo = max(now - WINDOW_MAX_S, since)
+    rows: Optional[List[Tuple[float, str]]] = None
     try:
         c = _client()
         if c is not None:
-            rows = c.zrangebyscore(_KEY_EV.format(bucket=bucket), lo, "+inf")
-            return [(r.decode() if isinstance(r, bytes) else r).split("|", 1)[-1] for r in rows]
+            raw = c.zrangebyscore(_KEY_EV.format(bucket=bucket), lo, "+inf", withscores=True)
+            rows = sorted(((float(sc), (m.decode() if isinstance(m, bytes) else m).split("|", 1)[-1]) for m, sc in raw))
     except Exception:  # noqa: BLE001
-        pass
-    with _lock:
-        return [f for ts, f in _events[bucket] if ts >= lo]
+        rows = None
+    if rows is None:
+        with _lock:
+            rows = []
+            for ts, f in reversed(_events[bucket]):        # newest first: stop at the window edge or at N
+                if ts < lo or (last_n and len(rows) >= last_n):
+                    break
+                rows.append((ts, f))
+            rows.reverse()
+    return rows[-last_n:] if last_n else rows
 
 
-def _rates(flag_list: List[str]) -> Dict[str, Any]:
+def _rates(rows: List[Any]) -> Dict[str, Any]:
+    flag_list = [r[1] if isinstance(r, tuple) else r for r in rows]
     counted = [f for f in flag_list if "c" in f]
     failed = [f for f in counted if "f" in f]
     return {"requests": len(flag_list), "counted": len(counted), "failures": len(failed),
@@ -184,8 +211,9 @@ def stats(now: Optional[float] = None) -> Dict[str, Any]:
     """Window stats per bucket (for the status probe / admin)."""
     now = time.time() if now is None else now
     reset = float(_state.get("reset") or 0.0)
-    return {FREE: _rates(_read_events(FREE, now, reset)), CONTROL: _rates(_read_events(CONTROL, now, 0.0)),
-            PAID: _rates(_read_events(PAID, now, 0.0))}
+    return {FREE: _rates(_read_events(FREE, now, reset, FREE_WINDOW_N)),
+            CONTROL: _rates(_read_events(CONTROL, now, 0.0, CONTROL_WINDOW_N)),
+            PAID: _rates(_read_events(PAID, now, 0.0, CONTROL_WINDOW_N))}
 
 
 # ── statistics ───────────────────────────────────────────────────────────────
@@ -200,21 +228,12 @@ def one_sided_z(f1: int, n1: int, f2: int, n2: int) -> Optional[float]:
     return (f1 / n1 - f2 / n2) / se
 
 
-def _relative_trips(free: Dict[str, Any], base_fail: int, base_n: int) -> Tuple[bool, str]:
-    z = one_sided_z(free["failures"], free["counted"], base_fail, base_n)
-    gap = free["fail_rate"] - base_fail / base_n
-    if z is not None and z > CONFIDENCE_Z and gap >= GAP_MARGIN:
-        return True, (f"free-model failure rate {free['fail_rate']:.1%} vs control {base_fail / base_n:.1%} "
-                      f"(gap {gap:.1%}, z={z:.2f} > {CONFIDENCE_Z}, n={free['counted']} vs {base_n})")
-    return False, ""
-
-
 def _update_baseline(now: float) -> None:
     """Remember the free_control failure rate while the rollout is below 100 (the pre-rollout baseline)."""
     from app.services.copilot import plan_routing
     if plan_routing.rollout_pct() >= 100:
         return
-    ctl = _rates(_read_events(CONTROL, now, 0.0))
+    ctl = _rates(_read_events(CONTROL, now, 0.0, CONTROL_WINDOW_N))
     if ctl["counted"] < MIN_CONTROL_SAMPLE:
         return
     b = {"fail_rate": ctl["fail_rate"], "n": ctl["counted"], "at": now}
@@ -241,8 +260,42 @@ def baseline() -> Optional[Dict[str, Any]]:
         return dict(_baseline) if _baseline else None
 
 
+def _condition(free: Dict[str, Any], rollout_pct: int, now: float, z_limit: float) -> Tuple[Optional[str], Optional[str]]:
+    """(reason the free model should be braked or None, why the relative check was skipped or None)."""
+    if free["error_rate"] is not None and free["error_rate"] > ERROR_RATE_MAX:
+        return (f"free-model hard-error rate {free['error_rate']:.1%} > {ERROR_RATE_MAX:.0%} "
+                f"over {free['requests']} answers"), None
+    if free["counted"] < MIN_SAMPLE:
+        return None, None
+    skipped = None
+    ctl_f = ctl_n = None
+    if rollout_pct >= 100:
+        b = baseline()
+        if b and b.get("n", 0) >= MIN_CONTROL_SAMPLE:
+            ctl_f, ctl_n = round(b["fail_rate"] * b["n"]), int(b["n"])
+        else:
+            skipped = "relative check skipped: rollout is 100 and no stored pre-rollout baseline"
+    else:
+        ctl = _rates(_read_events(CONTROL, now, 0.0, CONTROL_WINDOW_N))
+        if ctl["counted"] >= MIN_CONTROL_SAMPLE:
+            ctl_f, ctl_n = ctl["failures"], ctl["counted"]
+        else:
+            skipped = f"relative check skipped: control n={ctl['counted']}"
+    if ctl_n:
+        z = one_sided_z(free["failures"], free["counted"], ctl_f, ctl_n)
+        gap = free["fail_rate"] - ctl_f / ctl_n
+        if z is not None and z > z_limit and gap >= GAP_MARGIN:
+            return (f"free-model failure rate {free['fail_rate']:.1%} vs control {ctl_f / ctl_n:.1%} "
+                    f"(gap {gap:.1%}, z={z:.2f} > {z_limit}, n={free['counted']} vs {ctl_n})"), None
+        return None, None
+    if free["pass_rate"] < ABS_PASS_FLOOR:
+        return (f"free-model pass rate {free['pass_rate']:.1%} below the absolute floor {ABS_PASS_FLOOR:.0%} "
+                f"over {free['counted']} answers ({skipped})"), skipped
+    return None, skipped
+
+
 def evaluate(now: Optional[float] = None, rollout_pct: Optional[int] = None) -> Optional[str]:
-    """Trip the brake when the window says so.  Returns the reason when it trips."""
+    """Check the condition (and its confirmation).  Returns the reason when the brake trips."""
     now = time.time() if now is None else now
     if _open_until() > now:
         return None
@@ -253,37 +306,34 @@ def evaluate(now: Optional[float] = None, rollout_pct: Optional[int] = None) -> 
             rollout_pct = plan_routing.rollout_pct()
         except Exception:  # noqa: BLE001
             rollout_pct = 0
-    free = _rates(_read_events(FREE, now, float(_state.get("reset") or 0.0)))
-    if free["requests"] < MIN_SAMPLE:
-        return None
-    reason = None
-    if free["error_rate"] is not None and free["error_rate"] > ERROR_RATE_MAX:
-        reason = (f"free-model hard-error rate {free['error_rate']:.1%} > {ERROR_RATE_MAX:.0%} "
-                  f"over {free['requests']} requests")
-    elif free["counted"] >= MIN_SAMPLE:
-        skipped = None
-        if rollout_pct >= 100:
-            b = baseline()
-            if b and b.get("n", 0) >= MIN_CONTROL_SAMPLE:
-                trips, why = _relative_trips(free, round(b["fail_rate"] * b["n"]), int(b["n"]))
-                reason = why if trips else None
-            else:
-                skipped = "relative check skipped: rollout is 100 and no stored pre-rollout baseline"
-        else:
-            ctl = _rates(_read_events(CONTROL, now, 0.0))
-            if ctl["counted"] >= MIN_CONTROL_SAMPLE:
-                trips, why = _relative_trips(free, ctl["failures"], ctl["counted"])
-                reason = why if trips else None
-            else:
-                skipped = f"relative check skipped: control n={ctl['counted']}"
+    reset = float(_state.get("reset") or 0.0)
+    pending = _state.get("pending_at")
+    if pending is not None and now - float(pending) > CONFIRM_TIMEOUT_S:
+        with _lock:
+            _state["pending_at"] = None
+        pending = None
+    if pending is None:
+        free = _rates(_read_events(FREE, now, reset, FREE_WINDOW_N))
+        if free["requests"] < MIN_SAMPLE:
+            return None
+        reason, skipped = _condition(free, rollout_pct, now, CONFIDENCE_Z)
         with _lock:
             _state["relative_skipped"] = skipped
-        if skipped and not reason and free["pass_rate"] < ABS_PASS_FLOOR:
-            reason = (f"free-model pass rate {free['pass_rate']:.1%} below the absolute floor {ABS_PASS_FLOOR:.0%} "
-                      f"over {free['counted']} answers ({skipped})")
+            if reason:
+                _state["pending_at"] = now            # start a confirmation on fresh answers
+        return None
+    fresh_rows = [r for r in _read_events(FREE, now, max(reset, float(pending))) if r[0] > float(pending)]
+    fresh = _rates(fresh_rows[-FREE_WINDOW_N:])
+    if fresh["requests"] < MIN_SAMPLE:
+        return None
+    reason, skipped = _condition(fresh, rollout_pct, now, CONFIRM_Z)
+    with _lock:
+        _state["pending_at"] = None
+        _state["relative_skipped"] = skipped
     if reason:
-        trip(reason, now)
-    return reason
+        trip("confirmed on a fresh sample: " + reason, now)
+        return reason
+    return None
 
 
 # ── trip / cool-off ──────────────────────────────────────────────────────────
@@ -294,48 +344,123 @@ def _maybe_reset_trips(now: float) -> None:
             _state["trips"] = 0
 
 
-def _persist_state() -> None:
-    try:
-        c = _client()
-        if c is not None:
-            with _lock:
-                d = {k: (None if _state[k] == _FOREVER else _state[k]) for k in
-                     ("until", "reason", "at", "trips", "permanent", "fingerprint", "reset")}
-                if _state["until"] == _FOREVER:
-                    d["until"] = "inf"
-            c.set(_KEY_STATE, json.dumps(d))
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def cooloff_for(trips: int) -> float:
     """Seconds off for the Nth trip (1-based); infinity from the trip after the last stage."""
     return float(COOLOFF_STAGES_S[trips - 1]) if 1 <= trips <= len(COOLOFF_STAGES_S) else _FOREVER
 
 
+def _encode(st: Dict[str, Any]) -> str:
+    d = {k: st.get(k) for k in ("until", "reason", "at", "trips", "permanent", "fingerprint", "reset")}
+    if d["until"] == _FOREVER:
+        d["until"] = "inf"
+    return json.dumps(d)
+
+
+def _decode(raw: Any) -> Dict[str, Any]:
+    d = json.loads(raw) if raw else {}
+    until = d.get("until")
+    return {"until": _FOREVER if until == "inf" else float(until or 0), "reason": d.get("reason"), "at": d.get("at"),
+            "trips": int(d.get("trips") or 0), "permanent": bool(d.get("permanent")),
+            "fingerprint": d.get("fingerprint"), "reset": float(d.get("reset") or 0)}
+
+
+def _advance(prev: Dict[str, Any], reason: str, now: float) -> Dict[str, Any]:
+    """The state after one more trip (healthy-day reset applied first)."""
+    trips = int(prev.get("trips") or 0)
+    if (trips and not prev.get("permanent") and prev.get("at") and float(prev.get("until") or 0) <= now
+            and now - float(prev["at"]) > HEALTHY_RESET_S):
+        trips = 0
+    trips += 1
+    off = cooloff_for(trips)
+    return {"until": now + off if off != _FOREVER else _FOREVER, "reason": reason, "at": now, "trips": trips,
+            "permanent": off == _FOREVER, "fingerprint": _settings_fingerprint(), "reset": now}
+
+
+def _shared_trip(reason: str, now: float) -> Optional[Tuple[Dict[str, Any], bool]]:
+    """Atomic trip in Redis: WATCH the state key, and write the advanced state only if nobody changed it
+    meanwhile (a concurrent trip is seen as 'already open': no second stage).  None = Redis unusable."""
+    c = _client()
+    if c is None:
+        return None
+    try:
+        from redis.exceptions import WatchError
+    except Exception:  # noqa: BLE001
+        WatchError = ()                                  # type: ignore[assignment]
+    for _ in range(6):
+        try:
+            with c.pipeline() as p:
+                p.watch(_KEY_STATE)
+                cur = _decode(p.get(_KEY_STATE))
+                if cur["until"] > now:                   # another worker already tripped: adopt, do not advance
+                    p.unwatch()
+                    return cur, False
+                new = _advance(cur, reason, now)
+                p.multi()
+                p.set(_KEY_STATE, _encode(new))
+                p.execute()
+                return new, True
+        except WatchError:
+            continue
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
 def trip(reason: str, now: Optional[float] = None) -> None:
     now = time.time() if now is None else now
     with _lock:
-        if _state["until"] > now:
-            return                                   # already open: one trip, one warning
-        trips = int(_state["trips"]) + 1
-        off = cooloff_for(trips)
-        until = now + off if off != _FOREVER else _FOREVER
-        _state.update(until=until, reason=reason, at=now, reset=now, refreshed=now, trips=trips,
-                      permanent=off == _FOREVER, fingerprint=_settings_fingerprint())
-        _events[FREE].clear()
+        if _effective_until() > now:
+            return                                       # already open: one trip, one warning
+        prev = {k: _state.get(k) for k in ("until", "reason", "at", "trips", "permanent")}
+    shared = _shared_trip(reason, now)
+    if shared is not None:
+        new, advanced = shared
+        with _lock:
+            _state.update(new)
+            _state.update(refreshed=now, shared_at=now, pending_at=None)
+            _events[FREE].clear()
+        try:
+            c = _client()
+            if c is not None and advanced:
+                c.delete(_KEY_EV.format(bucket=FREE))
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        new = _advance(prev, reason, now)
+        advanced = True
+        with _lock:
+            _state.update(new)
+            _state.update(refreshed=now, pending_at=None)
+            _events[FREE].clear()
+    if not advanced:
+        return
+    off = cooloff_for(new["trips"])
+    if off == _FOREVER:
+        logger.warning("copilot free-model brake OPEN until an operator resets it (trip %d): %s", new["trips"], reason)
+    else:
+        logger.warning("copilot free-model brake OPEN for %d min (trip %d of %d stages): %s",
+                       int(off // 60), new["trips"], len(COOLOFF_STAGES_S), reason)
+
+
+def operator_reset(now: Optional[float] = None) -> Dict[str, Any]:
+    """Operator re-enable (admin endpoint): clears the trip count and any hold, in Redis and in this process.
+    Other workers pick it up at their next refresh (REFRESH_S)."""
+    now = time.time() if now is None else now
+    cleared = {"until": 0.0, "reason": None, "at": None, "trips": 0, "permanent": False,
+               "fingerprint": _settings_fingerprint(), "reset": now}
     try:
         c = _client()
         if c is not None:
+            c.set(_KEY_STATE, _encode(cleared))
             c.delete(_KEY_EV.format(bucket=FREE))
     except Exception:  # noqa: BLE001
         pass
-    _persist_state()
-    if off == _FOREVER:
-        logger.warning("copilot free-model brake OPEN until an operator re-enables it (trip %d): %s", trips, reason)
-    else:
-        logger.warning("copilot free-model brake OPEN for %d min (trip %d of %d stages): %s",
-                       int(off // 60), trips, len(COOLOFF_STAGES_S), reason)
+    with _lock:
+        _state.update(cleared)
+        _state.update(pending_at=None, refreshed=0.0)
+        _events[FREE].clear()
+    logger.warning("copilot free-model brake reset by an operator")
+    return state()
 
 
 def _open_until() -> float:
@@ -357,30 +482,36 @@ def _refresh_from_shared() -> None:
             return
         raw = c.get(_KEY_STATE)
         with _lock:
-            _state["shared_ok"] = True
+            _state["shared_at"] = time.time()
             if raw:
-                d = json.loads(raw)
-                until = d.get("until")
-                _state.update(until=_FOREVER if until == "inf" else float(until or 0), reason=d.get("reason"),
-                              at=d.get("at"), trips=int(d.get("trips") or 0), permanent=bool(d.get("permanent")),
-                              fingerprint=d.get("fingerprint"),
-                              reset=max(float(_state.get("reset") or 0), float(d.get("reset") or 0)))
+                d = _decode(raw)
+                _state.update(until=d["until"], reason=d["reason"], at=d["at"], trips=d["trips"],
+                              permanent=d["permanent"], fingerprint=d["fingerprint"],
+                              reset=max(float(_state.get("reset") or 0), d["reset"]))
+            else:
+                _state.update(until=0.0, trips=0, permanent=False)
     except Exception:  # noqa: BLE001
         pass
 
 
+def _readable(now: float) -> bool:
+    sa = _state.get("shared_at")
+    return sa is not None and now - float(sa) < SHARED_STALE_S
+
+
 def is_open() -> bool:
-    """True while a cool-off runs.  In-process read; a background refresh pulls the shared state every
-    REFRESH_S so every worker (and a restarted process) follows the first trip."""
+    """True when free users must NOT be routed to the free model: a cool-off runs, OR the brake state cannot be
+    read (fail safe).  In-process read; a background refresh pulls the shared state every REFRESH_S."""
     now = time.time()
     with _lock:
         stale = now - float(_state["refreshed"]) > REFRESH_S
         if stale:
             _state["refreshed"] = now
         until = _effective_until()
+        readable = _readable(now)
     if stale:
         _run(_refresh_from_shared)
-    return until > now
+    return until > now or not readable
 
 
 def state() -> Dict[str, Any]:
@@ -389,15 +520,19 @@ def state() -> Dict[str, Any]:
     with _lock:
         until = _effective_until()
         reason, at, trips = _state["reason"], _state["at"], int(_state["trips"])
-        permanent, shared_ok, skipped = bool(_state["permanent"]), bool(_state["shared_ok"]), _state["relative_skipped"]
-    open_ = until > now
+        permanent, skipped = bool(_state["permanent"]), _state["relative_skipped"]
+        readable, pending = _readable(now), _state.get("pending_at")
+    cooling = until > now
     stage = min(trips, len(COOLOFF_STAGES_S) + 1)
-    return {"open": open_, "until": until if open_ and until != _FOREVER else None,
-            "seconds_left": int(until - now) if open_ and until != _FOREVER else 0,
-            "permanent": permanent and open_, "reason": reason if open_ else None,
+    return {"open": cooling or not readable, "cooling_off": cooling, "available": readable,
+            "until": until if cooling and until != _FOREVER else None,
+            "seconds_left": int(until - now) if cooling and until != _FOREVER else 0,
+            "permanent": permanent and cooling,
+            "reason": (reason if cooling else None) or (None if readable else "brake state unavailable"),
             "last_tripped_at": at, "trips": trips, "stage": stage,
-            "stage_known": shared_ok,        # False: Redis never answered in this process, trip history unknown
+            "stage_known": readable, "confirming": pending is not None,
             "relative_skipped": skipped,
-            "window_s": WINDOW_S, "min_sample": MIN_SAMPLE, "min_control_sample": MIN_CONTROL_SAMPLE,
-            "gap_margin": GAP_MARGIN, "confidence_z": CONFIDENCE_Z, "abs_pass_floor": ABS_PASS_FLOOR,
-            "error_rate_max": ERROR_RATE_MAX, "cooloff_stages_s": list(COOLOFF_STAGES_S)}
+            "free_window_n": FREE_WINDOW_N, "min_sample": MIN_SAMPLE, "min_control_sample": MIN_CONTROL_SAMPLE,
+            "gap_margin": GAP_MARGIN, "confidence_z": CONFIDENCE_Z, "confirm_z": CONFIRM_Z,
+            "abs_pass_floor": ABS_PASS_FLOOR, "error_rate_max": ERROR_RATE_MAX,
+            "cooloff_stages_s": list(COOLOFF_STAGES_S)}

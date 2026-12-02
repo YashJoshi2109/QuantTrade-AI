@@ -817,7 +817,7 @@ def admit_feature(ctx: GuardContext, feature: str, per_day: int, per_min: int = 
         _record_denial(ctx, reason)
         if reason == "feature_day":
             raise AIQuotaError(status.HTTP_429_TOO_MANY_REQUESTS,
-                               f"Daily limit reached for this AI feature ({per_day}/day on the {ctx.tier} tier).",
+                               f"Daily limit reached for this AI feature ({per_day}/day on the {effective_tier(ctx.tier)} tier).",
                                reason, retry_after=_seconds_to_midnight())
         raise _user_error(reason, ctx.tier)
 

@@ -23,7 +23,7 @@ automatically if it degrades (brake), and reversible (unset one variable).
 | `COPILOT_FREE_MODEL_ROLLOUT` | 0-100, share of free users who get it | 0 (setting the model alone changes nothing) |
 | `COPILOT_FREE_FALLBACK` | `paid`: when the free model fails, the normal chain answers. `none`: only the free model is tried | `paid` |
 | `COPILOT_FREE_MODEL_DEEP` | `0` keeps free users who can reach the deep tier on the deep chain | on |
-| `COPILOT_FREE_MODEL_MAX_TOKENS` | output cap (answer + thinking tokens) of the free model | 3072 |
+| `COPILOT_FREE_MODEL_MAX_TOKENS` | exact output cap (answer + thinking tokens) of the free model only, 512 to 16384 (junk: the default with one warning); it can lower as well as raise | 3072 |
 
 `deploy.yml` passes them through like `COPILOT_BEDROCK`: an unset variable writes nothing to `.env`.
 
@@ -87,27 +87,71 @@ refusal, failover to the fallback), empty or truncated answers, post-check failu
 never reaches it; answers where the post-check does not apply (site help) are left out of the pass-rate denominator
 in both groups (their errors and truncations still count).
 
-Over a rolling 60 minutes, evaluated after each free-model answer, with at least 30 free-model answers:
+**Sample.** The free-model sample is its latest 60 answers from the last 7 days, the control sample its latest 300
+(a count window, so 20 answers a day still fill one in about two days; a "last hour" window would never fill).
 
-* hard-error rate above 10% trips it; or
-* relative check: one-sided pooled two-proportion z-test that the free model fails more than the control at
-  99.5% confidence, and the observed gap is at least 5 points. Control = free users still on the normal chain
+**Condition**, checked after every free-model answer, needs 30 free-model answers:
+
+* hard-error rate above 10%; or
+* relative: one-sided pooled two-proportion z-test that the free model fails more than the control at 99%
+  confidence (z > 2.326) and the observed gap is at least 5 points. Control = free users still on the normal chain
   (needs 30 answers). At rollout 100 there is no same-model control, so the stored pre-rollout baseline is used (the
   last free-control failure rate recorded with at least 30 answers, with its n and date, kept in Redis); or
-* when the relative check cannot run ("relative check skipped: control n=X", or no stored baseline) the absolute
-  floor applies: pass rate below 85% trips it. The reason is shown on the card and the status probe.
+* absolute floor when the relative check cannot run ("relative check skipped: control n=X", or no stored baseline):
+  pass rate below 85%. The reason is shown on the card and the status probe.
 
-Measured with a seeded simulation (equal true failure rates, an evaluation after every answer from 30 to 60, control
-n 30 to 200): false-trip rate 0.0% to 3.0% (worst 3.0% at a 10% failure rate and a 200-answer control); a real 15-point
-gap (25% vs 10%) trips within 60 answers 76% of the time, a 20-point gap 92%. A trip that is missed in one window is
-caught as the evidence accumulates.
+**Confirmation.** The first time the condition holds it only starts a confirmation. The brake then needs 30 FRESH
+free-model answers (recorded afterwards, an independent sample) on which the condition holds again at 98% (z > 2.054).
+A condition that fails on the fresh sample, or an unfinished confirmation after 7 days, is dropped. This is what keeps
+the false-trip rate low when the brake looks after every answer, around the clock.
 
-Cool-off grows with repeated trips: 30 minutes, 2 hours, 6 hours; the fourth trip keeps the free model off until an
-operator changes `COPILOT_FREE_MODEL` or `COPILOT_FREE_MODEL_ROLLOUT` and redeploys. The trip count resets after 24
-hours without a trip. The state (open until, trip count, stage) survives restarts in Redis; if Redis is unavailable
-at start the brake starts closed and the card says the trip history is unknown. It logs one WARNING per trip.
-Routing reads in-process state only and writes run on a worker thread, so a request never waits on it and Redis being
-down never breaks an answer.
+**Cool-off** grows with repeated trips: 30 minutes, 2 hours, 6 hours; the fourth trip keeps the free model off until
+an operator resets it. The trip count resets after 24 hours without a trip. Trips are counted atomically in Redis
+(WATCH / MULTI compare-and-set on the stored state), so two workers tripping together advance one stage, not two.
+
+**Fail safe.** If the brake state cannot be read (Redis unreachable since the process started, or not read for 30
+minutes) free users are routed to today's chain and the admin card and status probe say "brake state unavailable". A
+restart during an outage therefore never silently re-enables a model that was held off. Routing reads in-process state
+only, so a request never waits on Redis.
+
+**Operator reset.** `POST /admin/ai/plan-routing/reset-brake` with a reason (admin only, audited as
+`ai.free_brake_reset`) clears the trip count, a cool-off or a permanent hold in Redis and in the process that serves
+the call; other workers follow within 10 seconds. Changing `COPILOT_FREE_MODEL` or `COPILOT_FREE_MODEL_ROLLOUT` and
+redeploying also lifts a permanent hold.
+
+### Simulated false-trip rate and power
+
+`python tests/copilot/brake_sim.py 400` runs the real `record` / `evaluate` / staging code on a simulated clock for
+7 days (an evaluation after every free-model answer, Poisson arrivals, seeded), 400 weeks per cell. The control stream
+is the rest of the free users: control a day = free-model answers a day x (100 - rollout) / rollout; at rollout 100 the
+stored baseline is used. Equal true failure rates in both groups, so every trip is a false one:
+
+| Free-model answers/day | Rollout | Control/day | True failure rate | False trips per week | P(any false trip in a week) | P(permanent off in a week) |
+|---|---|---|---|---|---|---|
+| 20 | 5% | 380 | 3% | 0.007 | 0.7% | 0 of 400 |
+| 20 | 5% | 380 | 10% | 0.003 | 0.3% | 0 of 400 |
+| 20 | 5% | 380 | 20% | 0.007 | 0.7% | 0 of 400 |
+| 100 | 25% | 300 | 3% | 0.048 | 4.5% | 0 of 400 |
+| 100 | 25% | 300 | 10% | 0.033 | 3.3% | 0 of 400 |
+| 100 | 25% | 300 | 20% | 0.030 | 2.8% | 0 of 400 |
+| 500 | 100% | baseline | 3% | 0.033 | 3.3% | 0 of 400 |
+| 500 | 100% | baseline | 10% | 0.045 | 4.5% | 0 of 400 |
+| 500 | 100% | baseline | 20% | 0.043 | 4.3% | 0 of 400 |
+
+Permanent off needs four trips in a week with the cool-offs running; none occurred in 3,600 simulated weeks (the 95%
+upper bound per cell with 400 weeks is 0.75%). The unit test asserts at most 1% permanent off and at most 12% any
+false trip per week on a smaller sample. A false trip costs one 30-minute pause on the cheaper model.
+
+Power with a real gap (free model truly fails 15 or 20 points more than a 10% control):
+
+| Free-model answers/day | Rollout | 15-point gap: trips within the week | median day of first trip | 20-point gap: trips within the week | median day |
+|---|---|---|---|---|---|
+| 20 | 5% | 85% | 3.8 | 98% | 3.2 |
+| 100 | 25% | 100% | 0.9 | 100% | 0.7 |
+| 500 | 100% | 100% | 0.15 | 100% | 0.13 |
+
+At 20 answers a day the brake is slow by nature (30 answers, then 30 fresh ones): a regression can run for days at
+that rollout. Raise the rollout in steps and watch the card.
 
 ## Rollout plan
 
@@ -139,8 +183,17 @@ exemptions are listed in the report), refusal / advice-policy compliance, empty 
 time to first token and total time, input / output / cached tokens, cost from the `ai_guard` price table.
 
 Pass bar (`modeleval.pass_bar`, named constants): tool-call validity at least 98%; post-check pass rate at most 3
-points below the baseline and never below 90%; zero cases where a number not in the facts got past the post-check; p95
-time to first token at most 2 seconds; cost per answer at most 25% of the baseline. The output states the sample size
+points below the baseline and never below 90%; figures that got past the post-check without being in a cited fact: the
+candidate's count per answer may exceed the baseline's by at most 0.02 (one extra figure in 50 answers); figures that
+match a DIFFERENT entity's fact may not exceed the baseline's at all; p95 time to first token at most 2 seconds; cost
+per answer at most 25% of the baseline.
+
+What the number criterion measures: for each answer, every figure is bound to the facts cited in its own sentence (or
+line) and must equal one of their values within display rounding, with sign ("net loss of $1.2B", "($1.2B)" and "down
+2.16%" are negative), unit and scale respected, no x100 and no derived values. The checker is strict about prose style on
+purpose, so the absolute count is not the criterion: both models are scored by it and the candidate is compared with the
+baseline. Both counts are printed side by side, "matches a different entity's fact" is its own line, and figures on a
+line with no citation go to a separate "uncited" bucket for both models (reported, never a failure). The output states the sample size
 and that a 3-point margin at about 53 post-check results is under two cases: one run cannot separate a real gap from
 noise, so run `--repeat 3` and read the spread.
 

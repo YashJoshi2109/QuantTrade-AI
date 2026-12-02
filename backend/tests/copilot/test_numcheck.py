@@ -124,3 +124,51 @@ def test_numbers_written_in_a_text_field_are_matchable():
                             text="Total long-term debt was $36.2 billion and Customer A was 12% of revenue.", score=0.5)
     assert check("Debt was $36.2 billion and 12% of revenue [filing:x].", chunk).findings == []
     assert check("Debt was $36.9 billion [filing:x].", chunk).figures == ["$36.9 billion"]
+
+
+# ── sign from prose and accounting conventions (currency and plain figures too) ──
+def _ni(value):
+    from typing import Optional
+    from app.services.copilot.models import Fact
+
+    class StatementLike(Fact):
+        kind: str = "statement_test"
+        net_income: Optional[float] = None
+        free_cash_flow: Optional[float] = None
+        net_flow: Optional[float] = None
+    return StatementLike(id="quote:AAPL", source="s", as_of="2026-12-01", ticker="AAPL", net_income=value,
+                         net_flow=value)
+
+
+@pytest.mark.parametrize("text", [
+    "AAPL reported a net loss of $1.2B [quote:AAPL].",
+    "AAPL reported net income of ($1.2B) [quote:AAPL].",
+    "AAPL reported net income of -$1.2B [quote:AAPL].",
+    "Net income was negative $1.2B [quote:AAPL].",
+    "AAPL had a deficit of about $1.2B [quote:AAPL].",
+    "Net outflow of $1.2B [quote:AAPL].",
+    "Net income fell by $1.2B [quote:AAPL].",
+])
+def test_negative_currency_conventions_match_a_negative_fact(text):
+    assert check(text, _ni(-1.2e9)).findings == [], text
+
+
+def test_the_same_phrasing_does_not_match_a_positive_fact_and_unsigned_does_not_match_a_negative_one():
+    assert check("AAPL reported a net loss of $1.2B [quote:AAPL].", _ni(1.2e9)).figures == ["$1.2B"]
+    assert check("AAPL reported net income of $1.2B [quote:AAPL].", _ni(-1.2e9)).figures == ["$1.2B"]
+    assert check("AAPL reported a gain of $1.2B [quote:AAPL].", _ni(-1.2e9)).figures == ["$1.2B"]
+
+
+def test_a_level_after_a_move_keeps_its_sign_and_far_direction_words_do_not_leak():
+    pos = _ni(114.0e9)
+    assert check("Revenue is down 5% to $114B [quote:AAPL].", pos).figures == ["5%"]    # $114B keeps its sign
+    assert [f for f in check("Revenue fell to $114B [quote:AAPL].", pos).findings] == []
+    assert check("Costs fell and revenue was $114B [quote:AAPL].", pos).findings == []
+    assert check("Net income was $114B (up from last year) [quote:AAPL].", pos).findings == []
+    assert check("Shares (P/E 35.6) [fund:AAPL].", F("AAPL", pe_ratio=35.6)).findings == []     # plain in parentheses stays positive
+
+
+def test_a_line_without_a_citation_is_its_own_bucket():
+    r = check("The price is $123.45 and it moved 2%.", Q("AAA", 10.0))
+    assert r.figures == [] and r.uncited == ["$123.45", "2%"]
+    assert {f.kind for f in r.findings} == {"uncited"}

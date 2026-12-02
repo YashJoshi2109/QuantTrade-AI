@@ -7,8 +7,10 @@ derived permutations: see docs/postcheck-weaknesses.md).  Rules:
     line); facts come from the request's fact registry
   * the fact must be numerically equal to the figure within display rounding only (half a unit of the last
     digit written; no relative tolerance)
-  * sign is respected: "12.3%" does not match a fact of -12.3.  For percentages a direction word just before the
-    figure ("down", "fell", "declined" ...) makes it negative, so "down 2.16%" matches -2.16.
+  * sign is respected: "12.3%" does not match a fact of -12.3.  A direction word just before the figure ("down",
+    "fell", "declined", "loss", "deficit", "outflow" ...) or accounting parentheses around a currency figure
+    ("($1.2B)") make it negative, for percentages, currency and plain figures alike, so "net loss of $1.2B" matches
+    -1.2e9.  A level reached ("fell to $5", "down 5% to $114B") keeps its sign.
   * unit class is respected: "%" figures match percent fields (name contains pct / percent / margin / yield /
     growth / rate / return / weight / prob) or a percent written in a fact's text; currency and plain figures
     match the other numeric fields.  A field is scaled by 100 only if it is a DECLARED ratio (RATIO_FIELDS).
@@ -16,8 +18,9 @@ derived permutations: see docs/postcheck-weaknesses.md).  Rules:
   * no derived values: a figure produced by a calculation must come from a calculation tool's fact
   * numbers that appear in the user's question are allowed (an echo is not a claim)
 
-Two findings, reported separately: "not_in_cited_fact" (matches no cited fact) and "different_entity" (it matches
-a fact of another ticker that was not cited).  Exemptions, listed in the report: small whole numbers (12 or less)
+Three findings, reported separately: "uncited" (the line carries no citation, so there is nothing to bind to),
+"not_in_cited_fact" (matches no cited fact) and "different_entity" (it matches a fact of another ticker that was
+not cited).  Exemptions, listed in the report: small whole numbers (12 or less)
 without unit, currency or decimals; years 1990-2100; dates, identifiers, period labels and citations
 (masked with the production masker, which only hides non-claims).
 """
@@ -42,8 +45,11 @@ _MULT = {"trillion": 1e12, "t": 1e12, "billion": 1e9, "bn": 1e9, "b": 1e9, "mill
 _NUM = re.compile(
     r"(?<![\w.])(?P<sign>[-−+])?(?P<cur>\$)?(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?P<dec>\.\d+)?"
     r"(?:\s?(?P<unit>%|percent\b|pp\b|trillion\b|billion\b|million\b|thousand\b|bn\b|mn\b|[TBMK]\b))?(?!\w)")
-_DOWN = re.compile(r"(down|fell|fall|drop|declin|decreas|lower|loss|lost|negative|below|slid|sank|shrank|contract)"
-                   r"[a-z]*\W+(?:\w+\W+){0,2}$", re.I)
+_DOWN = re.compile(r"\b(down|fell|fall|falls|falling|drop|dropped|declin\w*|decreas\w*|lower|loss|losses|lost|negative|"
+                   r"below|slid|sank|shrank|contract\w*|deficit|outflows?|outflow|net loss|burn|shortfall)\b"
+                   r"(?P<gap>(?:\W+[A-Za-z]+){0,3}\W*)$", re.I)
+_FILLER = {"of", "by", "about", "roughly", "approximately", "approx", "around", "nearly", "almost", "a", "an", "the",
+           "net", "total", "some", "over", "under", "more", "less", "than", "was", "were", "is", "are", "with"}
 _CITE = re.compile(r"\[((?:[a-z]+:[^\[\]\s,;]+)(?:\s*[,;]\s*[a-z]+:[^\[\]\s,;]+)*)\]")
 _UNVERIFIED = re.compile(r"\s*\(unverified\)")
 
@@ -77,7 +83,30 @@ class NumCheckResult:
 
     @property
     def figures(self) -> List[str]:
-        return [f.figure for f in self.findings]
+        """Figures that are NOT grounded in a cited fact (uncited ones are a separate bucket)."""
+        return [f.figure for f in self.findings if f.kind != "uncited"]
+
+    @property
+    def uncited(self) -> List[str]:
+        return [f.figure for f in self.findings if f.kind == "uncited"]
+
+
+def _implied_negative(masked: str, m: "re.Match", percent: bool, currency: bool, scaled: bool) -> bool:
+    """Prose and accounting conventions that write a negative figure without a minus sign:
+    "net loss of $1.2B", "down 2.16%", "a deficit of 3M", "($1.2B)" (currency in parentheses on its own).
+    A level reached ("fell to $5", "down 5% to $114B") is not a change: a figure after "to" / "at" / "from" or
+    after another figure keeps its sign."""
+    before = masked[max(0, m.start() - 48):m.start()]
+    after = masked[m.end():m.end() + 2]
+    if currency and before.rstrip().endswith("(") and after.lstrip().startswith(")"):
+        return True
+    d = _DOWN.search(before)
+    if not d:
+        return False
+    gap_words = {w.lower() for w in re.findall(r"[A-Za-z]+", d.group("gap") or "")}
+    # only filler words may sit between the direction word and the figure ("loss of about $1.2B"); a level word
+    # ("to", "at", "from") or any other word means the figure is not the size of the move
+    return gap_words <= _FILLER and not re.search(r"\d", d.group("gap") or "")
 
 
 def _figures(text: str, masked: str) -> List[Figure]:
@@ -90,8 +119,8 @@ def _figures(text: str, masked: str) -> List[Figure]:
         scale = 1.0 if percent else _MULT.get(unit, 1.0)
         v = float(raw + dec) * scale
         neg = m.group("sign") in ("-", "−")
-        if percent and not neg and not m.group("sign"):
-            neg = bool(_DOWN.search(masked[max(0, m.start() - 40):m.start()]))
+        if not neg and not m.group("sign"):
+            neg = _implied_negative(masked, m, percent, bool(m.group("cur")), bool(unit))
         out.append(Figure(text=text[m.start():m.end()].strip(), value=-v if neg else v, decimals=len(dec) - 1 if dec else 0,
                           scale=scale, percent=percent, currency=bool(m.group("cur")),
                           plain=not (percent or m.group("cur") or unit), start=m.start(), end=m.end()))
@@ -197,6 +226,9 @@ def check_answer(text: str, registry: Any, question: str = "") -> NumCheckResult
         if not cited:
             cited = [i.strip() for m in _CITE.finditer(line) for i in re.split(r"[,;]", m.group(1)) if i.strip()]
         cited_ids = [i for i in dict.fromkeys(cited) if i in facts_by_id]
+        if not cited_ids:                                  # no citation in the sentence or its line: its own bucket
+            res.findings.append(Finding(figure=f.text, kind="uncited", cited=[], sentence=sentence.strip()[:160]))
+            continue
         if any(_matches_fact(f, vals(i)) for i in cited_ids):
             continue
         cited_tickers = _tickers(facts_by_id[i] for i in cited_ids)

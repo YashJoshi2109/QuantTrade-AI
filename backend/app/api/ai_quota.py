@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -42,6 +44,26 @@ def client_ip(request: Request) -> str:
     )
 
 
+_WARN_EVERY_S = 60.0
+_warned: dict = {}            # exception class name -> [last logged monotonic time, suppressed since]
+_warn_lock = threading.Lock()
+
+
+def _warn_limited(what: str, exc: BaseException) -> None:
+    """At most one WARNING a minute per exception class (a database outage would otherwise log once per request),
+    with the number of lines suppressed since the last one."""
+    name = type(exc).__name__
+    now = time.monotonic()
+    with _warn_lock:
+        last, suppressed = _warned.get(name, [None, 0])
+        if last is not None and now - last < _WARN_EVERY_S:
+            _warned[name] = [last, suppressed + 1]
+            return
+        _warned[name] = [now, 0]
+    logger.warning("resolve_tier: %s lookup failed (%s); plan unknown%s", what, name,
+                   f" ({suppressed} similar lines suppressed in the last minute)" if suppressed else "")
+
+
 def resolve_tier(db: Session, user: User) -> str:
     """admin (ADMIN_EMAILS + verified) > admin plan override > Stripe entitlement.
 
@@ -55,7 +77,7 @@ def resolve_tier(db: Session, user: User) -> str:
     try:
         c = get_controls(db, user.id)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("resolve_tier: account controls lookup failed (%s); plan unknown", type(exc).__name__)
+        _warn_limited("account controls", exc)
         return ai_guard.UNKNOWN_TIER
     if c is not None and c.plan_override in PLAN_OVERRIDES:
         return c.plan_override
@@ -65,7 +87,7 @@ def resolve_tier(db: Session, user: User) -> str:
         if is_premium(db, user.id):
             return "pro"
     except Exception as exc:  # noqa: BLE001
-        logger.warning("resolve_tier: billing lookup failed (%s); plan unknown", type(exc).__name__)
+        _warn_limited("billing", exc)
         return ai_guard.UNKNOWN_TIER
     return "free"
 

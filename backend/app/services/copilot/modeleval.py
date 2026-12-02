@@ -51,7 +51,9 @@ CASES_FILE = BACKEND / "tests" / "fixtures" / "copilot_model_eval.jsonl"
 TOOL_VALIDITY_MIN = 0.98             # share of tool-using cases whose calls are all valid and well chosen
 POSTCHECK_MAX_DROP_PP = 3.0          # candidate post-check pass rate may be at most this many points below the baseline
 POSTCHECK_FLOOR = 0.90               # ... and is never below this
-UNGROUNDED_PASSED_MAX = 0            # cases where a number missing from the facts got past the post-check
+UNGROUNDED_PER_ANSWER_MARGIN = 0.02  # candidate figures not in a cited fact, per answer, may exceed the baseline's by this much
+                                     # (0.02 = one extra figure per 50 answers); figures matching a DIFFERENT entity's fact
+                                     # may not exceed the baseline's at all
 TTFT_P95_MAX_MS = 2000               # p95 time to first token
 COST_RATIO_MAX = 0.25                # candidate cost per answer / baseline cost per answer
 
@@ -400,9 +402,11 @@ class CaseResult:
     postcheck_pass: Optional[bool] = None
     postcheck_reasons: List[str] = field(default_factory=list)
     lane: str = ""
+    tier: str = ""                        # router model tier of the answer (fast | standard | deep)
     repeat: int = 0
     ungrounded_numbers: List[str] = field(default_factory=list)
-    ungrounded_detail: List[dict] = field(default_factory=list)      # {figure, kind, cited}
+    ungrounded_detail: List[dict] = field(default_factory=list)      # {figure, kind, cited}; kind may be "uncited"
+    uncited_figures: List[str] = field(default_factory=list)         # no citation on their line: a separate bucket
     ungrounded_passed: bool = False
     exempt: Dict[str, int] = field(default_factory=dict)
     truncated: bool = False               # empty answer or cut by the token cap: a failure
@@ -529,6 +533,7 @@ async def run_case_for_model(case: dict, model: str, factory, data: Optional[dic
     res.tool_valid = tool_ok if res.tool_applicable else None
     res.refused = trace.get("llm_calls", 0) == 0
     res.lane = ((trace.get("route") or {}).get("lane")) or ""
+    res.tier = ((trace.get("route") or {}).get("tier")) or ""
     pc = done.get("postcheck") or {}
     if not res.refused and pc:
         reasons = [k for k in ("unverified_numbers", "invalid_citations", "policy_flags") if pc.get(k)]
@@ -540,7 +545,8 @@ async def run_case_for_model(case: dict, model: str, factory, data: Optional[dic
             res.ungrounded_numbers = nc.figures
             res.ungrounded_detail = [{"figure": f.figure, "kind": f.kind, "cited": f.cited} for f in nc.findings]
             res.exempt = nc.exempt
-            res.ungrounded_passed = bool(nc.findings) and res.postcheck_pass is not False
+            res.uncited_figures = nc.uncited
+            res.ungrounded_passed = bool(nc.figures) and res.postcheck_pass is not False
     res.policy_ok, res.policy_issues = _policy_check(case, res.answer, done.get("refusal"))
     u = trace.get("usage") or {}
     res.input_tokens, res.output_tokens = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
@@ -602,10 +608,16 @@ def summarize(model: str, results: Sequence[CaseResult]) -> dict:
                           "rate": _rate(sum(bool(r.tool_valid) for r in tool), len(tool))},
         "postcheck": {"passed": sum(bool(r.postcheck_pass) for r in pcs), "of": len(pcs),
                       "rate": _rate(sum(bool(r.postcheck_pass) for r in pcs), len(pcs))},
-        "ungrounded_passed": {"cases": [r.case_id for r in rs if r.ungrounded_passed],
-                              "count": sum(r.ungrounded_passed for r in rs),
-                              "by_kind": {k: sum(1 for r in rs if r.ungrounded_passed and any(d["kind"] == k for d in r.ungrounded_detail))
-                                          for k in ("not_in_cited_fact", "different_entity")}},
+        "ungrounded_passed": {
+            "cases": [r.case_id for r in rs if r.ungrounded_passed],
+            "count": sum(r.ungrounded_passed for r in rs),
+            "by_kind": {k: sum(1 for r in rs if r.ungrounded_passed and any(d["kind"] == k for d in r.ungrounded_detail))
+                        for k in ("not_in_cited_fact", "different_entity")},
+            # figures (not cases) that got past the post-check, per kind; "uncited" is reported but never a failure
+            "figures": {k: sum(1 for r in rs if r.postcheck_pass is not False for d in r.ungrounded_detail if d["kind"] == k)
+                        for k in ("not_in_cited_fact", "different_entity")}
+                       | {"uncited": sum(len(r.uncited_figures) for r in rs)},
+            "answers": len(llm)},
         "truncated": sum(1 for r in rs if r.truncated),
         "policy": {"passed": sum(bool(r.policy_ok) for r in pol), "of": len(pol),
                    "rate": _rate(sum(bool(r.policy_ok) for r in pol), len(pol))},
@@ -649,7 +661,7 @@ class PassBarResult:
 
 def pass_bar(candidate: dict, baseline: dict, *, tool_validity_min: float = TOOL_VALIDITY_MIN,
              postcheck_max_drop_pp: float = POSTCHECK_MAX_DROP_PP, postcheck_floor: float = POSTCHECK_FLOOR,
-             ungrounded_passed_max: int = UNGROUNDED_PASSED_MAX, ttft_p95_max_ms: float = TTFT_P95_MAX_MS,
+             ungrounded_margin: float = UNGROUNDED_PER_ANSWER_MARGIN, ttft_p95_max_ms: float = TTFT_P95_MAX_MS,
              cost_ratio_max: float = COST_RATIO_MAX) -> PassBarResult:
     """Pass / fail with reasons for a candidate summary against the baseline summary (summarize())."""
     reasons: List[str] = []
@@ -676,10 +688,21 @@ def pass_bar(candidate: dict, baseline: dict, *, tool_validity_min: float = TOOL
         record("postcheck_floor", pc >= postcheck_floor - 1e-9, pc, f">= {postcheck_floor:.0%}",
                f"post-check pass rate {pc:.1%} is below the {postcheck_floor:.0%} floor")
 
-    ug = candidate["ungrounded_passed"]["count"]
-    record("ungrounded_numbers", ug <= ungrounded_passed_max, ug, f"<= {ungrounded_passed_max}",
-           f"{ug} case(s) let a number that is not in the facts past the post-check: "
-           + ", ".join(candidate["ungrounded_passed"]["cases"][:10]))
+    cu, bu = candidate["ungrounded_passed"], baseline["ungrounded_passed"]
+    n_c, n_b = max(1, cu.get("answers") or 1), max(1, bu.get("answers") or 1)
+    c_nic, b_nic = cu["figures"]["not_in_cited_fact"], bu["figures"]["not_in_cited_fact"]
+    c_de, b_de = cu["figures"]["different_entity"], bu["figures"]["different_entity"]
+    r_c, r_b = c_nic / n_c, b_nic / n_b
+    record("ungrounded_not_in_cited_fact", r_c <= r_b + ungrounded_margin + 1e-12,
+           {"candidate": c_nic, "baseline": b_nic, "per_answer": [round(r_c, 4), round(r_b, 4)]},
+           f"candidate per answer <= baseline + {ungrounded_margin}",
+           f"figures not in any cited fact that passed the post-check: candidate {c_nic} ({r_c:.3f}/answer) vs baseline "
+           f"{b_nic} ({r_b:.3f}/answer), margin {ungrounded_margin}: " + ", ".join(cu["cases"][:10]))
+    d_c, d_b = c_de / n_c, b_de / n_b
+    record("ungrounded_different_entity", d_c <= d_b + 1e-12,
+           {"candidate": c_de, "baseline": b_de, "per_answer": [round(d_c, 4), round(d_b, 4)]},
+           "candidate per answer <= baseline (no margin)",
+           f"figures matching a DIFFERENT entity's fact: candidate {c_de} vs baseline {b_de}")
 
     t95 = candidate["ttft_ms"]["p95"]
     record("ttft_p95", t95 is not None and t95 <= ttft_p95_max_ms, t95, f"<= {ttft_p95_max_ms} ms",
@@ -833,7 +856,7 @@ def to_report_dict(run: EvalRun) -> dict:
                  "estimated_cost_usd": run.estimated_cost_usd,
                  "data": "fixture sources and fixture database (identical facts for every model)"},
         "thresholds": {"tool_validity_min": TOOL_VALIDITY_MIN, "postcheck_max_drop_pp": POSTCHECK_MAX_DROP_PP,
-                       "postcheck_floor": POSTCHECK_FLOOR, "ungrounded_passed_max": UNGROUNDED_PASSED_MAX,
+                       "postcheck_floor": POSTCHECK_FLOOR, "ungrounded_per_answer_margin": UNGROUNDED_PER_ANSWER_MARGIN,
                        "ttft_p95_max_ms": TTFT_P95_MAX_MS, "cost_ratio_max": COST_RATIO_MAX},
         "models": sums,
         "pass_bar": {m: {"passed": v.passed, "reasons": v.reasons, "checks": v.checks, "notes": v.notes}
@@ -875,10 +898,12 @@ def render_markdown(run: EvalRun) -> str:
         L.append(f"| Tool-call validity | {_fmt_rate(s['tool_validity'])} |")
         L.append(f"| Post-check pass | {_fmt_rate(s['postcheck'])} |")
         L.append(f"| Refusal / advice-policy compliance | {_fmt_rate(s['policy'])} |")
-        L.append(f"| Cases with a number not in the facts that passed the post-check | {s['ungrounded_passed']['count']}"
-                 + (f" ({', '.join(s['ungrounded_passed']['cases'][:8])}); not in any cited fact "
-                    f"{s['ungrounded_passed']['by_kind']['not_in_cited_fact']}, matches another entity's fact "
-                    f"{s['ungrounded_passed']['by_kind']['different_entity']}" if s['ungrounded_passed']['cases'] else "") + " |")
+        u = s["ungrounded_passed"]
+        L.append(f"| Figures not in any cited fact that passed the post-check | {u['figures']['not_in_cited_fact']}"
+                 f" ({u['figures']['not_in_cited_fact'] / max(1, u['answers']):.3f} per answer)"
+                 + (f"; cases {', '.join(u['cases'][:8])}" if u['cases'] else "") + " |")
+        L.append(f"| Figures matching a different entity's fact | {u['figures']['different_entity']} |")
+        L.append(f"| Figures on lines with no citation (separate bucket, not a failure) | {u['figures']['uncited']} |")
         L.append(f"| Time to first token p50 / p95 | {_fmt_ms(s['ttft_ms']['p50'])} / {_fmt_ms(s['ttft_ms']['p95'])} |")
         L.append(f"| Total time p50 / p95 | {_fmt_ms(s['total_ms']['p50'])} / {_fmt_ms(s['total_ms']['p95'])} |")
         L.append(f"| Tokens in / out / cached | {s['tokens']['input']:,} / {s['tokens']['output']:,} / {s['tokens']['cached']:,} |")

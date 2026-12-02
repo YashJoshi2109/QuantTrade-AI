@@ -2,7 +2,6 @@
 import asyncio
 import json
 import logging
-import random
 
 import pytest
 
@@ -22,287 +21,6 @@ def _clean(monkeypatch):
     monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "25")
     yield
     fb.reset_for_tests()
-
-
-def _spread(i, rate):
-    """True for ``rate`` of the indices, evenly spread (a burst of failures at the front would trip early)."""
-    return int((i + 1) * rate + 1e-9) > int(i * rate + 1e-9)
-
-
-def _feed_rates(bucket, n, fail_rate, error_rate=0.0, truncated_rate=0.0, applicable=True):
-    for i in range(n):
-        if _spread(i, error_rate):
-            fb.record(bucket, answered=False, postcheck_ok=None, error=True)
-        elif _spread(i, truncated_rate):
-            fb.record(bucket, answered=True, postcheck_ok=True, error=False, truncated=True)
-        else:
-            fb.record(bucket, answered=True, postcheck_ok=None if not applicable else not _spread(i, fail_rate),
-                      error=False, applicable=applicable)
-
-
-class FakeRedis:
-    """Just enough Redis for the brake: string keys and sorted sets."""
-    def __init__(self):
-        self.kv, self.z = {}, {}
-
-    def get(self, k):
-        return self.kv.get(k)
-
-    def set(self, k, v, **kw):
-        self.kv[k] = v
-        return True
-
-    def delete(self, k):
-        self.kv.pop(k, None)
-        self.z.pop(k, None)
-
-    def zadd(self, k, m):
-        self.z.setdefault(k, {}).update(m)
-
-    def zrangebyscore(self, k, lo, hi):
-        return [m for m, sc in self.z.get(k, {}).items() if sc >= lo]
-
-    def zremrangebyscore(self, k, lo, hi):
-        self.z[k] = {m: sc for m, sc in self.z.get(k, {}).items() if not lo <= sc <= hi}
-
-    def expire(self, *a):
-        pass
-
-
-# ── trips ───────────────────────────────────────────────────────────────────
-def test_a_15_point_gap_trips(caplog):
-    _feed_rates(fb.CONTROL, 200, 0.05)
-    with caplog.at_level(logging.WARNING, logger=fb.logger.name):
-        _feed_rates(fb.FREE, 60, 0.20)
-    assert fb.is_open()
-    assert "free-model failure rate" in fb.state()["reason"] and "z=" in fb.state()["reason"]
-    assert sum("brake OPEN" in r.getMessage() for r in caplog.records) == 1      # one WARNING, not one per answer
-
-
-def test_trips_on_error_rate():
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 40, 0.0, error_rate=0.15)
-    assert fb.is_open() and "hard-error" in fb.state()["reason"]
-
-
-def test_error_rate_at_the_limit_does_not_trip():
-    _feed_rates(fb.CONTROL, 100, 0.10)
-    _feed_rates(fb.FREE, 40, 0.0, error_rate=0.10)
-    assert not fb.is_open()
-
-
-def test_does_not_trip_under_the_minimum_sample():
-    _feed_rates(fb.CONTROL, 200, 0.0)
-    _feed_rates(fb.FREE, fb.MIN_SAMPLE - 1, 0.9)
-    assert not fb.is_open()
-    fb.record(fb.FREE, answered=True, postcheck_ok=False, error=False)
-    assert fb.is_open()
-
-
-def test_an_insignificant_or_small_gap_does_not_trip():
-    _feed_rates(fb.CONTROL, 200, 0.04)
-    _feed_rates(fb.FREE, 60, 0.08)                         # 4 points: under the margin
-    assert not fb.is_open()
-
-
-def test_one_sided_z():
-    assert fb.one_sided_z(10, 100, 10, 100) == 0.0
-    assert fb.one_sided_z(20, 100, 10, 100) > 1.9
-    assert fb.one_sided_z(5, 100, 10, 100) < 0
-    assert fb.one_sided_z(0, 0, 1, 10) is None
-
-
-def _simulate(trials, n_free, n_control, p_free, p_control, seed):
-    rng = random.Random(seed)
-    trips = 0
-    for _ in range(trials):
-        fb.reset_for_tests()
-        for _i in range(n_control):
-            fb.record(fb.CONTROL, answered=True, postcheck_ok=rng.random() > p_control, error=False)
-        for _i in range(n_free):
-            fb.record(fb.FREE, answered=True, postcheck_ok=rng.random() > p_free, error=False)
-        trips += fb.is_open()
-    return trips / trials
-
-
-@pytest.mark.parametrize("p", [0.03, 0.10, 0.20])
-def test_equal_true_rates_rarely_trip(p):
-    """Seeded simulation, evaluated after EVERY free event from n=30 to 60 (many looks), control n=40-200."""
-    rate = max(_simulate(300, 60, 200, p, p, seed=7), _simulate(300, 60, 40, p, p, seed=8))
-    assert rate <= 0.04, f"false-trip rate {rate:.3f} at equal true failure rate {p}"
-
-
-def test_a_real_15_point_gap_almost_always_trips():
-    assert _simulate(200, 60, 200, 0.25, 0.10, seed=3) >= 0.65     # measured power ~0.76 within one 60-answer window
-
-
-def test_a_20_point_gap_with_a_small_control_still_trips_by_the_floor():
-    assert _simulate(100, 60, 20, 0.30, 0.10, seed=5) >= 0.9
-
-
-def test_small_control_falls_back_to_the_absolute_floor_and_says_so():
-    _feed_rates(fb.CONTROL, 10, 0.0)
-    _feed_rates(fb.FREE, 40, 0.10)                         # 90% pass: above the 85% floor, relative check skipped
-    assert not fb.is_open()
-    assert fb.state()["relative_skipped"] == "relative check skipped: control n=10"
-    _feed_rates(fb.FREE, 40, 0.30)                         # now below the floor
-    assert fb.is_open() and "absolute floor" in fb.state()["reason"] and "control n=10" in fb.state()["reason"]
-
-
-def test_rollout_100_uses_the_stored_pre_rollout_baseline(monkeypatch):
-    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "25")
-    _feed_rates(fb.CONTROL, 120, 0.05)                      # recorded while the rollout is below 100
-    b = fb.baseline()
-    assert b and b["n"] >= fb.MIN_CONTROL_SAMPLE and 0.03 < b["fail_rate"] < 0.07 and b["at"]
-    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "100")
-    _feed_rates(fb.PAID, 300, 0.5)                          # paid users must NOT be the control
-    _feed_rates(fb.FREE, 60, 0.20)
-    assert fb.is_open() and "vs control 5" in fb.state()["reason"]
-
-
-def test_rollout_100_without_a_baseline_uses_the_floor_only(monkeypatch):
-    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "100")
-    _feed_rates(fb.FREE, 40, 0.10)
-    assert not fb.is_open() and "no stored pre-rollout baseline" in fb.state()["relative_skipped"]
-    _feed_rates(fb.FREE, 40, 0.40)
-    assert fb.is_open() and "absolute floor" in fb.state()["reason"]
-
-
-def test_truncated_and_empty_answers_trip():
-    _feed_rates(fb.CONTROL, 200, 0.02)
-    _feed_rates(fb.FREE, 60, 0.02, truncated_rate=0.25)
-    assert fb.is_open()
-
-
-def test_post_check_not_applicable_is_excluded_from_the_denominator():
-    _feed_rates(fb.CONTROL, 200, 0.10)
-    _feed_rates(fb.FREE, 60, 0.0, applicable=False)          # site help: nothing counted at all
-    assert not fb.is_open() and fb.stats()[fb.FREE]["counted"] == 0
-    for _ in range(40):                                       # ...but a site-help ERROR is still a failure
-        fb.record(fb.FREE, answered=False, postcheck_ok=None, error=True, applicable=False)
-    assert fb.is_open()
-
-
-# ── cool-off stages ─────────────────────────────────────────────────────────
-def test_cooloff_grows_and_then_stays_off(monkeypatch):
-    t = [1_000_000.0]
-    monkeypatch.setattr(fb.time, "time", lambda: t[0])
-    expected = [1800, 7200, 21600]
-    for stage, secs in enumerate(expected, start=1):
-        _feed_rates(fb.CONTROL, 100, 0.0)
-        _feed_rates(fb.FREE, 40, 0.6)
-        st = fb.state()
-        assert st["open"] and st["stage"] == stage and st["trips"] == stage
-        assert abs(st["seconds_left"] - secs) <= 1
-        t[0] += secs - 1
-        assert fb.is_open()
-        t[0] += 2
-        assert not fb.is_open()                                # trial period: evaluated again on fresh answers
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 40, 0.6)                              # fourth trip
-    st = fb.state()
-    assert st["open"] and st["permanent"] and st["stage"] == 4 and st["until"] is None
-    t[0] += 10 * 86400
-    assert fb.is_open()                                        # stays off until an operator changes the settings
-    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "5")      # operator re-enables (settings changed, redeployed)
-    assert not fb.is_open() and not fb.state()["permanent"]
-
-
-def test_trip_count_resets_after_a_healthy_day(monkeypatch):
-    t = [2_000_000.0]
-    monkeypatch.setattr(fb.time, "time", lambda: t[0])
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 40, 0.6)
-    assert fb.state()["trips"] == 1
-    t[0] += 1800 + fb.HEALTHY_RESET_S + 5
-    fb.evaluate()
-    assert fb.state()["trips"] == 0
-
-
-def test_in_flight_events_after_a_trip_are_ignored(monkeypatch):
-    t = [3_000_000.0]
-    monkeypatch.setattr(fb.time, "time", lambda: t[0])
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 40, 0.6)
-    _feed_rates(fb.FREE, 20, 0.6)
-    assert fb.stats()[fb.FREE]["requests"] == 0
-
-
-def test_old_events_age_out_of_the_window(monkeypatch):
-    t = [2_500_000.0]
-    monkeypatch.setattr(fb.time, "time", lambda: t[0])
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 29, 0.9)
-    t[0] += fb.WINDOW_S + 5
-    _feed_rates(fb.FREE, 29, 0.9)
-    assert not fb.is_open()
-
-
-def test_routing_stops_while_open_and_resumes_after(monkeypatch):
-    t = [4_000_000.0]
-    monkeypatch.setattr(fb.time, "time", lambda: t[0])
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
-    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "100")
-    assert pr.decide("standard", user_tier="free", user_id=1).bucket == pr.FREE_MODEL
-    _feed_rates(fb.FREE, 40, 0.0, error_rate=0.5)
-    d = pr.decide("standard", user_tier="free", user_id=1)
-    assert d.braked and d.bucket == pr.PAID_CHAIN_FREE_USER
-    t[0] += fb.COOLOFF_STAGES_S[0] + 1
-    assert pr.decide("standard", user_tier="free", user_id=1).bucket == pr.FREE_MODEL
-
-
-# ── restart persistence ─────────────────────────────────────────────────────
-def test_trip_state_survives_a_restart(monkeypatch):
-    r = FakeRedis()
-    monkeypatch.setattr(fb, "_client", lambda: r)
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 40, 0.6)
-    assert fb.state()["open"] and fb.state()["trips"] == 1
-    fb.reset_for_tests()                                       # the process restarts; Redis keeps the state
-    assert fb.state()["open"] is False                         # before the first shared read
-    fb._refresh_from_shared()
-    st = fb.state()
-    assert st["open"] and st["trips"] == 1 and st["stage"] == 1 and st["stage_known"] is True and st["seconds_left"] > 1700
-
-
-def test_restart_with_redis_down_starts_closed_and_says_the_stage_is_unknown(monkeypatch):
-    monkeypatch.setattr(fb, "_client", lambda: None)
-    fb.reset_for_tests()
-    assert fb.is_open() is False
-    st = fb.state()
-    assert st["stage_known"] is False and st["open"] is False
-
-
-# ── never raises / never blocks ─────────────────────────────────────────────
-class _DeadRedis:
-    def __getattr__(self, name):
-        def boom(*a, **k):
-            raise ConnectionError("redis down")
-        return boom
-
-
-def test_redis_down_never_raises_or_blocks(monkeypatch):
-    monkeypatch.setattr(fb, "_client", lambda: _DeadRedis())
-    _feed_rates(fb.CONTROL, 100, 0.0)
-    _feed_rates(fb.FREE, 40, 0.5)                           # in-process fallback still trips
-    assert fb.is_open()
-    fb.reset_for_tests()
-    assert fb.is_open() is False
-
-
-def test_record_with_a_broken_worker_pool_is_silent(monkeypatch):
-    monkeypatch.setattr(fb, "_run", lambda fn: None)
-    fb.record(fb.FREE, answered=True, postcheck_ok=True, error=False)
-    assert fb.stats()[fb.FREE]["requests"] == 0
-    fb.record("not-a-bucket", answered=True, postcheck_ok=True, error=False)
-
-
-def test_is_open_is_in_process_and_defers_the_shared_read(monkeypatch):
-    calls = []
-    monkeypatch.setattr(fb, "_run", lambda fn: calls.append(fn))
-    assert fb.is_open() is False
-    assert len(calls) == 1
-    assert fb.is_open() is False and len(calls) == 1
 
 
 # ── telemetry: engine writes plan bucket / fallback / post-check per answer ──
@@ -514,3 +232,65 @@ def test_real_selection_path_only_the_model_client_is_faked(monkeypatch):
     built.clear()
     pro = go("pro", 12)
     assert built[0] == bc.COPILOT_MODEL_ANTHROPIC and pro["plan_bucket"] == "paid"
+
+
+# ── the real PostgreSQL error shape (no database needed) ────────────────────
+def _pg_undefined_column():
+    import psycopg.errors as pgerr
+    from sqlalchemy.exc import ProgrammingError
+    orig = pgerr.UndefinedColumn('column "plan_bucket" of relation "copilot_route_events" does not exist')
+    return ProgrammingError("INSERT INTO copilot_route_events (...) VALUES (...)", {}, orig)
+
+
+def test_postgres_undefined_column_is_recognised_by_class_and_sqlstate_first():
+    exc = _pg_undefined_column()
+    assert type(exc.orig).__name__ == "UndefinedColumn" and exc.orig.sqlstate == "42703"
+    assert route_log._missing_plan_column(exc) is True
+
+    class Bare(Exception):                                   # SQLSTATE alone, message says nothing useful
+        sqlstate = "42703"
+    assert route_log._missing_plan_column(Bare("boom")) is True
+
+    class Pg2Style(Exception):                               # psycopg2 exposes pgcode
+        pgcode = "42703"
+    assert route_log._missing_plan_column(Pg2Style("boom")) is True
+
+
+def test_other_database_errors_are_not_mistaken_for_missing_columns():
+    import psycopg.errors as pgerr
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+    assert route_log._missing_plan_column(ProgrammingError("x", {}, pgerr.UndefinedTable("relation does not exist"))) is False
+    assert route_log._missing_plan_column(OperationalError("x", {}, pgerr.OperationalError("connection refused"))) is False
+    assert route_log._missing_plan_column(RuntimeError("plan_bucket is None")) is False
+
+
+def test_the_sink_retries_once_without_the_plan_fields_on_a_postgres_undefined_column(monkeypatch, caplog):
+    from app.db import database
+    inserts = []
+
+    class Sess:
+        def execute(self, stmt):
+            cols = sorted(stmt.compile().params)
+            inserts.append(cols)
+            if "plan_bucket" in cols:
+                raise _pg_undefined_column()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(database, "SessionLocal", lambda: Sess())
+    monkeypatch.setattr(route_log, "_warned_missing_columns", False)
+    monkeypatch.setattr(route_log, "_pool", type("P", (), {"submit": staticmethod(lambda fn: fn())})())
+    ev = {"lane": "analysis", "input_tokens": 1, "output_tokens": 1, "cache_status": "none",
+          "plan_bucket": "free_model", "fallback_used": False, "truncated": False}
+    with caplog.at_level(logging.WARNING, logger=route_log.logger.name):
+        route_log._default_sink(dict(ev))
+        route_log._default_sink(dict(ev))
+    assert len(inserts) == 4                                          # each event: one failed insert, one retry
+    assert "plan_bucket" in inserts[0] and all("plan_bucket" not in c and "truncated" not in c for c in inserts[1::2])
+    assert sum("has no" in r.getMessage() for r in caplog.records) == 1

@@ -346,6 +346,20 @@ def ai_plan_routing(db: Session = Depends(get_db)):
     return svc.copilot_plan_routing_block(db)
 
 
+@router.post("/ai/plan-routing/reset-brake")
+def reset_free_model_brake(body: ReasonBody, request: Request, admin: User = Depends(require_admin_console),
+                           db: Session = Depends(get_db)):
+    """Operator re-enable of the free-user model brake (clears the trip count, a cool-off or a permanent hold).
+    The free-model settings themselves are unchanged; audited."""
+    from app.services.copilot import free_brake
+    before = free_brake.state()
+    after = free_brake.operator_reset()
+    audit(db, admin, request, "ai.free_brake_reset", "free_model_brake", None, body.reason,
+          {"trips_before": before.get("trips"), "permanent_before": before.get("permanent"),
+           "reason_before": before.get("reason")})
+    return {"brake": after}
+
+
 @router.get("/ai/briefs")
 def ai_stock_briefs(db: Session = Depends(get_db)):
     """Nightly AI stock brief job: config, recent batch runs, cost, reject reasons."""

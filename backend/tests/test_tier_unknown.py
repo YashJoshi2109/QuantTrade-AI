@@ -11,6 +11,13 @@ from app.services.agentic import bedrock_client as bc
 from app.services.copilot import plan_routing as pr, router
 
 
+@pytest.fixture(autouse=True)
+def _fresh_warning_state():
+    ai_quota._warned.clear()
+    yield
+    ai_quota._warned.clear()
+
+
 @pytest.fixture
 def subscriber(monkeypatch):
     monkeypatch.setattr(ai_quota, "is_admin_user", lambda u: False)
@@ -124,3 +131,78 @@ def test_end_to_end_a_subscriber_whose_billing_lookup_raises(subscriber, monkeyp
     assert ai_guard.limits_for(ctx) == ai_guard.tier_limits("free")
     d = pr.decide("standard", user_tier=ctx.tier, user_id=ctx.user_id)
     assert d.bucket is None and d.candidates == router.tier_candidates("standard", user_tier="pro")
+
+
+# ── no user-facing text or API response can say "unknown" as a tier ──────────
+def _no_unknown(obj):
+    import json
+    blob = json.dumps(obj, default=str).lower()
+    assert "unknown" not in blob, blob[:200]
+
+
+def test_every_quota_message_names_free_not_unknown():
+    for reason in ai_guard._REASON_MESSAGES:
+        _no_unknown(ai_guard._user_error(reason, "unknown", 20).detail)
+
+
+def test_the_feature_quota_message_names_free_not_unknown():
+    ai_guard.set_store(ai_guard.MemoryStore())
+    try:
+        ctx = ai_guard.GuardContext(feature="nl_screener", user_id=5, tier="unknown")
+        ai_guard.admit_feature(ctx, "nl_screener", per_day=1, per_min=50)
+        with pytest.raises(ai_guard.AIQuotaError) as e:
+            ai_guard.admit_feature(ctx, "nl_screener", per_day=1, per_min=50)
+        assert "free tier" in e.value.detail
+        _no_unknown(e.value.detail)
+    finally:
+        ai_guard.set_store(None)
+
+
+def test_usage_endpoints_never_report_unknown(monkeypatch):
+    from types import SimpleNamespace
+    from app.api import copilot as copilot_api
+    monkeypatch.setattr(copilot_api, "resolve_tier", lambda db, u: "unknown")
+    monkeypatch.setattr("app.services.account_controls.get_controls", lambda db, uid: None)
+    out = copilot_api.copilot_usage(db=None, current_user=SimpleNamespace(id=9))
+    assert out["tier"] == "free" and out["is_pro"] is False
+    _no_unknown({k: v for k, v in out.items() if k not in ("paused_message",)})
+    monkeypatch.setattr(ai_quota, "resolve_tier", lambda db, u: "unknown")
+    mine = ai_quota.my_ai_usage(user=SimpleNamespace(id=9), db=None)
+    assert mine["tier"] == "free"
+    _no_unknown(mine)
+    ctx = ai_guard.GuardContext(feature="copilot", user_id=9, tier="unknown")
+    _no_unknown(ai_guard.usage_summary(9, ctx.tier))
+
+
+def test_the_source_has_no_other_tier_in_a_user_message():
+    """Grep-style: every f-string / format that puts a tier into text goes through effective_tier."""
+    import re
+    from pathlib import Path
+    src = (Path(ai_guard.__file__)).read_text()
+    for m in re.finditer(r"(?:f\"[^\"\\n]*\\{ctx\\.tier\\}[^\"\\n]*\")|(?:tier=ctx\\.tier)", src):
+        raise AssertionError(f"unfiltered tier in a message: {m.group(0)}")
+
+
+def test_the_warning_is_rate_limited_per_exception_class_with_a_suppressed_count(subscriber, monkeypatch, caplog):
+    from app.services import billing_service
+    clock = [1000.0]
+    monkeypatch.setattr(ai_quota.time, "monotonic", lambda: clock[0])
+    ai_quota._warned.clear()
+    raising = {"exc": TimeoutError("a")}
+
+    def boom(db, uid):
+        raise raising["exc"]
+    monkeypatch.setattr(billing_service, "is_premium", boom)
+    with caplog.at_level(logging.WARNING, logger=ai_quota.logger.name):
+        for _ in range(50):
+            assert ai_quota.resolve_tier(None, subscriber) == "unknown"
+            clock[0] += 0.5                                    # 25 seconds of failures
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+        raising["exc"] = ConnectionError("b")                  # another class: its own line
+        ai_quota.resolve_tier(None, subscriber)
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+        raising["exc"] = TimeoutError("a")
+        clock[0] += 61
+        ai_quota.resolve_tier(None, subscriber)
+    last = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING][-1]
+    assert "TimeoutError" in last and "49 similar lines suppressed" in last

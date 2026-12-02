@@ -767,13 +767,15 @@ def _free_model_note() -> tuple[Optional[str], Dict[str, Any]]:
     brake = free_brake.state()
     text = (f"Free users: {model} for {pct}% (fallback {pr.fallback_mode()})" if pct > 0
             else f"Free users: {model} configured, rollout 0% (not in use)")
-    if pct > 0 and brake["open"] and brake.get("permanent"):
-        text += f" · brake OFF until an operator re-enables it ({brake['reason']})"
-    elif pct > 0 and brake["open"]:
+    if pct > 0 and brake.get("available") is False:
+        text += " · brake state unavailable (free users stay on the normal chain until it can be read)"
+    elif pct > 0 and brake.get("permanent"):
+        text += f" · brake OFF until an operator resets it ({brake['reason']})"
+    elif pct > 0 and brake.get("cooling_off"):
         text += (f" · brake OPEN {max(1, round(brake['seconds_left'] / 60))} min left, stage {brake['stage']} "
                  f"({brake['reason']})")
     elif pct > 0:
-        text += " · brake armed" + ("" if brake.get("stage_known", True) else " (trip history unknown)")
+        text += " · brake armed"
     return text, {"model": model, "rollout_pct": pct, "fallback": pr.fallback_mode(), "brake": brake}
 
 

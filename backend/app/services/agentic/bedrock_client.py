@@ -574,6 +574,33 @@ def deep_max_tokens() -> int:
         return _caps()["max_tokens_sonnet"]
 
 
+FREE_MODEL_MAX_TOKENS_DEFAULT = 3072
+FREE_MODEL_MAX_TOKENS_RANGE = (512, 16384)
+_warned_free_cap = False
+
+
+def free_model_max_tokens() -> int:
+    """COPILOT_FREE_MODEL_MAX_TOKENS: the exact output cap (answer + thinking tokens) of the free-user model,
+    bounded to FREE_MODEL_MAX_TOKENS_RANGE.  Unset = the default; junk or out of range = the default with one
+    WARNING.  Only applies to COPILOT_FREE_MODEL; the live evaluation validates the value."""
+    global _warned_free_cap
+    raw = os.getenv("COPILOT_FREE_MODEL_MAX_TOKENS", "").strip()
+    if not raw:
+        return FREE_MODEL_MAX_TOKENS_DEFAULT
+    lo, hi = FREE_MODEL_MAX_TOKENS_RANGE
+    try:
+        v = int(raw)
+        if lo <= v <= hi:
+            return v
+    except ValueError:
+        pass
+    if not _warned_free_cap:
+        _warned_free_cap = True
+        logger.warning("COPILOT_FREE_MODEL_MAX_TOKENS=%r is not an integer in %d-%d; using %d",
+                       raw[:20], lo, hi, FREE_MODEL_MAX_TOKENS_DEFAULT)
+    return FREE_MODEL_MAX_TOKENS_DEFAULT
+
+
 def build_copilot_llm(candidate: LLMCandidate, max_tokens: int | None = None, deep: bool = False):
     """Guarded chat model for one chain entry.  No temperature is sent to
     Claude: Sonnet 5 rejects sampling parameters.  ``deep`` raises the output
@@ -583,12 +610,7 @@ def build_copilot_llm(candidate: LLMCandidate, max_tokens: int | None = None, de
     cap = thinking_max_tokens(candidate.model, cap)
     free = os.getenv("COPILOT_FREE_MODEL", "").strip()
     if free and candidate.model == free:
-        # The free-user model's output cap (answer + thinking tokens): a named setting; the live evaluation
-        # (scripts/eval_copilot_models.py, "Empty or truncated answers") is what validates the value.
-        try:
-            cap = max(cap, int(os.getenv("COPILOT_FREE_MODEL_MAX_TOKENS", "") or thinking_max_tokens(free, 0)))
-        except ValueError:
-            pass
+        cap = free_model_max_tokens()            # exact cap for the free model's answers (lowers as well as raises)
     mt = min(max_tokens or cap, cap)
     effort = copilot_effort(candidate.model, deep=deep)
     if candidate.provider == "bedrock":

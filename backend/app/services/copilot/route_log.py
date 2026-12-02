@@ -21,8 +21,16 @@ _warned_missing_columns = False
 
 
 def _missing_plan_column(exc: BaseException) -> bool:
+    """Is this "the plan columns do not exist (yet)"?  PostgreSQL first, by exception class / SQLSTATE 42703
+    (psycopg UndefinedColumn, wrapped by SQLAlchemy in ProgrammingError.orig); the message is only the fallback
+    (SQLite: "no such column" / "has no column named")."""
+    orig = getattr(exc, "orig", None) or exc
+    code = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if code == "42703" or type(orig).__name__ == "UndefinedColumn":
+        return True
     m = str(exc).lower()
-    return any(k in m for k in PLAN_FIELDS) and any(t in m for t in ("no such column", "does not exist", "undefined", "unknown column", "has no column"))
+    return any(k in m for k in PLAN_FIELDS) and any(
+        t in m for t in ("no such column", "does not exist", "undefined", "unknown column", "has no column"))
 
 
 def _default_sink(event: Dict[str, Any]) -> None:

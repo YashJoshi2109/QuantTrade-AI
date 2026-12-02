@@ -639,3 +639,14 @@ def test_copilot_probe_free_model_detail_and_brake(copilot_cfg, monkeypatch):
     monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "0")
     zero = asyncio.run(probe_copilot(ProbeContext()))
     assert "configured, rollout 0% (not in use)" in zero.detail
+
+
+def test_copilot_probe_says_when_the_brake_state_is_unavailable(copilot_cfg, monkeypatch):
+    from app.services.copilot import free_brake
+    monkeypatch.setenv("COPILOT_FREE_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", "25")
+    free_brake.reset_for_tests(readable=False)
+    r = asyncio.run(probe_copilot(ProbeContext()))
+    free_brake.reset_for_tests()
+    assert r.status == OK and "brake state unavailable" in r.detail
+    assert r.meta["free_model"]["brake"]["available"] is False

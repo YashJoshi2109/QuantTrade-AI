@@ -312,17 +312,43 @@ def test_deploy_wiring_has_every_new_variable():
         assert v in envs
 
 
-def test_free_model_output_cap_is_a_named_setting(monkeypatch):
+def _built_cap(monkeypatch, model):
     seen = {}
-    monkeypatch.setattr(bc, "_anthropic_llm", lambda model, mt, t, streaming=False, effort=None: seen.update(mt=mt) or object())
+    monkeypatch.setattr(bc, "_anthropic_llm", lambda m, mt, t, streaming=False, effort=None: seen.update(mt=mt) or object())
+    bc.build_copilot_llm(bc.LLMCandidate("anthropic", model))
+    return seen["mt"]
+
+
+def test_free_model_output_cap_is_an_exact_bounded_setting(monkeypatch, caplog):
+    import logging
     monkeypatch.setenv("COPILOT_FREE_MODEL", FREE)
-    bc.build_copilot_llm(bc.LLMCandidate("anthropic", FREE))
-    assert seen["mt"] == 3072                                     # default: the thinking headroom
+    monkeypatch.delenv("COPILOT_FREE_MODEL_MAX_TOKENS", raising=False)
+    assert _built_cap(monkeypatch, FREE) == bc.FREE_MODEL_MAX_TOKENS_DEFAULT == 3072
     monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "6000")
-    bc.build_copilot_llm(bc.LLMCandidate("anthropic", FREE))
-    assert seen["mt"] == 6000
-    bc.build_copilot_llm(bc.LLMCandidate("anthropic", "claude-sonnet-5"))
-    assert seen["mt"] < 6000                                      # only the free model
+    assert _built_cap(monkeypatch, FREE) == 6000                       # raises
+    monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "1024")
+    assert _built_cap(monkeypatch, FREE) == 1024                       # and lowers: exact, not a floor
+    assert _built_cap(monkeypatch, "claude-sonnet-5") != 1024          # only the free model
+    lo, hi = bc.FREE_MODEL_MAX_TOKENS_RANGE
+    monkeypatch.setattr(bc, "_warned_free_cap", False)
+    with caplog.at_level(logging.WARNING, logger=bc.logger.name):
+        for junk in ("abc", "0", str(lo - 1), str(hi + 1), "-5", "1e9", "12.5"):
+            monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", junk)
+            assert _built_cap(monkeypatch, FREE) == 3072, junk
+    assert sum("COPILOT_FREE_MODEL_MAX_TOKENS" in r.getMessage() for r in caplog.records) == 1
+    for ok in (str(lo), str(hi)):
+        monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", ok)
+        assert _built_cap(monkeypatch, FREE) == int(ok)
+
+
+def test_the_cap_setting_has_no_effect_with_the_feature_off(monkeypatch):
+    base = {m: _built_cap(monkeypatch, m) for m in ("claude-sonnet-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001",
+                                                    "claude-sonnet-5-5")}
+    monkeypatch.delenv("COPILOT_FREE_MODEL", raising=False)
+    monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "700")
+    assert {m: _built_cap(monkeypatch, m) for m in base} == base       # every existing model keeps its cap
+    monkeypatch.setenv("COPILOT_FREE_MODEL", "claude-haiku-4-5-20251001")
+    assert _built_cap(monkeypatch, "claude-sonnet-5") == base["claude-sonnet-5"]    # and with it on, only the free model moves
 
 
 def test_rollout_overflow_and_garbage_are_zero_with_one_warning(monkeypatch, caplog):
