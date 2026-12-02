@@ -25,6 +25,7 @@ from app.models.symbols_master import SymbolsMaster
 from app.models.symbol import Symbol as SymbolModel
 
 from app.services.swr_cache import SWRCache
+from app.logging_setup import exc_summary
 
 logger = logging.getLogger(__name__)
 
@@ -829,7 +830,7 @@ async def _fetch_fred_series(client: httpx.AsyncClient, name: str, series_id: st
         else:
             logger.warning("FRED %s returned HTTP %s", series_id, resp.status_code)
     except Exception as e:
-        logger.warning("FRED %s fetch failed: %s", series_id, e)
+        logger.warning("FRED %s fetch failed: %s", series_id, exc_summary(e))
 
     return EconomicIndicator(
         name=name, series_id=series_id, value="N/A", date="—"
@@ -867,7 +868,7 @@ async def _fetch_yahoo_indicator(client: httpx.AsyncClient, name: str, series_id
                         change_direction="up" if change > 0 else "down" if change < 0 else "flat",
                     )
     except Exception as e:
-        logger.warning("Yahoo %s fetch failed: %s", yf_sym, e)
+        logger.warning("Yahoo %s fetch failed: %s", yf_sym, exc_summary(e))
     return EconomicIndicator(name=name, series_id=yf_sym, value="N/A", date="—")
 
 
@@ -956,7 +957,7 @@ async def get_economic_calendar():
                         unit=unit,
                     ))
     except Exception as exc:
-        logger.warning("economic-calendar fetch error: %s", exc)
+        logger.warning("economic-calendar fetch error: %s", exc_summary(exc))
 
     # Filter out market holidays — they are not economic data releases
     events = [
@@ -1033,7 +1034,7 @@ async def get_economic_calendar_range(
                         unit=unit,
                     ))
     except Exception as exc:
-        logger.warning("economic-calendar range fetch error: %s", exc)
+        logger.warning("economic-calendar range fetch error: %s", exc_summary(exc))
 
     # Filter out market holidays — they are not economic data releases
     events = [
@@ -1115,7 +1116,7 @@ async def get_trade_policy(
                         url=art.get("webUrl"),
                     ))
         except Exception as exc:
-            logger.warning("Guardian trade-policy failed: %s", exc)
+            logger.warning("Guardian trade-policy failed: %s", exc_summary(exc))
 
         # ── GDELT fallback (only if Guardian returned nothing) ──
         if not policies:
@@ -1292,7 +1293,7 @@ async def _build_continent_news() -> ContinentNewsResponse:
             timeout=10,
         )
     except Exception as e:
-        logger.warning("continent-news ticker resolution skipped: %s", e)
+        logger.warning("continent-news ticker resolution skipped: %s", exc_summary(e))
         resolved_all = [[] for _ in articles]
     for a, resolved in zip(articles, resolved_all):
         merged: List[str] = []
@@ -1422,7 +1423,7 @@ async def _fetch_continent_news_guardian(
                     category=continent,
                 ))
     except Exception as exc:
-        logger.warning("Guardian fetch failed for %s: %s", continent, exc)
+        logger.warning("Guardian fetch failed for %s: %s", continent, exc_summary(exc))
 
     return ContinentNewsFeed(
         continent=continent,
@@ -1850,7 +1851,7 @@ async def get_polymarket_finance():
                         item.category = "trending"
                         trending.append(item)
         except Exception as exc:
-            logger.warning("Polymarket fetch failed: %s", exc)
+            logger.warning("Polymarket fetch failed: %s", exc_summary(exc))
 
     return PolymarketFinanceResponse(
         stocks=stocks[:_POLYMARKET_RETURN_LIMIT],
@@ -1924,7 +1925,7 @@ async def get_polymarket_stock_events(
                         else:
                             fallback.append(normalized)
         except Exception as exc:
-            logger.debug("polymarket-stock-events tag_slug=stocks: %s", exc)
+            logger.debug("polymarket-stock-events tag_slug=stocks: %s", exc_summary(exc))
 
     # Return matched events first, pad with top stock events as fallback
     results = matched[:6]
@@ -1981,7 +1982,7 @@ async def get_polymarket_events_browse(
                     )
                 )
         except Exception as exc:
-            logger.warning("polymarket-events-browse failed: %s", exc)
+            logger.warning("polymarket-events-browse failed: %s", exc_summary(exc))
 
     return PolymarketBrowseResponse(tiles=tiles)
 
@@ -2211,7 +2212,7 @@ async def get_acled_conflicts(
                             source="The Guardian",
                         ))
             except Exception as exc:
-                logger.warning("Guardian ACLED-fallback failed: %s", exc)
+                logger.warning("Guardian ACLED-fallback failed: %s", exc_summary(exc))
 
         # ── GDELT fallback (if Guardian also failed) ──
         if not events:
@@ -2351,7 +2352,7 @@ async def _fetch_commodity(client: httpx.AsyncClient, yf_sym: str, display_name:
                         direction=direction,
                     )
     except Exception as exc:
-        logger.debug("YF fetch failed for %s: %s", yf_sym, exc)
+        logger.debug("YF fetch failed for %s: %s", yf_sym, exc_summary(exc))
     return _commodity_placeholder(display_name, display_sym, quote_group)
 
 
@@ -2567,7 +2568,7 @@ def _fetch_ga4_realtime_count() -> Optional[int]:
         logger.warning("google-analytics-data not installed — pip install google-analytics-data")
         return None
     except Exception as exc:
-        logger.warning("GA4 real-time fetch error: %s", exc)
+        logger.warning("GA4 real-time fetch error: %s", exc_summary(exc))
         return None
 
 
@@ -2592,7 +2593,7 @@ async def _fetch_cloudflare_worker_count() -> Optional[int]:
             if isinstance(data, int):
                 return max(0, data)
     except Exception as exc:
-        logger.warning("Cloudflare live worker fetch error: %s", exc)
+        logger.warning("Cloudflare live worker fetch error: %s", exc_summary(exc))
     return None
 
 
@@ -2640,7 +2641,7 @@ async def _fetch_cloudflare_graphql_proxy_count() -> Optional[int]:
             if req is not None:
                 return max(0, int(req))
     except Exception as exc:
-        logger.warning("Cloudflare GraphQL live visitors error: %s", exc)
+        logger.warning("Cloudflare GraphQL live visitors error: %s", exc_summary(exc))
     return None
 
 

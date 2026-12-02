@@ -217,9 +217,9 @@ def test_open_0930_with_only_yesterdays_quotes_serves_the_previous_session():
     now = _et(2026, 12, 2, 9, 30, 5)                 # Wednesday, 5 s after the open
     snap = build_snapshot(UNIVERSE, _qs(0, 40, "2026-12-02T14:29:59+00:00", "2026-12-01T20:59:00+00:00"), now=now)
     assert snap.previous_session is True and snap.session_date.isoformat() == "2026-12-01"
-    assert snap.usable == 40 and not snap.partial
+    assert snap.usable == 40 and snap.partial, "yesterday's ranking is not complete for today"
     m = snap.meta()
-    assert m["previous_session"] is True and m["session_date"] == "2026-12-01"
+    assert m["partial"] is True and m["previous_session"] is True and m["session_date"] == "2026-12-01"
     assert len(snap.gainers(50)) > 0 and len(snap.losers(50)) > 0
 
 
@@ -433,6 +433,9 @@ def test_failed_passes_back_off_exponentially_and_force_cannot_bypass_it(monkeyp
 
     async def passes():
         await svc.get()
+        if svc._refresh_task is not None:      # the first request's own pass (the rebuild decides now)
+            await svc._refresh_task
+        svc._fail_streak, svc._backoff_until = 0, -1e9      # start the sequence from a clean state
         waits = []
         for n in range(6):
             clock["t"] += 2000                         # far beyond any backoff: only backoff can refuse

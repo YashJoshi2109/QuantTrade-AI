@@ -32,8 +32,8 @@ async def _amain() -> None:
     import logging
     import signal
 
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from app.logging_setup import configure_logging
+    configure_logging()      # LOG_LEVEL, the same format, quiet libraries and secret / email redaction
     log = logging.getLogger("news-worker")
 
     from concurrent.futures import ThreadPoolExecutor

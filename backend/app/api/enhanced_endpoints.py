@@ -29,6 +29,7 @@ from app.services.model_status import ml_model_promoted
 from app.services.stock_analysis_client import fetch_stock_prediction_payload
 from app.services.quote_cache import QuoteCacheService
 from app.config import settings
+from app.logging_setup import exc_summary
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +151,7 @@ def _live_quote(symbol: str, db: Session) -> Optional[dict]:
     try:
         q = _run_async(QuoteCacheService(db).get_quote, symbol)
     except Exception as e:  # provider/network failure: caller falls back
-        logger.info("live quote failed for %s: %s", symbol, e)
+        logger.info("live quote failed for %s: %s", symbol, exc_summary(e))
         return None
     if not q or q.get("unavailable") or not q.get("price") or float(q["price"]) <= 0:
         return None

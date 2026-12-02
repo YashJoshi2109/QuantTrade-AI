@@ -18,14 +18,29 @@ import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("copilot.trace")
-if not logger.handlers and not logging.getLogger().handlers:
-    # The API never calls logging.basicConfig; without a handler INFO traces
-    # would be dropped.  One stdout line per request -> CloudWatch / docker logs.
-    _h = logging.StreamHandler()
-    _h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
-    logger.addHandler(_h)
-    logger.setLevel(os.getenv("COPILOT_TRACE_LEVEL", "INFO"))
+
+
+def _install_trace_handler() -> None:
+    """One stdout line per request -> docker logs. The trace logger owns its handler (propagate=False)
+    whatever the root logger looks like, so COPILOT_TRACE_LEVEL and the format behave the same whether
+    this module is imported before or after app.logging_setup.configure_logging(); the redaction filter is
+    attached to that handler because the root handler never sees these records."""
+    from app.logging_setup import attach_redaction
+    if not any(getattr(h, "_qt_copilot_trace", False) for h in logger.handlers):
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        h._qt_copilot_trace = True       # type: ignore[attr-defined]
+        logger.addHandler(h)
+    for h in logger.handlers:
+        if getattr(h, "_qt_copilot_trace", False):
+            attach_redaction(h)
+    level = os.getenv("COPILOT_TRACE_LEVEL", "INFO").strip().upper()
+    lv = logging.getLevelName(level)
+    logger.setLevel(lv if isinstance(lv, int) else logging.INFO)
     logger.propagate = False
+
+
+_install_trace_handler()
 
 
 _CURRENT: "contextvars.ContextVar[Optional[Trace]]" = contextvars.ContextVar("copilot_trace", default=None)

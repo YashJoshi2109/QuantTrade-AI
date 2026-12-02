@@ -15,6 +15,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 import httpx
+from app.logging_setup import exc_summary
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +165,9 @@ async def fetch_nasdaq_ipo_calendar(today: Optional[date] = None, limit: int = 4
                         continue
                     groups.append(parse_nasdaq_ipo_calendar(r.json()))
                 except Exception as exc:  # noqa: BLE001 — one bad month must not drop the rest
-                    logger.info("Nasdaq IPO calendar %s failed: %s", key, exc)
+                    logger.info("Nasdaq IPO calendar %s failed: %s", key, exc_summary(exc))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Nasdaq IPO calendar fetch failed: %s", exc)
+        logger.warning("Nasdaq IPO calendar fetch failed: %s", exc_summary(exc))
 
     rows = merge_ipo_rows(groups, today, limit=max(limit, 40))
     if rows:
