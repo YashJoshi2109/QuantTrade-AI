@@ -13,6 +13,10 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# In-process cache of the application secret.
+_secrets_cache: dict = {"data": None, "expires": 0}
+_CACHE_TTL = 3600  # Re-fetch secrets every hour
+
 # Names that, once in os.environ, make boto3 use another AWS identity or
 # endpoint than the instance role. A stale AWS_BEARER_TOKEN_BEDROCK left in the
 # application secret broke every Bedrock call on 2026-12-02 ("Authentication
