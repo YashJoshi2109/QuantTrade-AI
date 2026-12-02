@@ -17,7 +17,6 @@ from app.services.community_bots import registry
 logger = logging.getLogger(__name__)
 
 TIMEZONE = "America/New_York"
-_loop: Optional[asyncio.AbstractEventLoop] = None
 _lock = threading.Lock()
 _hub = None
 

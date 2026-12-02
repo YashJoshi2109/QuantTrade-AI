@@ -77,7 +77,10 @@ def test_quote_without_market_time_uses_fetch_time_for_session():
     q = {"price": 10, "change_percent": 1.0}
     fresh = build_snapshot([("A", "A", "X")], {"A": q}, {"A": NOW - timedelta(minutes=5)}, now=NOW)
     old = build_snapshot([("A", "A", "X")], {"A": q}, {"A": NOW - timedelta(days=1)}, now=NOW)
-    assert fresh.usable == 1 and old.usable == 0
+    assert fresh.usable == 1 and fresh.session_date.isoformat() == "2026-12-02" and not fresh.previous_session
+    assert old.usable == 1 and old.previous_session and old.session_date.isoformat() == "2026-12-01"
+    older = build_snapshot([("A", "A", "X")], {"A": q}, {"A": NOW - timedelta(days=3)}, now=NOW)
+    assert older.usable == 0
 
 
 def test_payload_flags_partial_and_complete():
@@ -191,3 +194,265 @@ def test_partial_snapshot_never_overwrites_the_persisted_complete_one():
     svc._persisted_mono = -1e9
     asyncio.run(svc._persist(partial, {}, {}))
     assert store.d[ms.PERSIST_KEY] is before
+
+
+# ── the open of the day: never an almost empty ranking ─────────────────────
+
+def _et(y, m, d, hh, mm, ss=0):
+    from zoneinfo import ZoneInfo
+    return datetime(y, m, d, hh, mm, ss, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
+def _qs(n_today, n_prev, today_iso, prev_iso, total=40):
+    out = {}
+    for i in range(total):
+        if i < n_today:
+            out[f"S{i:02d}"] = _q(i, today_iso)
+        elif i < n_today + n_prev:
+            out[f"S{i:02d}"] = _q(i, prev_iso)
+    return out
+
+
+def test_open_0930_with_only_yesterdays_quotes_serves_the_previous_session():
+    now = _et(2026, 12, 2, 9, 30, 5)                 # Wednesday, 5 s after the open
+    snap = build_snapshot(UNIVERSE, _qs(0, 40, "2026-12-02T14:29:59+00:00", "2026-12-01T20:59:00+00:00"), now=now)
+    assert snap.previous_session is True and snap.session_date.isoformat() == "2026-12-01"
+    assert snap.usable == 40 and not snap.partial
+    m = snap.meta()
+    assert m["previous_session"] is True and m["session_date"] == "2026-12-01"
+    assert len(snap.gainers(50)) > 0 and len(snap.losers(50)) > 0
+
+
+def test_0945_with_60_percent_of_today_ranks_today_and_says_partial():
+    now = _et(2026, 12, 2, 9, 45)
+    snap = build_snapshot(UNIVERSE, _qs(24, 16, "2026-12-02T14:40:00+00:00", "2026-12-01T20:59:00+00:00"), now=now)
+    assert snap.previous_session is False and snap.session_date.isoformat() == "2026-12-02"
+    assert snap.usable == 24 and snap.partial and snap.stale_session == 16
+    assert not ({"S30", "S35"} & {r.symbol for r in snap.rows}), "yesterday's rows are not mixed in"
+
+
+def test_0945_with_30_percent_of_today_keeps_the_previous_session():
+    now = _et(2026, 12, 2, 9, 45)
+    quotes = _qs(12, 0, "2026-12-02T14:40:00+00:00", "x")
+    quotes.update({f"S{i:02d}": _q(i, "2026-12-01T20:59:00+00:00") for i in range(12, 30)})
+    snap = build_snapshot(UNIVERSE, quotes, now=now)
+    assert snap.previous_session and snap.usable == 18          # only yesterday's, as it was
+
+
+def test_monday_premarket_describes_friday_and_is_not_labelled_previous():
+    now = _et(2026, 11, 30, 8, 0)                    # Monday 08:00 ET, pre-market
+    snap = build_snapshot(UNIVERSE, _qs(0, 40, "x", "2026-11-27T18:00:00+00:00"), now=now)
+    assert snap.session_date.isoformat() == "2026-11-27" and snap.previous_session is False and snap.usable == 40
+
+
+def test_holiday_describes_the_last_trading_day():
+    now = _et(2026, 11, 26, 11, 0)                   # Thanksgiving
+    snap = build_snapshot(UNIVERSE, _qs(0, 40, "x", "2026-11-25T21:00:00+00:00"), now=now)
+    assert snap.session_date.isoformat() == "2026-11-25" and snap.previous_session is False and snap.usable == 40
+
+
+def test_requests_do_not_wait_on_a_refresh_when_a_snapshot_exists():
+    now = datetime.now(timezone.utc)
+    rows = [(f"S{i:02d}", _q(i, now.isoformat()), now - timedelta(hours=2)) for i in range(5)]   # < 12 rows
+    started = []
+
+    async def slow(symbols):
+        started.append(1)
+        await asyncio.sleep(5)
+        return {}
+    svc = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=slow, ttl_fn=lambda: 60,
+                                rebuild_every=0.0, store=MemStore())
+
+    async def run():
+        await svc.get()                       # first call: 5 usable rows, nothing to wait for but the DB read
+        t0 = asyncio.get_running_loop().time()
+        snap = await svc.get(force_refresh=True)
+        return snap, asyncio.get_running_loop().time() - t0
+    snap, took = asyncio.run(run())
+    assert took < 1.0 and snap.usable == 5
+
+
+def test_snapshot_is_rebuilt_after_every_chunk():
+    now = datetime.now(timezone.utc)
+    rows = [(f"S{i:02d}", _q(i, now.isoformat()), now - timedelta(hours=1)) for i in range(40)]
+    seen = []
+
+    async def fetch(symbols):
+        return {s: {**_q(int(s[1:]), now.isoformat(), 5.0), "symbol": s} for s in symbols}
+    svc = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=fetch, ttl_fn=lambda: 60,
+                                rebuild_every=999, refresh_chunk=10, refresh_concurrency=1, store=MemStore())
+    orig = svc._rebuild
+
+    async def counting():
+        out = await orig()
+        seen.append(out.newest_quote_at)
+        return out
+    svc._rebuild = counting
+
+    async def run():
+        await svc.get()
+        svc._built_mono = 0
+        await svc._maybe_schedule_refresh(force=True)
+    asyncio.run(run())
+    assert len(seen) >= 1 + 4 + 1
+
+
+def test_dead_symbols_are_excluded_from_the_denominator():
+    now = NOW
+    quotes = {f"S{i:02d}": _q(i) for i in range(30)}
+    old = (now - timedelta(days=20)).isoformat()
+    quotes.update({f"S{i:02d}": {**_q(i), "market_time": old} for i in range(30, 38)})   # 8 dead
+    snap = build_snapshot(UNIVERSE, quotes, now=now)
+    assert snap.dead_symbols == 8 and snap.usable == 30
+    assert snap.coverage == round(30 / 32, 4) and snap.partial is False      # 93.75% of the live universe (75% of all 40 would be partial)
+    assert snap.meta()["excluded_symbols"] == 8
+
+
+def test_persist_is_off_the_request_path_and_only_marked_when_it_succeeded():
+    class FailingStore(MemStore):
+        async def set_strict(self, k, v, ttl=60):
+            return False
+    store = FailingStore()
+    now = datetime.now(timezone.utc)
+    rows = [(f"S{i:02d}", _q(i, now.isoformat()), now) for i in range(40)]
+    svc = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=lambda s: {},
+                                ttl_fn=lambda: 3600, store=store)
+
+    async def run():
+        snap = await svc.get()
+        await svc._persist_task
+        return snap
+    snap = asyncio.run(run())
+    assert not snap.partial and svc._persisted_mono < 0, "a failed write is not recorded as persisted"
+
+
+def test_two_first_requests_do_not_let_the_restored_copy_overwrite_a_rebuild():
+    store = MemStore()
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(minutes=1)
+    store.d[ms.PERSIST_KEY] = {"v": 1, "built_at": old.isoformat(), "universe_size": 40, "rows": [
+        [f"S{i:02d}", {"price": 1.0, "change_percent": 1.0, "market_time": now.isoformat()}, now.isoformat()]
+        for i in range(40)]}
+    rows = [(f"S{i:02d}", _q(i, now.isoformat()), now) for i in range(40)]
+    svc = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=lambda s: {},
+                                ttl_fn=lambda: 3600, store=store, rebuild_every=0.0)
+
+    async def run():
+        a, b = await asyncio.gather(svc.get(), svc.get())
+        await asyncio.sleep(0.2)
+        return svc._snapshot
+    snap = asyncio.run(run())
+    assert snap.restored is False, "the rebuilt snapshot must win over the restored one"
+
+
+# ── outage: bounded fan-out and backoff ────────────────────────────────────
+
+class _Counting:
+    """Stands in for the providers: counts batch and per-symbol calls and their concurrency."""
+
+    def __init__(self, monkeypatch, batch_fails=True):
+        from app.services import public_client as pc, quote_cache as qc
+        self.batch_calls = 0
+        self.chain_calls = 0
+        self.running = 0
+        self.max_running = 0
+        outer = self
+
+        async def get_quotes(self_, symbols):
+            outer.batch_calls += 1
+            if batch_fails:
+                raise RuntimeError("Public.com down")
+            return {}
+        monkeypatch.setattr(pc.PublicClient, "get_quotes", get_quotes)
+
+        async def fetch_quote(self_, symbol):
+            outer.chain_calls += 1
+            outer.running += 1
+            outer.max_running = max(outer.max_running, outer.running)
+            await asyncio.sleep(0.01)
+            outer.running -= 1
+            return None
+        monkeypatch.setattr(qc.QuoteCacheService, "_fetch_quote", fetch_quote)
+
+        async def tv(symbols):
+            return {}
+        import app.services.tradingview_fetcher as tvf
+        monkeypatch.setattr(tvf.TradingViewFetcher, "get_quotes_bulk", staticmethod(tv))
+
+
+def _big_universe(n=700):
+    return [(f"X{i:03d}", f"X{i}", "Tech") for i in range(n)]
+
+
+def test_outage_bounds_the_per_symbol_fan_out(monkeypatch):
+    c = _Counting(monkeypatch)
+    uni = _big_universe()
+    now = datetime.now(timezone.utc)
+    rows = [(s, {"price": 10.0, "change_percent": 1.0, "market_time": now.isoformat()}, now - timedelta(hours=3))
+            for s, _, _ in uni]
+    svc = MarketSnapshotService(uni, session_factory=_factory(rows), ttl_fn=lambda: 60, store=MemStore(),
+                                refresh_chunk=100, refresh_concurrency=2)
+
+    async def run():
+        await svc.get()
+        await svc._maybe_schedule_refresh(force=True)
+    asyncio.run(run())
+    assert c.batch_calls <= 2, "after the first failures the batch provider is not asked again this pass"
+    assert c.chain_calls <= ms.FALLBACK_STALEST_LIMIT, "fallback limited to the stalest symbols"
+    assert c.max_running <= ms.FALLBACK_CONCURRENCY
+
+
+def test_fallback_concurrency_is_bounded_process_wide(monkeypatch):
+    c = _Counting(monkeypatch, batch_fails=False)      # batch answers nothing: every symbol is "missing"
+    uni = _big_universe(120)
+
+    async def run():
+        svc = MarketSnapshotService(uni, session_factory=_factory([]), ttl_fn=lambda: 60, store=MemStore())
+        # two chunks at once, both with gaps, outside an outage
+        svc._pass.batch_failed = False
+
+        async def chunk(syms):
+            monkeypatch.setattr("app.services.market_snapshot.FALLBACK_STALEST_LIMIT", 10_000)
+            return await svc._fetch_default(syms)
+        await asyncio.gather(chunk([s for s, _, _ in uni[:60]]), chunk([s for s, _, _ in uni[60:]]))
+    asyncio.run(run())
+    assert c.max_running <= ms.FALLBACK_CONCURRENCY
+
+
+def test_failed_passes_back_off_exponentially_and_force_cannot_bypass_it(monkeypatch):
+    c = _Counting(monkeypatch)
+    clock = {"t": 1000.0}
+    uni = _big_universe(50)
+    now = datetime.now(timezone.utc)
+    rows = [(s, {"price": 10.0, "change_percent": 1.0, "market_time": now.isoformat()}, now - timedelta(hours=3))
+            for s, _, _ in uni]
+    svc = MarketSnapshotService(uni, session_factory=_factory(rows), ttl_fn=lambda: 60, store=MemStore(),
+                                rebuild_every=0.0, clock=lambda: clock["t"])
+
+    async def passes():
+        await svc.get()
+        waits = []
+        for n in range(6):
+            clock["t"] += 2000                         # far beyond any backoff: only backoff can refuse
+            before = clock["t"]
+            task = svc._maybe_schedule_refresh(force=True)
+            assert task is not None, f"pass {n} should start"
+            await task
+            waits.append(svc._backoff_until - clock["t"])
+            # inside the backoff window nothing starts, forced or not
+            clock["t"] += waits[-1] - 1
+            assert svc._maybe_schedule_refresh(force=True) is None
+            assert svc._maybe_schedule_refresh() is None
+        return waits
+    waits = asyncio.run(passes())
+    assert [round(w) for w in waits] == [60, 120, 240, 480, 900, 900]
+
+
+def test_a_good_pass_resets_the_backoff():
+    svc = MarketSnapshotService(UNIVERSE, session_factory=_factory([]), fetch_quotes=lambda s: {}, store=MemStore(),
+                                clock=lambda: 50.0)
+    svc._note_pass_result(100, 0)
+    svc._note_pass_result(100, 5)
+    assert svc._fail_streak == 2
+    svc._note_pass_result(100, 90)
+    assert svc._fail_streak == 0 and svc._backoff_until < 0

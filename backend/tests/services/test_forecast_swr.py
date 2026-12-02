@@ -34,6 +34,9 @@ def env(monkeypatch):
     monkeypatch.setattr(api.cache_service, "set", fake_set)
     api._jobs.clear()
     api._warm_fail.clear()
+    api._neg.clear()
+    api._warm_spend.clear()
+    api._gates.clear()
     api._last_failure.clear()
     calls = []
     gate = threading.Event()
@@ -306,15 +309,18 @@ def test_expiry_is_staggered_across_the_popular_tickers():
     assert max(ttls) - min(ttls) > 300
 
 
-async def test_job_queue_is_bounded(env):
+async def test_job_queue_is_bounded_and_popular_tickers_keep_their_room(env):
     store, calls, gate, mp = env
     gate.clear()
-    for i in range(api._MAX_ACTIVE_JOBS):
-        api._ensure_job(f"T{i}", "interactive")
+    for i in range(api._MAX_OTHER_JOBS):
+        api._ensure_job(f"ZZ{i}", "interactive")
     with pytest.raises(api.ForecastBusy):
-        api._ensure_job("EXTRA", "interactive")
+        api._ensure_job("ZZEXTRA", "interactive")      # a fifth unknown/unpopular ticker is refused
+    api._ensure_job("AAPL", "interactive")              # a popular one still gets in
+    api._ensure_job("MSFT", "warm")
+    assert len(api.active_jobs()) == api._MAX_OTHER_JOBS + 2
     gate.set()
-    await asyncio.gather(*[j.task for j in api.active_jobs()])
+    await asyncio.gather(*[j.task for j in api.active_jobs()], return_exceptions=True)
 
 
 # ── summary and probe ────────────────────────────────────────────────────
@@ -371,3 +377,218 @@ async def test_probe_counts_fresh_stale_pending_and_last_failure(env, monkeypatc
     res2 = await sp.probe_forecast(ctx)
     assert res2.status == sp.DOWN
     warmup.reset()
+
+
+# ── I3: unknown tickers, negative cache, admin-only refresh, no-store ──────
+
+def _app():
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/v1")
+    return app
+
+
+async def test_unknown_ticker_is_refused_without_a_download_and_remembered(env):
+    store, calls, gate, mp = env
+    lookups = []
+    mp.setattr(api, "_known_ticker", lambda t: lookups.append(t) or False)
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
+        r1 = await c.get("/api/v1/forecast/ZZZZ")
+        r2 = await c.get("/api/v1/forecast/ZZZZ")
+    assert r1.status_code == 404 and r2.status_code == 404
+    assert calls == [] and lookups == ["ZZZZ"], "no fit, and the second refusal needs no lookup"
+    assert api._neg["ZZZZ"][0] - time.monotonic() > api._NEG_UNKNOWN_S - 5
+    assert api._NEG_UNKNOWN_S == 600
+    assert r1.headers["cache-control"] == "no-store"
+
+
+async def test_failures_and_short_history_are_not_retried_on_every_poll(env):
+    store, calls, gate, mp = env
+
+    def fail(t, evaluation, state=None, deadline=None, sink=None):
+        calls.append(t)
+        if t == "NEWIPO":
+            raise ValueError("needs at least 500 closes")
+        raise RuntimeError("yahoo down")
+    mp.setattr(api, "_compute", fail)
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
+        for _ in range(3):
+            assert (await c.get("/api/v1/forecast/NEWIPO")).status_code == 422
+        for _ in range(3):
+            assert (await c.get("/api/v1/forecast/QQQQ")).status_code == 503
+    assert calls == ["NEWIPO", "QQQQ"], "one attempt each, then the negative cache answers"
+    assert 600 <= api._NEG_FAILURE_S <= 900
+
+
+async def test_a_cached_forecast_is_served_even_while_the_ticker_is_negative_cached(env):
+    store, calls, gate, mp = env
+    api._neg_put("AAPL", 503, "x", 600)
+    store[api._forecast_key("AAPL")] = _fc("AAPL")
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
+        assert (await c.get("/api/v1/forecast/AAPL")).status_code == 200
+
+
+async def test_refresh_is_for_admins_only(env):
+    store, calls, gate, mp = env
+    store[api._forecast_key("AAPL")] = _fc("AAPL", "2026-12-01")
+    mp.setattr(api, "_is_admin_request", lambda request: False)
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
+        r = await c.get("/api/v1/forecast/AAPL", params={"refresh": "true"})
+        assert r.status_code == 200 and r.json()["as_of"] == "2026-12-01" and calls == []
+        mp.setattr(api, "_is_admin_request", lambda request: True)
+        r = await c.get("/api/v1/forecast/AAPL", params={"refresh": "true"})
+    assert r.status_code == 200 and r.json()["as_of"] == "2026-12-02" and calls == ["AAPL"]
+
+
+async def test_pending_and_stale_responses_are_no_store(env):
+    store, calls, gate, mp = env
+    mp.setattr(api, "INTERACTIVE_WAIT_S", 0.2)
+    gate.clear()
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
+        r = await c.get("/api/v1/forecast/TSLA")
+        assert r.status_code == 202 and r.headers["cache-control"] == "no-store"
+        store[api._last_key("AAPL")] = _fc("AAPL")
+        r2 = await c.get("/api/v1/forecast/AAPL")
+        assert r2.json()["stale"] is True and r2.headers["cache-control"] == "no-store"
+        gate.set()
+        await asyncio.gather(*[j.task for j in api.active_jobs()], return_exceptions=True)
+
+
+async def test_timeout_message_matches_behaviour(env):
+    store, calls, gate, mp = env
+
+    def slow(t, evaluation, state=None, deadline=None, sink=None):
+        raise api.FitTimeout("budget")
+    mp.setattr(api, "_compute", slow)
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
+        r = await c.get("/api/v1/forecast/IWM")
+    assert r.status_code == 504 and "retried in the background" not in r.json()["detail"]
+
+
+async def test_partial_evaluation_does_not_replace_a_better_last_good(env):
+    store, calls, gate, mp = env
+    good = {**_fc("AAPL", "2026-11-30"), "backtest": {"budget_hit": False}}
+    store[api._last_key("AAPL")] = good
+
+    def partial(t, evaluation, state=None, deadline=None, sink=None):
+        return {**_fc(t, "2026-12-02"), "backtest": {"budget_hit": True}}
+    mp.setattr(api, "_compute", partial)
+    out = await api._get_or_compute("AAPL", wait_s=5, priority="warm")
+    assert out["backtest"]["budget_hit"] is True
+    assert store[api._forecast_key("AAPL")]["as_of"] == "2026-12-02", "today's partial forecast is still served"
+    assert store[api._last_key("AAPL")] is good, "but it does not replace the complete one"
+
+
+def test_after_evaluation_check_uses_the_remaining_budget(monkeypatch):
+    import numpy as np
+    import pandas as pd
+
+    idx = pd.bdate_range("2021-01-01", periods=1300)
+    monkeypatch.setattr(api, "_load_closes", lambda t: pd.Series(100 + np.arange(1300) * 0.01, index=idx))
+    monkeypatch.setattr(api, "forecast_history_problem", lambda t, c: None)
+    monkeypatch.setattr(api, "_load_exog", lambda t: None)
+    monkeypatch.setattr(api, "_load_earnings", lambda t: None)
+    monkeypatch.setattr(api, "annotate_forecast", lambda o: o)
+    kept = []
+
+    def fake_forecast(close, **kw):
+        kw["on_evaluation"]({"version": 1})
+        return {"_state": None}
+    monkeypatch.setattr(api, "forecast", fake_forecast)
+    api._compute_unlimited("AAPL", None, None, deadline=time.monotonic() + 100, sink=kept.append)   # fine
+    assert kept == [{"version": 1}]
+    with pytest.raises(api.FitTimeout, match="final fit"):
+        api._compute_unlimited("AAPL", {"version": api.EVAL_VERSION}, None, deadline=time.monotonic() + 1)
+
+
+# ── I4: priority gate, load gate, hourly cap ───────────────────────────────
+
+async def test_gate_interactive_goes_first_and_one_warm_at_a_time():
+    g = api._Gate(slots=2)
+    loop = asyncio.get_running_loop()
+
+    def w(p):
+        return api._Waiter(priority=p, fut=loop.create_future())
+    a, b = w("interactive"), w("interactive")
+    await g.acquire(a)
+    await g.acquire(b)                                   # both slots taken
+    w1, c, w2 = w("warm"), w("interactive"), w("warm")
+    tasks = [asyncio.create_task(g.acquire(x)) for x in (w1, c, w2)]
+    await asyncio.sleep(0.05)
+    assert not any(x.fut.done() for x in (w1, c, w2))
+    g.release("interactive")                             # one slot frees: the later interactive jumps the queued warm
+    await asyncio.sleep(0.05)
+    assert c.fut.done() and not w1.fut.done()
+    g.release("interactive")                             # next free slot: the first warm
+    await asyncio.sleep(0.05)
+    assert w1.fut.done() and not w2.fut.done()
+    g.release("interactive")                             # c done: a slot is free but a warm fit is running
+    await asyncio.sleep(0.05)
+    assert not w2.fut.done(), "never two warm fits at once"
+    g.release("warm")
+    await asyncio.sleep(0.05)
+    assert w2.fut.done()
+    await asyncio.gather(*tasks)
+
+
+async def test_warm_waiter_is_promoted_when_a_user_asks():
+    g = api._Gate(slots=1)
+    loop = asyncio.get_running_loop()
+    busy = api._Waiter("interactive", loop.create_future())
+    await g.acquire(busy)
+    w1, w2 = api._Waiter("warm", loop.create_future()), api._Waiter("warm", loop.create_future())
+    t = [asyncio.create_task(g.acquire(x)) for x in (w1, w2)]
+    await asyncio.sleep(0.02)
+    g.promote(w2)
+    g.release("interactive")
+    await asyncio.sleep(0.05)
+    assert w2.fut.done() and not w1.fut.done()
+    g.release(w2.held)
+    await asyncio.sleep(0.05)
+    assert w1.fut.done()
+    await asyncio.gather(*t)
+
+
+async def test_warm_pass_is_skipped_when_the_host_is_busy(env):
+    store, calls, gate, mp = env
+
+    async def busy():
+        return False, "process CPU 1.90 cores"
+    mp.setattr(api, "_warm_load_ok", busy)
+    assert await api.warm_forecasts(("AAPL", "MSFT"), pause=0) == 0 and calls == []
+    # start-up warm-up is not gated
+    assert await api.warm_forecasts(("AAPL",), pause=0, gated=False) == 1
+
+
+async def test_load_check_reads_loop_lag_and_cpu(monkeypatch):
+    monkeypatch.setattr(api, "WARM_MAX_PROCESS_CPU", -1.0)
+    ok, why = await api._warm_load_ok(0.05)
+    assert not ok and "CPU" in why
+    monkeypatch.setattr(api, "WARM_MAX_PROCESS_CPU", 100.0)
+    monkeypatch.setattr(api, "WARM_MAX_LOOP_LAG_MS", -1.0)
+    ok, why = await api._warm_load_ok(0.05)
+    assert not ok and "lag" in why
+    monkeypatch.setattr(api, "WARM_MAX_LOOP_LAG_MS", 10_000.0)
+    assert (await api._warm_load_ok(0.05))[0] is True
+
+
+async def test_warm_fits_are_capped_per_hour(env):
+    store, calls, gate, mp = env
+    async def fine():
+        return True, ""
+    mp.setattr(api, "_warm_load_ok", fine)
+    assert api.WARM_HOURLY_BUDGET_S == 900
+    api._warm_spend.append((time.monotonic() - 100, 900.0))
+    assert await api.warm_forecasts(("AAPL", "MSFT"), pause=0) == 0 and calls == []
+    api._warm_spend[:] = [(time.monotonic() - 3700, 900.0)]      # spent more than an hour ago
+    assert await api.warm_forecasts(("AAPL",), pause=0) == 1
+    assert sum(sec for _, sec in api._warm_spend) < 900          # the old entry expired; the new fit counted
+
+
+async def test_copilot_forecast_reads_last_good_and_starts_no_job(env):
+    store, calls, gate, mp = env
+    from app.services.copilot.sources import LiveSources
+    src = LiveSources()
+    assert await src.forecast("AAPL") is None
+    store[api._last_key("AAPL")] = {**_fc("AAPL"), "horizons": []}
+    await src.forecast("AAPL")      # reads the last-good copy (no exception, no job)
+    assert api.active_jobs() == [] and calls == []

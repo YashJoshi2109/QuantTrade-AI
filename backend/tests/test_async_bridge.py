@@ -72,7 +72,7 @@ def fake_sdk(monkeypatch):
 @pytest.fixture(autouse=True)
 def _bridge_clean():
     yield
-    async_bridge.shutdown()
+    async_bridge.reset_for_tests()
 
 
 class _ServerLoop:
@@ -201,7 +201,11 @@ def test_shutdown_runs_closers_and_closes_loop_and_clients(fake_sdk):
     async_bridge.shutdown()
     assert FakeAsyncClient.created[0].closed
     assert loop.is_closed()
-    # and a later job gets a fresh loop and a fresh client
+    # after shutdown new work is refused instead of silently starting another loop
+    with pytest.raises(RuntimeError, match="shut down"):
+        async_bridge.run_async(pc.public_client.get_quotes(["AAPL"]))
+    async_bridge.reopen()
+    # and (tests only) a later job gets a fresh loop and a fresh client
     out = async_bridge.run_async(pc.public_client.get_quotes(["AAPL"]))
     assert "AAPL" in out
     assert len(FakeAsyncClient.created) == 2
@@ -244,3 +248,104 @@ def test_cache_service_uses_a_redis_client_per_loop():
         return await svc.get("k")
     assert async_bridge.run_async(job()) == {"a": 1}
     assert len(made) == 2
+
+
+def test_default_timeout_is_below_the_scheduler_lock_ttl():
+    from app.services import scheduler_guard
+    assert async_bridge.DEFAULT_JOB_TIMEOUT_S == scheduler_guard.DEFAULT_JOB_TTL_MS / 1000 - 60
+
+
+def test_timeout_while_the_job_is_stuck_in_a_thread(monkeypatch):
+    """Cancelling cannot interrupt a thread: the helper still returns (with TimeoutError) after the
+    grace period, the loop stays usable, and the thread is left to finish on its own."""
+    monkeypatch.setattr(async_bridge, "CANCEL_GRACE_S", 0.3)
+    release = threading.Event()
+    state = {"thread_done": False, "cancelled": False}
+
+    def blocking():
+        release.wait(10)
+        state["thread_done"] = True
+
+    async def stuck():
+        try:
+            await asyncio.to_thread(blocking)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async_bridge.run_async(stuck(), timeout=0.3)
+    assert time.monotonic() - t0 < 3
+    assert state["cancelled"] is True and state["thread_done"] is False   # thread still running
+    async def ok():
+        return "still serving"
+    assert async_bridge.run_async(ok()) == "still serving"
+    release.set()
+    for _ in range(50):
+        if state["thread_done"]:
+            break
+        time.sleep(0.05)
+    assert state["thread_done"]
+
+
+def test_background_loop_has_a_16_thread_executor_and_reports_lag():
+    async def probe():
+        loop = asyncio.get_running_loop()
+        ex = loop._default_executor
+        return ex._max_workers, type(loop).__name__
+    workers, _ = async_bridge.run_async(probe())
+    assert workers == async_bridge.EXECUTOR_THREADS == 16
+    # a job that blocks the loop is visible in the lag figure
+    async def block():
+        time.sleep(0.6)
+    async_bridge.run_async(block())
+    time.sleep(0.5)
+    lag = async_bridge.loop_lag()
+    assert lag["running"] and lag["max_s"] >= 0.3
+
+
+def test_lag_over_one_second_is_logged_once_per_minute(caplog, monkeypatch):
+    caplog.set_level("WARNING")
+    async def block():
+        time.sleep(1.4)
+    async_bridge.run_async(block())
+    time.sleep(0.6)
+    async_bridge.run_async(block())
+    time.sleep(0.6)
+    assert sum("background loop was blocked" in r.message for r in caplog.records) == 1
+
+
+def test_bridge_works_under_uvloop():
+    uvloop = pytest.importorskip("uvloop")
+    async_bridge.reset_for_tests()
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+    try:
+        async def kind():
+            return type(asyncio.get_running_loop()).__module__
+
+        assert "uvloop" in async_bridge.run_async(kind())
+
+        async def work():
+            await asyncio.sleep(0.01)
+            return await asyncio.to_thread(lambda: 7)
+        assert async_bridge.run_async(work()) == 7
+        with pytest.raises(TimeoutError):
+            async def hang():
+                await asyncio.sleep(3600)
+            async_bridge.run_async(hang(), timeout=0.2)
+    finally:
+        asyncio.set_event_loop_policy(None)
+        async_bridge.reset_for_tests()
+
+
+def test_status_page_api_line_shows_the_jobs_loop_lag():
+    from app.services import system_probes as sp
+
+    async def ok():
+        return 1
+    async_bridge.run_async(ok())
+    time.sleep(0.4)
+    ctx = sp.ProbeContext(meter={}, daily={}, now=lambda: time.time(), redis=None)
+    res = asyncio.run(sp.probe_api(ctx))
+    assert "jobs loop lag" in res.detail and "background_loop_lag_ms" in res.meta

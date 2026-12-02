@@ -45,3 +45,15 @@ def _isolate_fmp_guard():
     yield
     fmp_guard.guard.reset()
     fmp_guard.guard.set_store(None)
+
+
+@pytest.fixture(autouse=True)
+def _async_bridge_reopen():
+    """An app lifespan shutdown inside one test closes the background-jobs bridge for good;
+    later tests need it again."""
+    yield
+    try:
+        from app.services import async_bridge
+    except Exception:  # pragma: no cover
+        return
+    async_bridge.reopen()

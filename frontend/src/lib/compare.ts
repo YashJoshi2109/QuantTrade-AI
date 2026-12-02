@@ -112,12 +112,12 @@ export async function loadSnapshot(symbol: string): Promise<CompareSnapshot> {
   }
 }
 
-export async function loadForecast(symbol: string): Promise<ForecastSummary | null> {
+export async function loadForecast(symbol: string, signal?: AbortSignal): Promise<ForecastSummary | null> {
   type Fc = { horizons?: { h: number; exp_return_pct?: number; prob_up?: number; reliability?: string }[] }
   let d: Fc | null = null
   try {
     // 202 pending is polled by the shared helper; still pending after that means no value yet
-    const out = await fetchForecastJson<Fc>(apiUrl(`/api/v1/forecast/${encodeURIComponent(symbol)}`).toString())
+    const out = await fetchForecastJson<Fc>(apiUrl(`/api/v1/forecast/${encodeURIComponent(symbol)}`).toString(), { signal })
     d = out.status === 'ready' ? out.data : null
   } catch {
     d = null

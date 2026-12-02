@@ -575,8 +575,8 @@ def no_sleep(monkeypatch):
     monkeypatch.setattr(sb.asyncio, "sleep", instant)
 
 
-def _snapshot(db, sym, fetched_ago_h=2.0, price=234.56):
-    now = datetime.now(timezone.utc)
+def _snapshot(db, sym, fetched_ago_h=2.0, price=234.56, now=None):
+    now = now or datetime.now(timezone.utc)
     db.add(QuoteSnapshot(symbol=sym, fetched_at=now - timedelta(hours=fetched_ago_h), ttl_seconds=600,
                          data_source="yfinance",
                          payload={"price": price, "change_percent": 1.25, "previous_close": 231.66,
@@ -594,16 +594,20 @@ async def test_missing_quote_is_retried_once_before_giving_up(db, on, no_sleep):
 
 @pytest.mark.asyncio
 async def test_stored_quote_fallback_keeps_the_stock_with_its_real_time(db, on, no_sleep):
-    _snapshot(db, "AAPL", fetched_ago_h=3.0)
+    # Pinned to Wednesday 14:00 ET (mid-session), so "3 h ago" is always inside the regular session:
+    # stored_quote_fact clamps a print made after the close to the close time, which made this test
+    # depend on the time of day it ran.
+    now = datetime(2026, 12, 2, 19, 0, tzinfo=timezone.utc)
+    _snapshot(db, "AAPL", fetched_ago_h=3.0, now=now)
     src = _NoQuoteSources(missing={"AAPL"})
     res = await submit(db, client_with({}), ["AAPL"], sources=src,
-                       quote_fallback=lambda s: sb.stored_quote_fact(s, db=db))
+                       quote_fallback=lambda s: sb.stored_quote_fact(s, db=db, now=now))
     assert res["status"] == "submitted"
     row = db.query(StockBrief).one()
     q = next(f for f in row.facts_json if f.get("kind") == "quote")
     assert q["id"] == "quote:AAPL" and q["price"] == 234.56
     as_of = datetime.fromisoformat(q["as_of"])
-    assert abs((datetime.now(timezone.utc) - as_of).total_seconds() - 3 * 3600) < 120      # real time, not "now"
+    assert abs((now - as_of).total_seconds() - 3 * 3600) < 120      # real time, not "now"
     assert "stored" in q["freshness_note"].lower()
 
 
@@ -843,3 +847,105 @@ def test_stored_intraday_quote_read_after_the_close_is_not_called_the_close(db):
                          payload={"price": 400.0, "previous_close": 398.0, "market_time": closed.isoformat()}))
     db.commit()
     assert "at or after that session's close" in sb.stored_quote_fact("MSFT", db=db, now=now).freshness_note
+
+
+# ── the Anthropic client this module creates is closed on its loop ────────────
+
+class _ClosableClient:
+    def __init__(self, inner, create=None):
+        self.messages = inner.messages
+        self.closed = 0
+        if create is not None:
+            self.messages.batches.create = create
+
+    async def close(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def own_client(monkeypatch):
+    import app.services.agentic.bedrock_client as bc
+    monkeypatch.setattr(bc, "anthropic_configured", lambda: True)
+    made = []
+
+    def factory(create=None, inner=None):
+        c = _ClosableClient(inner or client_with({}), create)
+        made.append(c)
+        monkeypatch.setattr(sb, "_client", lambda: c)
+        return c
+    return factory, made
+
+
+@pytest.mark.asyncio
+async def test_submit_closes_the_client_it_created_on_success(db, on, no_sleep, own_client):
+    factory, made = own_client
+    c = factory()
+    res = await sb.submit_nightly(db, sources=FakeSources(), resolve=resolve, symbols=["AAPL"],
+                                  public_loader=public_loader, use_pack_cache=False)
+    assert res["status"] == "submitted" and c.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_submit_closes_the_client_when_the_call_fails(db, on, no_sleep, own_client):
+    factory, made = own_client
+
+    async def boom(requests):
+        raise RuntimeError("anthropic down")
+    c = factory(create=boom)
+    res = await sb.submit_nightly(db, sources=FakeSources(), resolve=resolve, symbols=["AAPL"],
+                                  public_loader=public_loader, use_pack_cache=False)
+    assert res["status"] == "failed" and c.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_submit_closes_the_client_on_cancellation(db, on, no_sleep, own_client):
+    import asyncio
+    factory, made = own_client
+    started = asyncio.Event()
+
+    async def hang(requests):
+        started.set()
+        await asyncio.Event().wait()     # (asyncio.sleep is patched out by no_sleep)
+    c = factory(create=hang)
+    task = asyncio.create_task(sb.submit_nightly(db, sources=FakeSources(), resolve=resolve, symbols=["AAPL"],
+                                                 public_loader=public_loader, use_pack_cache=False))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert c.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_collect_closes_its_client_always_and_never_a_passed_one(db, on, no_sleep, own_client):
+    import asyncio
+    factory, made = own_client
+    passed = client_with({})
+    await sb.submit_nightly(db, client=passed, sources=FakeSources(), resolve=resolve, symbols=["AAPL"],
+                            public_loader=public_loader, use_pack_cache=False)
+    passed_closer = SimpleNamespace(closed=0)
+
+    async def _never(*a):  # a client passed in by the caller must not be closed
+        passed_closer.closed += 1
+    passed.close = _never
+    await sb.collect_results(db, client=passed)
+    assert passed_closer.closed == 0
+
+    # success
+    db.query(StockBriefRun).first().status = "submitted"
+    db.commit()
+    c = factory(inner=passed)
+    await sb.collect_results(db)
+    assert c.closed == 1
+    # exception while collecting
+    run = db.query(StockBriefRun).first()
+    run.status = "submitted"
+    db.commit()
+
+    async def boom(batch_id):
+        raise asyncio.CancelledError()
+    c2 = factory(inner=passed)
+    c2.messages = SimpleNamespace(batches=SimpleNamespace(retrieve=boom))
+    with pytest.raises(asyncio.CancelledError):
+        await sb.collect_results(db)
+    assert c2.closed == 1

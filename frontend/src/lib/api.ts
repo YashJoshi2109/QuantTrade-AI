@@ -1123,6 +1123,9 @@ export interface MarketMovers {
   usable_quotes?: number
   universe_size?: number
   restored?: boolean
+  /** The lists describe the previous trading session (today's is not covered well enough yet). */
+  previous_session?: boolean
+  session_date?: string | null
 }
 
 export interface IpoCalendarEntry {

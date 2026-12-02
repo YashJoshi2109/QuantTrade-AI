@@ -53,6 +53,7 @@ import { useExchangeHeatmap } from '@/hooks/useExchangeHeatmap'
 import { computeBreadth, FLAT_THRESHOLD_PCT } from '@/lib/marketBreadth'
 import { useMarketIndices, useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
 import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
+import { MoversCoverageNote } from '@/components/MoversCoverageNote'
 
 // ─── Hooks ────────────────────────────────────────────────────────────────────
 function useWorldIndices(continent: Continent) {
@@ -1100,6 +1101,7 @@ function DesktopMarketsPage() {
           {/* Sidebar - Enhanced Market Movers */}
           <div className="lg:col-span-3">
             <div className="sticky top-24" style={{ maxHeight: 'calc(100vh - 7rem)' }}>
+              <MoversCoverageNote movers={movers} className="mb-1 block px-1 text-right" />
               <MarketMoversPanel
                 gainers={movers?.gainers?.slice(0, 10) || []}
                 losers={movers?.losers?.slice(0, 10) || []}

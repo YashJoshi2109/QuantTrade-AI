@@ -136,9 +136,16 @@ async def probe_api(ctx: ProbeContext) -> ProbeResult:
     status = OK if lag_ms < 250 else (DEGRADED if lag_ms < 2000 else DOWN)
     version = os.environ.get("GIT_SHA", "unknown")[:12]
     detail = f"Up {fmt_age(uptime)} · event-loop lag {int(lag_ms)} ms · build {version}"
-    if status != OK:
+    from app.services import async_bridge
+    bg = async_bridge.loop_lag()
+    if bg["running"]:   # the shared loop that scheduler jobs run on
+        detail += f" · jobs loop lag {int(bg['last_s'] * 1000)} ms (worst {int(bg['max_s'] * 1000)} ms)"
+        if bg["last_s"] > async_bridge.LAG_WARN_S:
+            status = worst(status, DEGRADED)
+    if lag_ms >= 250:
         detail = f"Event loop is lagging ({int(lag_ms)} ms): requests are slow. " + detail
     return ProbeResult(status, detail, latency_ms=lag_ms, meta={"loop_lag_ms": round(lag_ms, 1),
+                                                                 "background_loop_lag_ms": int(bg["last_s"] * 1000),
                                                                  "uptime_s": int(uptime), "version": version})
 
 

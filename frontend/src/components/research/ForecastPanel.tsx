@@ -87,9 +87,9 @@ export interface ForecastResponse {
   ml_model?: MlModelStatus
 }
 
-async function fetchForecast(symbol: string): Promise<ForecastResponse> {
+async function fetchForecast(symbol: string, signal?: AbortSignal): Promise<ForecastResponse> {
   // 202 "pending" means the fit is running in the background: ask again (see lib/forecastFetch).
-  const out = await fetchForecastJson<ForecastResponse>(`${API_BASE}/api/v1/forecast/${encodeURIComponent(symbol)}`)
+  const out = await fetchForecastJson<ForecastResponse>(`${API_BASE}/api/v1/forecast/${encodeURIComponent(symbol)}`, { signal })
   if (out.status === 'pending') throw new Error('The forecast is still being computed. Check back in a minute.')
   return out.data
 }
@@ -231,10 +231,11 @@ function ratioTone(m: number | null | undefined) {
 export default function ForecastPanel({ symbol }: { symbol: string }) {
   const { data, isLoading, error } = useQuery({
     queryKey: ['forecast', symbol],
-    queryFn: () => fetchForecast(symbol),
+    queryFn: ({ signal }) => fetchForecast(symbol, signal),
     enabled: !!symbol,
     staleTime: 30 * 60 * 1000,
-    retry: 1,
+    // not after a pending timeout (that already polled for about two minutes) or an abort
+    retry: (n, err) => n < 1 && !/still being computed|abort/i.test((err as Error)?.message ?? ''),
   })
   const bench = data?.benchmark?.name ?? BENCHMARK_NAME
   const summary = useMemo(() => summarizeFullForecast(data), [data])

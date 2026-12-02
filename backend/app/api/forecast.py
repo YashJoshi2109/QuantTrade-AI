@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.services.forecasting.engine import HISTORY_DAYS, MIN_HISTORY, forecast
@@ -72,7 +72,20 @@ _FINAL_FIT_RESERVE_S = 20.0   # time kept after the evaluation for the final fit
 _LAST_GOOD_TTL_S = 4 * 86400  # yesterday's forecast stays servable over a long weekend
 _EXPIRY_STAGGER_S = 1500      # fresh entries expire spread over 25 min, not all at once
 _PENDING_RETRY_S = 15
-_MAX_ACTIVE_JOBS = 12         # queued + running fit jobs; beyond this requests get 503
+# Job caps. Popular (warm-list) tickers and tickers nobody asked about before are counted apart, so a
+# crawler hitting distinct uncached tickers can hold at most _MAX_OTHER_JOBS and never crowds out the
+# popular ones or a real user's request for a popular ticker.
+_MAX_OTHER_JOBS = 4
+_MAX_POPULAR_JOBS = 12
+_NEG_UNKNOWN_S = 600          # unknown ticker: refused without any download for 10 min
+_NEG_FAILURE_S = 720          # a ticker whose fit failed / has too little history: 12 min
+_NEG_MAX_ENTRIES = 500
+# Warm fits give way to load: skipped when the event loop lags or the process is busy, and capped
+# at this many fit-seconds per hour.
+WARM_MAX_LOOP_LAG_MS = 250.0
+WARM_MAX_PROCESS_CPU = 1.2    # cores (the host has 2, shared with the news worker)
+WARM_HOURLY_BUDGET_S = 900.0
+_MIN_FINAL_FIT_S = 5.0        # a final fit is not started with less budget than this
 _WARM_BACKOFF_S = (60, 180, 600, 1800)
 _PERMANENT_RETRY_S = 6 * 3600  # short history / delisted: not worth retrying soon
 
@@ -278,8 +291,16 @@ def _compute_unlimited(ticker: str, evaluation: Optional[dict], state: Optional[
         eval_deadline = min(eval_deadline, deadline - _FINAL_FIT_RESERVE_S)
         if evaluation is None and eval_deadline <= time.monotonic() + 2.0:
             raise FitTimeout("fit budget exhausted before the evaluation could start")
+    def after_evaluation(ev: dict) -> None:
+        if sink is not None:
+            sink(ev)        # the finished evaluation is kept even if the final fit is not started
+        if deadline is not None and time.monotonic() > deadline - _MIN_FINAL_FIT_S:
+            raise FitTimeout("fit budget exhausted before the final fit could start")
+
+    if deadline is not None and evaluation is not None and time.monotonic() > deadline - _MIN_FINAL_FIT_S:
+        raise FitTimeout("fit budget exhausted before the final fit could start")
     out = forecast(closes.iloc[-HISTORY_DAYS:], raw=raw, earnings_stamps=earnings,
-                   evaluation=evaluation, deadline=eval_deadline, state=state, on_evaluation=sink)
+                   evaluation=evaluation, deadline=eval_deadline, state=state, on_evaluation=after_evaluation)
     out["ticker"] = ticker
     out["generated_at"] = datetime.now(timezone.utc).isoformat()
     out["exog_sources"] = sorted(raw.columns) if raw is not None else []
@@ -331,29 +352,94 @@ def _as_stale(last: dict, refreshing: bool) -> dict:
 @dataclass
 class _Job:
     ticker: str
-    priority: str                       # "interactive" | "warm"
+    priority: str                       # "interactive" | "warm"; interactive once a user asks
+    origin: str = ""                    # priority it was created with (warm fits are budgeted)
     task: Optional[asyncio.Task] = None
     partial_eval: Optional[dict] = None
     started: float = field(default_factory=time.monotonic)
+    waiter: Optional["_Waiter"] = None
 
 
 _jobs: dict[str, _Job] = {}
-_slot_sems: dict[Any, asyncio.Semaphore] = {}
 _last_failure: dict = {}                # {"ticker", "type", "message", "at"} of the newest failed fit
 _warm_fail: dict[str, tuple[int, float, str]] = {}   # ticker -> (count, next_try_mono, type)
 _fit_stats = {"timeouts": 0, "completed": 0, "failed": 0}
+_neg: dict[str, tuple[float, int, str]] = {}         # ticker -> (until_mono, http status, detail)
+_warm_spend: list[tuple[float, float]] = []          # (finished_mono, fit seconds) of warm fits
 
 
-def _slot_sem() -> asyncio.Semaphore:
-    """Async gate of the same size as the thread slots, so only that many worker threads
-    are ever occupied by fits (the rest wait here, not in the default executor)."""
+# ── fit slots: a small priority gate ────────────────────────────────────
+
+@dataclass
+class _Waiter:
+    priority: str
+    fut: "asyncio.Future"
+    held: str = ""          # the class of slot it was granted (priority may change while it queues)
+
+
+class _Gate:
+    """The two fit slots. An interactive fit takes the next free slot ahead of any queued warm fit;
+    at most ONE warm fit runs at a time, and a warm fit is never started while two or more
+    interactive fits are waiting. Only that many worker threads are ever occupied by fits."""
+
+    def __init__(self, slots: int = _FIT_SLOT_COUNT):
+        self.slots = slots
+        self.running = {"interactive": 0, "warm": 0}
+        self.queue: list[_Waiter] = []
+
+    def _free(self) -> int:
+        return self.slots - sum(self.running.values())
+
+    def _waiting(self, priority: str) -> int:
+        return sum(1 for w in self.queue if w.priority == priority and not w.fut.done())
+
+    def _dispatch(self) -> None:
+        while self._free() > 0:
+            nxt = next((w for w in self.queue if w.priority == "interactive" and not w.fut.done()), None)
+            if nxt is None and self.running["warm"] == 0 and self._waiting("interactive") < 2:
+                nxt = next((w for w in self.queue if w.priority == "warm" and not w.fut.done()), None)
+            if nxt is None:
+                break
+            self.queue.remove(nxt)
+            self.running[nxt.priority] += 1
+            nxt.held = nxt.priority
+            nxt.fut.set_result(None)
+        self.queue = [w for w in self.queue if not w.fut.done()]
+
+    async def acquire(self, waiter: _Waiter) -> None:
+        self.queue.append(waiter)
+        self._dispatch()
+        try:
+            await waiter.fut
+        except BaseException:
+            if waiter.held:
+                self.release(waiter.held)            # it was granted just as we were cancelled
+            elif waiter in self.queue:
+                self.queue.remove(waiter)
+            raise
+
+    def release(self, priority: str) -> None:
+        self.running[priority] = max(0, self.running[priority] - 1)
+        self._dispatch()
+
+    def promote(self, waiter: _Waiter) -> None:
+        """A user asked for a ticker whose warm fit is still queued: it now goes first."""
+        if waiter.priority != "interactive" and not waiter.held:
+            waiter.priority = "interactive"
+            self._dispatch()
+
+
+_gates: dict[Any, _Gate] = {}
+
+
+def _gate() -> _Gate:
     loop = asyncio.get_running_loop()
-    for lp in [lp for lp in _slot_sems if lp.is_closed()]:
-        _slot_sems.pop(lp, None)
-    sem = _slot_sems.get(loop)
-    if sem is None:
-        sem = _slot_sems[loop] = asyncio.Semaphore(_FIT_SLOT_COUNT)
-    return sem
+    for lp in [lp for lp in _gates if lp.is_closed()]:
+        _gates.pop(lp, None)
+    g = _gates.get(loop)
+    if g is None:
+        g = _gates[loop] = _Gate()
+    return g
 
 
 def _live_job(t: str) -> Optional[_Job]:
@@ -376,15 +462,73 @@ def _interactive_active() -> bool:
     return any(j.priority == "interactive" for j in active_jobs())
 
 
+class ForecastRefused(Exception):
+    """A request that must not start a fit: unknown ticker, or one that failed moments ago."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+def _neg_get(t: str) -> Optional[tuple[int, str]]:
+    hit = _neg.get(t)
+    if hit is None:
+        return None
+    if time.monotonic() >= hit[0]:
+        _neg.pop(t, None)
+        return None
+    return hit[1], hit[2]
+
+
+def _neg_put(t: str, status: int, detail: str, ttl: float) -> None:
+    now = time.monotonic()
+    if len(_neg) >= _NEG_MAX_ENTRIES:
+        for k in [k for k, v in _neg.items() if v[0] <= now] or list(_neg)[:50]:
+            _neg.pop(k, None)
+    _neg[t] = (now + ttl, status, detail)
+
+
+def _is_popular(t: str) -> bool:
+    return t in WARM_TICKERS
+
+
+def _known_ticker(t: str) -> bool:
+    """Is this a ticker we carry (symbols table) or one of the popular/mapped ones? Fails open when
+    the database is not reachable: the fit's own history check still applies."""
+    if _is_popular(t) or t in SECTOR_ETF or t in _FUNDS:
+        return True
+    try:
+        from app.db import database
+        if database.SessionLocal is None:
+            return True
+        from app.models.symbol import Symbol
+        db = database.SessionLocal()
+        try:
+            return db.query(Symbol.id).filter(Symbol.symbol == t).first() is not None
+        finally:
+            db.close()
+    except Exception as e:  # noqa: BLE001
+        logger.info("symbol lookup for %s failed (%s); allowing the request", t, type(e).__name__)
+        return True
+
+
 def _ensure_job(t: str, priority: str) -> _Job:
     job = _live_job(t)
     if job is not None:
         if priority == "interactive":
             job.priority = "interactive"
+            if job.waiter is not None:
+                try:
+                    _gate().promote(job.waiter)
+                except RuntimeError:
+                    pass
         return job
-    if len(active_jobs()) >= _MAX_ACTIVE_JOBS:
+    popular = _is_popular(t)
+    live = active_jobs()
+    n_pop = sum(1 for j in live if _is_popular(j.ticker))
+    if (popular and n_pop >= _MAX_POPULAR_JOBS) or (not popular and len(live) - n_pop >= _MAX_OTHER_JOBS):
         raise ForecastBusy("too many forecasts are being computed")
-    job = _Job(ticker=t, priority=priority)
+    job = _Job(ticker=t, priority=priority, origin=priority)
     job.task = asyncio.get_running_loop().create_task(_run_job(job))
 
     def _done(task: asyncio.Task, job: _Job = job) -> None:
@@ -401,9 +545,20 @@ def _note_failure(t: str, exc: BaseException) -> None:
     _last_failure.update(ticker=t, type=type(exc).__name__, message=str(exc)[:200], at=time.time())
 
 
+def _warm_seconds_last_hour(now: Optional[float] = None) -> float:
+    now = now if now is not None else time.monotonic()
+    _warm_spend[:] = [(at, sec) for at, sec in _warm_spend if now - at < 3600]
+    return sum(sec for _, sec in _warm_spend)
+
+
 async def _run_job(job: _Job) -> dict:
     t = job.ticker
-    async with _slot_sem():
+    waiter = _Waiter(priority=job.priority, fut=asyncio.get_running_loop().create_future())
+    job.waiter = waiter
+    gate = _gate()
+    await gate.acquire(waiter)
+    t_slot = time.perf_counter()
+    try:
         deadline = time.monotonic() + (FIT_BUDGET_INTERACTIVE_S if job.priority == "interactive"
                                        else FIT_BUDGET_WARM_S)
         evaluation = await cache_service.get(_eval_key(t))
@@ -415,9 +570,10 @@ async def _run_job(job: _Job) -> dict:
         t0 = time.perf_counter()
         try:
             result = await asyncio.to_thread(_compute, t, evaluation, state, deadline, sink)
-        except ValueError:
+        except ValueError as e:
             # Short / missing history for this ticker: the service worked.
             provider_meter.meter.record("forecast_compute", True, (time.perf_counter() - t0) * 1000)
+            _neg_put(t, 422, str(e), _NEG_FAILURE_S)
             raise
         except BaseException as e:
             if isinstance(e, asyncio.CancelledError):
@@ -426,6 +582,9 @@ async def _run_job(job: _Job) -> dict:
             provider_meter.meter.record("forecast_compute", False, (time.perf_counter() - t0) * 1000,
                                         error=type(e).__name__)
             _note_failure(t, e)
+            _neg_put(t, 504 if isinstance(e, FitTimeout) else 503,
+                     "Forecast timed out; try again later" if isinstance(e, FitTimeout)
+                     else "Forecast temporarily unavailable", _NEG_FAILURE_S)
             raise
         finally:
             # the slow part is kept even when the final fit then failed or timed out
@@ -433,6 +592,10 @@ async def _run_job(job: _Job) -> dict:
                 ev = job.partial_eval
                 await cache_service.set(_eval_key(t), ev,
                                         ttl=_EVAL_PARTIAL_TTL_S if ev.get("budget_hit") else _EVAL_TTL_S)
+    finally:
+        gate.release(waiter.held)
+        if job.origin == "warm":
+            _warm_spend.append((time.monotonic(), time.perf_counter() - t_slot))
     provider_meter.meter.record("forecast_compute", True, (time.perf_counter() - t0) * 1000)
     _fit_stats["completed"] += 1
     result.pop("_evaluation", None)    # already cached by the sink path above
@@ -440,7 +603,16 @@ async def _run_job(job: _Job) -> dict:
     if new_state is not None:
         await cache_service.set(_state_key(t), new_state, ttl=_STATE_TTL_S)
     await cache_service.set(_forecast_key(t), result, ttl=_fresh_ttl(t))
+    # A forecast whose evaluation ran out of budget is served today but must not replace a
+    # better (complete-evaluation) last-good copy.
+    if (result.get("backtest") or {}).get("budget_hit"):
+        prev = await cache_service.get(_last_key(t))
+        if prev and not (prev.get("backtest") or {}).get("budget_hit"):
+            _neg.pop(t, None)
+            _warm_fail.pop(t, None)
+            return result
     await cache_service.set(_last_key(t), result, ttl=_LAST_GOOD_TTL_S)
+    _neg.pop(t, None)
     _warm_fail.pop(t, None)
     return result
 
@@ -450,6 +622,20 @@ async def _await_job(job: _Job, wait_s: Optional[float]) -> dict:
     if not done:
         raise ForecastPending(job.ticker)
     return job.task.result()
+
+
+async def _may_start_fit(t: str, priority: str) -> None:
+    """Refuse (ForecastRefused) before any download when a fit should not start: a ticker that
+    failed a moment ago, or one we do not carry. A running job for the ticker is always joined."""
+    if _live_job(t) is not None:
+        return
+    if priority == "interactive":
+        hit = _neg_get(t)
+        if hit:
+            raise ForecastRefused(*hit)
+        if not await asyncio.to_thread(_known_ticker, t):
+            _neg_put(t, 404, f"Unknown ticker {t}", _NEG_UNKNOWN_S)
+            raise ForecastRefused(404, f"Unknown ticker {t}")
 
 
 async def _get_or_compute(t: str, refresh: bool = False, *, wait_s: Optional[float] = None,
@@ -465,47 +651,89 @@ async def _get_or_compute(t: str, refresh: bool = False, *, wait_s: Optional[flo
             last = await cache_service.get(_last_key(t))
             if last:
                 try:
+                    await _may_start_fit(t, priority)
                     _ensure_job(t, priority)
                     return _as_stale(last, refreshing=True)
-                except ForecastBusy:
+                except (ForecastBusy, ForecastRefused):
                     return _as_stale(last, refreshing=False)
+    await _may_start_fit(t, priority)
     job = _ensure_job(t, priority)
     return await _await_job(job, wait_s)
 
 
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
 def _pending_response(t: str) -> JSONResponse:
-    return JSONResponse(status_code=202, headers={"Retry-After": str(_PENDING_RETRY_S)},
+    return JSONResponse(status_code=202, headers={"Retry-After": str(_PENDING_RETRY_S), **_NO_STORE},
                         content={"status": "pending", "ticker": t, "retry_after_s": _PENDING_RETRY_S,
                                  "detail": "The forecast is being computed; try again shortly."})
 
 
+def _is_admin_request(request: Request) -> bool:
+    """Optional admin detection (no 401 for anonymous callers): the same token rules and the same
+    ADMIN_EMAILS check as the admin routes."""
+    try:
+        from fastapi.security import HTTPAuthorizationCredentials
+
+        from app.api.auth import get_current_user, is_admin_user
+        from app.db import database
+        if database.SessionLocal is None:
+            return False
+        header = request.headers.get("authorization", "")
+        creds = None
+        if header.lower().startswith("bearer "):
+            creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=header[7:].strip())
+        db = database.SessionLocal()
+        try:
+            return is_admin_user(get_current_user(request, creds, db))
+        finally:
+            db.close()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("admin check failed: %s", type(e).__name__)
+        return False
+
+
 @router.get("/forecast/{ticker}")
-async def get_forecast(ticker: str, refresh: bool = False):
+async def get_forecast(ticker: str, request: Request, response: Response, refresh: bool = False):
     """Price forecast ranges (50/80/95%) for 1, 5, 20 and 60 trading days, with
     walk-forward accuracy of every model versus the random walk.
 
     Never holds the caller longer than INTERACTIVE_WAIT_S: if the fit is not done by
     then the answer is HTTP 202 {"status": "pending"} and the fit carries on in the
     background. After the daily expiry the previous forecast is returned at once with
-    ``stale: true`` and ``refreshing: true`` (its own ``as_of`` says how old it is)."""
+    ``stale: true`` and ``refreshing: true`` (its own ``as_of`` says how old it is).
+    ``refresh=true`` (force a new fit) is honoured for admins only; others get the normal answer."""
     t = ticker.upper().strip()
     if not _TICKER_RE.match(t):
         raise HTTPException(status_code=400, detail="Invalid ticker")
+    if refresh and not await asyncio.to_thread(_is_admin_request, request):
+        refresh = False
     try:
-        return await _get_or_compute(t, refresh, wait_s=INTERACTIVE_WAIT_S)
+        out = await _get_or_compute(t, refresh, wait_s=INTERACTIVE_WAIT_S)
+        if out.get("stale"):
+            response.headers.update(_NO_STORE)
+        return out
     except ForecastPending:
         if refresh:
-            cached = await cache_service.get(_forecast_key(t)) or await cache_service.get(_last_key(t))
+            cached = await cache_service.get(_forecast_key(t))
             if cached:
-                return _as_stale(cached, refreshing=True)
+                response.headers.update(_NO_STORE)
+                return {**cached, "refreshing": True}
+            last = await cache_service.get(_last_key(t))
+            if last:
+                response.headers.update(_NO_STORE)
+                return _as_stale(last, refreshing=True)
         return _pending_response(t)
+    except ForecastRefused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail, headers=_NO_STORE)
     except ForecastBusy:
         raise HTTPException(status_code=503, detail="Forecasts are busy; try again shortly",
-                            headers={"Retry-After": str(_PENDING_RETRY_S)})
+                            headers={"Retry-After": str(_PENDING_RETRY_S), **_NO_STORE})
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except (FitTimeout, asyncio.TimeoutError):
-        raise HTTPException(status_code=504, detail="Forecast timed out; it will be retried in the background")
+        raise HTTPException(status_code=504, detail="Forecast timed out; try again later")
     except Exception:
         logger.exception("forecast failed for %s", t)
         raise HTTPException(status_code=503, detail="Forecast temporarily unavailable")
@@ -621,10 +849,26 @@ async def _wait_for_interactive_idle(max_wait_s: float = 120.0) -> None:
         waited += 1.0
 
 
-async def warm_forecasts(tickers=WARM_TICKERS, pause: float = _WARM_PAUSE_S) -> int:
+async def _warm_load_ok(sample_s: float = 0.5) -> tuple[bool, str]:
+    """May a warm fit start now? Event-loop lag is measured as in system_probes.probe_api (how late
+    a short sleep wakes up); process CPU is the share of a core used over the same short window."""
+    c0, w0 = time.process_time(), time.perf_counter()
+    await asyncio.sleep(sample_s)
+    wall = max(1e-6, time.perf_counter() - w0)
+    lag_ms = max(0.0, (wall - sample_s) * 1000.0)
+    cpu = (time.process_time() - c0) / wall
+    if lag_ms > WARM_MAX_LOOP_LAG_MS:
+        return False, f"event loop lag {lag_ms:.0f} ms"
+    if cpu > WARM_MAX_PROCESS_CPU:
+        return False, f"process CPU {cpu:.2f} cores"
+    return True, ""
+
+
+async def warm_forecasts(tickers=WARM_TICKERS, pause: float = _WARM_PAUSE_S, gated: bool = True) -> int:
     """Fit tickers whose fresh entry is missing, one at a time at low priority. A ticker
     that fails is retried later in the same session with backoff (60 s, 3 min, 10 min,
-    30 min; short-history tickers after 6 h). Returns how many were fitted."""
+    30 min; short-history tickers after 6 h). Skipped when the host is busy and capped per hour
+    (WARM_HOURLY_BUDGET_S); ``gated=False`` (start-up warm-up) ignores both. Returns how many were fitted."""
     fitted = 0
     for t in tickers:
         try:
@@ -632,6 +876,16 @@ async def warm_forecasts(tickers=WARM_TICKERS, pause: float = _WARM_PAUSE_S) -> 
                 continue
             if time.monotonic() < _backoff_until(t):
                 continue
+            if gated:
+                spent = _warm_seconds_last_hour()
+                if spent >= WARM_HOURLY_BUDGET_S:
+                    logger.info("forecast warm paused: %.0fs of warm fits in the last hour (cap %.0fs)",
+                                spent, WARM_HOURLY_BUDGET_S)
+                    break
+                ok, why = await _warm_load_ok()
+                if not ok:
+                    logger.info("forecast warm pass skipped: %s", why)
+                    break
             await _wait_for_interactive_idle()
             await _get_or_compute(t, priority="warm", wait_s=None)
             fitted += 1

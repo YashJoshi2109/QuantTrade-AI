@@ -13,6 +13,15 @@ describe('moversCoverageNote', () => {
       'Updating, 266 of 727 stocks',
     )
   })
+  it('names the previous session, alone or together with the coverage', () => {
+    expect(moversCoverageNote({ previous_session: true, session_date: '2026-12-01', partial: false })).toBe(
+      'Previous session',
+    )
+    expect(moversCoverageNote({ previous_session: true, partial: true, usable_quotes: 300, universe_size: 727 })).toBe(
+      'Previous session · Updating, 300 of 727 stocks',
+    )
+    expect(moversCoverageNote({ previous_session: false, partial: false })).toBeNull()
+  })
   it('falls back to a bare note without counts', () => {
     expect(moversCoverageNote({ partial: true })).toBe('Updating')
   })

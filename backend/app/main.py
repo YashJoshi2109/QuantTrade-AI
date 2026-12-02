@@ -556,7 +556,7 @@ async def lifespan(app: FastAPI):
             if not _sg.leads():
                 _warmup.mark_skipped("not the scheduler leader")
                 return
-            await _warmup.run_startup_warmup(lambda tickers: warm_forecasts(tickers, pause=0.0))
+            await _warmup.run_startup_warmup(lambda tickers: warm_forecasts(tickers, pause=0.0, gated=False))
             await forecast_warm_loop(initial_delay=30.0)
 
         forecast_warm_task = asyncio.create_task(_warm_then_loop())

@@ -110,6 +110,18 @@ class RedisCacheService:
                 logger.debug(f"Redis set error: {e}")
         self._fallback.set(key, value, ttl)
 
+    async def set_strict(self, key: str, value: Any, ttl: int = 60) -> bool:
+        """Like set(), but True only when Redis really took the write (set() swallows errors)."""
+        r = self._client()
+        if r is None:
+            return False
+        try:
+            await r.setex(key, ttl, json.dumps(value, default=str))
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Redis set error: {e}")
+            return False
+
     async def get_or_fetch(
         self,
         key: str,

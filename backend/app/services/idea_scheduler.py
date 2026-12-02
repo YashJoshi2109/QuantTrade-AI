@@ -9,6 +9,7 @@ Runs periodic tasks via APScheduler:
 
 All updates are pushed via Redis pub/sub -> WebSocket.
 """
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -166,7 +167,8 @@ async def _news_sentiment_check_async():
     try:
         # Use Finnhub for market news
         from app.services.finnhub_fetcher import FinnhubFetcher
-        news = FinnhubFetcher.get_market_news(category="general", limit=10, priority="normal")
+        # blocking requests call: a worker thread, not the shared background loop
+        news = await asyncio.to_thread(FinnhubFetcher.get_market_news, category="general", limit=10, priority="normal")
 
         if news:
             # Extract mentioned symbols
