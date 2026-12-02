@@ -182,8 +182,10 @@ def test_cache_service_takes_regular_from_yahoo_when_public_cannot(monkeypatch):
     assert q["source"] == "yahoo_direct (+public.com extended)"
 
 
-def test_legacy_cache_rows_are_a_miss():
+def test_legacy_cache_rows_are_a_miss(monkeypatch):
     """A pre-contract row (overnight print as `price`) must not be served."""
+    from app.services import quote_freshness as qf
+    monkeypatch.setattr(qf, "_now", lambda: THANKSGIVING_NIGHT)   # the fixtures' prints are Thanksgiving-era
     engine, db = _db()
     from app.models.quote_snapshot import QuoteSnapshot
     db.add(QuoteSnapshot(symbol="AMD", payload={"symbol": "AMD", "price": 423.01, "previous_close": 413.27,
@@ -214,6 +216,8 @@ def _db():
 
 
 def test_all_surfaces_agree(monkeypatch):
+    from app.services import quote_freshness as qf
+    monkeypatch.setattr(qf, "_now", lambda: THANKSGIVING_NIGHT)   # the cached print is Thanksgiving-era
     from app.api import enhanced_endpoints, quotes
     from app.db.database import get_db
     from app.models.price import PriceBar

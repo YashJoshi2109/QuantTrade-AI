@@ -206,3 +206,79 @@ export function StatementFreshnessCard() {
     </Card>
   )
 }
+
+const QUOTE_BUCKETS: [string, string, string][] = [
+  ['latest_session', 'Latest session', 'text-emerald-700 dark:text-emerald-400'],
+  ['previous_session', 'Previous session', 'text-slate-700 dark:text-slate-200'],
+  ['3_to_10_days', '3-10 days', 'text-amber-700 dark:text-amber-400'],
+  ['10_plus_days', '10+ days', 'text-red-600 dark:text-red-400'],
+  ['none', 'No price', 'text-red-600 dark:text-red-400'],
+]
+
+/** How old the stored price PRINTS are across the stock-page universe (GET /admin/data/quotes):
+ *  counts by print-time bucket and source, the worst symbols, and the symbols excluded as dead.
+ *  Judged by when the price printed, never by when its row was written. Database only. */
+export function QuoteFreshnessCard() {
+  const q = useAdminQuery<any>('/data/quotes', { refetchMs: 30000 })
+  const d = q.data
+  const sources = d ? Object.entries(d.by_source || {}) as [string, Record<string, number>][] : []
+  return (
+    <Card title="Stock quote freshness"
+      subtitle={d ? `${fmtInt(d.universe)} tickers · age of each stored price print · latest session ${d.latest_session ?? '—'}` : 'Loading…'}>
+      {q.error && <ErrorBox error={q.error} />}
+      {!d ? <CardSkeleton rows={4} className="border-0 p-0" /> : (
+        <>
+          <dl className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {QUOTE_BUCKETS.map(([k, label, tone]) => (
+              <div key={k} className="rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700">
+                <dt className="text-[11px] uppercase text-slate-500">{label}</dt>
+                <dd className={cn('text-lg font-semibold tabular-nums', tone)}>{fmtInt((d.buckets || {})[k] ?? 0)}</dd>
+              </div>
+            ))}
+          </dl>
+          {sources.length > 0 && (
+            <TableWrap>
+              <thead><tr>{['Source', ...QUOTE_BUCKETS.map(([, l]) => l)].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                {sources.map(([src, counts]) => (
+                  <tr key={src}>
+                    <td className={`${td} font-mono`}>{src}</td>
+                    {QUOTE_BUCKETS.map(([k]) => <td key={k} className={`${td} tabular-nums`}>{fmtInt(counts[k] ?? 0)}</td>)}
+                  </tr>
+                ))}
+              </tbody>
+            </TableWrap>
+          )}
+          <div className="mt-3" />
+          <TableWrap>
+            <thead><tr>{['Ticker', 'Source', 'Price printed', 'Age', 'Attempts', 'Row written'].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+              {d.worst.length === 0 && <tr><td className={td} colSpan={6}>Every ticker has a latest-session price.</td></tr>}
+              {d.worst.map((w: any) => (
+                <tr key={w.symbol}>
+                  <td className={`${td} font-mono`}>{w.symbol}</td>
+                  <td className={td}>{w.source}</td>
+                  <td className={td}>{w.print_time ? w.print_time.slice(0, 16).replace('T', ' ') : 'none'}</td>
+                  <td className={cn(td, 'tabular-nums', w.bucket === '10_plus_days' || w.bucket === 'none' ? 'text-red-600 dark:text-red-400' : 'text-amber-700 dark:text-amber-400')}>
+                    {w.age_days == null ? 'none' : `${w.age_days} d`}
+                  </td>
+                  <td className={`${td} tabular-nums`}>{fmtInt(w.attempts)}</td>
+                  <td className={td}>{fmtAgo(w.row_fetched_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </TableWrap>
+          <p className="mt-2 text-xs text-slate-500">
+            Showing {fmtInt(d.worst.length)} of {fmtInt(d.worst_total)} tickers without a latest-session price, oldest print first. &quot;Row written&quot; is when the database row was last stored, which says nothing about how old the price is.
+          </p>
+          {d.dead_total > 0 && (
+            <p className="mt-3 text-xs text-slate-600 dark:text-slate-300">
+              Excluded from market coverage as dead ({fmtInt(d.dead_total)}; old print and repeated failed refetches, still retried daily): {d.dead.join(', ')}{d.dead_total > d.dead.length ? ' …' : ''}
+            </p>
+          )}
+          <Note>Read from the database only (no provider calls). Overview, movers and the status page use the same print-time rule.</Note>
+        </>
+      )}
+    </Card>
+  )
+}

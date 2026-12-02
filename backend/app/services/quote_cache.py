@@ -38,6 +38,7 @@ from app.models.quote_snapshot import QuoteSnapshot
 from app.config import settings
 from app.services.yf_guard import run_yf
 from app.services.canonical_quote import QUOTE_VERSION, canonicalize
+from app.services import quote_freshness as qf
 
 
 # Outcome of recent live fetches (all symbols, this process) for the status page.
@@ -510,10 +511,17 @@ class QuoteCacheService:
 
         # 1. Public.com (real-time quotes)
         public = await self._fetch_from_public(symbol)
+        stale_public = None
         if public and public.get('price') and public.get('price') > 0:
             quote = canonicalize(public)
             if quote and not quote.get('needs_regular'):
-                return quote
+                if not quote.get('stale'):
+                    return quote
+                # Public's `last` is an old (overnight-venue) trade, so the regular price derived from
+                # it is an old session's close: ask the regular-session providers for the current
+                # one, and keep this only if none of them has a newer print.
+                stale_public = quote
+                quote = None
             # Public's print is extended-hours (or has no usable baseline) and
             # it did not say what the regular close was: take the regular
             # session from Yahoo and keep Public's print as `extended`. (The
@@ -528,7 +536,13 @@ class QuoteCacheService:
                 return quote  # regular price known, baseline unknown: change 0
 
         provider = await self._fetch_from_regular_providers(symbol)
-        return canonicalize(provider) if provider else None
+        found = canonicalize(provider) if provider else None
+        if stale_public is not None:
+            newer = found and not found.get('unavailable') and (
+                qf.print_time(found) or datetime.min.replace(tzinfo=timezone.utc)
+            ) > (qf.print_time(stale_public) or datetime.min.replace(tzinfo=timezone.utc))
+            return found if newer else stale_public
+        return found
 
     async def _fetch_from_regular_providers(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Fallback chain after Public.com (raw provider payloads)."""
@@ -593,14 +607,13 @@ class QuoteCacheService:
             ).first()
 
             if snapshot:
-                snapshot.payload = data
-                snapshot.fetched_at = datetime.now(timezone.utc)
-                snapshot.ttl_seconds = ttl
-                snapshot.data_source = data.get('data_source')
+                # fetched_at moves only for a current print or one newer than the stored print;
+                # an old print answered again is recorded as an attempt, not as a fresh fetch.
+                qf.apply_to_row(snapshot, data, ttl)
             else:
                 snapshot = QuoteSnapshot(
                     symbol=symbol.upper(),
-                    payload=data,
+                    payload=qf.clean_for_store(data),
                     ttl_seconds=ttl,
                     data_source=data.get('data_source')
                 )
@@ -624,16 +637,13 @@ class QuoteCacheService:
                 snap.symbol: snap
                 for snap in self.db.query(QuoteSnapshot).filter(QuoteSnapshot.symbol.in_(list(upper))).all()
             }
-            now = datetime.now(timezone.utc)
+            now = qf._now()
             for symbol, data in upper.items():
                 snap = existing.get(symbol)
                 if snap:
-                    snap.payload = data
-                    snap.fetched_at = now
-                    snap.ttl_seconds = ttl
-                    snap.data_source = data.get('data_source')
+                    qf.apply_to_row(snap, data, ttl, now)
                 else:
-                    self.db.add(QuoteSnapshot(symbol=symbol, payload=data, fetched_at=now,
+                    self.db.add(QuoteSnapshot(symbol=symbol, payload=qf.clean_for_store(data, now), fetched_at=now,
                                               ttl_seconds=ttl, data_source=data.get('data_source')))
             self.db.commit()
             return len(upper)
@@ -740,6 +750,20 @@ class QuoteCacheService:
         
         return results
     
+    @staticmethod
+    def _print_ok(data: Dict[str, Any], fetched_at: Optional[datetime], now: datetime) -> bool:
+        """A cached row is served only while its PRINT is from the current session. A row whose print
+        is older is a miss (so it gets refetched whatever its fetched_at / TTL say), unless a refetch
+        already found nothing newer within the last session TTL: then it is served as it is, marked
+        stale, instead of sending every request through the whole provider chain again."""
+        if not qf.is_stale_print(data, fetched_at, now):
+            return True
+        last = qf.last_attempt_at(data)
+        if last is not None and (now - last).total_seconds() < QuoteCacheService.TTL_MARKET_CLOSED:
+            data['stale'] = True
+            return True
+        return False
+
     def _get_cached_quotes_bulk(self, symbols: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
         """
         Get multiple cached quotes in a single database query.
@@ -755,7 +779,7 @@ class QuoteCacheService:
         payloads = {s.symbol: (dict(s.payload or {}), s.fetched_at, s.ttl_seconds) for s in snapshots}
         self._release_connection()
         
-        now = datetime.now(timezone.utc)
+        now = qf._now()
         session_ttl = self._get_current_ttl()
         for symbol in upper_symbols:
             entry = payloads.get(symbol)
@@ -768,7 +792,7 @@ class QuoteCacheService:
                 # canonicalised on read, and one whose regular price cannot be
                 # derived (an overnight print stored as `price`) is a miss.
                 data = _canonical_or_none(data)
-                if data is not None and age < min(ttl or 0, session_ttl):
+                if data is not None and age < min(ttl or 0, session_ttl) and self._print_ok(data, fetched_at, now):
                     data['cached'] = True
                     data['cache_age_seconds'] = age
                     results[symbol] = data
@@ -861,7 +885,8 @@ class QuoteCacheService:
         ).first()
         
         data = _canonical_or_none(dict(snapshot.payload or {})) if snapshot else None
-        if snapshot and data is not None and self._is_cache_fresh(snapshot):
+        if snapshot and data is not None and self._is_cache_fresh(snapshot) \
+                and self._print_ok(data, snapshot.fetched_at, qf._now()):
             data['cached'] = True
             return data
         

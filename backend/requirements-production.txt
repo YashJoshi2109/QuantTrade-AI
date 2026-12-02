@@ -3,7 +3,7 @@
 
 # Web Framework
 fastapi>=0.115.0,<0.166.0
-uvicorn[standard]>=0.32.0
+uvicorn[standard]==0.55.0
 python-multipart>=0.0.9
 
 # Database

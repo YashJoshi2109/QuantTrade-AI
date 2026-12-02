@@ -84,6 +84,11 @@ _NEG_MAX_ENTRIES = 500
 WARM_MAX_LOOP_LAG_MS = 250.0
 WARM_MAX_PROCESS_CPU = 1.2    # cores (the host has 2, shared with the news worker)
 WARM_HOURLY_BUDGET_S = 900.0
+# Under sustained load the gate above would skip warming for ever (and the popular tickers would
+# then be fitted by the first visitor): one warm fit at least this often is allowed whatever the
+# load check says. It still counts against WARM_HOURLY_BUDGET_S.
+WARM_LOAD_FLOOR_S = 1800.0
+_warm_state = {"last_fit": time.monotonic()}   # starts at process start: the first floor fit is 30 min in
 _LOOKUP_SLOTS = 4             # concurrent symbols-table lookups (short DB reads, one thread each)
 _MIN_FINAL_FIT_S = 5.0        # a final fit is not started with less budget than this
 _WARM_BACKOFF_S = (60, 180, 600, 1800)
@@ -488,6 +493,18 @@ def _is_popular(t: str) -> bool:
     return t in WARM_TICKERS
 
 
+def _ticker_spellings(t: str) -> list:
+    """Both share-class spellings (BRK.B in our table, BRK-B in URLs and at Yahoo), via the existing
+    normaliser in app.services.ticker_validation."""
+    from app.services.ticker_validation import is_share_class_ticker, yahoo_symbol
+    t = (t or "").strip().upper()
+    out = [t, yahoo_symbol(t)]
+    dotted = re.sub(r"-([A-Z])$", r".\1", t)
+    if dotted != t and is_share_class_ticker(dotted):
+        out.append(dotted)
+    return list(dict.fromkeys(out))
+
+
 def _known_ticker(t: str) -> bool:
     """Is this a ticker we carry (symbols table) or one of the popular/mapped ones? Fails open when
     the database is not reachable: the fit's own history check still applies."""
@@ -500,7 +517,7 @@ def _known_ticker(t: str) -> bool:
         from app.models.symbol import Symbol
         db = database.SessionLocal()
         try:
-            return db.query(Symbol.id).filter(Symbol.symbol == t).first() is not None
+            return db.query(Symbol.id).filter(Symbol.symbol.in_(_ticker_spellings(t))).first() is not None
         finally:
             db.close()
     except Exception as e:  # noqa: BLE001
@@ -894,9 +911,14 @@ async def warm_forecasts(tickers=WARM_TICKERS, pause: float = _WARM_PAUSE_S, gat
                     break
                 ok, why = await _warm_load_ok()
                 if not ok:
-                    logger.info("forecast warm pass skipped: %s", why)
-                    break
+                    last = _warm_state["last_fit"]
+                    if last is not None and time.monotonic() - last < WARM_LOAD_FLOOR_S:
+                        logger.info("forecast warm pass skipped: %s", why)
+                        break
+                    logger.info("forecast warm: allowing one fit despite load (%s): none for %.0fs", why,
+                                time.monotonic() - (last or 0.0))
             await _wait_for_interactive_idle()
+            _warm_state["last_fit"] = time.monotonic()
             await _get_or_compute(t, priority="warm", wait_s=None)
             fitted += 1
         except Exception as e:  # one bad ticker must not stop the rest

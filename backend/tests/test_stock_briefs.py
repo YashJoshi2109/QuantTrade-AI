@@ -949,3 +949,32 @@ async def test_collect_closes_its_client_always_and_never_a_passed_one(db, on, n
     with pytest.raises(asyncio.CancelledError):
         await sb.collect_results(db)
     assert c2.closed == 1
+
+
+def test_stored_quote_with_an_old_print_is_not_used_although_the_row_was_written_minutes_ago(db):
+    """fetched_at said "fresh" while the price printed on 2026-11-20 (prod 2026-12-02)."""
+    now = datetime(2026, 12, 2, 3, 21, tzinfo=timezone.utc)
+    old = "2026-11-20T21:00:00+00:00"
+    db.add(QuoteSnapshot(symbol="YUM", fetched_at=now - timedelta(minutes=10), ttl_seconds=600, data_source="yahoo_direct",
+                         payload={"price": 160.7, "previous_close": 159.33, "market_time": old, "data_source": "yahoo_direct"}))
+    db.add(QuoteSnapshot(symbol="NVDA", fetched_at=now - timedelta(minutes=10), ttl_seconds=600, data_source="yahoo_direct",
+                         payload={"price": 156.67, "previous_close": 152.55, "market_time": "2026-12-01T21:00:00+00:00",
+                                  "data_source": "yahoo_direct"}))
+    db.commit()
+    assert sb.stored_quote_fact("YUM", db=db, now=now) is None
+    assert sb.stored_quote_fact("NVDA", db=db, now=now).price == 156.67
+
+
+def test_a_timed_out_run_is_recorded_as_a_timeout_with_its_duration(db):
+    import asyncio
+    started = datetime(2026, 12, 1, 22, 30, tzinfo=timezone.utc)
+    run = StockBriefRun(status="building", model="m", budget_usd=1.0, symbols_considered=0, started_at=started,
+                        note="building: starting")
+    db.add(run)
+    db.commit()
+    sb._fail_run(db, run, asyncio.CancelledError(), {})
+    assert run.status == "failed"
+    assert "timed out after" in run.note and "CancelledError" not in run.note
+    text = sb._failure_text(asyncio.CancelledError(), started, started + timedelta(minutes=29, seconds=5))
+    assert text.startswith("failed: timed out after 29 min 5 s")
+    assert sb._failure_text(ValueError("boom"), started, started) == "failed: ValueError: boom"
