@@ -149,6 +149,9 @@ async def probe_api(ctx: ProbeContext) -> ProbeResult:
                                                                  "uptime_s": int(uptime), "version": version})
 
 
+_PG_FLIGHT: dict = {}
+
+
 async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     from app.db import database
     if database.SessionLocal is None:
@@ -164,11 +167,48 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
         finally:
             db.close()
 
+    from app.db import credentials as db_credentials
+
+    # Public endpoint, and there is no admin-only split for probes: show only
+    # "static" / "managed secret". Refresh timestamps and error classes stay in
+    # the backend logs. Never the secret id, a URL or any value.
+    cs = db_credentials.describe()
+    cmeta = {"credential_source": cs["source"], "credential_refresh": cs["refresh"]}
+    ctext = f" · credentials: {cs['source']}"
+    refresh_note = ""
+    if cs["degraded"]:
+        refresh_note = (" · credential refresh is paused because fetches hung; new logins use the cached credentials"
+                        if cs["refresh"] == "paused" else
+                        " · credential refresh has been failing for over 30 minutes; "
+                        "a password rotation would lock the app out")
+
+    # Single flight: a check that outlives the probe timeout keeps its worker thread
+    # (wait_for cannot stop it). Do not start another one on top of it.
+    loop = asyncio.get_running_loop()
+    prev = _PG_FLIGHT.get("task")
+    if prev is not None and not prev.done() and _PG_FLIGHT.get("loop") is loop:
+        return ProbeResult(DEGRADED, "Previous database check is still running (slow or stuck connect)" + ctext,
+                           meta={**cmeta, "failure": "slow"})
+    task = loop.create_task(asyncio.to_thread(_q))
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())   # never "unretrieved"
+    _PG_FLIGHT["task"], _PG_FLIGHT["loop"] = task, loop
+
     t0 = time.perf_counter()
     try:
-        ms = await asyncio.to_thread(_q)
+        ms = await asyncio.shield(task)
     except Exception as e:
-        return ProbeResult(DOWN, f"SELECT 1 failed: {type(e).__name__}", latency_ms=_ms(t0))
+        kind = db_credentials.classify_db_failure(e)
+        if kind == "auth_failed":
+            return ProbeResult(DOWN, "Authentication failed: the database rejected the credentials" + ctext,
+                               latency_ms=_ms(t0), meta={**cmeta, "failure": "auth"})
+        if kind == "unreachable":
+            return ProbeResult(DOWN, "Database unreachable: the network connection failed" + ctext,
+                               latency_ms=_ms(t0), meta={**cmeta, "failure": "unreachable"})
+        if kind == "connection_failed":
+            return ProbeResult(DOWN, "Database connection failed: the server refused it (not a password problem)" + ctext,
+                               latency_ms=_ms(t0), meta={**cmeta, "failure": "connection_failed"})
+        return ProbeResult(DOWN, f"SELECT 1 failed: {type(e).__name__}" + ctext, latency_ms=_ms(t0),
+                           meta={**cmeta, "failure": "error"})
     pool = ""
     try:
         p = database.engine.pool
@@ -176,8 +216,10 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     except Exception:
         pass
     status = OK if ms < 500 else DEGRADED
-    detail = f"SELECT 1 in {ms:.0f} ms{pool}" + ("" if status == OK else " (slow)")
-    return ProbeResult(status, detail, latency_ms=ms)
+    detail = f"SELECT 1 in {ms:.0f} ms{pool}" + ("" if status == OK else " (slow)") + ctext + refresh_note
+    if refresh_note:
+        status = DEGRADED
+    return ProbeResult(status, detail, latency_ms=ms, meta=cmeta)
 
 
 async def probe_redis(ctx: ProbeContext) -> ProbeResult:

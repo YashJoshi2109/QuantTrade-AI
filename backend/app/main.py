@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 
 # Inject AWS Secrets Manager values BEFORE any app imports read os.environ
@@ -429,6 +430,14 @@ def _start_scheduler():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     import os
+    # Start fetching the RDS-managed credentials in the background now so the first
+    # fetch overlaps the rest of startup. Never waits; no-op without a provider.
+    try:
+        from app.db.credentials import warm as _warm_db_credentials
+
+        _warm_db_credentials()
+    except Exception as _warm_err:  # noqa: BLE001
+        print(f"⚠️ db credential warm-up skipped: {_warm_err}")
     # asyncio's default executor is min(32, cpu+4) = 6 threads on the 2-vCPU host.
     # It runs every asyncio.to_thread / run_in_executor(None) (yfinance, forecast
     # fits, Public.com prev-close fills) AND the getaddrinfo DNS lookups behind
@@ -939,6 +948,74 @@ async def root():
     }
 
 
+HEALTH_DB_TIMEOUT_S = 5.0
+
+
+class _HealthDbCheck:
+    """At most ONE database health check in flight per process.
+
+    wait_for() on a thread does not stop the thread: during a network black hole
+    each /health call used to park another worker thread in a connect, and the
+    default executor also serves DNS lookups for outbound HTTP. Now the first call
+    starts the check and waits up to HEALTH_DB_TIMEOUT_S; calls that arrive while it
+    runs get the last known status at once (with its age), or "degraded" when the
+    running check has already exceeded the timeout.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.task = None
+        self.loop = None
+        self.started = 0.0
+        self.last = None            # last finished status
+        self.last_at = None
+
+    @staticmethod
+    def _blocking() -> str:
+        if SessionLocal is None:
+            return "not_configured"
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+            return "ok"
+        finally:
+            db.close()
+
+    async def _run(self) -> str:
+        try:
+            result = await asyncio.to_thread(self._blocking)
+        except Exception as e:
+            # unreachable / connection_failed / auth_failed; anything else stays "degraded".
+            from app.db.credentials import classify_db_failure
+
+            result = {"auth_failed": "auth_failed", "unreachable": "unreachable",
+                      "connection_failed": "connection_failed"}.get(classify_db_failure(e), "degraded")
+        self.last, self.last_at = result, time.monotonic()
+        return result
+
+    async def check(self):
+        """-> (status, age_in_seconds_or_None); age is set only for a stale answer."""
+        loop = asyncio.get_running_loop()
+        now = time.monotonic()
+        running = self.task is not None and not self.task.done() and self.loop is loop
+        if running:
+            if now - self.started > HEALTH_DB_TIMEOUT_S:
+                return "degraded", (now - self.last_at) if self.last_at else None
+            if self.last is not None:
+                return self.last, now - self.last_at
+        else:
+            self.task, self.loop, self.started = loop.create_task(self._run()), loop, now
+        try:
+            return await asyncio.wait_for(asyncio.shield(self.task), HEALTH_DB_TIMEOUT_S), None
+        except asyncio.TimeoutError:
+            return "degraded", (time.monotonic() - self.last_at) if self.last_at else None
+
+
+_HEALTH_DB = _HealthDbCheck()
+
+
 @app.get("/health")
 async def health():
     """Production health check — verifies API is up. DB/Redis are informational only.
@@ -949,19 +1026,8 @@ async def health():
     """
     checks = {"api": "ok"}
 
-    # Database check (informational)
-    try:
-        if SessionLocal is not None:
-            db = SessionLocal()
-            try:
-                db.execute(text("SELECT 1"))
-                checks["database"] = "ok"
-            finally:
-                db.close()
-        else:
-            checks["database"] = "not_configured"
-    except Exception:
-        checks["database"] = "degraded"
+    # Database check (informational): single flight, in a worker thread, bounded wait.
+    checks["database"], db_age = await _HEALTH_DB.check()
 
     # Redis check — use existing async connection from lifespan if available
     try:
@@ -995,7 +1061,8 @@ async def health():
     # `warm` is informational here; /health/ready is the readiness gate.
     return JSONResponse(
         content={"status": status, "checks": checks, "warm": _warmup.status(),
-                 "version": os.environ.get("GIT_SHA", "unknown")},
+                 "version": os.environ.get("GIT_SHA", "unknown"),
+                 **({"database_age_s": round(db_age, 1)} if db_age is not None else {})},
         status_code=200,
     )
 

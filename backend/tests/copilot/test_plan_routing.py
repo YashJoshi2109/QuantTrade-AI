@@ -302,11 +302,13 @@ def test_deploy_wiring_has_every_new_variable():
     from pathlib import Path
     text = (Path(__file__).resolve().parents[3] / ".github" / "workflows" / "deploy.yml").read_text()
     envs = next(l for l in text.splitlines() if l.strip().startswith("envs:")).split("envs:")[1].strip().split(",")
-    for v in ("COPILOT_FREE_MODEL", "COPILOT_FREE_MODEL_ROLLOUT", "COPILOT_FREE_FALLBACK", "COPILOT_FREE_MODEL_DEEP"):
+    for v in ("COPILOT_FREE_MODEL", "COPILOT_FREE_MODEL_ROLLOUT", "COPILOT_FREE_FALLBACK", "COPILOT_FREE_MODEL_DEEP",
+              "COPILOT_FREE_MODEL_MAX_TOKENS"):
         assert f"{v}: ${{{{ vars.{v} || '' }}}}" in text          # step env, unset -> blank
         assert v in envs                                          # single-line envs list
         assert f'write_env "{v}" "${v}"' in text                  # unset writes nothing (write_env skips blanks)
-    for v in ("PREFER_OPENAI", "COPILOT_BEDROCK", "COPILOT_MODEL_PRIMARY", "COPILOT_MODEL_FALLBACK", "COPILOT_MODEL_ANTHROPIC"):
+    for v in ("PREFER_OPENAI", "COPILOT_BEDROCK", "COPILOT_MODEL_PRIMARY", "COPILOT_MODEL_FALLBACK", "COPILOT_MODEL_ANTHROPIC",
+              "DB_DYNAMIC_CREDENTIALS", "DB_CREDENTIALS_SECRET_ID"):
         assert v in envs
 
 
