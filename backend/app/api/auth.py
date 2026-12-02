@@ -824,7 +824,7 @@ def _google_verify_token_sync(token_data: GoogleTokenVerify, response: Response,
         )
 
     except ValueError as e:
-        logger.info("Google token verification failed: %s", e)
+        logger.info("Google token verification failed: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired Google sign-in. Please try again.",

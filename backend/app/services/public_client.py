@@ -585,7 +585,7 @@ class PublicClient:
                     results[parsed["symbol"]] = parsed
 
             await self._fill_previous_closes(results)
-            logger.info(f"Public.com: Fetched {len(results)}/{len(symbols)} quotes")
+            logger.debug(f"Public.com: Fetched {len(results)}/{len(symbols)} quotes")
             return results
 
         except Exception as e:

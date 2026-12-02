@@ -14,6 +14,7 @@ from typing import Any, Optional, Tuple
 import httpx
 
 from app.config import settings
+from app.logging_setup import mask_email
 
 logger = logging.getLogger("email_service")
 
@@ -254,7 +255,7 @@ def _send_brevo_sync(
                 mid = _parse_json_id(r.json())
             except Exception:
                 pass
-            logger.info("Email sent via Brevo to %s messageId=%s", to, mid or "n/a")
+            logger.info("Email sent via Brevo to %s messageId=%s", mask_email(to), mid or "n/a")
             return True, ""
         msg = _truncate_body(r.text)
         detail = f"Brevo HTTP {r.status_code}: {msg}. {_failure_hint('Brevo', r.status_code, 'BREVO_API_KEY', 'BREVO_FROM_EMAIL')}"
@@ -301,7 +302,7 @@ def _send_resend_sync(
                 mid = _parse_json_id(r.json())
             except Exception:
                 pass
-            logger.info("Email sent via Resend to %s id=%s", to, mid or "n/a")
+            logger.info("Email sent via Resend to %s id=%s", mask_email(to), mid or "n/a")
             return True, ""
         msg = _truncate_body(r.text)
         detail = f"Resend HTTP {r.status_code}: {msg}. {_failure_hint('Resend', r.status_code, 'RESEND_API_KEY', 'RESEND_FROM_EMAIL')}"
@@ -369,7 +370,7 @@ def send_redundant_transactional_email_sync(
     r_ok, r_err = _send_resend_sync(to, subject, html, text_plain)
     logger.info(
         "Redundant transactional send to %s: brevo_ok=%s resend_ok=%s",
-        to,
+        mask_email(to),
         b_ok,
         r_ok,
     )

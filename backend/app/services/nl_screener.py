@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.services import ai_guard
 from app.services import screener_service as svc
+from app.logging_setup import exc_summary
 
 logger = logging.getLogger("nl_screener")
 
@@ -427,7 +428,7 @@ def interpret(query: str, ctx: ai_guard.GuardContext, client=None) -> Dict[str, 
     except ai_guard.AIQuotaError as e:
         return _fallback(q, "AI budget for today is used up" if e.budget_paused else "AI token limit reached")
     except Exception as e:  # noqa: BLE001  (provider error, invalid JSON, schema violation)
-        logger.info("nl screener model path failed (%s): %s", type(e).__name__, e)
+        logger.info("nl screener model path failed: %s", exc_summary(e))
         return _fallback(q, "AI search could not read that request")
     out = _result(q, params, notes, "llm", model=model)
     ai_guard.cache_set(key, json.dumps(out), CACHE_TTL_S)

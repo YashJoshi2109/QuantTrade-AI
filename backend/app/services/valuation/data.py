@@ -24,6 +24,7 @@ import pandas as pd
 
 from app.services.valuation.financials import CompanyFinancials, FundamentalsProvider, parse_companyfacts
 from app.services.valuation.provenance import DataUnavailable, Datum
+from app.logging_setup import exc_summary
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ class ValuationData:
                     return _store("rf", "10y", Datum(value=float(f.value) / 100.0, source=f.source,
                                                      as_of=f.observation_date, tag=f"{f.series} ({f.id})", unit="fraction"))
             except Exception as e:                       # fall through to Treasury
-                logger.warning("FRED 10Y failed: %s", e)
+                logger.warning("FRED 10Y failed: %s", exc_summary(e))
         d = await asyncio.to_thread(_treasury_10y)
         if d is None:
             raise DataUnavailable("10-year Treasury yield unavailable (FRED and the US Treasury yield-curve feed both failed); "
@@ -156,7 +157,7 @@ class ValuationData:
         try:
             res = await asyncio.to_thread(_geo_from_sec, fin)
         except Exception as e:
-            logger.warning("geo mix failed for %s: %s", t, e)
+            logger.warning("geo mix failed for %s: %s", t, exc_summary(e))
             res = None
         _store("geo", t, res or {})
         return res
@@ -235,7 +236,7 @@ def _treasury_10y() -> Optional[Datum]:
             if d is not None:
                 return d
         except Exception as e:
-            logger.warning("Treasury yield curve fetch failed (%s): %s", year, e)
+            logger.warning("Treasury yield curve fetch failed (%s): %s", year, exc_summary(e))
     return None
 
 

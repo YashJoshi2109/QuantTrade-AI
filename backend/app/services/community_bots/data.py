@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from app.services.community_bots.base import finite
+from app.logging_setup import exc_summary
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +185,7 @@ class LiveDataHub(DataHub):
         try:
             sig = await asyncio.wait_for(ta_service.compute_signals(symbol), timeout=30)
         except Exception as e:  # noqa: BLE001
-            logger.debug("bots: technicals %s failed: %s", symbol, e)
+            logger.debug("bots: technicals %s failed: %s", symbol, exc_summary(e))
             return None
         return sig.to_dict() if sig is not None else None
 
@@ -193,7 +194,7 @@ class LiveDataHub(DataHub):
         try:
             df = await asyncio.wait_for(market_data.get_historical(symbol, period), timeout=45)
         except Exception as e:  # noqa: BLE001
-            logger.debug("bots: history %s failed: %s", symbol, e)
+            logger.debug("bots: history %s failed: %s", symbol, exc_summary(e))
             return []
         if df is None or getattr(df, "empty", True):
             return []
@@ -236,7 +237,7 @@ class LiveDataHub(DataHub):
         try:
             return await asyncio.wait_for(fetch_window(start, end), timeout=60)
         except Exception as e:  # noqa: BLE001
-            logger.warning("bots: earnings window failed: %s", e)
+            logger.warning("bots: earnings window failed: %s", exc_summary(e))
             return None
 
     async def fred(self, series_id: str, limit: int = 30) -> List[Tuple[date, float]]:
@@ -254,7 +255,7 @@ class LiveDataHub(DataHub):
                 r.raise_for_status()
                 obs = r.json().get("observations", [])
         except Exception as e:  # noqa: BLE001
-            logger.warning("bots: FRED %s failed: %s", series_id, e)
+            logger.warning("bots: FRED %s failed: %s", series_id, exc_summary(e))
             return []
         out = []
         for o in obs:

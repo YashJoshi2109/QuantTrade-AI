@@ -2,8 +2,16 @@
 # Production stack: expects a host file `.env` next to this compose file (e.g. /opt/quanttrade/.env).
 # Do not put secrets in the image — use env_file + environment below. See deploy/.env.production.template.
 
+# Container logs rotate: INFO is on for the whole application, so an unbounded json-file would fill the disk.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   nginx:
+    logging: *default-logging
     image: nginx:stable-alpine
     container_name: quanttrade-nginx
     restart: unless-stopped
@@ -36,6 +44,7 @@ services:
   # In-container Redis removed — ElastiCache provides persistence, better perf, separate resources.
 
   frontend:
+    logging: *default-logging
     image: ghcr.io/yashjoshi2109/quanttrade-frontend:latest
     container_name: quanttrade-frontend
     restart: unless-stopped
@@ -83,6 +92,7 @@ services:
       - quanttrade-network
 
   backend:
+    logging: *default-logging
     image: ghcr.io/yashjoshi2109/quanttrade-backend:latest
     container_name: quanttrade-backend
     restart: unless-stopped
@@ -208,6 +218,7 @@ services:
   # news-worker note below), leaving about 900 MB for the OS and page cache.
   # This service adds up to 640M, so measure headroom before enabling it.
   scheduler:
+    logging: *default-logging
     extends:
       service: backend
     container_name: quanttrade-scheduler
@@ -232,6 +243,7 @@ services:
   # These limits assume the host is a t3.medium or larger. On a 2 GB host they
   # would let the containers exhaust the machine: resize the instance first.
   news-worker:
+    logging: *default-logging
     image: ghcr.io/yashjoshi2109/quanttrade-backend:latest
     container_name: quanttrade-news-worker
     restart: unless-stopped
@@ -283,6 +295,7 @@ services:
   # Idle ~240M, peak ~275M during a GDELT sync; the pool child is recycled past
   # 300 MB (worker_max_memory_per_child in app/tasks/celery_app.py).
   celery-worker:
+    logging: *default-logging
     profiles: ["celery"]
     image: ghcr.io/yashjoshi2109/quanttrade-backend:latest
     container_name: quanttrade-celery-worker
