@@ -35,6 +35,7 @@ _memory_delete_otp_store: Dict[str, Tuple[str, float]] = {}
 DELETE_OTP_REDIS_PREFIX = "acct_del_otp:"
 DELETE_OTP_EXPIRY_MINUTES = 15
 
+from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger("otp_service")
 
 
@@ -252,7 +253,7 @@ def send_otp_email(email: str, otp: str) -> tuple[bool, str]:
     if getattr(settings, "DEBUG", False) and getattr(settings, "EMAIL_DEV_LOG_OTP", False):
         logger.warning(
             "[EMAIL_DEV_LOG_OTP] OTP for %s: %s (mail error was: %s)",
-            email,
+            mask_email(email),
             otp,
             err[:200] if err else "unknown",
         )
@@ -341,7 +342,7 @@ def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
     if ok:
         return True, ""
     if getattr(settings, "DEBUG", False) and getattr(settings, "EMAIL_DEV_LOG_OTP", False):
-        logger.warning("[EMAIL_DEV_LOG_OTP] Delete-account OTP for %s: %s", email, otp)
+        logger.warning("[EMAIL_DEV_LOG_OTP] Delete-account OTP for %s: %s", mask_email(email), otp)
         return True, ""
     return False, err
 

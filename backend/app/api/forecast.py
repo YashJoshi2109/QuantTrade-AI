@@ -48,6 +48,7 @@ from app.services.model_status import EXPERIMENTAL_LABEL, annotate_forecast
 from app.services import provider_meter
 from app.services.redis_cache_service import cache_service
 
+from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
@@ -782,7 +783,7 @@ async def _warm_quietly(tickers: list[str]) -> None:
         try:
             await _get_or_compute(t, wait_s=None)
         except Exception as e:  # 422 (short history) etc. — the next poll stays pending/unavailable
-            logger.info("background forecast for %s failed: %s: %s", t, type(e).__name__, e)
+            logger.info("background forecast for %s failed: %s", t, exc_summary(e))
 
 
 @router.get("/forecasts/summary")

@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 NY = ZoneInfo("America/New_York")
@@ -173,7 +174,7 @@ async def _nasdaq_day(client: httpx.AsyncClient, day: str) -> Optional[List[dict
             return None
         return parse_nasdaq_dividends(r.json())
     except Exception as exc:  # noqa: BLE001 - one bad day must not drop the rest
-        logger.info("Nasdaq dividends %s failed: %s", day, exc)
+        logger.info("Nasdaq dividends %s failed: %s", day, exc_summary(exc))
         return None
 
 

@@ -30,6 +30,7 @@ from app.services.outlook import earnings_moves, hedge as hedge_math, options_ma
 from app.services.redis_cache_service import cache_service
 from app.services.ticker_lifecycle import is_retired
 
+from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
@@ -164,7 +165,7 @@ async def load_closes(symbol: str, start: Optional[str] = None, end: Optional[st
     try:
         return await asyncio.to_thread(run)
     except Exception as exc:  # noqa: BLE001
-        logger.info("closes %s failed: %s", symbol, exc)
+        logger.info("closes %s failed: %s", symbol, exc_summary(exc))
         return {}
 
 
@@ -220,7 +221,7 @@ async def load_forecast(symbol: str) -> Optional[dict]:
         return await asyncio.wait_for(_get_or_compute(symbol, wait_s=INTERACTIVE_WAIT_S),
                                       timeout=INTERACTIVE_WAIT_S + 5)
     except Exception as exc:  # noqa: BLE001 - 422 (short history), pending, timeout, provider failure
-        logger.info("forecast unavailable for %s: %s: %s", symbol, type(exc).__name__, exc)
+        logger.info("forecast unavailable for %s: %s", symbol, exc_summary(exc))
         return None
 
 
@@ -239,7 +240,7 @@ async def load_quotes(symbols: List[str]) -> Dict[str, Tuple[float, str]]:
             db.close()
         out = {s: (float(v["price"]), "quote") for s, v in q.items() if v.get("price")}
     except Exception as exc:  # noqa: BLE001
-        logger.info("scenario quotes failed: %s", exc)
+        logger.info("scenario quotes failed: %s", exc_summary(exc))
     missing = [s for s in symbols if s not in out]
     if missing:
         closes = await asyncio.gather(*(load_closes(s, period="5d") for s in missing))

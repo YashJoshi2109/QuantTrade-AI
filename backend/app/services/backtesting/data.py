@@ -29,6 +29,7 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 OHLCV = ["open", "high", "low", "close", "volume"]
@@ -213,7 +214,7 @@ def fetch_fmp(ticker: str, start: datetime, end: datetime) -> pd.DataFrame:
         rows = fmp_rows_from_payload(data)
         return adjust_fmp_rows(rows) if rows else pd.DataFrame()
     except Exception as e:
-        logger.info("backtest FMP fetch failed for %s: %s", ticker, e)
+        logger.info("backtest FMP fetch failed for %s: %s", ticker, exc_summary(e))
         return pd.DataFrame()
 
 
@@ -238,7 +239,7 @@ def fetch_finnhub(ticker: str, start: datetime, end: datetime) -> pd.DataFrame:
         df.index = pd.to_datetime(data["t"], unit="s")
         return df
     except Exception as e:
-        logger.info("backtest Finnhub fetch failed for %s: %s", ticker, e)
+        logger.info("backtest Finnhub fetch failed for %s: %s", ticker, exc_summary(e))
         return pd.DataFrame()
 
 

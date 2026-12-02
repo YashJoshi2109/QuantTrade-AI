@@ -36,6 +36,7 @@ import pandas as pd
 
 from app.services.backtesting.data import PriceSeries, load_prices, validate_ohlcv
 
+from app.logging_setup import exc_summary, mask_email  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
@@ -123,7 +124,7 @@ class LiveQuantData(QuantData):
             resp.raise_for_status()
             obs = resp.json().get("observations", [])
         except Exception as e:  # noqa: BLE001
-            logger.info("quant FRED DTB3 fetch failed: %s", e)
+            logger.info("quant FRED DTB3 fetch failed: %s", exc_summary(e))
             return _stored_risk_free(start, end)
         vals = {}
         for o in obs:
@@ -244,7 +245,7 @@ def _finnhub_events(symbol: str) -> List[dict]:
         end = date.today()
         rows = _finnhub_symbol_sync(symbol, (end - timedelta(days=4 * 366)).isoformat(), end.isoformat()) or []
     except Exception as e:  # noqa: BLE001
-        logger.info("quant Finnhub earnings %s failed: %s", symbol, e)
+        logger.info("quant Finnhub earnings %s failed: %s", symbol, exc_summary(e))
         return []
     out = {}
     for r in rows:
