@@ -22,6 +22,7 @@ PREFER_OPENAI=1.  All ids are env-configurable:
   COPILOT_MODEL_PRIMARY     (default us.anthropic.claude-sonnet-5)
   COPILOT_MODEL_FALLBACK    (default us.anthropic.claude-sonnet-4-6)
   COPILOT_MODEL_ANTHROPIC   (default claude-sonnet-5, direct API)
+  COPILOT_BEDROCK           (default on; 0/false/no/off keeps Bedrock out of the chat only)
   COPILOT_MODEL_OPENAI      (default gpt-4o)
   COPILOT_MODEL_DEEP        (optional "provider:model", e.g. "bedrock:us.anthropic.claude-opus-5-5";
                              tried FIRST for long multi-part questions from pro / admin users
@@ -84,6 +85,22 @@ def _env(name: str, default: str) -> str:
 
 def _flag(name: str) -> bool:
     return os.getenv(name, "0").lower() in ("1", "true", "yes")
+
+
+def copilot_bedrock_enabled() -> bool:
+    """COPILOT_BEDROCK, read at call time: may the Copilot CHAT use Bedrock?
+
+    Unset, blank or unrecognised = on (the default). 0/false/no/off = off, which
+    keeps Bedrock out of the chat's answer, deep and fast chains while the LLM
+    provider layer (LLM_BEDROCK_ENABLED) keeps using it. PREFER_OPENAI=1 still
+    turns Bedrock off everywhere.
+    """
+    return os.getenv("COPILOT_BEDROCK", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def copilot_bedrock_allowed() -> bool:
+    """True when the Copilot chat may pick a Bedrock model right now."""
+    return copilot_bedrock_enabled() and not _flag("PREFER_OPENAI") and _aws_credentials_available()
 
 
 # ─── Model constants ─────────────────────────────────────────────────────────
@@ -491,11 +508,12 @@ def copilot_llm_candidates() -> list[LLMCandidate]:
     """Ordered answer-model chain for the copilot, filtered by what is configured.
 
     Bedrock Sonnet 5 (profile) -> Bedrock Sonnet 4.6 (profile) -> Anthropic API -> OpenAI.
-    PREFER_OPENAI=1 is honoured as an emergency switch (skips Bedrock).
+    PREFER_OPENAI=1 is honoured as an emergency switch (skips Bedrock), and
+    COPILOT_BEDROCK=0 keeps Bedrock out of the chat only (see copilot_bedrock_enabled).
     """
     from app.config import settings
     out: list[LLMCandidate] = []
-    if not _flag("PREFER_OPENAI") and _aws_credentials_available():
+    if copilot_bedrock_allowed():
         for mid in dict.fromkeys(m for m in (COPILOT_MODEL_PRIMARY, COPILOT_MODEL_FALLBACK) if m):
             if bedrock_model_available(mid):        # circuit breaker
                 out.append(LLMCandidate("bedrock", mid))
@@ -528,8 +546,7 @@ def copilot_deep_candidates(tier: str | None = None, is_eval: bool = False) -> l
     provider, _, model = raw.partition(":")
     if not raw or not model or not _deep_model_allowed(tier, is_eval):
         return base
-    ok = ((provider == "bedrock" and not _flag("PREFER_OPENAI") and _aws_credentials_available()
-           and bedrock_model_available(model))
+    ok = ((provider == "bedrock" and copilot_bedrock_allowed() and bedrock_model_available(model))
           or (provider == "anthropic" and anthropic_configured())
           or (provider == "openai" and bool(os.getenv("OPENAI_API_KEY"))))
     if not ok:

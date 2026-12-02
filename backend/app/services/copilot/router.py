@@ -506,7 +506,7 @@ def fast_candidates() -> list:
     direct-API small models, then the normal answer chain as a last resort."""
     from app.services.agentic import bedrock_client as bc
     out = []
-    if not bc._flag("PREFER_OPENAI") and bc._aws_credentials_available():
+    if bc.copilot_bedrock_allowed():
         mid = fast_model_id()
         if bc.bedrock_model_available(mid):
             out.append(bc.LLMCandidate("bedrock", mid))

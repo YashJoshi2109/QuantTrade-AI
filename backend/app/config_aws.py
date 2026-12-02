@@ -13,6 +13,24 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# Credential names that, once in os.environ, make boto3 skip the instance role.
+# A stale AWS_BEARER_TOKEN_BEDROCK left in the application secret broke every
+# Bedrock call on 2026-12-02 ("Authentication failed: Please make sure your API
+# Key is valid"). Each name is injected from the secret only when its opt-in
+# setting is on in the real process environment. A value already in the
+# process environment is never touched.
+_GUARDED_FROM_SECRET = {
+    "AWS_BEARER_TOKEN_BEDROCK": "BEDROCK_API_KEY_AUTH",
+    "AWS_ACCESS_KEY_ID": "AWS_STATIC_CREDENTIALS_FROM_SECRET",
+    "AWS_SECRET_ACCESS_KEY": "AWS_STATIC_CREDENTIALS_FROM_SECRET",
+    "AWS_SESSION_TOKEN": "AWS_STATIC_CREDENTIALS_FROM_SECRET",
+}
+_warned_ignored: set = set()
+
+
+def _opted_in(setting: str) -> bool:
+    return os.environ.get(setting, "").strip().lower() in ("1", "true", "yes", "on")
+
 _secrets_cache: dict = {"data": None, "expires": 0}
 _CACHE_TTL = 3600  # Re-fetch secrets every hour
 
@@ -71,6 +89,14 @@ def inject_aws_secrets():
         # An empty env value is unset: compose writes `KEY=${KEY:-}`, so a key
         # with no GitHub secret arrived as "" and shadowed Secrets Manager
         # (ALPACA_API_KEY, 2026-11-27).
+        guard = _GUARDED_FROM_SECRET.get(key)
+        if guard and not os.environ.get(key) and not _opted_in(guard):
+            if key not in _warned_ignored:
+                _warned_ignored.add(key)
+                logger.warning(
+                    "%s is present in the AWS secret and was ignored: it would override the instance "
+                    "role. Remove it from the secret, or set %s=1 to use it on purpose.", key, guard)
+            continue
         if not os.environ.get(key):
             os.environ[key] = str(value)
             injected += 1
