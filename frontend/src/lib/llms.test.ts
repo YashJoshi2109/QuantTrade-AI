@@ -18,7 +18,7 @@ function sitePaths(text: string): string[] {
   return Array.from(new Set([...urls, ...relative].map((u) => u.replace(/[.,;:]+$/, ''))))
 }
 
-const BANNED = /400\+|bloomberg|institutional-grade|gpt-4|\bneon\b|vercel|render\.com|\bec2\b|nginx|docker|elasticache|\brds\b|railway|guarantee(d)? (returns|profit)/i
+const BANNED = /400\+|bloomberg|institutional-grade|gpt-4|\bneon\b|vercel|render\.com|\bec2\b|nginx|docker|elasticache|\brds\b|railway|celery|pgvector|next\.js 15|global monitor|guarantee(d)? (returns|profit)/i
 
 describe('llms.txt', () => {
   it('follows the llms.txt shape: H1, blockquote summary, dated, H2 link sections', () => {
@@ -98,5 +98,18 @@ describe('plan copy stays truthful', () => {
     for (const banned of ['unlimited', 'priority support', '3 Copilot messages', 'watchlist of 5', 'starter chapters']) {
       expect(plans.toLowerCase()).not.toContain(banned.toLowerCase())
     }
+  })
+})
+
+describe('public About page copy', () => {
+  const ABOUT = fs.readFileSync(path.resolve(__dirname, '../app/about/page.tsx'), 'utf8')
+
+  it('does not state retired or false stack claims', () => {
+    expect(ABOUT).not.toMatch(/vercel|railway|celery|pgvector|next\.js 15|gpt-4|langchain|global monitor|polygon/i)
+  })
+
+  it('names the current stack', () => {
+    expect(ABOUT).toMatch(/Next\.js 16/)
+    expect(ABOUT).toMatch(/Anthropic Claude/)
   })
 })
