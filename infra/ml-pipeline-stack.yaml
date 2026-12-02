@@ -15,6 +15,13 @@ Parameters:
   ECRRepositoryName:
     Type: String
     Default: quanttrade-ml-training
+  # WARNING: this is a STATIC connection URL baked into the Batch job definition. If it uses
+  # the RDS master user, its password is replaced by RDS every 7 days (first rotation
+  # 2026-12-02, next 2026-12-09) and this value goes stale. Today nothing in the Batch image
+  # opens a database connection with it (the image has no app/ package; ml.entrypoint talks
+  # to the backend over HTTP; ml/batch_config.py reads it but only has_database() looks at it,
+  # and nothing calls that), so nothing breaks. If a Batch step ever connects with it, give it a
+  # dedicated database user, or read the managed secret at runtime. See docs/db-credential-rotation.md.
   DatabaseUrl:
     Type: String
     NoEcho: true
