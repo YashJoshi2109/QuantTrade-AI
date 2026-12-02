@@ -262,7 +262,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
         import asyncio
         bars = await asyncio.to_thread(_fetch_yf)
         if bars:
-            logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via yfinance")
+            logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via yfinance")
             return bars
     except Exception as e:
         logger.debug(f"yfinance intraday failed for {symbol_upper}: {e}")
@@ -292,7 +292,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
 
         bars = await asyncio.to_thread(_fetch_alpaca)
         if bars:
-            logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpaca")
+            logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpaca")
             return bars
     except Exception as e:
         logger.debug(f"Alpaca intraday failed for {symbol_upper}: {e}")
@@ -321,7 +321,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
                         volume=int(v.get("volume", 0)),
                     ))
                 if bars:
-                    logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Twelve Data")
+                    logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Twelve Data")
                     return bars
         except Exception as e:
             logger.debug(f"Twelve Data intraday failed for {symbol_upper}: {e}")
@@ -359,7 +359,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
                         volume=int(data["v"][i]),
                     ))
                 if bars:
-                    logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Finnhub")
+                    logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Finnhub")
                     return bars
         except Exception as e:
             logger.debug(f"Finnhub intraday failed for {symbol_upper}: {e}")
@@ -394,7 +394,7 @@ async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended
                         volume=int(v["5. volume"]),
                     ))
                 if bars:
-                    logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpha Vantage")
+                    logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpha Vantage")
                     return bars
         except Exception as e:
             logger.debug(f"Alpha Vantage intraday failed for {symbol_upper}: {e}")

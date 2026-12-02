@@ -298,6 +298,20 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
         status = worst(status, DEGRADED)
         notes.append(f"only {latest['share'] * 100:.0f}% of {latest['universe']} stock-page quotes hold a price "
                      f"from the {latest['latest_session']} session (needs {QUOTE_LATEST_MIN_SHARE * 100:.0f}%)")
+    snap_pass = None
+    try:    # what the market snapshot's own refresh did last (it writes most of these rows)
+        from app.api.market import market_snapshots as _svc
+        st = _svc.status()
+        if st["last_success_at"] is not None:
+            snap_pass = int(now - st["last_success_at"].timestamp())
+            notes.append(f"market snapshot: last successful refresh pass {fmt_age(snap_pass)} ago"
+                         + (f", backoff {fmt_age(st['backoff_left_s'])} left" if st["backoff_left_s"] > 0 else ""))
+        elif st["last_attempt"] is not None:
+            la = st["last_attempt"]
+            notes.append(f"market snapshot: no successful pass yet; last attempt "
+                         f"{'started' if la['outcome'] == 'ran' else 'refused: ' + str(la['reason'])}")
+    except Exception:    # noqa: BLE001  (extra information: never take the probe down)
+        pass
     if latest and latest.get("attribution"):
         a = latest["attribution"]
         notes.append(f"regular session attributed: verified {a.get('verified_reference', 0)}, "
@@ -313,7 +327,8 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
                              "latest_session_share": latest["share"] if latest else None,
                              "print_buckets": latest["buckets"] if latest else None,
                              "attribution": latest["attribution"] if latest else None,
-                             "contradicted": latest["contradicted"] if latest else None})
+                             "contradicted": latest["contradicted"] if latest else None,
+                             "snapshot_last_success_age_s": snap_pass})
 
 
 async def probe_public(ctx: ProbeContext) -> ProbeResult:
@@ -481,26 +496,111 @@ async def probe_alpha_vantage(ctx: ProbeContext) -> ProbeResult:
     return res
 
 
+# Regular hours: the newest quote in the snapshot may be at most this old before the probe is degraded, and
+# at this age (or with no usable quote at all) it is down.
+SNAPSHOT_QUOTE_DEGRADED_S = 20 * 60
+SNAPSHOT_QUOTE_DOWN_S = 60 * 60
+SNAPSHOT_FAIL_STREAK_DEGRADED = 3
+
+
+def _at(epoch: float) -> datetime:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+
+def _iso_or_none(dt: Optional[datetime]) -> Optional[str]:
+    return dt.isoformat() if dt is not None else None
+
+
 async def probe_market_snapshot(ctx: ProbeContext) -> ProbeResult:
     from app.api.market import market_snapshots as svc
-    snap = svc._snapshot
+    from app.services import market_calendar as mc
+    from app.services.market_snapshot import relabel_for_now, tick_cadence_s, latest_session_date
     now = ctx.now()
+    at = _at(now)
+    snap = svc._snapshot
+    st = svc.status()
+    tick_note = ""
+    tick_alive = None
+    tick_age = None if st["tick_last_at"] is None else now - st["tick_last_at"].timestamp()
+    if st["tick_enabled"]:
+        limit = 2 * tick_cadence_s(at) + 30
+        tick_alive = tick_age is not None and tick_age <= limit
+        tick_note = (f"tick alive, last run {fmt_age(tick_age)} ago" if tick_alive else
+                     f"tick stalled, last run {fmt_age(tick_age)} ago" if tick_age is not None else "tick stalled")
+        if st["tick_note"]:
+            tick_note += f" ({st['tick_note']})"
+    else:
+        tick_note = "tick not running in this process"
+    meta: Dict[str, Any] = {"tick_alive": tick_alive, "tick_last_run_age_s": None if tick_age is None else int(tick_age),
+                            "tick_running_here": st["tick_enabled"]}
+    la, lp, ls = st["last_attempt"], st["last_pass"], st["last_success_at"]
+    parts: List[str] = []
+    if la:
+        lat = now - la["at"].timestamp()
+        what = "started a pass" if la["outcome"] == "ran" else f"refused: {la['reason']}"
+        parts.append(f"last attempt {fmt_age(lat)} ago by {la['source']} ({what})")
+        meta["last_attempt"] = {"at": _iso_or_none(la["at"]), "source": la["source"], "outcome": la["outcome"],
+                                "reason": la["reason"]}
+    else:
+        parts.append("no pass attempted yet in this process")
+    if ls is not None:
+        parts.append(f"last successful pass {fmt_age(now - ls.timestamp())} ago")
+        meta["last_success_age_s"] = int(now - ls.timestamp())
+    if lp:
+        parts.append(f"last pass {lp['outcome']}: stale at start {lp['stale_at_start']}, answered by batch "
+                     f"{lp['answered_by_batch']}, stored {lp['stored']}, chained {lp['chained']}, "
+                     f"still stale {lp['still_stale']}")
+        meta["last_pass"] = {k: (_iso_or_none(v) if isinstance(v, datetime) else v) for k, v in lp.items()
+                             if k != "ago_s"}
+    if st["backoff_left_s"] > 0:
+        parts.append(f"backoff {fmt_age(st['backoff_left_s'])} left after {st['fail_streak']} failed pass(es)")
+    meta["backoff_left_s"] = st["backoff_left_s"]
+    meta["fail_streak"] = st["fail_streak"]
+    meta["refusals"] = st["refusals"]
+    parts.append(tick_note)
     if snap is None:
-        return ProbeResult(OK, f"Idle: the S&P 500 snapshot ({len(svc.symbols)} symbols) is built on the first "
-                               "Markets page view in this process", meta={"built": False})
+        idle = ("Idle: the S&P 500 snapshot (%d symbols) is built on the first Markets page view in this process"
+                % len(svc.symbols))
+        status = OK
+        notes = []
+        if st["tick_enabled"] and tick_alive is False:
+            status = DEGRADED
+            notes.append("the scheduled tick is not running")
+        meta["built"] = False
+        return ProbeResult(status, " · ".join([idle] + notes + [tick_note]), meta=meta)
+    snap = relabel_for_now(snap, at)
     built_age = now - snap.built_at.timestamp()
     newest = snap.newest_quote_at.timestamp() if snap.newest_quote_at else None
     quote_age = None if newest is None else now - newest
     status = OK
     notes = []
-    if _market_regular() and (quote_age is None or quote_age > 20 * 60):
-        status = DEGRADED
-        notes.append("quotes older than 20 min during market hours")
+    regular = mc.session_at(at) == mc.REGULAR
+    if regular:
+        if quote_age is None or quote_age > SNAPSHOT_QUOTE_DEGRADED_S:
+            status = DEGRADED
+            notes.append("quotes older than 20 min during market hours")
+            if quote_age is None or quote_age > SNAPSHOT_QUOTE_DOWN_S:
+                status = DOWN
+        today = latest_session_date(at)
+        if snap.previous_session or (snap.session_date is not None and snap.session_date != today):
+            status = worst(status, DEGRADED)
+            notes.append(f"the ranking is the {snap.session_date} session, not today's {today}")
+        elif snap.partial:
+            status = worst(status, DEGRADED)
+            notes.append(f"only {snap.coverage * 100:.0f}% of the universe has a quote from today's session")
+        if st["fail_streak"] >= SNAPSHOT_FAIL_STREAK_DEGRADED:
+            status = worst(status, DEGRADED)
+            notes.append(f"{st['fail_streak']} refresh passes in a row failed")
+    if st["tick_enabled"] and tick_alive is False:
+        status = worst(status, DEGRADED)
+        notes.append("the scheduled tick is not running")
     detail = (f"{len(snap.rows)}/{snap.universe_size} symbols · built {fmt_age(built_age)} ago · "
-              f"newest quote {fmt_age(quote_age)} old" + (" · refreshing" if snap.refreshing else ""))
-    return ProbeResult(status, " · ".join([detail] + notes), last_ok_at=snap.built_at.timestamp(),
-                       meta={"rows": len(snap.rows), "universe": snap.universe_size,
-                             "built_age_s": int(built_age), "refreshing": snap.refreshing})
+              f"newest quote {fmt_age(quote_age)} old" + (" · refreshing" if st["running"] else ""))
+    meta.update({"rows": len(snap.rows), "universe": snap.universe_size, "built_age_s": int(built_age),
+                 "refreshing": st["running"], "session_date": snap.session_date.isoformat() if snap.session_date else None,
+                 "previous_session": snap.previous_session, "partial": snap.partial,
+                 "newest_quote_age_s": None if quote_age is None else int(quote_age)})
+    return ProbeResult(status, " · ".join([detail] + notes + parts), last_ok_at=snap.built_at.timestamp(), meta=meta)
 
 
 # ── intelligence ─────────────────────────────────────────────────────────

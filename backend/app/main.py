@@ -563,6 +563,26 @@ async def lifespan(app: FastAPI):
     else:
         _warmup.mark_skipped("background jobs or FORECAST_WARM disabled")
 
+    # Market snapshot tick: drives the movers/heatmap/sectors snapshot on a schedule so quotes refresh
+    # without visitor traffic. A task on THIS (server) loop, because the snapshot service is owned by the
+    # request handlers' loop; see app.services.market_snapshot.tick_loop. Singleton: only the scheduler
+    # leader ticks (checked every iteration).
+    snapshot_tick_task = None
+    if (background_jobs and os.environ.get("MARKET_SNAPSHOT_TICK", "1") != "0"
+            and "pytest" not in sys.modules):
+        try:
+            from app.api.market import market_snapshots
+            from app.services import scheduler_guard as _sgt
+            from app.services.market_snapshot import tick_loop
+
+            async def _snapshot_tick():
+                await asyncio.to_thread(_sgt.wait_decided, 15.0)
+                await tick_loop(market_snapshots, leads=_sgt.leads)
+
+            snapshot_tick_task = asyncio.create_task(_snapshot_tick(), name="market-snapshot-tick")
+        except Exception as e:
+            print(f"⚠️ Market snapshot tick not started: {e}")
+
     # News intelligence ingestion runs in the separate news-worker container
     # (python -m app.services.news_intel.worker) so the API never loads the
     # models. NEWS_INTEL_IN_API=1 runs it in-process instead (single-process dev
@@ -613,6 +633,12 @@ async def lifespan(app: FastAPI):
         _system_status.set_collector(None)
     if forecast_warm_task:
         forecast_warm_task.cancel()
+    if snapshot_tick_task:
+        snapshot_tick_task.cancel()
+        try:
+            await snapshot_tick_task
+        except (asyncio.CancelledError, Exception):
+            pass
     if news_intel_task:
         from app.services.news_intel.pipeline import get_service
         svc = get_service()
@@ -633,6 +659,11 @@ async def lifespan(app: FastAPI):
         await app.state.redis.close()
     t.join(timeout=1.0)
 
+
+# LOG_LEVEL was read by settings and by nothing else: without this the root logger stays at WARNING
+# and every INFO line from app.* is dropped (see app/logging_setup.py).
+from app.logging_setup import configure_logging
+configure_logging()
 
 app = FastAPI(
     title="AI Trading & Research Copilot API",
