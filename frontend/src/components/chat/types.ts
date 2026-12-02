@@ -75,10 +75,14 @@ export interface MonteCarloData {
 }
 
 export interface EnhancedRiskFactors {
-  sharpe_ratio: number
+  /** null when the stock's return history is too short to measure it. */
+  sharpe_ratio: number | null
+  sharpe_unavailable_reason?: string | null
   annualized_volatility: number
   var_95: number
-  beta: number
+  /** null when no benchmark overlap is available; never a placeholder 1.0. */
+  beta: number | null
+  beta_unavailable_reason?: string | null
   max_drawdown_pct: number
 }
 
@@ -135,14 +139,21 @@ export interface StockAnalysisData {
     factors: {
       volatility: number
       max_drawdown: number
-      beta: number
+      beta: number | null
+      beta_unavailable_reason?: string | null
       rsi: number | null
     }
     breakdown?: {
       volatility_contribution: number
       drawdown_contribution: number
-      beta_contribution: number
+      beta_contribution: number | null
       momentum_contribution: number
+    }
+    /** Which score components were left out (e.g. ["beta"]) and why. */
+    scoring?: {
+      omitted_components: string[]
+      max_points_used: number
+      note: string | null
     }
     enhanced?: EnhancedRiskFactors
   }

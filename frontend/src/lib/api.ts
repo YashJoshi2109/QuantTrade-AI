@@ -538,7 +538,8 @@ export interface RiskMetrics {
   factors: {
     volatility: number
     max_drawdown: number
-    beta: number
+    beta: number | null
+    beta_unavailable_reason?: string | null
     rsi: number | null
   }
 }

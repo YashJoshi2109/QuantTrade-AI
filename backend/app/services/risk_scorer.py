@@ -3,7 +3,7 @@ Risk scoring service for Phase 3
 """
 import pandas as pd
 import numpy as np
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from datetime import datetime, timedelta
 from app.models.price import PriceBar
 from app.models.symbol import Symbol
@@ -52,50 +52,77 @@ class RiskScorer:
         return float(max_dd * 100)  # Return as percentage
     
     @staticmethod
+    def _daily_close(df: pd.DataFrame) -> pd.Series:
+        """Close series indexed by UTC calendar date (one bar per date)."""
+        close = df["close"].astype(float).copy()
+        idx = pd.to_datetime(close.index, utc=True).normalize()
+        close.index = idx
+        close = close[~close.index.duplicated(keep="last")].sort_index()
+        return close.dropna()
+
+    @staticmethod
+    def _returns_with_prev(close: pd.Series) -> pd.DataFrame:
+        """Daily returns plus the date of the bar each return starts from."""
+        out = pd.DataFrame({"ret": close.pct_change()})
+        out["prev"] = pd.Series(close.index, index=close.index).shift(1)
+        return out.dropna()
+
+    @staticmethod
+    def calculate_beta_with_reason(
+        db: Session,
+        symbol_id: int,
+        market_symbol: str = "SPY",
+        period_days: int = 252
+    ) -> Tuple[Optional[float], Optional[str]]:
+        """Beta vs the benchmark as (beta, None), or (None, reason) if it cannot be measured.
+
+        Returns are paired by date. A return is used only when both series
+        have a bar on that date and on the same previous date, so no return
+        spans a gap in only one of the series.
+        """
+        try:
+            stock_df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days)
+            if stock_df.empty or len(stock_df) < 30:
+                return None, "insufficient price history for the stock (need at least 30 bars)"
+
+            market_sym = db.query(Symbol).filter(Symbol.symbol == market_symbol).first()
+            if not market_sym:
+                return None, f"benchmark {market_symbol} not available"
+
+            market_df = IndicatorService.get_price_dataframe(db, market_sym.id, limit=period_days)
+            if market_df.empty or len(market_df) < 30:
+                return None, f"insufficient price history for benchmark {market_symbol} (need at least 30 bars)"
+
+            s = RiskScorer._returns_with_prev(RiskScorer._daily_close(stock_df))
+            m = RiskScorer._returns_with_prev(RiskScorer._daily_close(market_df))
+            joined = s.join(m, how="inner", lsuffix="_s", rsuffix="_m")
+            joined = joined[joined["prev_s"] == joined["prev_m"]]
+
+            if len(joined) < 20:
+                return None, "fewer than 20 date-aligned daily returns with the benchmark"
+
+            sr = joined["ret_s"].values
+            mr = joined["ret_m"].values
+            var_market = np.var(mr, ddof=1)
+            if var_market == 0:
+                return None, "benchmark returns have zero variance"
+
+            beta = float(np.cov(sr, mr, ddof=1)[0][1] / var_market)
+            # Clamp to reasonable range
+            return round(max(-3.0, min(5.0, beta)), 3), None
+        except Exception:
+            return None, "beta calculation failed"
+
+    @staticmethod
     def calculate_beta(
         db: Session,
         symbol_id: int,
         market_symbol: str = "SPY",
         period_days: int = 252
     ) -> Optional[float]:
-        """Calculate beta vs market benchmark (SPY)."""
-        try:
-            # Get stock prices
-            stock_df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days)
-            if stock_df.empty or len(stock_df) < 30:
-                return 1.0
+        """Beta vs market benchmark (SPY); None when it cannot be measured."""
+        return RiskScorer.calculate_beta_with_reason(db, symbol_id, market_symbol, period_days)[0]
 
-            # Get market benchmark prices
-            market_sym = db.query(Symbol).filter(Symbol.symbol == market_symbol).first()
-            if not market_sym:
-                return 1.0
-
-            market_df = IndicatorService.get_price_dataframe(db, market_sym.id, limit=period_days)
-            if market_df.empty or len(market_df) < 30:
-                return 1.0
-
-            stock_returns = stock_df["close"].pct_change().dropna()
-            market_returns = market_df["close"].pct_change().dropna()
-
-            # Align on common dates
-            min_len = min(len(stock_returns), len(market_returns))
-            sr = stock_returns.values[-min_len:]
-            mr = market_returns.values[-min_len:]
-
-            if len(sr) < 20:
-                return 1.0
-
-            cov = np.cov(sr, mr)[0][1]
-            var_market = np.var(mr)
-            if var_market == 0:
-                return 1.0
-
-            beta = float(cov / var_market)
-            # Clamp to reasonable range
-            return round(max(-3.0, min(5.0, beta)), 3)
-        except Exception:
-            return 1.0
-    
     @staticmethod
     def calculate_risk_score(
         db: Session,
@@ -104,7 +131,7 @@ class RiskScorer:
         """Calculate comprehensive risk score"""
         volatility = RiskScorer.calculate_volatility(db, symbol_id)
         max_drawdown = RiskScorer.calculate_max_drawdown(db, symbol_id)
-        beta = RiskScorer.calculate_beta(db, symbol_id) or 1.0
+        beta, beta_reason = RiskScorer.calculate_beta_with_reason(db, symbol_id)
         
         # Get RSI for momentum
         indicators = IndicatorService.get_all_indicators(db, symbol_id)
@@ -114,11 +141,23 @@ class RiskScorer:
         # Weighted combination of factors
         volatility_score = min(volatility * 2, 40)  # Max 40 points
         drawdown_score = min(max_drawdown * 1.5, 30)  # Max 30 points
-        beta_score = abs(beta - 1) * 10  # Max 20 points
         momentum_score = abs(rsi - 50) / 50 * 10  # Max 10 points
-        
-        risk_score = volatility_score + drawdown_score + beta_score + momentum_score
-        risk_score = min(risk_score, 100)
+
+        # Beta needs a benchmark overlap. When it cannot be measured the
+        # component is omitted (not replaced with a neutral beta of 1.0) and
+        # the remaining points are rescaled to the full 0-100 scale.
+        max_points = 100
+        omitted = []
+        if beta is not None:
+            beta_score = abs(beta - 1) * 10  # Max 20 points
+            raw_score = volatility_score + drawdown_score + beta_score + momentum_score
+        else:
+            beta_score = None
+            omitted.append("beta")
+            max_points = 80
+            raw_score = (volatility_score + drawdown_score + momentum_score) * 100 / max_points
+
+        risk_score = min(raw_score, 100)
         
         # Risk level
         if risk_score >= 70:
@@ -134,13 +173,22 @@ class RiskScorer:
             "factors": {
                 "volatility": round(volatility, 2),
                 "max_drawdown": round(max_drawdown, 2),
-                "beta": round(beta, 2),
+                "beta": round(beta, 2) if beta is not None else None,
+                "beta_unavailable_reason": beta_reason if beta is None else None,
                 "rsi": round(rsi, 2) if rsi else None
             },
             "breakdown": {
                 "volatility_contribution": round(volatility_score, 2),
                 "drawdown_contribution": round(drawdown_score, 2),
-                "beta_contribution": round(beta_score, 2),
+                "beta_contribution": round(beta_score, 2) if beta_score is not None else None,
                 "momentum_contribution": round(momentum_score, 2)
+            },
+            "scoring": {
+                "omitted_components": omitted,
+                "max_points_used": max_points,
+                "note": (
+                    "Score rescaled to 0-100 over the available components; beta omitted: "
+                    + str(beta_reason)
+                ) if omitted else None,
             }
         }

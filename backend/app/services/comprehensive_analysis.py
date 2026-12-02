@@ -235,20 +235,21 @@ def _compute_enhanced_risk(risk_data: Dict, indicators: Dict, annualized_return:
 
     volatility = _sf(base.get("factors", {}).get("volatility"), 0) / 100
     max_dd = _sf(base.get("factors", {}).get("max_drawdown"), 0) / 100
-    beta = _sf(base.get("factors", {}).get("beta"), 1.0)
+    beta = _sf(base.get("factors", {}).get("beta"))
+    beta_reason = base.get("factors", {}).get("beta_unavailable_reason")
 
-    # Sharpe ratio: (annualized_return - risk_free_rate) / volatility
-    # Use actual return if available, otherwise estimate from beta * market premium
+    # Sharpe ratio: (annualized_return - risk_free_rate) / volatility, from the
+    # stock's own return series only. No estimate from CAPM assumptions: when
+    # the measured inputs are missing the ratio is reported as unavailable.
     risk_free_rate = 0.043  # ~4.3% current T-bill rate
-    if annualized_return is not None and volatility > 0:
-        sharpe = round((annualized_return - risk_free_rate) / volatility, 2)
-    elif volatility > 0:
-        # Estimate return from CAPM: Rf + beta * (Rm - Rf)
-        market_premium = 0.06  # ~6% historical equity risk premium
-        estimated_return = risk_free_rate + beta * market_premium
-        sharpe = round((estimated_return - risk_free_rate) / volatility, 2)
+    sharpe: Optional[float] = None
+    sharpe_reason: Optional[str] = None
+    if annualized_return is None:
+        sharpe_reason = "insufficient price history to measure the stock's return"
+    elif volatility <= 0:
+        sharpe_reason = "volatility could not be measured"
     else:
-        sharpe = 0.0
+        sharpe = round((annualized_return - risk_free_rate) / volatility, 2)
 
     # Daily VaR at 95% confidence (parametric)
     daily_vol = volatility / np.sqrt(252) if volatility > 0 else 0
@@ -256,9 +257,11 @@ def _compute_enhanced_risk(risk_data: Dict, indicators: Dict, annualized_return:
 
     base["enhanced"] = {
         "sharpe_ratio": sharpe,
+        "sharpe_unavailable_reason": sharpe_reason,
         "annualized_volatility": round(volatility * 100, 2),
         "var_95": var_95,
-        "beta": round(beta, 2),
+        "beta": round(beta, 2) if beta is not None else None,
+        "beta_unavailable_reason": beta_reason if beta is None else None,
         "max_drawdown_pct": round(max_dd * 100, 2),
     }
 

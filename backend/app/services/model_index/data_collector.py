@@ -430,7 +430,7 @@ class DataCollector:
                 data["max_drawdown"] = _sf(factors.get("max_drawdown"))
                 # Prefer computed beta over fundamentals beta
                 computed_beta = _sf(factors.get("beta"))
-                if computed_beta and computed_beta != 1.0:
+                if computed_beta is not None:
                     data["beta"] = computed_beta
 
             # Real beta + downside deviation from price history vs SPY
