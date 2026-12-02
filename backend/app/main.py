@@ -955,8 +955,13 @@ async def health():
                 db.close()
         else:
             checks["database"] = "not_configured"
-    except Exception:
-        checks["database"] = "degraded"
+    except Exception as _db_err:
+        # Say whether the database is unreachable or rejected the credentials;
+        # anything else stays "degraded" as before.
+        from app.db.credentials import classify_db_failure
+
+        checks["database"] = {"auth_failed": "auth_failed", "unreachable": "unreachable"}.get(
+            classify_db_failure(_db_err), "degraded")
 
     # Redis check — use existing async connection from lifespan if available
     try:

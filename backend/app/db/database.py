@@ -55,6 +55,18 @@ if settings.DATABASE_URL:
         # Bound parameters (which can include sealed credentials) never reach logs or errors.
         hide_parameters=True,
     )
+    # Resolve the user/password at connect time from the RDS-managed secret so a
+    # rotation (every 7 days) cannot lock the app out (outage 2026-12-02). With no
+    # managed secret, in development, or with DB_DYNAMIC_CREDENTIALS=0 this does
+    # nothing and the static credentials in DATABASE_URL are used, as before.
+    try:
+        from app.db.credentials import attach_to_engine
+
+        attach_to_engine(engine, database_url)
+    except Exception as _cred_err:  # never block startup on credential plumbing
+        import logging
+
+        logging.getLogger(__name__).warning("dynamic db credentials unavailable (%s)", type(_cred_err).__name__)
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()

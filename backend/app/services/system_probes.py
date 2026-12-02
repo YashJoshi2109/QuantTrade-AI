@@ -164,11 +164,32 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
         finally:
             db.close()
 
+    from app.db import credentials as db_credentials
+
+    # Public endpoint: only "static" / "managed secret", a timestamp and an error
+    # class. Never the secret id, a URL or any value.
+    cs = db_credentials.describe()
+    cmeta = {"credential_source": cs["source"], "credentials_refreshed_at": cs["refreshed_at"],
+             "last_refresh_error": cs["last_error"]}
+    ctext = f" · credentials: {cs['source']}"
+    if cs["refreshed_at"]:
+        ctext += f" (refreshed {cs['refreshed_at']})"
+    if cs["last_error"]:
+        ctext += f" · last refresh error: {cs['last_error']}"
+
     t0 = time.perf_counter()
     try:
         ms = await asyncio.to_thread(_q)
     except Exception as e:
-        return ProbeResult(DOWN, f"SELECT 1 failed: {type(e).__name__}", latency_ms=_ms(t0))
+        kind = db_credentials.classify_db_failure(e)
+        if kind == "auth_failed":
+            return ProbeResult(DOWN, "Authentication failed: the database rejected the credentials" + ctext,
+                               latency_ms=_ms(t0), meta={**cmeta, "failure": "auth"})
+        if kind == "unreachable":
+            return ProbeResult(DOWN, "Database unreachable: could not open a connection" + ctext,
+                               latency_ms=_ms(t0), meta={**cmeta, "failure": "unreachable"})
+        return ProbeResult(DOWN, f"SELECT 1 failed: {type(e).__name__}" + ctext, latency_ms=_ms(t0),
+                           meta={**cmeta, "failure": "error"})
     pool = ""
     try:
         p = database.engine.pool
@@ -176,8 +197,8 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     except Exception:
         pass
     status = OK if ms < 500 else DEGRADED
-    detail = f"SELECT 1 in {ms:.0f} ms{pool}" + ("" if status == OK else " (slow)")
-    return ProbeResult(status, detail, latency_ms=ms)
+    detail = f"SELECT 1 in {ms:.0f} ms{pool}" + ("" if status == OK else " (slow)") + ctext
+    return ProbeResult(status, detail, latency_ms=ms, meta=cmeta)
 
 
 async def probe_redis(ctx: ProbeContext) -> ProbeResult:
