@@ -203,3 +203,35 @@ It returns None when no provider is configured (as `get_llm_anthropic` does), ex
 
 Region: deploy `infra/bedrock-access.yaml` in us-east-2, the Region the app calls from. Keep
 `AllowGlobalProfiles=false` unless the owner opts in (together with `LLM_BEDROCK_GLOBAL_FALLBACK=1`).
+
+## 11. Copilot chat and Bedrock
+
+Two separate switches decide where Bedrock is used:
+
+- `LLM_BEDROCK_ENABLED` turns Bedrock on for the provider layer (`app/services/llm/`, background features).
+- `COPILOT_BEDROCK` turns Bedrock on or off for the Copilot chat only: the answer chain, the deep model
+  and the fast tier. It is read at call time. Unset or blank means on (the default, unchanged behaviour);
+  `0`, `false`, `no` or `off` means off. With it off the chat uses the direct Anthropic model
+  (`COPILOT_MODEL_ANTHROPIC`), then OpenAI, and the Copilot status probe reports that chain as `ok`
+  instead of "unavailable". Other features that call `get_llm_sonnet` or `get_llm_haiku` are not affected.
+- `PREFER_OPENAI=1` is the emergency off for both: no Bedrock anywhere in the legacy chains.
+
+Recommended on a reduced-tier account (only Claude Haiku 4.5 and Sonnet 4.6 granted, 10 requests per
+minute each; Claude 5 models return AccessDenied): `LLM_BEDROCK_ENABLED=1` and `COPILOT_BEDROCK=0`. One
+chat answer makes about 3 model calls, so the quota is too small for the chat, and the direct API serves
+the newer model. Set `COPILOT_BEDROCK` (and `COPILOT_MODEL_PRIMARY`, `COPILOT_MODEL_FALLBACK`,
+`COPILOT_MODEL_ANTHROPIC` if needed) as repository variables; deploy writes them only when set.
+
+### Stale Bedrock API key (2026-12-02)
+
+`inject_aws_secrets()` copies every key of the application secret into the environment. A leftover
+`AWS_BEARER_TOKEN_BEDROCK` from an old account was injected, and botocore prefers a Bedrock bearer token
+over the instance role, so every Bedrock call failed with "Authentication failed: Please make sure your
+API Key is valid" while the role itself worked.
+
+Now `inject_aws_secrets()` does not inject these names from the secret: `AWS_BEARER_TOKEN_BEDROCK`
+(unless `BEDROCK_API_KEY_AUTH=1`) and `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`
+(unless `AWS_STATIC_CREDENTIALS_FROM_SECRET=1`). Each opt-in is read from the real process environment.
+When a blocked key is found in the secret, one WARNING names the key (never its value or length) once per
+process. A value already set in the real process environment is never changed, so the ML jobs and
+workflows that pass `AWS_ACCESS_KEY_ID` explicitly are unaffected. Remove the stale key from the secret.
