@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from app.services.copilot import free_brake as fb, plan_routing as pr
-from tests.copilot.fake_redis import FakeRedis
+from .fake_redis import FakeRedis
 
 FREE = "claude-haiku-5-5"
 
@@ -357,14 +357,14 @@ P_ANY_TRIP_MAX = 0.12             # any false trip within a week at equal rates 
 
 
 def test_equal_rates_do_not_reach_permanent_off_within_a_week():
-    from tests.copilot import brake_sim
+    from . import brake_sim
     rows = brake_sim.table(60, cells=[(100, 25), (500, 100)], rates=(0.03, 0.20))
     assert max(r["p_permanent"] for r in rows) <= P_PERMANENT_MAX, rows
     assert max(r["p_any_trip"] for r in rows) <= P_ANY_TRIP_MAX, rows
 
 
 def test_a_real_gap_is_caught_within_the_week():
-    from tests.copilot import brake_sim
+    from . import brake_sim
     for gap, floor in ((0.15, 0.8), (0.20, 0.8)):
         rows = brake_sim.detection(20, gap)
         assert [r["p_trip_in_week"] for r in rows if r["free_per_day"] >= 100] == [1.0, 1.0]
