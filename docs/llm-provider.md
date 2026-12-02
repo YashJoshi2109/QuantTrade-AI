@@ -235,3 +235,8 @@ Now `inject_aws_secrets()` does not inject these names from the secret: `AWS_BEA
 When a blocked key is found in the secret, one WARNING names the key (never its value or length) once per
 process. A value already set in the real process environment is never changed, so the ML jobs and
 workflows that pass `AWS_ACCESS_KEY_ID` explicitly are unaffected. Remove the stale key from the secret.
+The guard also blocks the web identity, container credential, profile, shared file and `AWS_ENDPOINT_URL*`
+names (same opt-in as the static credentials), and never injects the two opt-in names themselves.
+
+The Bedrock provider-layer row on the status page depends on `LLM_FAST_MODELS`, `LLM_STANDARD_MODELS` and
+`LLM_DEEP_MODELS` listing only models the account is granted, not on `COPILOT_BEDROCK`.

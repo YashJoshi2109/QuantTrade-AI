@@ -411,6 +411,8 @@ def adjust_tier(tier: Optional[str], sig: Optional[RouteSignals]) -> Tuple[Optio
 def default_circuit_open(tier: str) -> bool:
     """True when the tier's primary Bedrock model is tripped (bedrock_client breaker)."""
     from app.services.agentic import bedrock_client as bc
+    if not bc.copilot_bedrock_allowed():
+        return False   # the chat is not using Bedrock: another feature's breaker must not lower its tier
     if tier == "deep":
         raw = os.getenv("COPILOT_MODEL_DEEP", "").strip()
         provider, _, model = raw.partition(":")
