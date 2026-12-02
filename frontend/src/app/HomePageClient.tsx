@@ -59,6 +59,7 @@ import { formatNumber, formatPercent, isNumber } from '@/lib/format'
 import { computeBreadth, classifyChange } from '@/lib/marketBreadth'
 import { isIndexLevel, formatLevelOrPrice, displaySymbol } from '@/lib/quoteDisplay'
 import { normalizeMoverRows } from '@/lib/movers'
+import { MoversCoverageNote } from '@/components/MoversCoverageNote'
 import { SkeletonMoversSection, SkeletonSectorPerformance } from '@/components/Skeleton'
 import IndicesBarSkeleton from '@/components/loading/IndicesBarSkeleton'
 import { ProCard } from '@/components/ui/pro'
@@ -1557,6 +1558,7 @@ function DesktopHome() {
                     <div className="flex items-center gap-2 min-w-0">
                       <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
                       <h3 className="font-bold text-fg-primary text-sm truncate">Top Gainers</h3>
+                      {useSharedUsMovers && <MoversCoverageNote movers={usMovers} className="hidden sm:inline" />}
                       {selectedExchangeId && (
                         <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono shrink-0 truncate max-w-[72px]">
                           {getExchangeById(selectedExchangeId)?.shortName ?? selectedExchangeId}

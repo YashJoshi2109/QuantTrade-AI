@@ -461,21 +461,24 @@ async def lifespan(app: FastAPI):
         from redis.backoff import ExponentialBackoff
         from redis.exceptions import ConnectionError as _RedisConnErr, TimeoutError as _RedisTimeout
 
-        redis_client = aioredis.from_url(
-            redis_url,
-            decode_responses=True,
-            socket_connect_timeout=5,
-            socket_timeout=5,
-            socket_keepalive=True,
-            health_check_interval=30,
-            retry=Retry(ExponentialBackoff(cap=1.0, base=0.05), 2),
-            retry_on_error=[_RedisConnErr, _RedisTimeout],
-        )
+        def _make_redis():
+            return aioredis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=5,
+                socket_keepalive=True,
+                health_check_interval=30,
+                retry=Retry(ExponentialBackoff(cap=1.0, base=0.05), 2),
+                retry_on_error=[_RedisConnErr, _RedisTimeout],
+            )
+
+        redis_client = _make_redis()
         await redis_client.ping()
         app.state.redis = redis_client
         # Initialize universal Redis cache service
         from app.services.redis_cache_service import cache_service
-        cache_service.init_redis(redis_client)
+        cache_service.init_redis(redis_client, factory=_make_redis)
         print(f"✅ Redis connected + cache service initialized: {redis_url.split('@')[-1] if '@' in redis_url else redis_url}")
 
         # RedisCacheMiddleware is registered at import time and reads app.state.redis.
@@ -618,6 +621,14 @@ async def lifespan(app: FastAPI):
     # Shutdown
     if _scheduler and _scheduler.running:
         _scheduler.shutdown(wait=False)
+    # Loop-bound clients are closed with their loops: the background-jobs loop
+    # first (cancels running jobs, runs its closers), then the server loop's own.
+    try:
+        from app.services import async_bridge, public_client as _pc
+        await asyncio.to_thread(async_bridge.shutdown)
+        await _pc.aclose_async_clients()
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ async client shutdown failed: {e}")
     if hasattr(app.state, 'redis') and app.state.redis:
         await app.state.redis.close()
     t.join(timeout=1.0)

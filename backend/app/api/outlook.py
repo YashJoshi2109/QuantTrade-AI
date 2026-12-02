@@ -213,12 +213,14 @@ async def load_macro(start: date, end: date) -> List[dict]:
 
 
 async def load_forecast(symbol: str) -> Optional[dict]:
-    from app.api.forecast import _get_or_compute
+    from app.api.forecast import INTERACTIVE_WAIT_S, _get_or_compute
 
     try:
-        return await asyncio.wait_for(_get_or_compute(symbol), timeout=75)
-    except Exception as exc:  # noqa: BLE001 - 422 (short history), timeout, provider failure
-        logger.info("forecast unavailable for %s: %s", symbol, exc)
+        # stale-while-revalidate: yesterday's forecast now, a pending fit is not waited on for long
+        return await asyncio.wait_for(_get_or_compute(symbol, wait_s=INTERACTIVE_WAIT_S),
+                                      timeout=INTERACTIVE_WAIT_S + 5)
+    except Exception as exc:  # noqa: BLE001 - 422 (short history), pending, timeout, provider failure
+        logger.info("forecast unavailable for %s: %s: %s", symbol, type(exc).__name__, exc)
         return None
 
 

@@ -9,27 +9,12 @@ Runs periodic tasks via APScheduler:
 
 All updates are pushed via Redis pub/sub -> WebSocket.
 """
-import asyncio
 import logging
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-# We need a shared event loop for async jobs in sync scheduler
-_loop = None
-
-
-def _get_loop():
-    global _loop
-    if _loop is None or _loop.is_closed():
-        _loop = asyncio.new_event_loop()
-    return _loop
-
-
-def _run_async(coro):
-    """Run async coroutine from sync scheduler context."""
-    loop = _get_loop()
-    return loop.run_until_complete(coro)
+from app.services.async_bridge import run_async as _run_async  # one shared loop-safe helper
 
 
 async def _rescore_ideas_async():

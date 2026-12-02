@@ -412,5 +412,6 @@ def _evaluate_earnings(db: Session, a: PriceAlert, event: Optional[dict], today:
 
 
 def run_price_alerts_sync(db: Session) -> Dict[str, int]:
-    return asyncio.run(run_price_alerts(db))
+    from app.services.async_bridge import run_async
+    return run_async(run_price_alerts(db))
 

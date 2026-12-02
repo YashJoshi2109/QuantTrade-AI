@@ -141,12 +141,9 @@ def db_bar_is_current(bar_ts: datetime, now: Optional[datetime] = None) -> bool:
 
 def _run_async(fn, *args):
     """Run a coroutine function from this sync (threadpool) endpoint."""
-    import anyio
+    from app.services.async_bridge import run_async
 
-    try:
-        return anyio.from_thread.run(fn, *args)
-    except RuntimeError:  # not inside an anyio worker thread (direct call / tests)
-        return asyncio.run(fn(*args))
+    return run_async(fn, *args)
 
 
 def _live_quote(symbol: str, db: Session) -> Optional[dict]:

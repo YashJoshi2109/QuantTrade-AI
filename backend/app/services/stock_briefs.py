@@ -1213,12 +1213,7 @@ async def collect_results(db=None, *, client=None) -> Dict[str, Any]:
             db.close()
 
 
-def _run_async(coro):
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
+from app.services.async_bridge import run_async as _run_async  # noqa: E402  (one shared loop-safe helper)
 
 
 def job_submit() -> Dict[str, Any]:

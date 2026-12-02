@@ -280,10 +280,11 @@ async def probe_public(ctx: ProbeContext) -> ProbeResult:
             pass   # recorded by the meter (or reflected below)
         ctx.meter = _refresh_local(ctx)
     res = meter_result(ctx, "public", configured=True, label="Public.com", idle_note="No calls yet")
-    if pc._async_client is None and pc._async_fail_until and time.monotonic() < pc._async_fail_until:
+    client = pc.peek_async_client()
+    if client is None and pc.async_init_retry_pending():
         res.status = DOWN
         res.detail = "Client could not sign in (retrying every 60s). " + res.detail
-    elif pc._async_client is not None and not getattr(pc._async_client, "_qt_account_id", None):
+    elif client is not None and not getattr(client, "_qt_account_id", None):
         res.status = worst(res.status, DEGRADED)
         res.detail = "Signed in but no brokerage account id: quotes need one. " + res.detail
     res.detail = "Quotes + option chains · " + res.detail
@@ -473,16 +474,22 @@ async def probe_forecast(ctx: ProbeContext) -> ProbeResult:
     from app.services import warmup
     from app.services.redis_cache_service import cache_service
     keys = [fc._forecast_key(t) for t in fc.WARM_TICKERS]
-    cached = 0
-    if ctx.redis is not None:
-        try:
-            vals = await ctx.redis.mget(keys)
-            cached = sum(1 for v in vals if v)
-        except Exception:
-            cached = sum(1 for k in keys if cache_service._fallback.get(k) is not None)
-    else:
-        cached = sum(1 for k in keys if cache_service._fallback.get(k) is not None)
+    last_keys = [fc._last_key(t) for t in fc.WARM_TICKERS]
+
+    async def _present(ks):
+        if ctx.redis is not None:
+            try:
+                return [bool(v) for v in await ctx.redis.mget(ks)]
+            except Exception:
+                pass
+        return [cache_service._fallback.get(k) is not None for k in ks]
+
+    fresh_flags, last_flags = await _present(keys), await _present(last_keys)
     total = len(keys)
+    fresh = sum(fresh_flags)
+    stale = sum(1 for f, l in zip(fresh_flags, last_flags) if not f and l)   # served, being refreshed
+    pending = total - fresh - stale
+    served = fresh + stale
     m = pm.meter.snapshot().get("forecast_compute") or {}
     n, ok_n = m.get("recent_n") or 0, m.get("recent_ok") or 0
     warm = warmup.status()
@@ -490,21 +497,28 @@ async def probe_forecast(ctx: ProbeContext) -> ProbeResult:
     status = OK
     notes = []
     if n >= 3 and ok_n == 0:
-        status = DOWN
+        # every recent fit failed: an outage only if users are not being served the previous forecast
+        status = DOWN if served == 0 else DEGRADED
         notes.append(f"the last {n} fits failed ({m.get('last_error')})")
     elif n >= 5 and ok_n / n < 0.5:
         status = DEGRADED
         notes.append(f"{n - ok_n}/{n} recent fits failed")
-    if warm_on and cached < total * 0.5 and warm.get("ready"):
+    if warm_on and served < total * 0.5 and warm.get("ready"):
         status = worst(status, DEGRADED)
-        notes.append("fewer than half of the popular tickers are cached")
+        notes.append("fewer than half of the popular tickers can be served")
     fits = f"{ok_n}/{n} recent fits OK" if n else "no fits in this process yet"
     lat = pm.percentile(sorted(m.get("recent_latency_ms") or []), 0.5)
-    head = f"{cached}/{total} popular tickers cached · {fits}"
+    head = (f"{fresh} fresh · {stale} stale (served, refreshing) · {pending} pending of {total} popular tickers"
+            f" · {fits}")
+    lf = fc.last_failure()
+    if lf:
+        head += f" · last failure: {lf['type']} for {lf['ticker']} {fmt_age(time.time() - lf['at'])} ago"
     if not warm_on:
         head += " · warm loop off in this process"
     return ProbeResult(status, " · ".join([head] + notes), latency_ms=lat, last_ok_at=m.get("last_ok_at"),
-                       quota=None, meta={"cached": cached, "popular": total, "warm": warm.get("state")})
+                       quota=None, meta={"cached": served, "fresh": fresh, "stale": stale, "pending": pending,
+                                         "popular": total, "warm": warm.get("state"),
+                                         "last_failure_type": lf.get("type") if lf else None})
 
 
 async def probe_ml_gate(ctx: ProbeContext) -> ProbeResult:

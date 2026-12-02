@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -39,6 +40,38 @@ from app.services.market_breadth import (
 
 logger = logging.getLogger(__name__)
 _logged_implausible: set = set()
+
+# Below this share of the universe holding a usable quote the snapshot is "partial":
+# the API says so and the UI shows "updating" instead of presenting a complete ranking.
+PARTIAL_COVERAGE_THRESHOLD = 0.9
+
+# Last complete snapshot, kept in Redis so a restart serves it (with its real build time).
+PERSIST_KEY = "qt:market:snapshot:v1"
+PERSIST_TTL_S = 3 * 24 * 3600
+PERSIST_MAX_ROWS = 1500        # bounded size: ~150 bytes a row
+PERSIST_EVERY_S = 60.0
+
+
+def latest_session_date(now: Optional[datetime] = None):
+    """ET date of the current or most recent trading session: today once the regular
+    session has opened on a trading day, otherwise the last trading day before now."""
+    from app.services import market_calendar as mc
+
+    et = mc._to_et(now)
+    d = et.date()
+    if mc.is_trading_day(d) and et.time() >= mc.OPEN:
+        return d
+    return mc.previous_trading_day(d)
+
+
+def quote_session_date(quote: Mapping[str, Any], fetched: Optional[datetime] = None):
+    """ET trading date a quote belongs to: its last-trade time, else when we fetched it.
+    None when neither is known (then the quote is not judged by session)."""
+    from app.services import market_calendar as mc
+    from app.services.market_breadth import _parse_time
+
+    ts = _parse_time(quote.get("market_time")) or _aware(fetched)
+    return mc._to_et(ts).date() if ts else None
 
 UniverseRow = Tuple[str, str, str]  # (symbol, name, sector)
 
@@ -77,6 +110,20 @@ class MarketSnapshot:
     newest_quote_at: Optional[datetime] = None
     refreshing: bool = False
     sectors: Dict[str, Tuple[SnapshotRow, ...]] = field(default_factory=dict)
+    stale_session: int = 0      # quotes dropped because they belong to an older session
+    restored: bool = False      # loaded from the persisted copy, not rebuilt from the cache yet
+
+    @property
+    def usable(self) -> int:
+        return len(self.rows)
+
+    @property
+    def coverage(self) -> float:
+        return round(self.usable / self.universe_size, 4) if self.universe_size else 0.0
+
+    @property
+    def partial(self) -> bool:
+        return self.coverage < PARTIAL_COVERAGE_THRESHOLD
 
     def sector_changes(self) -> List[Tuple[str, float, Tuple[SnapshotRow, ...]]]:
         """(sector, median change %, rows) in universe order; empty sectors skipped."""
@@ -105,6 +152,12 @@ class MarketSnapshot:
             "newest_quote_at": self.newest_quote_at.isoformat() if self.newest_quote_at else None,
             "universe_size": self.universe_size,
             "refreshing": self.refreshing,
+            "usable_quotes": self.usable,
+            "coverage": self.coverage,
+            "partial": self.partial,
+            "coverage_threshold": PARTIAL_COVERAGE_THRESHOLD,
+            "stale_session_quotes": self.stale_session,
+            "restored": self.restored,
         }
 
 
@@ -128,6 +181,8 @@ def build_snapshot(
     sectors: Dict[str, List[SnapshotRow]] = {}
     seen = set()
     stamps: List[datetime] = []
+    stale_session = 0
+    session_floor = latest_session_date(now)
     for symbol, name, sector in universe:
         if symbol in seen:
             continue
@@ -138,6 +193,10 @@ def build_snapshot(
                 _logged_implausible.add(symbol)  # bad previous_close (delisted/renamed ticker)
                 logger.warning("Dropping implausible quote %s: change_percent=%s price=%s",
                                symbol, q.get("change_percent"), q.get("price"))
+            continue
+        qs = quote_session_date(q, fetched_at.get(symbol))
+        if qs is not None and qs < session_floor:
+            stale_session += 1   # previous-session print: never ranked against today's
             continue
         try:
             row = SnapshotRow(
@@ -166,6 +225,7 @@ def build_snapshot(
         newest_quote_at=max(stamps) if stamps else None,
         refreshing=refreshing,
         sectors={k: tuple(v) for k, v in sectors.items()},
+        stale_session=stale_session,
     )
 
 
@@ -304,9 +364,11 @@ class MarketSnapshotService:
         fetch_quotes: Callable[[List[str]], Any] = _default_fetch,
         ttl_fn: Callable[[], int] = _default_ttl,
         rebuild_every: float = 15.0,
-        refresh_chunk: int = 50,
-        chunk_timeout: float = 20.0,
-        refresh_deadline: float = 90.0,
+        refresh_chunk: int = 100,
+        chunk_timeout: float = 45.0,
+        refresh_deadline: Optional[float] = None,
+        refresh_concurrency: int = 2,
+        store: Any = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.universe = list(universe)
@@ -317,8 +379,17 @@ class MarketSnapshotService:
         self.rebuild_every = rebuild_every
         self.refresh_chunk = refresh_chunk
         self.chunk_timeout = chunk_timeout
-        self.refresh_deadline = refresh_deadline
+        # A full pass over ~700 symbols is a handful of Public.com batch calls; the
+        # deadline only guards against a provider that hangs. Skipped symbols are
+        # taken first by the next pass (stalest first), never dropped.
+        self.refresh_deadline = (float(os.getenv("MARKET_SNAPSHOT_REFRESH_DEADLINE_S", "240"))
+                                 if refresh_deadline is None else refresh_deadline)
+        self.refresh_concurrency = max(1, refresh_concurrency)
+        self._store = store
         self._clock = clock
+        self._stamps: Dict[str, datetime] = {}
+        self._last_pass_partial = False
+        self._persisted_mono = -1e9
         self._snapshot: Optional[MarketSnapshot] = None
         self._built_mono = 0.0
         self._expired: set = set()
@@ -339,8 +410,63 @@ class MarketSnapshotService:
         )
         self._snapshot = snap
         self._expired = expired
+        self._stamps = stamps
         self._built_mono = self._clock()
+        await self._persist(snap, payloads, stamps)
         return snap
+
+    # ── last complete snapshot, kept in Redis ──────────────────────────────
+    def _get_store(self):
+        """Injected store, else the Redis cache service when Redis is configured. The
+        in-memory fallback would not survive a restart, so it is not used."""
+        if self._store is not None:
+            return self._store
+        from app.services.redis_cache_service import cache_service
+        return cache_service if cache_service.available else None
+
+    async def _persist(self, snap: MarketSnapshot, payloads: Mapping[str, Mapping[str, Any]],
+                       stamps: Mapping[str, datetime]) -> None:
+        """Keep the newest COMPLETE snapshot (never a partial one over a good one)."""
+        store = self._get_store()
+        if store is None or snap.partial or snap.restored:
+            return
+        if self._clock() - self._persisted_mono < PERSIST_EVERY_S:
+            return
+        keep = ("price", "change", "change_percent", "volume", "market_cap", "market_time", "previous_close")
+        rows = []
+        for r in snap.rows[:PERSIST_MAX_ROWS]:
+            q = payloads.get(r.symbol) or {}
+            ts = stamps.get(r.symbol)
+            rows.append([r.symbol, {k: q.get(k) for k in keep if q.get(k) is not None},
+                         ts.isoformat() if ts else None])
+        doc = {"v": 1, "built_at": snap.built_at.isoformat(), "universe_size": snap.universe_size, "rows": rows}
+        try:
+            await store.set(PERSIST_KEY, doc, PERSIST_TTL_S)
+            self._persisted_mono = self._clock()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("market_snapshot: persisting snapshot failed: %s", e)
+
+    async def _restore(self) -> Optional[MarketSnapshot]:
+        """The persisted snapshot, re-checked against today's session, marked with its real build time."""
+        store = self._get_store()
+        if store is None:
+            return None
+        try:
+            doc = await store.get(PERSIST_KEY)
+            if not doc or doc.get("v") != 1:
+                return None
+            built_at = _aware(datetime.fromisoformat(doc["built_at"]))
+            payloads: Dict[str, Dict[str, Any]] = {}
+            stamps: Dict[str, datetime] = {}
+            for sym, q, fetched in doc.get("rows", [])[:PERSIST_MAX_ROWS]:
+                payloads[sym] = {**q, "symbol": sym}
+                if fetched:
+                    stamps[sym] = _aware(datetime.fromisoformat(fetched))
+            snap = build_snapshot(self.universe, payloads, stamps)
+            return replace(snap, built_at=built_at, restored=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("market_snapshot: could not restore persisted snapshot: %s", e)
+            return None
 
     def _schedule_rebuild(self) -> asyncio.Task:
         if not self._alive(self._rebuild_task):
@@ -355,35 +481,48 @@ class MarketSnapshotService:
             return None
         # Do not hammer providers: at most one live pass per quote TTL.
         # ?force_refresh=true is public, so even forced passes are spaced 15s apart.
-        min_gap = 15 if force else max(15, int(self._ttl_fn() or 60))
+        min_gap = 15 if (force or self._last_pass_partial) else max(15, int(self._ttl_fn() or 60))
         if self._clock() - self._last_refresh_mono < min_gap:
             return None
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
         symbols = self.symbols if force else [s for s in self.symbols if s in self._expired]
+        symbols = sorted(symbols, key=lambda s: self._stamps.get(s, epoch))   # never fetched / oldest first
         self._last_refresh_mono = self._clock()
         self._refresh_task = asyncio.get_running_loop().create_task(self._refresh(symbols))
         self._refresh_task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return self._refresh_task
 
     async def _refresh(self, symbols: List[str]) -> int:
-        """Background: fetch stale quotes chunk by chunk, persisting each chunk."""
+        """Background: fetch stale quotes in chunks (a few at a time), persisting each chunk."""
         started = self._clock()
         written = 0
+        attempted = 0
         ttl = int(self._ttl_fn() or 60)
-        try:
-            for i in range(0, len(symbols), self.refresh_chunk):
+        sem = asyncio.Semaphore(self.refresh_concurrency)
+
+        async def one(i: int) -> None:
+            nonlocal written, attempted
+            async with sem:
                 if self._clock() - started > self.refresh_deadline:
-                    logger.warning("market_snapshot: refresh deadline hit after %d/%d symbols", i, len(symbols))
-                    break
+                    return
                 chunk = symbols[i:i + self.refresh_chunk]
+                attempted += len(chunk)
                 try:
                     quotes = await asyncio.wait_for(self._fetch_quotes(chunk), timeout=self.chunk_timeout)
                 except asyncio.TimeoutError:
                     logger.warning("market_snapshot: quote chunk %d timed out", i // self.refresh_chunk)
-                    continue
+                    return
                 except Exception as e:
-                    logger.warning("market_snapshot: quote chunk failed: %s", e)
-                    continue
+                    logger.warning("market_snapshot: quote chunk failed: %s: %s", type(e).__name__, e)
+                    return
                 written += await asyncio.to_thread(_persist_quotes, self._session_factory, quotes or {}, ttl)
+
+        try:
+            await asyncio.gather(*(one(i) for i in range(0, len(symbols), self.refresh_chunk)))
+            self._last_pass_partial = attempted < len(symbols)
+            if self._last_pass_partial:
+                logger.warning("market_snapshot: refresh deadline hit after %d/%d symbols; the rest go first next pass",
+                               attempted, len(symbols))
         finally:
             self._refresh_task = None if self._refresh_task is asyncio.current_task() else self._refresh_task
             try:
@@ -397,6 +536,13 @@ class MarketSnapshotService:
     async def get(self, *, force_refresh: bool = False, wait_cold: float = 15.0) -> MarketSnapshot:
         """Current snapshot. Never waits on providers unless the cache is cold or forced."""
         snap = self._snapshot
+        if snap is None and not force_refresh:
+            restored = await self._restore()
+            if restored is not None and restored.usable >= 12:
+                # Serve the last complete snapshot (with its real time) right away; the
+                # rebuild from the quote cache replaces it in the background.
+                self._snapshot = snap = restored
+                self._built_mono = -1e9
         if snap is None or self._clock() - self._built_mono >= self.rebuild_every:
             task = self._schedule_rebuild()
             if snap is None:

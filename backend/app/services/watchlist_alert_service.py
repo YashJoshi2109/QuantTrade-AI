@@ -207,4 +207,5 @@ async def run_watchlist_alerts(db: Session) -> None:
 
 
 def run_watchlist_alerts_sync(db: Session) -> None:
-    asyncio.run(run_watchlist_alerts(db))
+    from app.services.async_bridge import run_async
+    run_async(run_watchlist_alerts(db))

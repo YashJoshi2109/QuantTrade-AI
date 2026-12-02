@@ -36,7 +36,16 @@ logger = logging.getLogger(__name__)
 
 # Lazy-loaded SDK clients
 _sync_client = None
-_async_client = None
+
+# The async client owns an httpx connection pool, and httpx/anyio/asyncio locks
+# and events are bound to the event loop that first used them. One client is
+# therefore kept per running loop (the server loop, the background-jobs loop in
+# app.services.async_bridge); awaiting a client from another loop fails with
+# "bound to a different event loop" / "Event loop is closed". Clients of loops
+# that were closed are dropped, and async_bridge.shutdown() closes the
+# background loop's client with its loop.
+_async_clients: Dict[Any, Any] = {}      # event loop -> AsyncPublicApiClient
+_async_locks: Dict[Any, Any] = {}        # event loop -> asyncio.Lock (guards first init)
 
 # Retry after transient init failures (seconds)
 _INIT_RETRY_DELAY = 60
@@ -78,38 +87,95 @@ def _get_sync_client():
         return None
 
 
-async def _get_async_client():
-    """Lazy-init async Public.com API client. Retries after transient failures."""
-    global _async_client, _async_fail_until
-    if _async_client is not None:
-        return _async_client
+def _prune_closed_loops() -> None:
+    for lp in [lp for lp in _async_clients if lp.is_closed()]:
+        _async_clients.pop(lp, None)
+        _async_locks.pop(lp, None)
+        logger.debug("Public.com: dropped async client of a closed event loop")
+
+
+def peek_async_client():
+    """The async client of the running loop if it exists. Never creates one."""
+    try:
+        return _async_clients.get(asyncio.get_running_loop())
+    except RuntimeError:
+        return None
+
+
+def async_init_retry_pending() -> bool:
     import time
+    return bool(_async_fail_until and time.monotonic() < _async_fail_until)
+
+
+async def aclose_async_clients() -> None:
+    """Close the async client that belongs to the RUNNING loop (call from that loop)."""
+    lp = asyncio.get_running_loop()
+    client = _async_clients.pop(lp, None)
+    _async_locks.pop(lp, None)
+    if client is not None:
+        try:
+            await client.aclose()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Public.com async client close failed: %s", e)
+
+
+def _reset_async_clients_for_tests() -> None:
+    global _async_fail_until
+    _async_clients.clear()
+    _async_locks.clear()
+    _async_fail_until = 0
+
+
+async def _get_async_client():
+    """Async Public.com API client for the running event loop (created on first use
+    per loop). Retries after transient failures."""
+    global _async_fail_until
+    import time
+    loop = asyncio.get_running_loop()
+    client = _async_clients.get(loop)
+    if client is not None:
+        return client
     if _async_fail_until and time.monotonic() < _async_fail_until:
         return None
     if not settings.PUBLIC_API_SECRET_KEY:
         return None
-    try:
-        from public_api_sdk import AsyncPublicApiClient, ApiKeyAuthConfig
-        auth = ApiKeyAuthConfig(api_secret_key=settings.PUBLIC_API_SECRET_KEY)
-        _async_client = AsyncPublicApiClient(auth_config=auth)
-        # Cache account ID
+    _prune_closed_loops()
+    lock = _async_locks.get(loop)
+    if lock is None:
+        lock = _async_locks[loop] = asyncio.Lock()
+    async with lock:
+        client = _async_clients.get(loop)
+        if client is not None:
+            return client
         try:
-            resp = await _async_client.get_accounts()
-            acct_list = getattr(resp, 'accounts', None) or (resp if isinstance(resp, list) else [])
-            if acct_list:
-                acct = acct_list[0]
-                _async_client._qt_account_id = getattr(acct, 'account_id', None) or getattr(acct, 'id', None) or str(acct)
-            else:
-                _async_client._qt_account_id = None
-        except Exception:
-            _async_client._qt_account_id = None
-        _async_fail_until = 0
-        logger.info("Public.com async client initialized")
-        return _async_client
-    except Exception as e:
-        _async_fail_until = time.monotonic() + _INIT_RETRY_DELAY
-        logger.warning(f"Public.com async client init failed (retry in {_INIT_RETRY_DELAY}s): {e}")
-        return None
+            from public_api_sdk import AsyncPublicApiClient, ApiKeyAuthConfig
+            auth = ApiKeyAuthConfig(api_secret_key=settings.PUBLIC_API_SECRET_KEY)
+            client = AsyncPublicApiClient(auth_config=auth)
+            # Cache account ID
+            try:
+                resp = await client.get_accounts()
+                acct_list = getattr(resp, 'accounts', None) or (resp if isinstance(resp, list) else [])
+                if acct_list:
+                    acct = acct_list[0]
+                    client._qt_account_id = getattr(acct, 'account_id', None) or getattr(acct, 'id', None) or str(acct)
+                else:
+                    client._qt_account_id = None
+            except Exception:
+                client._qt_account_id = None
+            _async_clients[loop] = client
+            _async_fail_until = 0
+            try:
+                from app.services import async_bridge
+                if loop is getattr(async_bridge, "_loop", None):
+                    async_bridge.on_loop_shutdown(aclose_async_clients)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info("Public.com async client initialized")
+            return client
+        except Exception as e:
+            _async_fail_until = time.monotonic() + _INIT_RETRY_DELAY
+            logger.warning(f"Public.com async client init failed (retry in {_INIT_RETRY_DELAY}s): {e}")
+            return None
 
 
 # Regular-session last-price keys, checked in order before the all-session

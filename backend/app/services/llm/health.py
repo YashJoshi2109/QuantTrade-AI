@@ -72,11 +72,21 @@ def snapshot() -> Dict[str, Any]:
     }
 
 
+def _off_reason() -> str:
+    """Which single flag turned Bedrock off (see config.llm_settings: enabled and not PREFER_OPENAI)."""
+    from app.config import _llm_flag
+    if _llm_flag("PREFER_OPENAI", False):
+        enabled = _llm_flag("LLM_BEDROCK_ENABLED", False)
+        return ("Bedrock is switched off: PREFER_OPENAI=1 is set (emergency switch), which overrides "
+                f"LLM_BEDROCK_ENABLED={'1' if enabled else '0'}")
+    return "Bedrock is switched off: LLM_BEDROCK_ENABLED is off"
+
+
 def status() -> Tuple[str, str, Dict[str, Any]]:
     """(status, detail, meta) with status in ok | degraded | down | not_configured."""
     snap = snapshot()
     if not snap["bedrock_enabled"]:
-        return "not_configured", "Bedrock is switched off (LLM_BEDROCK_ENABLED=0 or PREFER_OPENAI=1)", snap
+        return "not_configured", _off_reason(), snap
     if not snap["aws_credentials"]:
         return "not_configured", "No AWS credentials resolvable for Bedrock", snap
     rows = [r for t in snap["tiers"].values() for r in t]

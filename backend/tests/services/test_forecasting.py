@@ -294,10 +294,10 @@ def api_env(monkeypatch, rw_returns):
 
     real_compute = api._compute_unlimited
 
-    def spy_compute(t, evaluation, state=None):
+    def spy_compute(t, evaluation, state=None, **kw):
         calls["evals_passed"].append(evaluation is not None)
         calls.setdefault("states_passed", []).append(state is not None)
-        return real_compute(t, evaluation, state)
+        return real_compute(t, evaluation, state, **kw)
 
     rng = np.random.default_rng(9)
     mkt = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(close)))), index=close.index)

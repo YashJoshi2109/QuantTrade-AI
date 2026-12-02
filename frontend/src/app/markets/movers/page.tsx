@@ -20,6 +20,7 @@ import { formatNumber, formatPercent, isNumber } from '@/lib/format'
 import { useMarketMovers } from '@/lib/marketQueries'
 import { LivePrice } from '@/components/motion/PriceFlash'
 import { TransitionLink } from '@/components/motion/RouteTransition'
+import { MoversCoverageNote } from '@/components/MoversCoverageNote'
 const fmtUsd2 = (v: number) => '$' + formatNumber(v, 2)
 
 
@@ -156,6 +157,7 @@ function MobileMoversPage() {
                       <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" />
                     </span>
                     <p className="text-[10px] text-fg-muted">Real-time data</p>
+                    <MoversCoverageNote movers={movers} />
                   </div>
                 </div>
               </div>

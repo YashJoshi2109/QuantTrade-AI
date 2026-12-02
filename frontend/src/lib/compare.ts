@@ -12,6 +12,7 @@
  *
  * Missing values stay null and render as "—"; they are never ranked.
  */
+import { fetchForecastJson } from '@/lib/forecastFetch'
 import { apiUrl, fetchFundamentals, fetchQuote, type FundamentalsData, type QuoteData } from '@/lib/api'
 import { normalisePct } from '@/lib/lineChart'
 import { debtToEquityRatio, formatMarketCap } from '@/lib/valuation'
@@ -112,9 +113,15 @@ export async function loadSnapshot(symbol: string): Promise<CompareSnapshot> {
 }
 
 export async function loadForecast(symbol: string): Promise<ForecastSummary | null> {
-  const d = await getJson<{ horizons?: { h: number; exp_return_pct?: number; prob_up?: number; reliability?: string }[] }>(
-    `/api/v1/forecast/${encodeURIComponent(symbol)}`
-  )
+  type Fc = { horizons?: { h: number; exp_return_pct?: number; prob_up?: number; reliability?: string }[] }
+  let d: Fc | null = null
+  try {
+    // 202 pending is polled by the shared helper; still pending after that means no value yet
+    const out = await fetchForecastJson<Fc>(apiUrl(`/api/v1/forecast/${encodeURIComponent(symbol)}`).toString())
+    d = out.status === 'ready' ? out.data : null
+  } catch {
+    d = null
+  }
   const h = d?.horizons?.find((x) => x.h === 20) ?? d?.horizons?.[d.horizons.length - 1]
   if (!h) return null
   return { h: h.h, exp_return_pct: num(h.exp_return_pct), prob_up: num(h.prob_up), reliability: h.reliability ?? null }

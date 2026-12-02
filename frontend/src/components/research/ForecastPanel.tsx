@@ -15,6 +15,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, ChevronDown, FlaskConical, Info, LineChart } from 'lucide-react'
 import { Skeleton } from '@/components/Skeleton'
 import { ForecastRangeBar } from '@/components/forecast/ForecastBadge'
+import { fetchForecastJson } from '@/lib/forecastFetch'
 import { fetchPrices } from '@/lib/api'
 import ForecastChart, { type HistoryPoint } from './ForecastChart'
 import { hitRateText, summarizeFullForecast, type ForecastHorizonSummary } from '@/lib/forecastSummary'
@@ -66,6 +67,9 @@ export interface ForecastResponse {
   model_state?: { mode?: 'refit' | 'filtered'; refit_reason?: string | null; fit_date?: string; bars_since_fit?: number }
   exog_sources?: string[]
   vol_annualized_pct: number
+  /** Set by the API when the day's fit has not finished: this is the previous forecast. */
+  stale?: boolean
+  refreshing?: boolean
   backtest: {
     origins: number
     period: [string | null, string | null]
@@ -84,12 +88,10 @@ export interface ForecastResponse {
 }
 
 async function fetchForecast(symbol: string): Promise<ForecastResponse> {
-  const res = await fetch(`${API_BASE}/api/v1/forecast/${encodeURIComponent(symbol)}`)
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}))
-    throw new Error(typeof body?.detail === 'string' ? body.detail : `Forecast unavailable (${res.status})`)
-  }
-  return res.json()
+  // 202 "pending" means the fit is running in the background: ask again (see lib/forecastFetch).
+  const out = await fetchForecastJson<ForecastResponse>(`${API_BASE}/api/v1/forecast/${encodeURIComponent(symbol)}`)
+  if (out.status === 'pending') throw new Error('The forecast is still being computed. Check back in a minute.')
+  return out.data
 }
 
 const money = (v: number) => `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -265,7 +267,12 @@ export default function ForecastPanel({ symbol }: { symbol: string }) {
             {data?.label ?? EXPERIMENTAL_LABEL}
           </span>
         </div>
-        {data && <span className="text-[10px] text-fg-muted">As of close {data.as_of} · {data.vol_annualized_pct}% annualized volatility</span>}
+        {data && (
+          <span className="text-[10px] text-fg-muted">
+            As of close {data.as_of} · {data.vol_annualized_pct}% annualized volatility
+            {data.stale ? (data.refreshing ? ' · updating' : ' · not yet updated') : ''}
+          </span>
+        )}
       </div>
 
       {isLoading ? (
