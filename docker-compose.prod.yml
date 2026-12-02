@@ -89,8 +89,8 @@ services:
     deploy:
       resources:
         limits:
-          # t3.medium (4 GB). Was 768M on t3.small, where the API sat at 94%
-          # (721 MiB) and the lazily loaded Plaid SDK (+37 MB) had no room.
+          # t3.xlarge (16 GB). Was 1536M on t3.medium, where the API ran at
+          # 1.0-1.28 GiB, and 768M on t3.small (94%, no room for the Plaid SDK).
           memory: 4096M
     expose:
       - "8000"
