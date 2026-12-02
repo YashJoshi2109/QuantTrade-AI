@@ -705,7 +705,8 @@ def _copilot_config(now: float) -> Dict[str, Any]:
     from app.services.agentic import bedrock_client as bc
     chain = [{"provider": c.provider, "model": c.model} for c in bc.copilot_llm_candidates()]
     down = []
-    if not bc._flag("PREFER_OPENAI") and bc._aws_credentials_available():
+    # Bedrock switched off for the chat on purpose (COPILOT_BEDROCK=0, PREFER_OPENAI=1) is not an outage.
+    if bc.copilot_bedrock_allowed():
         for mid in dict.fromkeys(m for m in (bc.COPILOT_MODEL_PRIMARY, bc.COPILOT_MODEL_FALLBACK) if m):
             if not bc.bedrock_model_available(mid):
                 down.append(mid)

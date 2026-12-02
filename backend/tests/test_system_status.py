@@ -580,3 +580,40 @@ def test_news_worker_not_deployed_is_not_configured(monkeypatch):
 
     monkeypatch.setattr(wh, "check", alive)                                # a worker started by hand still counts
     assert asyncio.run(sp.probe_news_worker(ctx)).status == OK
+
+
+def test_copilot_probe_bedrock_off_on_purpose_is_ok(monkeypatch):
+    """COPILOT_BEDROCK=0: the real _copilot_config lists no Bedrock models as down."""
+    from app.services import system_probes
+    from app.services.agentic import bedrock_client as bc
+    from app.services.copilot import llm_stats
+    monkeypatch.setattr(llm_stats, "stats", llm_stats.LLMStats())
+    monkeypatch.setattr(system_probes, "_LLM_CFG", {"at": 0.0, "chain": [], "helper": None, "down": []})
+    monkeypatch.setattr(bc, "_aws_credentials_available", lambda: True)
+    monkeypatch.setattr(bc, "bedrock_model_available", lambda m: False)  # breaker tripped
+    monkeypatch.setattr(bc, "anthropic_configured", lambda: True)
+    monkeypatch.setenv("PREFER_OPENAI", "0")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("COPILOT_BEDROCK", "0")
+    r = asyncio.run(probe_copilot(ProbeContext()))
+    assert r.status == OK
+    assert "unavailable" not in r.detail
+    assert r.detail.startswith(f"Model anthropic {bc.COPILOT_MODEL_ANTHROPIC}")
+    assert r.meta["breaker_open"] == []
+
+
+def test_copilot_probe_bedrock_on_with_tripped_breaker_is_degraded(monkeypatch):
+    from app.services import system_probes
+    from app.services.agentic import bedrock_client as bc
+    from app.services.copilot import llm_stats
+    monkeypatch.setattr(llm_stats, "stats", llm_stats.LLMStats())
+    monkeypatch.setattr(system_probes, "_LLM_CFG", {"at": 0.0, "chain": [], "helper": None, "down": []})
+    monkeypatch.setattr(bc, "_aws_credentials_available", lambda: True)
+    monkeypatch.setattr(bc, "bedrock_model_available", lambda m: False)
+    monkeypatch.setattr(bc, "anthropic_configured", lambda: True)
+    monkeypatch.setenv("PREFER_OPENAI", "0")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("COPILOT_BEDROCK", raising=False)
+    r = asyncio.run(probe_copilot(ProbeContext()))
+    assert r.status == DEGRADED
+    assert "unavailable; answering with" in r.detail

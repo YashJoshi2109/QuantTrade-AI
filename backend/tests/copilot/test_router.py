@@ -144,6 +144,9 @@ def test_open_circuit_drops_a_tier():
 
 def test_default_circuit_open_reads_breaker(monkeypatch):
     from app.services.agentic import bedrock_client as bc
+    monkeypatch.setattr(bc, "_aws_credentials_available", lambda: True)
+    monkeypatch.delenv("COPILOT_BEDROCK", raising=False)
+    monkeypatch.setenv("PREFER_OPENAI", "0")
     bc.reset_breaker()
     assert router.default_circuit_open("standard") is False
     bc.mark_bedrock_unavailable(bc.COPILOT_MODEL_PRIMARY)
@@ -152,6 +155,23 @@ def test_default_circuit_open_reads_breaker(monkeypatch):
         r = router.build_route("analysis", "t", "compare AMD NVDA",
                                signals=router.RouteSignals(user_tier="pro", circuit_open=router.default_circuit_open))
         assert r.model_tier == "fast" and "circuit open" in r.adjustments[0]
+    finally:
+        bc.reset_breaker()
+
+
+def test_default_circuit_ignored_when_chat_not_on_bedrock(monkeypatch):
+    from app.services.agentic import bedrock_client as bc
+    monkeypatch.setattr(bc, "_aws_credentials_available", lambda: True)
+    monkeypatch.setenv("PREFER_OPENAI", "0")
+    monkeypatch.setenv("COPILOT_MODEL_DEEP", "bedrock:us.anthropic.claude-opus-5-5")
+    bc.reset_breaker()
+    for m in (bc.COPILOT_MODEL_PRIMARY, "us.anthropic.claude-opus-5-5", router.fast_model_id()):
+        bc.mark_bedrock_unavailable(m)
+    try:
+        monkeypatch.delenv("COPILOT_BEDROCK", raising=False)
+        assert all(router.default_circuit_open(t) for t in ("fast", "standard", "deep"))
+        monkeypatch.setenv("COPILOT_BEDROCK", "0")
+        assert not any(router.default_circuit_open(t) for t in ("fast", "standard", "deep"))
     finally:
         bc.reset_breaker()
 
