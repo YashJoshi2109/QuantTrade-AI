@@ -95,6 +95,18 @@ TICK_INITIAL_DELAY_S = 20.0
 # A session-boundary pass (at most twice a day) is held to this minimum gap only, not to the TTL of the
 # session that just began: the pass before the close is a minute old, but the close pass must still run.
 BOUNDARY_MIN_GAP_S = 15.0
+# A boundary pass that finds a regular pass running (or a gate closed) is retried this often, for at
+# most BOUNDARY_RETRY_WINDOW_S after the bell, until the forced whole-universe pass has started.
+BOUNDARY_RETRY_S = 5.0
+BOUNDARY_RETRY_WINDOW_S = 120.0
+# While the served ranking is the previous session during the regular session the failure backoff is
+# at most this long, and a session boundary starts a fresh failure streak.
+BACKOFF_PREVIOUS_SESSION_CAP_S = 120.0
+# A row is eligible for the next pass when its age is at least its TTL minus this margin, so a 60 s tick
+# refreshes every row each minute instead of every second tick (rows are written a few seconds into a pass).
+EXPIRY_MARGIN_S = 15.0
+R_REBUILD_FAILED = "rebuild failed"
+R_MARKET_CLOSED = "market closed, snapshot current"
 
 # Why a refresh pass was not started (shown by the status probe).
 R_ALREADY_RUNNING = "pass already running"
@@ -108,6 +120,15 @@ PERSIST_KEY = "qt:market:snapshot:v1"
 PERSIST_TTL_S = 3 * 24 * 3600
 PERSIST_MAX_ROWS = 1500        # bounded size: ~150 bytes a row
 PERSIST_EVERY_S = 60.0
+
+
+def _env_float(name: str, default: float) -> float:
+    """A numeric env var that cannot stop the app: junk, empty, nan, inf or non-positive -> default."""
+    try:
+        v = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+    return v if v == v and 0 < v < float("inf") else default
 
 
 def latest_session_date(now: Optional[datetime] = None):
@@ -362,7 +383,7 @@ def _load_cached_quotes(session_factory, symbols: Sequence[str]):
         fetched = _aware(fetched)
         if fetched:
             stamps[symbol] = fetched
-        if not fetched or (now - fetched).total_seconds() >= (ttl or 60):
+        if not fetched or (now - fetched).total_seconds() >= (ttl or 60) - EXPIRY_MARGIN_S:
             expired.add(symbol)
     expired.update(s for s in symbols if s not in payloads)
     return payloads, stamps, expired
@@ -493,7 +514,7 @@ class MarketSnapshotService:
         # A full pass over ~700 symbols is a handful of Public.com batch calls; the
         # deadline only guards against a provider that hangs. Skipped symbols are
         # taken first by the next pass (stalest first), never dropped.
-        self.refresh_deadline = (float(os.getenv("MARKET_SNAPSHOT_REFRESH_DEADLINE_S", "240"))
+        self.refresh_deadline = (_env_float("MARKET_SNAPSHOT_REFRESH_DEADLINE_S", 240.0)
                                  if refresh_deadline is None else refresh_deadline)
         self.refresh_concurrency = max(1, refresh_concurrency)
         self._store = store
@@ -536,6 +557,13 @@ class MarketSnapshotService:
         self._tick_note: Optional[str] = None
         self._tick_logged: Optional[str] = None
         self._finishing = False      # the pass body is over but its closing rebuild is still running
+        self._boundary_pending = False   # a forced session-boundary pass is wanted and has not started yet
+        self._rebuild_seq = 0            # a rebuild whose DB read started earlier never overwrites a later one
+        self._applied_seq = 0
+        self._backoff_set_mono = -1e9
+        self._tick_failed = False
+        self._lease: Optional[bool] = None
+        self._tick_gate = "leader"
 
     # ── provider fetch (default) ───────────────────────────────────────────
     @staticmethod
@@ -640,9 +668,14 @@ class MarketSnapshotService:
         return task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop()
 
     async def _rebuild(self) -> MarketSnapshot:
+        self._rebuild_seq += 1
+        seq = self._rebuild_seq
         payloads, stamps, expired = await asyncio.to_thread(
             _load_cached_quotes, self._session_factory, self.symbols
         )
+        if seq < self._applied_seq and self._snapshot is not None:
+            return self._snapshot       # a rebuild that read the database later has already been applied
+        self._applied_seq = seq
         now = qf._now()
         expired = set(expired)
         prints, attempts, dead = {}, {}, set()
@@ -763,10 +796,27 @@ class MarketSnapshotService:
         empty after a quiet period, so one request only scheduled the rebuild and nothing followed.)"""
         if task.cancelled() or task.exception() is not None:
             return
+        if self._boundary_pending:
+            return      # a forced whole-universe pass is waiting for this rebuild: it decides, not this
         try:
             self._maybe_schedule_refresh(source="rebuild")
         except Exception as e:  # noqa: BLE001
             logger.warning("market_snapshot: refresh decision after rebuild failed: %s: %s", type(e).__name__, e)
+
+    def _serving_previous_session(self) -> bool:
+        snap = self._snapshot
+        if snap is None:
+            return False
+        from app.services import market_calendar as mc
+        at = qf._now()
+        return mc.session_at(at) == mc.REGULAR and relabel_for_now(snap, at).previous_session
+
+    def _effective_backoff_until(self) -> float:
+        """The failure backoff, cut to BACKOFF_PREVIOUS_SESSION_CAP_S while the open market is still
+        showing the previous session: a long wait there means a stale ranking all session."""
+        if self._backoff_until > self._clock() and self._serving_previous_session():
+            return min(self._backoff_until, self._backoff_set_mono + BACKOFF_PREVIOUS_SESSION_CAP_S)
+        return self._backoff_until
 
     def _note_refusal(self, source: str, reason: str, detail: str = "", retry_in: Optional[float] = None) -> None:
         self._last_refusal = {"at": qf._now(), "source": source, "reason": reason, "detail": detail,
@@ -785,9 +835,13 @@ class MarketSnapshotService:
         if not self._expired and not force:
             self._note_refusal(source, R_NO_EXPIRED)
             return None, R_NO_EXPIRED, None
+        if not force and self._market_closed_and_current():
+            self._note_refusal(source, R_MARKET_CLOSED)
+            return None, R_MARKET_CLOSED, None
         now = self._clock()
-        if now < self._backoff_until:
-            left = self._backoff_until - now
+        backoff_until = self._effective_backoff_until()
+        if now < backoff_until:
+            left = backoff_until - now
             self._note_refusal(source, R_BACKOFF, f"until +{left:.0f}s after {self._fail_streak} failed pass(es)", left)
             return None, R_BACKOFF, left
         min_gap = 15 if self._last_pass_partial else max(15, int(self._ttl_fn() or 60))
@@ -861,7 +915,15 @@ class MarketSnapshotService:
                     _persist_chunk, self._session_factory, quotes or {}, ttl, sorted(tried),
                     sorted(self._pass.contradicted & set(chunk)))
                 stored_total += stored
-                written += answered        # a provider answered (even with an old print): not a provider failure
+                # A provider answered (even with an old print): not a provider failure. Counted from the
+                # answers themselves, so a database write error (answered == 0 from _persist_chunk) is not
+                # mistaken for a provider outage and cannot build a backoff streak.
+                answered_here = sum(1 for q in (quotes or {}).values()
+                                    if q and not q.get("unavailable") and float(q.get("price") or 0) > 0)
+                if answered_here and not answered:
+                    logger.warning("market_snapshot: %d quotes answered but not stored (database write failed)",
+                                   answered_here)
+                written += answered_here
                 stamp = qf._now()
                 got = {k.upper() for k, v in (quotes or {}).items() if v and not v.get("unavailable")}
                 for s in tried:
@@ -939,6 +1001,7 @@ class MarketSnapshotService:
             self._fail_streak += 1
             wait = min(BACKOFF_CAP_S, BACKOFF_FIRST_S * 2 ** (self._fail_streak - 1))
             self._backoff_until = self._clock() + wait
+            self._backoff_set_mono = self._clock()
             logger.warning("market_snapshot: pass mostly failed (%d/%d quotes); next pass in %.0fs",
                            written, attempted, wait)
         elif attempted:
@@ -999,24 +1062,64 @@ class MarketSnapshotService:
         expired set is computed for NOW), then start a pass if the gates allow it. ``force`` (a session
         boundary pass) refreshes the whole universe whatever the row TTLs say: a row stored a few seconds
         before the close still says "live" and holds a print from before the close. The same gates apply
-        (running pass, backoff, minimum gap). Does not wait for the pass. Returns {"started", "reason", "retry_in_s"}; retry_in_s is when a closed gate opens."""
+        (running pass, minimum gap), except that a boundary starts a fresh failure streak and holds the
+        minimum gap only to BOUNDARY_MIN_GAP_S. A forced pass is never replaced by the regular pass the
+        rebuild's completion would start (_boundary_pending), and one that finds a pass running is not
+        considered done: the caller retries. Does not wait for the pass.
+        Returns {"started", "reason", "retry_in_s"}; retry_in_s is when a closed gate opens."""
         tick_at = self._tick_last_at = qf._now()
+        if force and not self._boundary_pending:
+            self._fail_streak, self._backoff_until = 0, -1e9      # failures before the bell say nothing about now
+        self._boundary_pending = force
         try:
-            await asyncio.wait_for(asyncio.shield(self._schedule_rebuild()), timeout=30.0)
-        except Exception as e:  # noqa: BLE001  (a failed rebuild must not stop the tick: decide on what we have)
-            logger.warning("market_snapshot: tick rebuild failed: %s: %s", type(e).__name__, e)
-        ls = self._last_start
-        if ls is not None and ls["at"] >= tick_at and self._alive(self._refresh_task):
-            ls["source"] = "tick"       # the rebuild's completion already started this tick's pass
-            return {"started": True, "reason": None, "retry_in_s": None}
-        task, reason, retry_in = self._decide_refresh(force, "tick", boundary=force)
-        started = task is not None and reason is None
-        return {"started": started, "reason": reason, "retry_in_s": retry_in}
+            try:
+                await asyncio.wait_for(asyncio.shield(self._schedule_rebuild()), timeout=30.0)
+            except Exception as e:  # noqa: BLE001
+                # Deciding on the previous expired set would start a pass whose database writes may fail too,
+                # and a failed write must not look like a provider outage. Skip; the next tick tries again.
+                logger.warning("market_snapshot: tick rebuild failed: %s: %s", type(e).__name__, e)
+                self._note_refusal("tick", R_REBUILD_FAILED, f"{type(e).__name__}")
+                return {"started": False, "reason": R_REBUILD_FAILED, "retry_in_s": None}
+            if not force:
+                ls = self._last_start
+                if ls is not None and ls["at"] >= tick_at and self._alive(self._refresh_task):
+                    ls["source"] = "tick"       # the rebuild's completion already started this tick's pass
+                    return {"started": True, "reason": None, "retry_in_s": None}
+            task, reason, retry_in = self._decide_refresh(force, "tick", boundary=force)
+            started = task is not None and reason is None
+            if started or not force:
+                self._boundary_pending = False
+            return {"started": started, "reason": reason, "retry_in_s": retry_in}
+        except BaseException:
+            self._boundary_pending = False
+            raise
 
-    def note_tick(self, enabled: bool = True, note: Optional[str] = None) -> None:
+    def cancel_boundary(self) -> None:
+        """The forced boundary pass could not run within its window: stop holding regular decisions back."""
+        self._boundary_pending = False
+
+    def _market_closed_and_current(self) -> bool:
+        """Closed market, and the snapshot is complete and describes the latest completed session: a pass
+        would fetch and re-store identical prints (Friday's, all weekend)."""
+        from app.services import market_calendar as mc
+        snap = self._snapshot
+        at = qf._now()
+        return (snap is not None and mc.session_at(at) == mc.CLOSED and not snap.partial
+                and not snap.previous_session and not snap.restored and self._stale_now == 0
+                and snap.session_date == latest_session_date(at))
+
+    def note_tick(self, enabled: bool = True, note: Optional[str] = None, ran: bool = True,
+                  failed: bool = False, lease: Optional[bool] = None, gate: Optional[str] = None) -> None:
+        """Tick bookkeeping for the probe. ``ran`` is False when an iteration did nothing (not the leader):
+        it must not make the tick look alive."""
         self._tick_enabled = enabled
         self._tick_note = note
-        if enabled:
+        self._tick_failed = failed
+        if lease is not None or gate is not None:
+            self._lease = lease
+        if gate is not None:
+            self._tick_gate = gate
+        if enabled and ran:
             self._tick_last_at = qf._now()
 
     def status(self) -> Dict[str, Any]:
@@ -1047,6 +1150,9 @@ class MarketSnapshotService:
             "tick_last_at": self._tick_last_at,
             "tick_last_ago_s": ago(self._tick_last_at),
             "tick_note": self._tick_note,
+            "tick_failed": self._tick_failed,
+            "tick_gate": self._tick_gate,
+            "lease": self._lease,
         }
 
     def _alive_any(self) -> bool:
@@ -1123,28 +1229,60 @@ def tick_sleep_s(at: Optional[datetime] = None, retry_in: Optional[float] = None
     return tick_plan(at, retry_in)[0]
 
 
+def tick_gate_mode(env: Optional[Mapping[str, str]] = None) -> str:
+    """"leader": tick only while this process holds the scheduler lease (several processes may run
+    background jobs: the separate scheduler container, or more than one web worker). "always": this
+    process is the only one that can run background jobs, so a lost lease or a Redis outage must not
+    stop the quotes; the probe reports the lease state instead."""
+    env = os.environ if env is None else env
+    forced = (env.get("MARKET_SNAPSHOT_TICK_GATE") or "").strip().lower()
+    if forced in ("leader", "always"):
+        return forced
+    try:
+        workers = int(env.get("WEB_CONCURRENCY") or 1)
+    except (TypeError, ValueError):
+        workers = 1
+    separate = (env.get("SCHEDULER_MODE") or "").strip().lower() == "separate" or env.get("SYSTEM_STATUS_COLLECTOR") == "0"
+    return "leader" if separate or workers > 1 else "always"
+
+
 async def tick_loop(svc: MarketSnapshotService, *, leads: Optional[Callable[[], bool]] = None,
-                    initial_delay: float = TICK_INITIAL_DELAY_S,
+                    gate: str = "leader", initial_delay: float = TICK_INITIAL_DELAY_S,
                     sleep: Callable[[float], Any] = asyncio.sleep) -> None:
     """Drive `svc` without visitor traffic. Run it as a task on the server loop (app lifespan) and
-    cancel it on shutdown. `leads` is the scheduler_guard leader check (exactly-once across
-    processes), evaluated every iteration so a lost lease stops the ticking and a gained one starts it."""
-    svc.note_tick(True, "starting")
+    cancel it on shutdown. `leads` is the scheduler_guard lease check, evaluated every iteration. With
+    gate="leader" (exactly-once across processes) a lost lease stops the ticking and a gained one starts
+    it; with gate="always" the lease state is only reported."""
+    svc.note_tick(True, "starting", gate=gate)
     await sleep(initial_delay)
-    boundary = False          # the coming wake-up is the pass right after an open/close
+    boundary = False              # the coming wake-up is the pass right after an open/close
+    boundary_since: Optional[datetime] = None
     while True:
-        retry_in = None
+        retry_in: Optional[float] = None
         outcome = "skipped: not the scheduler leader"
         try:
-            if leads is None or leads():
+            lease = leads() if leads is not None else None
+            if gate != "always" and lease is False:
+                boundary, boundary_since = False, None
+                svc.note_tick(True, "not the scheduler leader", ran=False, lease=lease, gate=gate)
+            else:
                 res = await svc.tick(force=boundary)
                 retry_in = res["retry_in_s"]
-                if res["started"] or res["reason"] == R_ALREADY_RUNNING:
-                    boundary = False         # done; a refused boundary pass is retried (forced) when its gate opens
                 outcome = "started a pass" if res["started"] else f"no pass: {res['reason']}"
-                svc.note_tick(True, None)
-            else:
-                svc.note_tick(True, "not the scheduler leader")
+                if boundary:
+                    now_w = qf._now()
+                    boundary_since = boundary_since or now_w
+                    if res["started"]:
+                        boundary, boundary_since = False, None
+                    elif (now_w - boundary_since).total_seconds() >= BOUNDARY_RETRY_WINDOW_S:
+                        logger.warning("market_snapshot: the session-boundary pass did not start within %.0fs (%s)",
+                                       BOUNDARY_RETRY_WINDOW_S, res["reason"])
+                        svc.cancel_boundary()
+                        boundary, boundary_since = False, None
+                    elif retry_in is None or retry_in > BOUNDARY_RETRY_S:
+                        retry_in = BOUNDARY_RETRY_S if res["reason"] != R_BACKOFF and res["reason"] != R_MIN_GAP else retry_in
+                note = "lease not held; ticking anyway (sole process)" if lease is False else None
+                svc.note_tick(True, note, lease=lease, gate=gate)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001  (the loop must outlive any single failure)
@@ -1153,6 +1291,10 @@ async def tick_loop(svc: MarketSnapshotService, *, leads: Optional[Callable[[], 
         if outcome != svc._tick_logged:       # one line per change, not one per tick
             svc._tick_logged = outcome
             logger.info("market_snapshot: tick -> %s", outcome)
-        wait, next_is_boundary = tick_plan(retry_in=retry_in)
+        try:
+            wait, next_is_boundary = tick_plan(retry_in=retry_in)
+        except Exception as e:  # noqa: BLE001  (a calendar error must not kill the loop)
+            logger.warning("market_snapshot: tick plan failed: %s: %s", type(e).__name__, e)
+            wait, next_is_boundary = TICK_REGULAR_S, False
         boundary = boundary or next_is_boundary
         await sleep(wait)

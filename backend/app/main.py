@@ -422,6 +422,15 @@ def _start_scheduler():
         print(f"⚠️ Scheduler startup error: {e}")
 
 
+def _env_int(name: str, default: int) -> int:
+    """A numeric env var that cannot stop startup: junk or non-positive -> default."""
+    try:
+        v = int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+    return v if v > 0 else default
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     import os
@@ -441,7 +450,7 @@ async def lifespan(app: FastAPI):
     from concurrent.futures import ThreadPoolExecutor
     asyncio.get_running_loop().set_default_executor(
         ThreadPoolExecutor(
-            max_workers=int(os.environ.get("ASYNCIO_EXECUTOR_THREADS", "32")),
+            max_workers=_env_int("ASYNCIO_EXECUTOR_THREADS", 32),
             thread_name_prefix="asyncio-default",
         )
     )
@@ -582,15 +591,22 @@ async def lifespan(app: FastAPI):
         try:
             from app.api.market import market_snapshots
             from app.services import scheduler_guard as _sgt
-            from app.services.market_snapshot import tick_loop
+            from app.services.market_snapshot import tick_gate_mode, tick_loop
+
+            _gate = tick_gate_mode()
 
             async def _snapshot_tick():
                 await asyncio.to_thread(_sgt.wait_decided, 15.0)
-                await tick_loop(market_snapshots, leads=_sgt.leads)
+                await tick_loop(market_snapshots, leads=_sgt.leads, gate=_gate)
 
             snapshot_tick_task = asyncio.create_task(_snapshot_tick(), name="market-snapshot-tick")
         except Exception as e:
-            print(f"⚠️ Market snapshot tick not started: {e}")
+            logging.getLogger("app.main").exception("Market snapshot tick not started: %s", type(e).__name__)
+            try:    # the status probe shows it (degraded) instead of "not running in this process"
+                from app.api.market import market_snapshots as _ms
+                _ms.note_tick(False, f"{type(e).__name__}", failed=True)
+            except Exception:  # noqa: BLE001
+                pass
 
     # News intelligence ingestion runs in the separate news-worker container
     # (python -m app.services.news_intel.worker) so the API never loads the

@@ -543,6 +543,9 @@ async def probe_alpha_vantage(ctx: ProbeContext) -> ProbeResult:
 SNAPSHOT_QUOTE_DEGRADED_S = 20 * 60
 SNAPSHOT_QUOTE_DOWN_S = 60 * 60
 SNAPSHOT_FAIL_STREAK_DEGRADED = 3
+# Right after the open the previous session is shown until today's quotes cover enough of the universe
+# (the first pass takes under a minute): that is normal for this long, not a fault.
+SNAPSHOT_OPEN_GRACE_S = 3 * 60
 
 
 def _at(epoch: float) -> datetime:
@@ -564,7 +567,14 @@ async def probe_market_snapshot(ctx: ProbeContext) -> ProbeResult:
     tick_note = ""
     tick_alive = None
     tick_age = None if st["tick_last_at"] is None else now - st["tick_last_at"].timestamp()
-    if st["tick_enabled"]:
+    idle_not_leader = st["tick_enabled"] and st["tick_gate"] == "leader" and st["lease"] is False
+    if st["tick_failed"]:
+        tick_alive = False
+        tick_note = f"tick failed to start ({st['tick_note']})"
+    elif idle_not_leader:
+        tick_alive = None       # another process holds the lease and ticks; this one is a standby
+        tick_note = "tick idle: another process holds the scheduler lease"
+    elif st["tick_enabled"]:
         limit = 2 * tick_cadence_s(at) + 30
         tick_alive = tick_age is not None and tick_age <= limit
         tick_note = (f"tick alive, last run {fmt_age(tick_age)} ago" if tick_alive else
@@ -574,7 +584,8 @@ async def probe_market_snapshot(ctx: ProbeContext) -> ProbeResult:
     else:
         tick_note = "tick not running in this process"
     meta: Dict[str, Any] = {"tick_alive": tick_alive, "tick_last_run_age_s": None if tick_age is None else int(tick_age),
-                            "tick_running_here": st["tick_enabled"]}
+                            "tick_running_here": st["tick_enabled"], "tick_gate": st["tick_gate"],
+                            "scheduler_lease": st["lease"], "tick_failed": st["tick_failed"]}
     la, lp, ls = st["last_attempt"], st["last_pass"], st["last_success_at"]
     parts: List[str] = []
     if la:
@@ -605,7 +616,7 @@ async def probe_market_snapshot(ctx: ProbeContext) -> ProbeResult:
                 % len(svc.symbols))
         status = OK
         notes = []
-        if st["tick_enabled"] and tick_alive is False:
+        if tick_alive is False:
             status = DEGRADED
             notes.append("the scheduled tick is not running")
         meta["built"] = False
@@ -624,7 +635,11 @@ async def probe_market_snapshot(ctx: ProbeContext) -> ProbeResult:
             if quote_age is None or quote_age > SNAPSHOT_QUOTE_DOWN_S:
                 status = DOWN
         today = latest_session_date(at)
-        if snap.previous_session or (snap.session_date is not None and snap.session_date != today):
+        opened = mc.session_open_at(at)
+        in_grace = opened is not None and (at - opened).total_seconds() < SNAPSHOT_OPEN_GRACE_S
+        if in_grace:
+            pass
+        elif snap.previous_session or (snap.session_date is not None and snap.session_date != today):
             status = worst(status, DEGRADED)
             notes.append(f"the ranking is the {snap.session_date} session, not today's {today}")
         elif snap.partial:
@@ -633,9 +648,9 @@ async def probe_market_snapshot(ctx: ProbeContext) -> ProbeResult:
         if st["fail_streak"] >= SNAPSHOT_FAIL_STREAK_DEGRADED:
             status = worst(status, DEGRADED)
             notes.append(f"{st['fail_streak']} refresh passes in a row failed")
-    if st["tick_enabled"] and tick_alive is False:
+    if tick_alive is False:
         status = worst(status, DEGRADED)
-        notes.append("the scheduled tick is not running")
+        notes.append("the scheduled tick failed to start" if st["tick_failed"] else "the scheduled tick is not running")
     detail = (f"{len(snap.rows)}/{snap.universe_size} symbols · built {fmt_age(built_age)} ago · "
               f"newest quote {fmt_age(quote_age)} old" + (" · refreshing" if st["running"] else ""))
     meta.update({"rows": len(snap.rows), "universe": snap.universe_size, "built_age_s": int(built_age),
