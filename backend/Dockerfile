@@ -23,7 +23,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt && \
-    pip install --no-cache-dir gunicorn
+    pip install --no-cache-dir "gunicorn==27.0.1"
 
 # News-intelligence models: export ProsusAI/finbert + all-MiniLM-L6-v2 to int8
 # ONNX at build time (torch/transformers are only needed here). The runtime

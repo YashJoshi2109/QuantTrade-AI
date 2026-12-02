@@ -97,3 +97,20 @@ async def test_earnings_history_uses_the_guard(monkeypatch):
     monkeypatch.setattr(cache_service, "set", noset)
     await ec.fetch_eps_history("AAPL", finnhub_fn=lambda s: [], yf_fn=lambda s: None)
     assert seen and seen[0].get("fail_on_none") is True
+
+
+async def test_each_call_type_has_its_own_breaker():
+    def boom():
+        raise RuntimeError("HTTP Error 401: Invalid Crumb")
+    for _ in range(yg.YF_BREAKER_FAILURES):
+        with pytest.raises(RuntimeError):
+            await yg.run_yf(boom, timeout=2, kind="earnings_history")
+    with pytest.raises(yg.YFinanceUnavailable):
+        await yg.run_yf(boom, timeout=2, kind="earnings_history")
+    assert await yg.run_yf(lambda: "quote", timeout=2) == "quote", "the earnings scrape failing does not block quotes"
+    for _ in range(yg.YF_BREAKER_FAILURES):
+        with pytest.raises(RuntimeError):
+            await yg.run_yf(boom, timeout=2)
+    with pytest.raises(yg.YFinanceUnavailable):
+        await yg.run_yf(lambda: 1, timeout=2)
+    assert await yg.run_yf(lambda: 1, timeout=2, kind="history") == 1, "and quotes failing does not block the scrape"

@@ -1,7 +1,7 @@
 # Core requirements for Phase 1 - install these first
 # FastAPI and server
 fastapi>=0.115.0,<0.166.0
-uvicorn[standard]>=0.32.0
+uvicorn[standard]==0.55.0
 pydantic>=2.7.4,<3.0.0
 pydantic-settings>=2.1.0,<3.0.0
 python-jose[cryptography]>=3.5.0

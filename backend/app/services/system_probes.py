@@ -263,6 +263,35 @@ async def probe_email(ctx: ProbeContext) -> ProbeResult:
 
 # ── market data ──────────────────────────────────────────────────────────
 
+# Share of the stock-page universe whose stored price printed in the latest session. Read from the
+# database, at most once a minute (the probe itself runs every few seconds).
+QUOTE_LATEST_MIN_SHARE = 0.8
+QUOTE_OPEN_GRACE_MIN = 30
+_latest_share_cache: Dict[str, Any] = {"at": 0.0, "value": None}
+
+
+def _latest_session_share(db, wall: float) -> Optional[Dict[str, Any]]:
+    if _latest_share_cache["value"] is not None and wall - _latest_share_cache["at"] < 60:
+        return _latest_share_cache["value"]
+    from app.services import quote_freshness as qf
+    summ = qf.freshness_summary(db, cap=5)
+    val = {"share": summ["latest_session_share"], "universe": summ["universe"],
+           "latest_session": summ["latest_session"], "buckets": summ["buckets"],
+           "dead_total": summ["dead_total"], "attribution": summ["attribution"],
+           "contradicted": summ["contradicted"]}
+    _latest_share_cache.update(at=wall, value=val)
+    return val
+
+
+def _within_open_grace(now_s: float) -> bool:
+    """True in the first QUOTE_OPEN_GRACE_MIN minutes after the regular session opens, when every
+    row legitimately still holds yesterday's close."""
+    from app.services import market_calendar as mc
+    at = datetime.fromtimestamp(now_s, tz=timezone.utc)
+    opened = mc.session_open_at(at)
+    return opened is not None and (at - opened.astimezone(timezone.utc)) < timedelta(minutes=QUOTE_OPEN_GRACE_MIN)
+
+
 async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
     from app.db import database
     from app.services import quote_cache
@@ -270,6 +299,7 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
     pipe = quote_cache.pipeline_stats()
     newest = None
     fresh = None
+    latest = None
     if database.SessionLocal is not None:
         def _q():
             from sqlalchemy import func
@@ -279,11 +309,15 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
                 newest = db.query(func.max(QuoteSnapshot.fetched_at)).scalar()
                 cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
                 fresh = db.query(func.count(QuoteSnapshot.id)).filter(QuoteSnapshot.fetched_at >= cutoff).scalar()
-                return newest, fresh
+                try:
+                    latest = _latest_session_share(db, now)
+                except Exception:   # the universe/print check is extra: never take the probe down
+                    latest = None
+                return newest, fresh, latest
             finally:
                 db.close()
         try:
-            newest, fresh = await asyncio.to_thread(_q)
+            newest, fresh, latest = await asyncio.to_thread(_q)
         except Exception as e:
             return ProbeResult(DOWN, f"Quote cache table unreadable: {type(e).__name__}")
     newest_ts = _ts(newest)
@@ -301,13 +335,27 @@ async def probe_quote_pipeline(ctx: ProbeContext) -> ProbeResult:
     if _market_regular() and (age is None or age > 30 * 60):
         status = worst(status, DEGRADED)
         notes.append("no quote refreshed in 30 min during market hours")
+    if latest and latest["universe"] and latest["share"] < QUOTE_LATEST_MIN_SHARE \
+            and not _within_open_grace(now) and (latest["universe"] >= 20):
+        status = worst(status, DEGRADED)
+        notes.append(f"only {latest['share'] * 100:.0f}% of {latest['universe']} stock-page quotes hold a price "
+                     f"from the {latest['latest_session']} session (needs {QUOTE_LATEST_MIN_SHARE * 100:.0f}%)")
+    if latest and latest.get("attribution"):
+        a = latest["attribution"]
+        notes.append(f"regular session attributed: verified {a.get('verified_reference', 0)}, "
+                     f"regular print {a.get('provider_print', 0)}, fetch time {a.get('fetch_time', 0)}, "
+                     f"legacy {a.get('unknown', 0)}; contradicted {latest.get('contradicted', 0)}")
     head = (f"Newest cached quote {fmt_age(age)} old · {fresh or 0} refreshed in 15 min"
             if age is not None else "Quote cache is empty")
     lat = pipe.get("p50_ms")
     detail = " · ".join([head, f"providers used: {sources}"] + notes)
     return ProbeResult(status, detail, latency_ms=lat, last_ok_at=pipe.get("last_ok_at") or newest_ts,
                        meta={"recent_fetches": n, "recent_ok": ok_n, "sources": pipe["sources"],
-                             "newest_quote_age_s": None if age is None else int(age), "fresh_15m": fresh})
+                             "newest_quote_age_s": None if age is None else int(age), "fresh_15m": fresh,
+                             "latest_session_share": latest["share"] if latest else None,
+                             "print_buckets": latest["buckets"] if latest else None,
+                             "attribution": latest["attribution"] if latest else None,
+                             "contradicted": latest["contradicted"] if latest else None})
 
 
 async def probe_public(ctx: ProbeContext) -> ProbeResult:
@@ -699,7 +747,8 @@ def _copilot_config(now: float) -> Dict[str, Any]:
     from app.services.agentic import bedrock_client as bc
     chain = [{"provider": c.provider, "model": c.model} for c in bc.copilot_llm_candidates()]
     down = []
-    if not bc._flag("PREFER_OPENAI") and bc._aws_credentials_available():
+    # Bedrock switched off for the chat on purpose (COPILOT_BEDROCK=0, PREFER_OPENAI=1) is not an outage.
+    if bc.copilot_bedrock_allowed():
         for mid in dict.fromkeys(m for m in (bc.COPILOT_MODEL_PRIMARY, bc.COPILOT_MODEL_FALLBACK) if m):
             if not bc.bedrock_model_available(mid):
                 down.append(mid)

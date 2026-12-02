@@ -301,7 +301,9 @@ def test_dead_symbols_are_excluded_from_the_denominator():
     now = NOW
     quotes = {f"S{i:02d}": _q(i) for i in range(30)}
     old = (now - timedelta(days=20)).isoformat()
-    quotes.update({f"S{i:02d}": {**_q(i), "market_time": old} for i in range(30, 38)})   # 8 dead
+    evidence = {"count": 4, "days": ["2026-11-29", "2026-11-30", "2026-12-01"], "last_at": now.isoformat()}
+    quotes.update({f"S{i:02d}": {**_q(i), "market_time": old, "refresh_failures": evidence}
+                   for i in range(30, 38)})   # 8 dead: old print AND repeated real attempts found nothing newer
     snap = build_snapshot(UNIVERSE, quotes, now=now)
     assert snap.dead_symbols == 8 and snap.usable == 30
     assert snap.coverage == round(30 / 32, 4) and snap.partial is False      # 93.75% of the live universe (75% of all 40 would be partial)

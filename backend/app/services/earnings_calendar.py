@@ -647,7 +647,7 @@ async def fetch_eps_history(
         try:
             if guarded:     # yfinance: bounded concurrency, timeout and breaker (services/yf_guard.py)
                 from app.services.yf_guard import run_yf
-                return await run_yf(fn, symbol, fail_on_none=True)
+                return await run_yf(fn, symbol, fail_on_none=True, kind="earnings_history")
             return await asyncio.to_thread(fn, symbol)
         except Exception as exc:  # noqa: BLE001
             if guarded:

@@ -60,6 +60,8 @@ export interface PortfolioSummary {
   day_change_percent: number
   transaction_count: number
   stale_quotes: string[]
+  /** priced, but from an earlier session than the latest one (still in value and P&L) */
+  delayed_quotes?: string[]
   holdings: Holding[]
   allocation: AllocationSlice[]
   created_at: string | null

@@ -411,6 +411,8 @@ def adjust_tier(tier: Optional[str], sig: Optional[RouteSignals]) -> Tuple[Optio
 def default_circuit_open(tier: str) -> bool:
     """True when the tier's primary Bedrock model is tripped (bedrock_client breaker)."""
     from app.services.agentic import bedrock_client as bc
+    if not bc.copilot_bedrock_allowed():
+        return False   # the chat is not using Bedrock: another feature's breaker must not lower its tier
     if tier == "deep":
         raw = os.getenv("COPILOT_MODEL_DEEP", "").strip()
         provider, _, model = raw.partition(":")
@@ -506,7 +508,7 @@ def fast_candidates() -> list:
     direct-API small models, then the normal answer chain as a last resort."""
     from app.services.agentic import bedrock_client as bc
     out = []
-    if not bc._flag("PREFER_OPENAI") and bc._aws_credentials_available():
+    if bc.copilot_bedrock_allowed():
         mid = fast_model_id()
         if bc.bedrock_model_available(mid):
             out.append(bc.LLMCandidate("bedrock", mid))

@@ -36,6 +36,7 @@ def env(monkeypatch):
     api._warm_fail.clear()
     api._neg.clear()
     api._warm_spend.clear()
+    api._warm_state["last_fit"] = time.monotonic()
     api._gates.clear()
     api._last_failure.clear()
     calls = []
@@ -613,3 +614,43 @@ async def test_burst_of_distinct_tickers_never_occupies_more_than_the_fit_slots(
     assert len(api.active_jobs()) == 0
     assert results.count("ForecastBusy") >= 26, "the surplus unpopular tickers were refused, not queued in threads"
     assert not hasattr(api, "_FIT_SLOTS"), "no threading semaphore is left to block a pool thread"
+
+
+async def test_warming_is_not_skipped_for_ever_under_load(env):
+    """Under sustained load one warm fit is still allowed every WARM_LOAD_FLOOR_S, inside the hourly budget."""
+    store, calls, gate, mp = env
+
+    async def busy():
+        return False, "process CPU 1.90 cores"
+    mp.setattr(api, "_warm_load_ok", busy)
+    api._warm_state["last_fit"] = time.monotonic() - api.WARM_LOAD_FLOOR_S - 1
+    assert await api.warm_forecasts(("AAPL", "MSFT"), pause=0) == 1, "nothing fitted for a long time: one allowed"
+    assert calls == ["AAPL"]
+    assert await api.warm_forecasts(("MSFT",), pause=0) == 0, "the floor allows one per interval, not all"
+    api._warm_state["last_fit"] = time.monotonic() - api.WARM_LOAD_FLOOR_S - 1
+    assert await api.warm_forecasts(("MSFT",), pause=0) == 1
+    # still inside the hourly budget
+    api._warm_spend.append((time.monotonic(), api.WARM_HOURLY_BUDGET_S + 1))
+    api._warm_state["last_fit"] = time.monotonic() - api.WARM_LOAD_FLOOR_S - 1
+    assert await api.warm_forecasts(("GOOG",), pause=0) == 0
+    api._warm_spend.clear()
+
+
+def test_known_ticker_accepts_both_share_class_spellings(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db import database
+    from app.db.database import Base
+    from app.models.symbol import Symbol
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine, tables=[Symbol.__table__])
+    S = sessionmaker(bind=engine)
+    db = S()
+    db.add(Symbol(symbol="BRK.B", name="Berkshire Hathaway B"))
+    db.commit()
+    db.close()
+    monkeypatch.setattr(database, "SessionLocal", S)
+    assert api._known_ticker("BRK.B") and api._known_ticker("BRK-B")
+    assert not api._known_ticker("BRK-C") and not api._known_ticker("ZZZZ")
+    assert api._ticker_spellings("brk-b") == ["BRK-B", "BRK.B"]

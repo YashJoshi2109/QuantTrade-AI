@@ -1,6 +1,7 @@
 # FastAPI and server
 fastapi>=0.115.0,<0.166.0  # 0.104.1 had PYSEC-2024-38 (SSRF via docs redirect)
-uvicorn[standard]>=0.32.0
+uvicorn[standard]==0.55.0
+gunicorn==27.0.1
 pydantic>=2.7.4
 pydantic-settings>=2.1.0
 python-jose[cryptography]>=3.5.0  # JWT auth (3.5.0 fixes CVE-2024-33663/33664 algorithm confusion)

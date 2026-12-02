@@ -1316,3 +1316,15 @@ async def test_health_timeout_path_also_reports_the_age_of_the_remembered_value(
     finally:
         release.set()
     assert body["checks"]["database"] == "degraded" and "database_age_s" in body
+
+
+def test_provider_client_uses_only_the_default_credential_chain(monkeypatch):
+    """config_aws refuses to inject AWS identity/endpoint names from the application
+    secret, and the provider never reads or passes them: the instance role is used."""
+    import boto3
+    session = mock.MagicMock()
+    monkeypatch.setattr(boto3.session, "Session", lambda *a, **k: session)
+    cred.CredentialProvider(secret_id=SECRET_ID, db_host=HOST)._default_client_factory("secretsmanager")
+    (service,), kwargs = session.client.call_args
+    assert service == "secretsmanager"
+    assert set(kwargs) == {"region_name", "config"}      # no access keys, token, profile or endpoint_url

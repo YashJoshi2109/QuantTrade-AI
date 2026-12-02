@@ -30,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from app.services import quote_freshness as qf
 from app.services.market_breadth import (
     breadth_counts,
     classify_change,
@@ -48,14 +49,36 @@ PARTIAL_COVERAGE_THRESHOLD = 0.9
 # Today's session ranks only once this share of the universe has a usable quote from it. Until
 # then the previous session's snapshot is served (and labelled) instead of an almost empty list.
 TODAY_MIN_COVERAGE = 0.5
-# A symbol whose last print is older than this is delisted/renamed/halted for good: it stays out of
-# the coverage denominator so it cannot hold the snapshot in "updating" forever.
-DEAD_SYMBOL_DAYS = 10
+# A symbol whose last print is older than this AND that repeatedly returned nothing newer (recorded
+# attempts, see app.services.quote_freshness.is_dead) stays out of the coverage denominator so a
+# delisted/renamed/halted ticker cannot hold the snapshot in "updating" forever. It is still retried
+# every DEAD_RETRY_S and returns the moment a fresh print arrives.
+DEAD_SYMBOL_DAYS = qf.DEAD_SYMBOL_DAYS
+DEAD_RETRY_S = qf.DEAD_RETRY_S
 # Per-symbol fallback (up to 9 provider calls a symbol): at most this many chains at once in the
 # whole process, and during a batch-provider outage only this many (stalest first) per pass.
 FALLBACK_CONCURRENCY = 8
 FALLBACK_STALEST_LIMIT = 40
+# A symbol with no stored quote that was tried this many times and never answered is "unknown": it
+# does not count as a live symbol when judging an empty batch, and is retried only every DEAD_RETRY_S.
+UNKNOWN_AFTER_ATTEMPTS = 2
 # After a pass that mostly failed, wait before the next one: 60 s, 2, 4, 8 min, capped at 15 min.
+# While more stale-by-print symbols wait than one pass's fallback budget covers (the one-time recovery
+# after a deploy), passes may follow each other this closely instead of waiting a full session TTL.
+RECOVERY_MIN_GAP_S = 60.0
+# ... but only while the number of stale-by-attribution symbols keeps FALLING from pass to pass, and
+# for at most this many consecutive passes per session.
+RECOVERY_MAX_PASSES = 10
+# A symbol whose whole chain returned nothing newer is not chained again for this long.
+CHAIN_RETRY_REGULAR_S = 20 * 60
+CHAIN_RETRY_CLOSED_S = 2 * 3600
+# Hard cap on chain starts per rolling hour (each chain is at most 9 provider calls).
+# Worst case per hour, with all of the below binding:
+#   regular hours: min(FALLBACK_HOURLY_LIMIT, universe x 3 [one chain per symbol per 20 min],
+#                      FALLBACK_STALEST_LIMIT x 60 [one pass a minute]) = min(800, 2181, 2400) = 800 chains
+#                  = 7,200 provider calls at most (9 per chain), typically 1-2 calls a chain (Yahoo first)
+#   market closed:  min(800, universe x 0.5 [one per 2 h], 40 x 6 [a pass every 10 min]) = 240 chains = 2,160 calls
+FALLBACK_HOURLY_LIMIT = 800
 BACKOFF_FIRST_S = 60.0
 BACKOFF_CAP_S = 900.0
 MOSTLY_FAILED_RATIO = 0.2   # a pass that persisted fewer than this share of what it tried failed
@@ -70,13 +93,7 @@ PERSIST_EVERY_S = 60.0
 def latest_session_date(now: Optional[datetime] = None):
     """ET date of the current or most recent trading session: today once the regular
     session has opened on a trading day, otherwise the last trading day before now."""
-    from app.services import market_calendar as mc
-
-    et = mc._to_et(now)
-    d = et.date()
-    if mc.is_trading_day(d) and et.time() >= mc.OPEN:
-        return d
-    return mc.previous_trading_day(d)
+    return qf.latest_session_date(now)
 
 
 def quote_session_date(quote: Mapping[str, Any], fetched: Optional[datetime] = None):
@@ -203,11 +220,9 @@ def _build(universe, quotes, fetched_at, now, refreshing, floor, exact) -> Marke
             continue
         seen.add(symbol)
         q = quotes.get(symbol)
-        if q:
-            last = _parse_time(q.get("market_time")) or _aware(fetched_at.get(symbol))
-            if last is not None and (now - last).total_seconds() > DEAD_SYMBOL_DAYS * 86400:
-                dead += 1
-                continue
+        if q and qf.is_dead(q, fetched_at.get(symbol), now):
+            dead += 1       # old print AND repeated real attempts found nothing newer
+            continue
         if not is_usable_quote(q, now=now):
             if q and is_implausible_move(q.get("change_percent")) and symbol not in _logged_implausible:
                 _logged_implausible.add(symbol)  # bad previous_close (delisted/renamed ticker)
@@ -307,7 +322,7 @@ def _load_cached_quotes(session_factory, symbols: Sequence[str]):
         )
     finally:
         db.close()
-    now = datetime.now(timezone.utc)
+    now = qf._now()
     payloads: Dict[str, Dict[str, Any]] = {}
     stamps: Dict[str, datetime] = {}
     expired = set()
@@ -323,41 +338,63 @@ def _load_cached_quotes(session_factory, symbols: Sequence[str]):
     return payloads, stamps, expired
 
 
-def _persist_quotes(session_factory, quotes: Mapping[str, Dict[str, Any]], ttl: int) -> int:
-    """Sync (worker thread): upsert fresh quotes into quote_snapshots, one commit."""
+def _persist_chunk(session_factory, quotes: Mapping[str, Dict[str, Any]], ttl: int,
+                   tried: Optional[Sequence[str]] = None,
+                   contradicted: Optional[Sequence[str]] = None) -> Tuple[int, int, set]:
+    """Sync (worker thread): store what the providers answered, in one commit.
+
+    Returns (stored, answered). A quote is stored (row fetched_at advances) only when it is current
+    or its print is newer than the stored one (qf.accept_quote); an old print answered again leaves the
+    row untouched. ``tried`` = symbols every provider was asked about this pass: those that did not
+    produce a newer print get an attempt recorded in their payload (qf.with_failure), never a new
+    fetched_at."""
     from app.models.quote_snapshot import QuoteSnapshot
 
     good = {s.upper(): q for s, q in quotes.items() if q and not q.get("unavailable") and float(q.get("price") or 0) > 0}
-    if not good:
-        return 0
+    tried_set = {s.upper() for s in (tried or ())}
+    contra = {s.upper() for s in (contradicted or ())}
+    if not good and not tried_set and not contra:
+        return 0, 0, set()
     db = session_factory()
     if db is None:
-        return 0
+        return 0, 0, set()
     try:
         existing = {
             s.symbol: s
-            for s in db.query(QuoteSnapshot).filter(QuoteSnapshot.symbol.in_(list(good))).all()
+            for s in db.query(QuoteSnapshot).filter(QuoteSnapshot.symbol.in_(list(set(good) | tried_set | contra))).all()
         }
-        now = datetime.now(timezone.utc)
+        now = qf._now()
+        stored = 0
+        stored_syms: set = set()
         for symbol, q in good.items():
-            payload = {k: v for k, v in q.items() if k not in ("cached", "cache_age_seconds")}
             snap = existing.get(symbol)
             if snap is None:
-                db.add(QuoteSnapshot(symbol=symbol, payload=payload, fetched_at=now,
+                db.add(QuoteSnapshot(symbol=symbol, payload=qf.clean_for_store(q, now), fetched_at=now,
                                      ttl_seconds=ttl, data_source=q.get("data_source")))
-            else:
-                snap.payload = payload
-                snap.fetched_at = now
-                snap.ttl_seconds = ttl
-                snap.data_source = q.get("data_source")
+                stored += 1
+                stored_syms.add(symbol)
+            elif qf.apply_to_row(snap, q, ttl, now, record_failure=symbol in tried_set,
+                                 contradicted=symbol in contra):
+                stored += 1
+                stored_syms.add(symbol)
+        for symbol in tried_set - set(good):
+            qf.record_attempts(existing.get(symbol), now, contradicted=symbol in contra)
+        for symbol in contra - tried_set - stored_syms:
+            qf.mark_contradicted(existing.get(symbol), now)       # noted, not counted as an attempt
         db.commit()
-        return len(good)
+        return stored, len(good), stored_syms
     except Exception as e:
         db.rollback()
         logger.warning("market_snapshot: persisting %d quotes failed: %s", len(good), e)
-        return 0
+        return 0, 0, set()
     finally:
         db.close()
+
+
+def _persist_quotes(session_factory, quotes: Mapping[str, Dict[str, Any]], ttl: int,
+                    tried: Optional[Sequence[str]] = None) -> int:
+    """Quotes stored by _persist_chunk (kept for callers that only need the count)."""
+    return _persist_chunk(session_factory, quotes, ttl, tried)[0]
 
 
 def _has_baseline(q: Optional[Mapping[str, Any]]) -> bool:
@@ -386,7 +423,11 @@ def _fallback_slots() -> asyncio.Semaphore:
 class _PassState:
     """What one refresh pass has learned about the batch provider."""
     batch_failed: bool = False
-    fallback_used: int = 0       # per-symbol chains started while the batch provider was down
+    fallback_used: int = 0       # per-symbol chains started this pass (batch gaps and stale prints)
+    tried: set = field(default_factory=set)   # symbols the whole provider chain was asked about
+    contradicted: set = field(default_factory=set)   # batch answers that disagreed with what we hold
+    counts: Dict[str, int] = field(default_factory=lambda: {
+        "batch_answered": 0, "verified": 0, "unverifiable": 0, "contradicted": 0, "chained": 0})
 
 
 def _default_ttl() -> int:
@@ -440,18 +481,48 @@ class MarketSnapshotService:
         self._pass = _PassState()
         self._fail_streak = 0
         self._backoff_until = -1e9
+        self._custom_fetch = fetch_quotes is not None
+        self._prints: Dict[str, datetime] = {}       # symbol -> print time of the stored quote
+        self._attempts: Dict[str, datetime] = {}     # symbol -> last recorded attempt (from the payload)
+        self._tried_at: Dict[str, datetime] = {}     # symbol -> last time this process tried the whole chain
+        self._dead: set = set()
+        self._have_payload: set = set()
+        self._nothing_count: Dict[str, int] = {}     # symbol without any quote -> attempts that found nothing
+        self._recovering = False
+        self._chain_failed_at: Dict[str, datetime] = {}
+        self._chain_starts: List[datetime] = []
+        self._stale_now = 0
+        self._prev_stale: Optional[int] = None
+        self._recovery_passes = 0
+        self._recovery_session = None
 
     # ── provider fetch (default) ───────────────────────────────────────────
+    @staticmethod
+    def _regular_hours(at: datetime) -> bool:
+        from app.services import market_calendar as mc
+        return mc.session_at(at) == mc.REGULAR
+
+    def _not_live(self, symbol: str) -> bool:
+        """Dead (old print, repeated failed attempts) or unknown (never quoted despite attempts)."""
+        return symbol in self._dead or (symbol not in self._have_payload
+                                        and self._nothing_count.get(symbol, 0) >= UNKNOWN_AFTER_ATTEMPTS)
+
     async def _fetch_default(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
         """Quotes for one chunk: ONE Public.com batch call, per-symbol chain only for the gaps.
 
-        The per-symbol chain (QuoteCacheService._fetch_quote) costs up to 9 provider calls per
-        ticker. It runs behind a process-wide semaphore (FALLBACK_CONCURRENCY), and once the batch
-        provider has failed in this pass only the FALLBACK_STALEST_LIMIT stalest symbols (the
-        chunk is ordered stalest first) get a chain: an outage must not fan out per symbol."""
+        A gap is a symbol the batch did not answer OR answered with a print older than the latest
+        session (Public's ``last`` can be an old overnight-venue trade: the stored row would then
+        look fresh while its price is days old). The per-symbol chain (QuoteCacheService._fetch_quote)
+        costs up to 9 provider calls per ticker. It runs behind a process-wide semaphore
+        (FALLBACK_CONCURRENCY) and at most FALLBACK_STALEST_LIMIT symbols per pass get one (the chunk is
+        ordered stalest print first, symbols tried least recently first); the rest keep the batch
+        answer if it is newer than what is stored, else nothing. Answers are returned as they came;
+        what may be stored is decided by _persist_chunk."""
         from app.services.quote_cache import QuoteCacheService
 
         out: Dict[str, Dict[str, Any]] = {}
+        stale_batch: Dict[str, Dict[str, Any]] = {}
+        now = qf._now()
         if not self._pass.batch_failed:
             try:
                 from app.services.canonical_quote import canonicalize
@@ -460,22 +531,52 @@ class MarketSnapshotService:
                 # Rows written here are read by every quote surface: store them in the
                 # canonical contract (regular-session headline, extended separate).
                 bulk = await public_client.get_quotes(symbols) or {}
-                if not bulk:
-                    self._pass.batch_failed = True      # no answer at all: treat as an outage
-                canon = {s: canonicalize(q) for s, q in bulk.items()}
-                out.update({s: q for s, q in canon.items()
-                            if q and not q.get("needs_regular") and _has_baseline(q)})
+                if not bulk and any(not self._not_live(s) for s in symbols):
+                    # no answer at all for a chunk with live symbols: treat as an outage. A chunk of
+                    # only dead/unknown symbols answering nothing says nothing about the provider.
+                    self._pass.batch_failed = True
+                canon = {s.upper(): canonicalize(q) for s, q in bulk.items()}
+                # The regular session is attributed from fetch time; check it against what we hold
+                # (stored verified closes, daily bars) before trusting it. Database only.
+                refs, pairs = (await asyncio.to_thread(qf.load_evidence, self._session_factory, list(canon))) if canon else ({}, {})
+                self._pass.counts["batch_answered"] += len(canon)
+                for s, q in canon.items():
+                    if not q or q.get("needs_regular") or not _has_baseline(q):
+                        continue
+                    verdict = qf.verify_quote(q, refs.get(s), pairs.get(s))
+                    self._pass.counts[verdict] += 1
+                    if verdict == qf.CONTRADICTED:
+                        self._pass.contradicted.add(s)      # not stored; the fallback chain gets the symbol
+                        continue
+                    if verdict == qf.VERIFIED and q.get("session_source") != "verified_reference":
+                        q = qf.mark_verified(q)
+                    (stale_batch if qf.is_stale_print(q, None, now) else out)[s] = q
             except Exception as e:
                 self._pass.batch_failed = True
                 logger.warning("market_snapshot: Public.com batch failed (%s: %s); per-symbol fallback is "
                                "limited to %d symbols this pass", type(e).__name__, e, FALLBACK_STALEST_LIMIT)
 
         missing = [s for s in symbols if s.upper() not in out]
-        if missing and self._pass.batch_failed:
-            allowed = max(0, FALLBACK_STALEST_LIMIT - self._pass.fallback_used)
-            missing = missing[:allowed]
-            self._pass.fallback_used += len(missing)
-        if missing:
+        missing.sort(key=self._not_live)     # stable: live symbols keep their stalest-first order, never-quoting ones last
+        wall = qf._now()
+        cooldown = CHAIN_RETRY_REGULAR_S if self._regular_hours(wall) else CHAIN_RETRY_CLOSED_S
+        # a symbol whose full chain returned nothing newer a short while ago is not chained again
+        eligible = [s for s in missing
+                    if (wall - self._chain_failed_at.get(s.upper(), datetime.min.replace(tzinfo=timezone.utc))
+                        ).total_seconds() >= cooldown]
+        self._chain_starts[:] = [t for t in self._chain_starts if (wall - t).total_seconds() < 3600]
+        allowed = max(0, min(FALLBACK_STALEST_LIMIT - self._pass.fallback_used,
+                             FALLBACK_HOURLY_LIMIT - len(self._chain_starts)))
+        chain = eligible[:allowed]
+        chain_set = set(chain)
+        skipped = [s for s in missing if s not in chain_set]
+        self._chain_starts.extend([wall] * len(chain))
+        self._pass.counts["chained"] += len(chain)
+        self._pass.fallback_used += len(chain)
+        for s in skipped:        # no chain this pass: Public's old print is still an answer, but no attempt is recorded
+            if s.upper() in stale_batch:
+                out[s.upper()] = stale_batch[s.upper()]
+        if chain:
             svc = QuoteCacheService(None)
             svc.MAX_CONCURRENT_FETCHES = FALLBACK_CONCURRENCY
             inner = svc._fetch_quote
@@ -484,7 +585,13 @@ class MarketSnapshotService:
                 async with _fallback_slots():
                     return await inner(symbol)
             svc._fetch_quote = bounded
-            out.update(await svc._fetch_quotes_parallel(missing))
+            got = await svc._fetch_quotes_parallel(chain)
+            self._pass.tried.update(s.upper() for s in chain)
+            for s in chain:
+                s = s.upper()
+                cands = [q for q in (got.get(s), stale_batch.get(s)) if q and not q.get("unavailable")]
+                if cands:   # the newest print wins; both old = the quote is returned stale, never as current
+                    out[s] = max(cands, key=lambda q: qf.print_time(q) or datetime.min.replace(tzinfo=timezone.utc))
         return out
 
     # ── internals ──────────────────────────────────────────────────────────
@@ -495,6 +602,29 @@ class MarketSnapshotService:
         payloads, stamps, expired = await asyncio.to_thread(
             _load_cached_quotes, self._session_factory, self.symbols
         )
+        now = qf._now()
+        expired = set(expired)
+        prints, attempts, dead = {}, {}, set()
+        for sym in self.symbols:
+            p = payloads.get(sym)
+            if not p:
+                continue
+            pt = qf.print_time(p, stamps.get(sym))
+            if pt is not None:
+                prints[sym] = pt
+            la = qf.last_attempt_at(p)
+            if la is not None:
+                attempts[sym] = la
+            if qf.is_stale_print(p, stamps.get(sym), now):
+                expired.add(sym)        # an old print is refetched whatever fetched_at says
+            if qf.is_dead(p, stamps.get(sym), now):
+                dead.add(sym)
+                if not qf.dead_retry_due(p, now):
+                    expired.discard(sym)    # low-frequency retry, not every pass
+        self._prints, self._attempts, self._dead = prints, attempts, dead
+        self._stale_now = sum(1 for sym in self.symbols if sym in payloads and sym not in dead
+                              and qf.is_stale_print(payloads[sym], stamps.get(sym), now))
+        self._have_payload = set(payloads)
         snap = build_snapshot(
             self.universe, payloads, stamps, refreshing=self._alive(self._refresh_task)
         )
@@ -595,11 +725,21 @@ class MarketSnapshotService:
         if now < self._backoff_until:
             return None
         min_gap = 15 if self._last_pass_partial else max(15, int(self._ttl_fn() or 60))
+        if self._recovering:
+            min_gap = min(min_gap, RECOVERY_MIN_GAP_S)
         if now - self._last_refresh_mono < min_gap:
             return None
         epoch = datetime.min.replace(tzinfo=timezone.utc)
         symbols = self.symbols if force else [s for s in self.symbols if s in self._expired]
-        symbols = sorted(symbols, key=lambda s: self._stamps.get(s, epoch))   # never fetched / oldest first
+        if not force:
+            wall = qf._now()
+            symbols = [s for s in symbols if not self._not_live(s)
+                       or (wall - self._tried_at.get(s, epoch)).total_seconds() >= DEAD_RETRY_S]
+        # Least recently tried first (a symbol that just failed goes to the back, so symbols that never
+        # quote cannot hold the front of the fallback window), then the OLDEST PRINT first. Not fetched_at:
+        # that says when a row was written, which is how an old price looked fresh.
+        symbols = sorted(symbols, key=lambda s: (self._tried_at.get(s) or self._attempts.get(s) or epoch,
+                                                 self._prints.get(s) or epoch, self._stamps.get(s) or epoch))
         self._last_refresh_mono = now
         self._refresh_task = asyncio.get_running_loop().create_task(self._refresh(symbols))
         self._refresh_task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -615,6 +755,7 @@ class MarketSnapshotService:
         sem = asyncio.Semaphore(self.refresh_concurrency)
         rebuild_lock = asyncio.Lock()
         self._pass = _PassState()
+        stale_at_start = self._stale_now
 
         async def one(i: int) -> None:
             nonlocal written, attempted
@@ -631,7 +772,23 @@ class MarketSnapshotService:
                 except Exception as e:
                     logger.warning("market_snapshot: quote chunk failed: %s: %s", type(e).__name__, e)
                     return
-                written += await asyncio.to_thread(_persist_quotes, self._session_factory, quotes or {}, ttl)
+                tried = set(chunk) if self._custom_fetch else (self._pass.tried & set(chunk))
+                stored, answered, stored_syms = await asyncio.to_thread(
+                    _persist_chunk, self._session_factory, quotes or {}, ttl, sorted(tried),
+                    sorted(self._pass.contradicted & set(chunk)))
+                written += answered        # a provider answered (even with an old print): not a provider failure
+                stamp = qf._now()
+                got = {k.upper() for k, v in (quotes or {}).items() if v and not v.get("unavailable")}
+                for s in tried:
+                    self._tried_at[s] = stamp
+                    if s.upper() not in stored_syms:
+                        self._chain_failed_at[s.upper()] = stamp     # the whole chain found nothing newer
+                    else:
+                        self._chain_failed_at.pop(s.upper(), None)
+                    if s.upper() in got:
+                        self._nothing_count.pop(s, None)
+                    elif s not in self._have_payload:
+                        self._nothing_count[s] = self._nothing_count.get(s, 0) + 1
             async with rebuild_lock:
                 try:
                     await self._rebuild()
@@ -651,8 +808,26 @@ class MarketSnapshotService:
                 await self._rebuild()
             except Exception as e:
                 logger.warning("market_snapshot: rebuild after refresh failed: %s", e)
+            self._decide_recovery(stale_at_start)
         logger.info("market_snapshot: refreshed %d/%d quotes in %.1fs", written, len(symbols), self._clock() - started)
         return written
+
+    def _decide_recovery(self, stale_at_start: int) -> None:
+        """Short gaps between passes only while stale-by-attribution symbols are still falling pass
+        over pass and at most RECOVERY_MAX_PASSES in a row per session; one log line per pass."""
+        session = latest_session_date()
+        if session != self._recovery_session:
+            self._recovery_session, self._recovery_passes, self._prev_stale = session, 0, None
+        falling = self._prev_stale is None or self._stale_now < self._prev_stale
+        want = self._pass.fallback_used >= FALLBACK_STALEST_LIMIT and self._stale_now > 0
+        self._recovering = bool(want and falling and self._recovery_passes < RECOVERY_MAX_PASSES)
+        if self._recovering:
+            self._recovery_passes += 1      # per session: once the cap is used up, recovery pacing is over for the day
+        self._prev_stale = self._stale_now
+        c = self._pass.counts
+        logger.info("market_snapshot: pass stale=%d answered_by_batch=%d verified=%d unverifiable=%d contradicted=%d "
+                    "chained=%d still_stale=%d recovering=%s", stale_at_start, c["batch_answered"], c["verified"],
+                    c["unverifiable"], c["contradicted"], c["chained"], self._stale_now, self._recovering)
 
     def _note_pass_result(self, attempted: int, written: int) -> None:
         """Exponential backoff after a pass that mostly failed: 60 s, 2, 4, 8 min, capped at 15."""

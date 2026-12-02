@@ -105,7 +105,7 @@ ROUTE_CASES = [
     ("POST", "/users/2/conversations/c1/view", REASON),
     ("GET", "/ai", None), ("GET", "/ai/briefs", None), ("GET", "/revenue", None), ("GET", "/product", None), ("GET", "/health", None),
     ("GET", "/activity", None), ("GET", "/data/tables", None), ("GET", "/data/tables/users", None),
-    ("GET", "/data/freshness", None), ("GET", "/data/statements", None), ("GET", "/data/verification", None), ("GET", "/audit", None), ("GET", "/security", None),
+    ("GET", "/data/freshness", None), ("GET", "/data/statements", None), ("GET", "/data/quotes", None), ("GET", "/data/verification", None), ("GET", "/audit", None), ("GET", "/security", None),
     ("GET", "/jobs", None), ("POST", "/jobs/run", {**REASON, "job": "not_a_job"}),
     ("POST", "/export-log", {"page": "overview", "format": "csv"}),
     ("GET", "/traffic/status", None), ("GET", "/traffic/ga4", None), ("GET", "/traffic/realtime", None),
