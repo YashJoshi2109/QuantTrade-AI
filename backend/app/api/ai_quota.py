@@ -13,6 +13,7 @@ FastAPI side of the AI usage guard.
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -28,6 +29,7 @@ from app.models.user import User
 from app.services import ai_guard
 from app.services.ai_guard import GuardContext
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ai-usage"])
 
 
@@ -41,11 +43,20 @@ def client_ip(request: Request) -> str:
 
 
 def resolve_tier(db: Session, user: User) -> str:
-    """admin (ADMIN_EMAILS + verified) > admin plan override > Stripe entitlement."""
+    """admin (ADMIN_EMAILS + verified) > admin plan override > Stripe entitlement.
+
+    "unknown" = a lookup failed, so the plan could not be determined.  Every consumer treats it exactly as
+    "free" (quotas, daily limits, deep tier, rerank: ai_guard.effective_tier) so a billing blip never grants
+    paid limits, EXCEPT plan-aware model routing, which keeps today's chain for it so a paying user is never
+    sent to the cheaper free-user model by mistake."""
     if is_admin_user(user):
         return "admin"
     from app.services.account_controls import PLAN_OVERRIDES, get_controls
-    c = get_controls(db, user.id)
+    try:
+        c = get_controls(db, user.id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("resolve_tier: account controls lookup failed (%s); plan unknown", type(exc).__name__)
+        return ai_guard.UNKNOWN_TIER
     if c is not None and c.plan_override in PLAN_OVERRIDES:
         return c.plan_override
     try:
@@ -53,8 +64,9 @@ def resolve_tier(db: Session, user: User) -> str:
 
         if is_premium(db, user.id):
             return "pro"
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("resolve_tier: billing lookup failed (%s); plan unknown", type(exc).__name__)
+        return ai_guard.UNKNOWN_TIER
     return "free"
 
 

@@ -1,6 +1,6 @@
 """Compare Copilot answer models on a fixed question set (free-user model decision).
 
-Replays tests/fixtures/copilot_model_eval.jsonl (53 questions) through the FULL Copilot
+Replays tests/fixtures/copilot_model_eval.jsonl (57 questions) through the FULL Copilot
 pipeline once per model and writes report.json + report.md.  Facts come from the fixture
 database / sources, so every model sees identical data.
 
@@ -10,14 +10,17 @@ OFFLINE (default; deterministic fake model clients, spends nothing, proves the h
 
 LIVE (real provider calls; spends money; refuses to start without BOTH flags):
 
-    python scripts/eval_copilot_models.py --live --max-spend-usd 5 \\
-        --models claude-sonnet-5,claude-haiku-5-5 --baseline claude-sonnet-5 \\
+    docker exec -e LLM_EVAL_DAILY_BUDGET_USD=5 quanttrade-backend python scripts/eval_copilot_models.py \\
+        --live --max-spend-usd 5 --models claude-sonnet-5,claude-haiku-5-5 --baseline claude-sonnet-5 \\
         --out /tmp/copilot-model-eval
 
-  --estimate-only        print the pre-flight cost estimate and exit (no calls)
+  --estimate-only        print the pre-flight cost estimate and exit (no calls); run this first
+  --repeat N             run each case N times and report the spread (one run is noisy at ~50 cases)
   --only QT01,PF02       run some cases
   --cases FILE           another question file
 
+LLM_EVAL_DAILY_BUDGET_USD must be set (>= the cap) for that one invocation: ai_guard refuses every evaluation
+call when it is 0 (the default), and this script refuses to start if it is.  No deploy is needed.
 The live run estimates its cost first and exits if the estimate is above the cap; while
 running it stops before a case that could pass the cap.  Needs ANTHROPIC_API_KEY in the
 environment (the production container has it).  See docs/copilot-plan-tiers.md.
@@ -48,6 +51,7 @@ def parse_args(argv=None):
     ap.add_argument("--out", default="", help="report directory (default: /tmp/copilot-model-eval/<UTC time>)")
     ap.add_argument("--live", action="store_true", help="call the real providers (spends money; needs --max-spend-usd)")
     ap.add_argument("--max-spend-usd", type=float, default=None, help="hard spend cap for a live run")
+    ap.add_argument("--repeat", type=int, default=1, help="run every case N times and report the spread (default 1)")
     ap.add_argument("--estimate-only", action="store_true", help="print the cost estimate and exit")
     return ap.parse_args(argv)
 
@@ -69,9 +73,14 @@ async def main(argv=None) -> int:
     logging.getLogger("copilot.trace").setLevel(logging.ERROR)
     logging.getLogger("copilot.trace").propagate = False
     from app.services import ai_guard
+    from app.services.copilot import route_log
+    route_log.set_sink(lambda e: None)                    # both modes: never write copilot_route_events
     if not a.live:
         ai_guard.set_store(ai_guard.MemoryStore())        # never touch shared Redis counters offline
         ai_guard.set_persist_sink(lambda e: None)
+    # Live mode keeps the ai_guard eval spend counter and ai_usage rows (feature "copilot_model_eval", tier "eval",
+    # synthetic user id -224): that is real cost accounting.  Everything else the engine would write is
+    # suppressed inside modeleval.isolated_writes (see its docstring).
 
     models = [m.strip() for m in a.models.split(",") if m.strip()]
     only = {x.strip() for x in a.only.split(",") if x.strip()}
@@ -80,7 +89,7 @@ async def main(argv=None) -> int:
     if not cases or not models:
         print("nothing to run", file=sys.stderr)
         return 2
-    est = me.estimate_run_cost(models, len(cases))
+    est = me.estimate_run_cost(models, len(cases) * max(1, a.repeat))
     print(f"{len(cases)} cases x {len(models)} models; estimated live cost ${est:.2f} "
           f"(typical answer: {me.TYPICAL_IN_TOKENS:,} in / {me.TYPICAL_OUT_TOKENS} out tokens per model)")
     if a.estimate_only:
@@ -89,7 +98,7 @@ async def main(argv=None) -> int:
     factory = me.LiveModelFactory() if a.live else me.FakeModelFactory()
     try:
         run = await me.run_evaluation(cases, models, factory, baseline=a.baseline or None,
-                                      spend_cap_usd=a.max_spend_usd, progress=print)
+                                      spend_cap_usd=a.max_spend_usd, progress=print, repeat=a.repeat)
     except me.SpendCapReached as e:
         print(f"refusing to start: {e}", file=sys.stderr)
         return 2

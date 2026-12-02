@@ -46,6 +46,7 @@ PAID_CHAIN_FREE_USER = "free_control"
 BUCKETS = (PAID, FREE_MODEL, PAID_CHAIN_FREE_USER)
 FREE_TIERS = frozenset({"free", "anon"})
 PAID_TIERS = frozenset({"pro", "admin"})
+_warned_rollout = False
 _SALT = "copilot-free-model:v1"
 # a typical answer, used only to compare list prices (3 calls: ~12K in, ~0.9K out)
 _TYPICAL_IN, _TYPICAL_OUT = 12_000, 900
@@ -57,10 +58,14 @@ def free_model() -> str:
 
 
 def rollout_pct() -> int:
+    global _warned_rollout
     raw = os.getenv("COPILOT_FREE_MODEL_ROLLOUT", "").strip()
     try:
         return max(0, min(100, int(float(raw))))
-    except ValueError:
+    except Exception:  # noqa: BLE001 - ValueError, OverflowError (1e999) ... : treated as 0
+        if raw and not _warned_rollout:
+            _warned_rollout = True
+            logger.warning("COPILOT_FREE_MODEL_ROLLOUT=%r is not a number 0-100; treating it as 0", raw[:40])
         return 0
 
 

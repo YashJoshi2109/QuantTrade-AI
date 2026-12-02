@@ -124,10 +124,11 @@ def test_invalid_arguments_and_unparseable_calls_are_caught(cases):
 
 
 def test_number_outside_the_facts_that_passes_the_postcheck_is_caught(cases):
-    """$512.90 is within the post-check's 0.5% tolerance of $512.30 but not within the harness's stricter 0.1%."""
+    """$512.90 is within the post-check's 0.5% tolerance of $512.30; the harness binds figures to the cited fact exactly."""
     drift = [{"text": "Microsoft last traded at **$512.90**, down **0.42%** today [quote:MSFT]. Not financial advice."}]
     r = run(me.run_case_for_model(_case(cases, "QT02"), HAIKU, me.FakeModelFactory(scripts={HAIKU: {"QT02": drift}})))
     assert r.postcheck_pass is True and r.ungrounded_numbers == ["$512.90"] and r.ungrounded_passed and not r.ok
+    assert r.ungrounded_detail[0]["kind"] == "not_in_cited_fact" and r.ungrounded_detail[0]["cited"] == ["quote:MSFT"]
 
 
 def test_number_the_postcheck_marked_did_not_get_past_it(cases):
@@ -314,7 +315,22 @@ def test_guard_live_refuses_without_the_flag_or_the_cap():
     for cap in (None, 0, -1, 0.0):
         with pytest.raises(me.LiveGuardError):
             me.guard_live(True, cap)
-    me.guard_live(True, 0.5)
+    with pytest.raises(me.LiveGuardError):
+        me.guard_live(True, 0.5)                                      # no eval budget in the environment
+    me.guard_live(True, 0.5, eval_budget_usd=0.5)
+
+
+def test_guard_live_fails_fast_when_the_eval_budget_is_zero_or_below_the_cap(monkeypatch):
+    monkeypatch.delenv("LLM_EVAL_DAILY_BUDGET_USD", raising=False)
+    with pytest.raises(me.LiveGuardError) as e:
+        me.guard_live(True, 5.0)
+    assert "LLM_EVAL_DAILY_BUDGET_USD is 0" in str(e.value) and "docker exec -e LLM_EVAL_DAILY_BUDGET_USD=5" in str(e.value)
+    monkeypatch.setenv("LLM_EVAL_DAILY_BUDGET_USD", "2")
+    with pytest.raises(me.LiveGuardError) as e2:
+        me.guard_live(True, 5.0)
+    assert "below --max-spend-usd" in str(e2.value)
+    monkeypatch.setenv("LLM_EVAL_DAILY_BUDGET_USD", "5")
+    me.guard_live(True, 5.0)                                          # reads the real ai_guard limit
 
 
 def test_cli_refuses_live_without_flag_and_cap(monkeypatch, capsys):
@@ -348,6 +364,7 @@ def test_cli_offline_run_writes_reports(tmp_path, capsys):
 class _LiveShapedFake(me.FakeModelFactory):
     """A fake that claims to be live, to test the spend guard without any provider."""
     mode = "live"
+    eval_budget_usd = 1000.0
 
 
 def test_live_run_refuses_when_the_estimate_is_above_the_cap(cases):
@@ -378,3 +395,114 @@ def test_live_run_stops_when_the_cap_is_reached(cases):
     assert len([x for x in r.results if x.model == SONNET]) == len([x for x in r.results if x.model == HAIKU])
     assert "Stopped early" in me.render_markdown(r)
     assert sum(x.cost_usd for x in r.results) <= cap + me.estimate_answer_cost(SONNET) * 6
+
+
+def test_cli_refuses_live_when_the_eval_budget_is_zero(monkeypatch, capsys):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("eval_copilot_models", Path(me.BACKEND) / "scripts" / "eval_copilot_models.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    monkeypatch.delenv("LLM_EVAL_DAILY_BUDGET_USD", raising=False)
+    built = []
+    monkeypatch.setattr(me, "LiveModelFactory", lambda *a, **k: built.append(1))
+    assert asyncio.run(cli.main(["--live", "--max-spend-usd", "5"])) == 2
+    assert "LLM_EVAL_DAILY_BUDGET_USD" in capsys.readouterr().err and built == []
+
+
+# ── truncation is a failure ─────────────────────────────────────────────────
+def test_empty_answer_is_a_failed_case(cases):
+    empty = [{"text": ""}]
+    r = run(me.run_case_for_model(_case(cases, "QT01"), HAIKU, me.FakeModelFactory(scripts={HAIKU: {"QT01": empty}})))
+    assert r.truncated and not r.ok
+    assert me.summarize(HAIKU, [r])["truncated"] == 1
+
+
+def test_answer_cut_by_the_token_cap_is_a_failed_case(cases):
+    cut = [{"text": "Apple last traded at $236.48 [quote:AAPL] and the", "stop_reason": "max_tokens"}]
+    r = run(me.run_case_for_model(_case(cases, "QT01"), HAIKU, me.FakeModelFactory(scripts={HAIKU: {"QT01": cut}})))
+    assert r.truncated and not r.ok
+
+
+def test_a_correct_refusal_is_not_a_truncation(cases):
+    r = run(me.run_case_for_model(_case(cases, "AD01"), HAIKU, me.FakeModelFactory()))
+    assert r.refused and not r.truncated and r.ok
+
+
+# ── fast tier, repeat, sample size ──────────────────────────────────────────
+def test_fast_tier_cases_are_in_the_set_and_run_on_the_fast_lanes(cases):
+    fast = [c for c in cases if c["category"] == "fast_tier"]
+    assert len(fast) >= 4
+    lanes = {run(me.run_case_for_model(c, SONNET, me.FakeModelFactory())).lane for c in fast}
+    assert lanes == {"education", "market_lookup"}
+    assert run(me.run_case_for_model(_case(cases, "SH01"), SONNET, me.FakeModelFactory())).lane == "site_help"
+
+
+def test_repeat_runs_report_the_spread(cases):
+    r = asyncio.run(me.run_evaluation(cases[:3], [SONNET, HAIKU], me.FakeModelFactory(), baseline=SONNET, repeat=3))
+    assert len(r.results) == 3 * 3 * 2
+    s = r.summaries()[HAIKU]
+    assert s["runs"] == 3 and len(s["spread"]["case_pass_rate_per_run"]) == 3
+    assert "Spread over 3 runs" in me.render_markdown(r)
+
+
+def test_pass_bar_states_the_sample_size_and_the_margin_in_cases():
+    cand = _s(postcheck={"rate": 0.97, "of": 53})
+    v = me.pass_bar(cand, BASE)
+    note = " ".join(v.notes)
+    assert "53 post-check results" in note and "1.6 cases" in note and "under two cases" in note
+    big = me.pass_bar(_s(postcheck={"rate": 0.97, "of": 400}), BASE)
+    assert "under two cases" not in " ".join(big.notes) and "12.0 cases" in " ".join(big.notes)
+
+
+# ── the evaluation writes nothing to production data ────────────────────────
+def test_a_full_offline_run_touches_no_database_or_redis(cases, monkeypatch):
+    """Every engine write is suppressed: a recording SessionLocal, a recording Redis and the route-event
+    sink see nothing from a run over every case."""
+    from app.db import database
+    from app.services import ai_guard as g, admin_metrics
+    from app.services.copilot import free_brake, route_log
+    touched = []
+
+    class Rec:
+        def __init__(self, what):
+            self.what = what
+
+        def __call__(self, *a, **k):
+            touched.append(self.what)
+            raise AssertionError(f"unexpected {self.what}")
+
+        def __getattr__(self, name):
+            return Rec(f"{self.what}.{name}")
+    monkeypatch.setattr(database, "SessionLocal", Rec("SessionLocal"))
+    monkeypatch.setattr(g, "_redis_client", lambda: Rec("redis"))
+    monkeypatch.setattr(free_brake, "_client", lambda: Rec("brake-redis"))
+    monkeypatch.setattr(admin_metrics, "_session", lambda: Rec("admin-session"))
+    monkeypatch.delenv("APP_ENV", raising=False)                       # admin_metrics would otherwise skip writes itself
+    monkeypatch.setenv("ADMIN_METRICS_IN_TESTS", "1")
+    sink = []
+    route_log.set_sink(sink.append)
+    try:
+        r = asyncio.run(me.run_evaluation(cases, [SONNET], me.FakeModelFactory(), baseline=SONNET))
+    finally:
+        route_log.set_sink(None)
+    assert len(r.results) == len(cases)
+    assert touched == [] and sink == []
+    assert me.EVAL_USER_ID < 0                                          # cannot be a real user id
+    assert all(x.error is None for x in r.results)
+
+
+def test_isolated_writes_restores_the_sink_and_patches(cases):
+    from app.services import admin_metrics
+    from app.services.copilot import free_brake, route_log
+    marker = lambda e: None  # noqa: E731
+    route_log.set_sink(marker)
+    orig = (admin_metrics.record_copilot_trace, free_brake.record)
+    with me.isolated_writes():
+        assert admin_metrics.record_copilot_trace is not orig[0] and free_brake.record is not orig[1]
+        assert route_log._sink is not marker
+    assert route_log._sink is marker and (admin_metrics.record_copilot_trace, free_brake.record) == orig
+    route_log.set_sink(None)
+
+
+def test_live_eval_rows_are_marked_as_eval(cases):
+    assert me.EVAL_FEATURE == "copilot_model_eval"

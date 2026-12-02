@@ -13,8 +13,16 @@ from typing import Any, Callable, Dict, Optional
 logger = logging.getLogger(__name__)
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="copilot-route-log")
 FIELDS = ("user_id", "conversation_id", "request_id", "lane", "tier", "model", "provider", "reason", "latency_ms",
-          "input_tokens", "output_tokens", "cost_usd", "postcheck_ok", "cache_status", "refusal", "error",
-          "plan_bucket", "fallback_used")
+          "input_tokens", "output_tokens", "cost_usd", "postcheck_ok", "cache_status", "refusal", "error")
+# Written only while plan-aware routing is on (COPILOT_FREE_MODEL set); absent otherwise, so the event is
+# exactly what main writes.  The sink drops them and retries once if the table does not have the columns yet.
+PLAN_FIELDS = ("plan_bucket", "fallback_used", "truncated")
+_warned_missing_columns = False
+
+
+def _missing_plan_column(exc: BaseException) -> bool:
+    m = str(exc).lower()
+    return any(k in m for k in PLAN_FIELDS) and any(t in m for t in ("no such column", "does not exist", "undefined", "unknown column", "has no column"))
 
 
 def _default_sink(event: Dict[str, Any]) -> None:
@@ -22,17 +30,32 @@ def _default_sink(event: Dict[str, Any]) -> None:
         return
 
     def _write():
+        global _warned_missing_columns
         try:
             from app.db.database import SessionLocal
             from app.models.copilot_route_event import CopilotRouteEvent
             if SessionLocal is None:
                 return
-            db = SessionLocal()
-            try:
-                db.add(CopilotRouteEvent(**event))
-                db.commit()
-            finally:
-                db.close()
+            ev = dict(event)
+            for attempt in (1, 2):
+                db = SessionLocal()
+                try:
+                    # Core insert of exactly these keys (an ORM object would also INSERT the columns that may not exist)
+                    db.execute(CopilotRouteEvent.__table__.insert().values(**ev))
+                    db.commit()
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    db.rollback()
+                    if attempt == 1 and _missing_plan_column(exc) and any(k in ev for k in PLAN_FIELDS):
+                        if not _warned_missing_columns:
+                            _warned_missing_columns = True
+                            logger.warning("copilot_route_events has no %s columns yet (startup hook pending or "
+                                           "failed); writing route events without them", "/".join(PLAN_FIELDS))
+                        ev = {k: v for k, v in ev.items() if k not in PLAN_FIELDS}
+                        continue
+                    raise
+                finally:
+                    db.close()
         except Exception as exc:  # noqa: BLE001
             logger.debug("copilot route log write failed: %s", exc)
 
@@ -70,11 +93,12 @@ def build_event(route, trace: Dict[str, Any], *, model: Optional[str] = None, pr
         "latency_ms": (trace.get("stages_ms") or {}).get("total"),
         "input_tokens": tin, "output_tokens": tout, "cost_usd": cost, "postcheck_ok": postcheck_ok,
         "cache_status": cache_status, "refusal": refusal, "error": (error or None) and str(error)[:64],
-        # plan-aware routing (copilot/plan_routing.py): paid | free_model | free_control, None when not routed by plan
-        "plan_bucket": trace.get("plan_bucket"),
-        "fallback_used": bool(trace["fallback"]) if trace.get("plan_bucket") else None,
     }
-    return {k: ev[k] for k in FIELDS}
+    out = {k: ev[k] for k in FIELDS}
+    if trace.get("plan_bucket"):
+        out.update(plan_bucket=trace["plan_bucket"], fallback_used=bool(trace.get("fallback")),
+                   truncated=bool(trace.get("truncated")))
+    return out
 
 
 def record(route, trace: Dict[str, Any], **kw: Any) -> Optional[Dict[str, Any]]:

@@ -3,10 +3,15 @@ picked and what it cost (app.services.copilot.route_log).
 
 No question or answer text is stored.  SQLite-compatible column types (tests).
 """
+import logging
+
 from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String
 from sqlalchemy.sql import func
 
 from app.db.database import Base
+
+
+logger = logging.getLogger(__name__)
 
 
 class CopilotRouteEvent(Base):
@@ -33,13 +38,14 @@ class CopilotRouteEvent(Base):
     # plan-aware routing: paid | free_model | free_control (NULL = not routed by plan: eval / system / older rows)
     plan_bucket = Column(String(16), nullable=True)
     fallback_used = Column(Boolean, nullable=True)       # answered by a model other than the chain's first
+    truncated = Column(Boolean, nullable=True)           # answer empty or cut by the token cap (plan routing on)
 
     __table_args__ = (
         Index("ix_copilot_route_events_ts_lane", "ts", "lane"),
     )
 
 
-NEW_COLUMNS = (("plan_bucket", "VARCHAR(16)"), ("fallback_used", "BOOLEAN"))
+NEW_COLUMNS = (("plan_bucket", "VARCHAR(16)"), ("fallback_used", "BOOLEAN"), ("truncated", "BOOLEAN"))
 
 
 def ensure_copilot_route_event_columns(engine) -> list:
@@ -57,7 +63,17 @@ def ensure_copilot_route_event_columns(engine) -> list:
             continue
         ddl = f"ALTER TABLE {CopilotRouteEvent.__tablename__} ADD COLUMN "
         ddl += f"IF NOT EXISTS {name} {ddl_type}" if engine.dialect.name == "postgresql" else f"{name} {ddl_type}"
-        with engine.begin() as conn:
-            conn.execute(text(ddl))
-        added.append(name)
+        try:
+            with engine.begin() as conn:
+                if engine.dialect.name == "postgresql":
+                    # ADD COLUMN waits for an ACCESS EXCLUSIVE lock behind any long reader: give up after 3 s
+                    # (the next start retries) rather than queue every query behind it
+                    conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                conn.execute(text(ddl))
+            added.append(name)
+        except Exception as exc:  # noqa: BLE001
+            if "lock" in str(exc).lower() and "timeout" in str(exc).lower():
+                logger.warning("copilot_route_events: lock timeout adding %s; will retry on the next start", name)
+                continue
+            raise
     return added

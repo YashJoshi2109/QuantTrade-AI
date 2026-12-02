@@ -17,9 +17,9 @@ const base: PlanRoutingData = {
   feature: { on: true, model: 'claude-haiku-5-5', rollout_pct: 25, fallback: 'paid' },
   brake: { open: false },
   groups: [
-    { bucket: 'paid', model: 'claude-sonnet-5', answers: 120, postcheck_pass_rate: 0.975, median_latency_ms: 5200, fallbacks: 2, errors: 0, est_cost_usd: 3.9, est_cost_per_answer_usd: 0.0325 },
-    { bucket: 'free_model', model: 'claude-haiku-5-5', answers: 40, postcheck_pass_rate: 0.95, median_latency_ms: 2100, fallbacks: 3, errors: 1, est_cost_usd: 0.07, est_cost_per_answer_usd: 0.00175 },
-    { bucket: 'free_control', model: 'claude-sonnet-5', answers: 90, postcheck_pass_rate: null, median_latency_ms: null, fallbacks: 0, errors: 0, est_cost_usd: null, est_cost_per_answer_usd: null },
+    { bucket: 'paid', model: 'claude-sonnet-5', answers: 120, postcheck_pass_rate: 0.975, median_latency_ms: 5200, fallbacks: 2, errors: 0, truncated: 0, est_cost_usd: 3.9, est_cost_per_answer_usd: 0.0325 },
+    { bucket: 'free_model', model: 'claude-haiku-5-5', answers: 40, postcheck_pass_rate: 0.95, median_latency_ms: 2100, fallbacks: 3, errors: 1, truncated: 2, est_cost_usd: 0.07, est_cost_per_answer_usd: 0.00175 },
+    { bucket: 'free_control', model: 'claude-sonnet-5', answers: 90, postcheck_pass_rate: null, median_latency_ms: null, fallbacks: 0, errors: 0, truncated: 0, est_cost_usd: null, est_cost_per_answer_usd: null },
   ],
 }
 
@@ -42,13 +42,15 @@ describe('PlanRoutingCard', () => {
     expect(within(rows[3]).getAllByText('—').length).toBeGreaterThan(0)             // missing values are dashes, not zeros
     const mobile = screen.getByTestId('plan-routing-mobile')
     expect(within(mobile).getAllByRole('listitem')).toHaveLength(3)
+    expect(within(mobile).getAllByText('Per answer')).toHaveLength(3)             // mobile shows cost per answer too
+    expect(within(rows[2]).getByText('2')).toBeTruthy()                           // empty / cut count
   })
 
   it('shows an open brake with its reason', () => {
-    payload = { ...base, brake: { open: true, seconds_left: 1500, reason: 'post-check failure rate 20% vs control 2%' } }
+    payload = { ...base, brake: { open: true, seconds_left: 1500, stage: 2, reason: 'post-check failure rate 20% vs control 2%' } }
     render(<PlanRoutingCard />)
     expect(screen.getByText('Brake open')).toBeTruthy()
-    expect(screen.getByText(/OPEN, 25 min left: post-check failure rate 20% vs control 2%/)).toBeTruthy()
+    expect(screen.getByText(/OPEN, 25 min left, stage 2: post-check failure rate 20% vs control 2%/)).toBeTruthy()
   })
 
   it('says off when the feature is off, and empty when nothing was routed', () => {
@@ -61,6 +63,9 @@ describe('PlanRoutingCard', () => {
 
   it('brakeText', () => {
     expect(brakeText({ open: false })).toBe('armed')
-    expect(brakeText({ open: true, seconds_left: 30 })).toBe('OPEN, 1 min left')
+    expect(brakeText({ open: true, seconds_left: 30 })).toBe('OPEN, 1 min left, stage 1')
+    expect(brakeText({ open: true, permanent: true, reason: 'x' })).toBe('OFF until an operator re-enables it: x')
+    expect(brakeText({ open: false, stage_known: false, relative_skipped: 'relative check skipped: control n=4' })).toContain('trip history unknown')
+    expect(brakeText({ open: false, relative_skipped: 'relative check skipped: control n=4' })).toContain('control n=4')
   })
 })

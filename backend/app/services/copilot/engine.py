@@ -216,15 +216,17 @@ class CopilotEngine:
         if bucket:
             model, head = log.get("model"), trace.data.get("chain_head")
             trace.set(answered_by=model, fallback=bool(model and head and model != head),
-                      postcheck_ok=log.get("postcheck_ok"))
+                      postcheck_ok=log.get("postcheck_ok"), truncated=bool(trace.data.get("truncated")))
         data = trace.finish()
         self.last_trace = data
-        if bucket and plan_routing.free_model():
+        if bucket:
             err = data.get("error")
             counted = err not in ("quota", "no_llm")
             failover = bool(data.get("fallback")) and bucket == plan_routing.FREE_MODEL
             free_brake.record(bucket, answered=bool(not err and log.get("model") and not failover),
-                              postcheck_ok=log.get("postcheck_ok"), error=bool(counted and (err or failover)))
+                              postcheck_ok=log.get("postcheck_ok"), error=bool(counted and (err or failover)),
+                              truncated=bool(data.get("truncated")),
+                              applicable=not (route is not None and route.lane in copilot_router.SITE_LANES))
         if route is not None:
             log.setdefault("error", data.get("error"))
             log.setdefault("refusal", data.get("refusal"))
@@ -490,12 +492,22 @@ class CopilotEngine:
             chain = list(self.chain_factory(route.model_tier, deep))
         else:
             is_eval_req = bool(req.eval or (_ctx and _ctx.is_eval))
-            decision = plan_routing.decide(route.model_tier or ("deep" if deep else "standard"),
-                                           user_tier=_ctx.tier if _ctx else None, user_id=req.user_id,
-                                           is_eval=is_eval_req)
+            decision = None
+            try:
+                decision = plan_routing.decide(route.model_tier or ("deep" if deep else "standard"),
+                                               user_tier=_ctx.tier if _ctx else None, user_id=req.user_id,
+                                               is_eval=is_eval_req)
+            except Exception:  # noqa: BLE001 - routing never fails a request: today's chain
+                logger.exception("plan routing failed; using the normal chain")
+                decision = plan_routing.ChainDecision(
+                    copilot_router.tier_candidates(route.model_tier or ("deep" if deep else "standard"),
+                                                   user_tier=_ctx.tier if _ctx else None, is_eval=is_eval_req))
             chain = default_llm_chain(deep, tier=_ctx.tier if _ctx else None, is_eval=is_eval_req,
                                       model_tier=route.model_tier, user_id=req.user_id, decision=decision)
-            trace.set(plan_bucket=decision.bucket, free_model=decision.free_model, free_brake_open=decision.braked)
+            if decision is not None and plan_routing.free_model():
+                # feature on only: with COPILOT_FREE_MODEL unset the trace is exactly what main logs
+                trace.set(plan_bucket=decision.bucket, free_model=decision.free_model,
+                          free_brake_open=decision.braked)
         if not chain:
             llm_stats.stats.record(provider=None, model=None, ok=False, error="no LLM provider configured")
             top_id = next((fid for fid in registry.facts if fid.startswith("kb:")), None) if site else None
@@ -509,7 +521,8 @@ class CopilotEngine:
             yield "error", {"message": "No LLM provider is configured."}
             trace.set(error="no_llm"); self._finish(trace, route)
             return
-        trace.set(chain_head=chain[0].model)
+        if trace.data.get("plan_bucket"):
+            trace.set(chain_head=chain[0].model)
         yield "route", route.event(chain[0].model)
 
         parts: List[str] = []
@@ -530,6 +543,7 @@ class CopilotEngine:
         t_gen = time.perf_counter()
         first_token_ms: Optional[float] = None
         base_messages = len(messages)
+        cut_by_cap = False               # answer cut by the token cap (stop_reason max_tokens / output meter)
         refused: List[str] = []          # models that refused this question (answer re-run on the next)
 
         for idx, handle in enumerate(chain):
@@ -559,10 +573,13 @@ class CopilotEngine:
                                 parts.append(t)
                                 yield "token", {"text": t}
                                 if not meter.add(t):
+                                    cut_by_cap = True
                                     break
                             full = chunk if full is None else full + chunk
                     if full is not None:
                         trace.usage(full)
+                        if (getattr(full, "response_metadata", None) or {}).get("stop_reason") in ("max_tokens", "length"):
+                            cut_by_cap = True
                     if full is not None and refusal_stop(full):
                         raise ModelRefusal(f"{handle.model} stop_reason=refusal")
                     calls = list(getattr(full, "tool_calls", None) or [])
@@ -658,6 +675,8 @@ class CopilotEngine:
                                ok=True, latency_ms=(time.perf_counter() - t_gen) * 1000,
                                first_token_ms=first_token_ms)
         streamed = "".join(parts).strip()       # exactly what the client has received as tokens
+        if trace.data.get("plan_bucket"):       # feature on: an empty or cut answer is a failure the brake must see
+            trace.set(truncated=bool(cut_by_cap or not streamed))
         answer = streamed or "I couldn't produce an answer from the available data."
         repaired = False
         if deep and GROUNDING_REPAIR and bound_llm is not None:

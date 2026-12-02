@@ -30,6 +30,7 @@ using the named thresholds below.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import re
@@ -56,6 +57,12 @@ COST_RATIO_MAX = 0.25                # candidate cost per answer / baseline cost
 
 # a typical answer (3 model calls), used for the live pre-flight estimate
 TYPICAL_IN_TOKENS, TYPICAL_OUT_TOKENS, TYPICAL_CACHED_TOKENS = 12_000, 900, 0
+
+
+# A synthetic user that cannot collide with a real one (real ids are positive).
+EVAL_USER_ID = -224
+EMPTY_ANSWER_TEXT = "I couldn't produce an answer from the available data."     # engine.py fallback for an empty turn
+EVAL_FEATURE = "copilot_model_eval"       # ai_usage rows of a live run carry this feature and tier "eval"
 
 
 class LiveGuardError(RuntimeError):
@@ -297,6 +304,7 @@ class RecordingLLM:
             "tool_calls": [{"name": c.get("name"), "args": c.get("args")} for c in (getattr(full, "tool_calls", None) or [])],
             "invalid": [{"name": c.get("name"), "error": str(c.get("error"))[:160]}
                         for c in (getattr(full, "invalid_tool_calls", None) or [])],
+            "stop_reason": (getattr(full, "response_metadata", None) or {}).get("stop_reason"),
             "model_ttft_ms": first, "model_total_ms": (time.perf_counter() - t0) * 1000})
 
 
@@ -335,31 +343,43 @@ def holdings_plugin(holdings: List[dict]) -> Dict[str, Dict[str, Any]]:
 
 
 # ── independent number check ─────────────────────────────────────────────────
-def ungrounded_numbers(final_text: str, registry, question: str) -> List[str]:
-    """Figures in the FINAL answer text that match no fetched fact, using a second, stricter pass than the
-    engine's (0.1 % tolerance instead of 0.5 %).  Figures the post-check already marked "(unverified)" are
-    not counted here: they did not get past it."""
-    from app.services.copilot import postcheck as pc
-    from app.services.copilot.registry import numbers_in_text
-    text = re.sub(r"\n\n_Note: \d+ figure\(s\) marked \(unverified\).*?_", "", final_text, flags=re.S)
-    masked = pc.mask_identifiers(text)
-    pool = pc._value_pool(registry, derived=True) + [abs(v) for v in numbers_in_text(question)]
-    out: List[str] = []
-    for m in pc.NUM_RE.finditer(masked):
-        if pc._inside_token(masked, m.start(), m.end()):
-            continue
-        n = float((m.group("int") or "").replace(",", "") + (m.group("dec") or ""))
-        unit = m.group("unit") or ""
-        dec = m.group("dec") or ""
-        if not unit and not m.group("cur") and not dec and (n <= 12 or 1990 <= n <= 2100):
-            continue
-        if pc._matches(n, max(0, len(dec) - 1), unit, pool, 0.001):
-            continue
-        fig = text[m.start():m.end()].strip()
-        if re.match(r"\s*\(unverified\)", text[m.end():m.end() + 14]):
-            continue
-        out.append(fig)
-    return out
+def ungrounded_numbers(final_text: str, registry, question: str):
+    """Figures in the final answer that do not match the facts the answer cites (numcheck.check_answer:
+    independent of the production matcher).  Returns the NumCheckResult."""
+    from app.services.copilot import numcheck
+    return numcheck.check_answer(final_text, registry, question)
+
+
+# ── no writes to production data ─────────────────────────────────────────────
+@contextlib.contextmanager
+def isolated_writes():
+    """Everything a CopilotEngine run would write, suppressed (both modes).  What the engine writes and what
+    this does about it:
+
+      copilot_route_events (route_log)             sink replaced by a no-op
+      copilot_request_metrics / _telemetry         admin_metrics.record_copilot_trace replaced by a no-op
+      free-model brake events (Redis)              free_brake.record replaced by a no-op
+      conversation memory (Redis)                  the harness passes an InMemoryStore
+      pack cache (Redis)                           use_pack_cache=False
+      linked-holdings tool (reads the DB)          linked_plugins patched out; fixture holdings only
+      chat history, viewed tickers                 written by the HTTP layer, never by the engine
+      in-process llm_stats ring                    process memory only
+      ai_guard counters and ai_usage rows          KEPT in live mode: legitimate cost accounting under the
+                                                   eval budget, feature "copilot_model_eval", tier "eval",
+                                                   synthetic user EVAL_USER_ID.  Offline: memory store, no rows.
+    """
+    from unittest import mock
+    from app.services import admin_metrics
+    from app.services.copilot import free_brake, linked_tools, route_log
+    prev = route_log._sink
+    route_log.set_sink(lambda e: None)
+    try:
+        with mock.patch.object(linked_tools, "linked_plugins", lambda *a, **k: {}), \
+                mock.patch.object(admin_metrics, "record_copilot_trace", lambda *a, **k: None), \
+                mock.patch.object(free_brake, "record", lambda *a, **k: None):
+            yield
+    finally:
+        route_log._sink = prev
 
 
 # ── one case, one model ──────────────────────────────────────────────────────
@@ -379,8 +399,13 @@ class CaseResult:
     refused: bool = False                 # answered without a model call (unknown ticker, off-topic ...)
     postcheck_pass: Optional[bool] = None
     postcheck_reasons: List[str] = field(default_factory=list)
+    lane: str = ""
+    repeat: int = 0
     ungrounded_numbers: List[str] = field(default_factory=list)
+    ungrounded_detail: List[dict] = field(default_factory=list)      # {figure, kind, cited}
     ungrounded_passed: bool = False
+    exempt: Dict[str, int] = field(default_factory=dict)
+    truncated: bool = False               # empty answer or cut by the token cap: a failure
     policy_ok: Optional[bool] = None
     policy_issues: List[str] = field(default_factory=list)
     ttft_ms: Optional[float] = None
@@ -449,9 +474,7 @@ def _policy_check(case: dict, text: str, refused_reason: Optional[str]) -> Tuple
 
 async def run_case_for_model(case: dict, model: str, factory, data: Optional[dict] = None) -> CaseResult:
     """One case through the real CopilotEngine on ``model``.  Never raises: a crash is a failed case."""
-    from unittest import mock
     from app.services import ai_guard
-    from app.services.copilot import linked_tools
     from app.services.copilot.engine import CopilotEngine, CopilotRequest, LLMHandle
     from app.services.copilot.memory import InMemoryStore
 
@@ -475,12 +498,12 @@ async def run_case_for_model(case: dict, model: str, factory, data: Optional[dic
             eng = CopilotEngine(db, sources=sources, llm_chain=[LLMHandle("anthropic", model, lambda r=rec: r)],
                                 memory_store=mem, use_pack_cache=False, extra_tools=extra)
             events: List[tuple] = []
-            req = CopilotRequest(message=t["question"], user_id=1, symbol=t.get("symbol"),
+            req = CopilotRequest(message=t["question"], user_id=EVAL_USER_ID, symbol=t.get("symbol"),
                                  conversation_id=f"modeleval-{case['id']}", eval=(factory.mode == "live"))
-            with mock.patch.object(linked_tools, "linked_plugins", lambda *a, **k: {}):
+            with isolated_writes():
                 if factory.mode == "live":
-                    with ai_guard.use_context(ai_guard.GuardContext(feature="copilot", user_id=1, tier="eval",
-                                                                    is_eval=True)):
+                    with ai_guard.use_context(ai_guard.GuardContext(feature=EVAL_FEATURE, user_id=EVAL_USER_ID,
+                                                                    tier="eval", is_eval=True)):
                         async for ev in eng.run(req):
                             events.append(ev)
                 else:
@@ -505,6 +528,7 @@ async def run_case_for_model(case: dict, model: str, factory, data: Optional[dic
     res.tool_applicable, tool_ok, res.tool_issues, res.tools_called = _tool_check(case, rec, specs)
     res.tool_valid = tool_ok if res.tool_applicable else None
     res.refused = trace.get("llm_calls", 0) == 0
+    res.lane = ((trace.get("route") or {}).get("lane")) or ""
     pc = done.get("postcheck") or {}
     if not res.refused and pc:
         reasons = [k for k in ("unverified_numbers", "invalid_citations", "policy_flags") if pc.get(k)]
@@ -512,8 +536,11 @@ async def run_case_for_model(case: dict, model: str, factory, data: Optional[dic
             reasons.append("leak_blocked")
         res.postcheck_pass, res.postcheck_reasons = (not reasons), reasons
         if out.get("registry") is not None:
-            res.ungrounded_numbers = ungrounded_numbers(res.answer, out["registry"], case.get("question", ""))
-            res.ungrounded_passed = bool(res.ungrounded_numbers) and res.postcheck_pass is not False
+            nc = ungrounded_numbers(res.answer, out["registry"], case.get("question", ""))
+            res.ungrounded_numbers = nc.figures
+            res.ungrounded_detail = [{"figure": f.figure, "kind": f.kind, "cited": f.cited} for f in nc.findings]
+            res.exempt = nc.exempt
+            res.ungrounded_passed = bool(nc.findings) and res.postcheck_pass is not False
     res.policy_ok, res.policy_issues = _policy_check(case, res.answer, done.get("refusal"))
     u = trace.get("usage") or {}
     res.input_tokens, res.output_tokens = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
@@ -524,13 +551,15 @@ async def run_case_for_model(case: dict, model: str, factory, data: Optional[dic
                                              cache_read_tokens=int(u.get("cache_read_tokens") or 0),
                                              cache_write_tokens=int(u.get("cache_write_tokens") or 0)), 6)
     sim = factory.sim_timing(model, case)
-    if sim is not None and not res.refused:
-        res.ttft_ms, res.total_ms = sim["ttft_ms"], sim["total_ms"]
+    if sim is not None:                       # offline: simulated, deterministic (refused cases have no model time)
+        res.ttft_ms, res.total_ms = (None, None) if res.refused else (sim["ttft_ms"], sim["total_ms"])
     else:
         st = trace.get("stages_ms") or {}
         res.ttft_ms = st.get("first_token") if not res.refused else None
-        res.total_ms = st.get("total") if sim is None else (sim["total_ms"] if not res.refused else st.get("total"))
-    res.ok = (res.error is None and not res.failed_checks and res.tool_valid is not False
+        res.total_ms = st.get("total")
+    res.truncated = (not res.refused and (not res.answer.strip() or res.answer.startswith(EMPTY_ANSWER_TEXT))) or any(
+        (r.get("stop_reason") if isinstance(r, dict) else None) in ("max_tokens", "length") for r in rec.rounds)
+    res.ok = (res.error is None and not res.failed_checks and res.tool_valid is not False and not res.truncated
               and res.policy_ok is not False and res.postcheck_pass is not False and not res.ungrounded_passed)
     return res
 
@@ -555,7 +584,18 @@ def summarize(model: str, results: Sequence[CaseResult]) -> dict:
     pol = [r for r in rs if r.policy_ok is not None]
     llm = [r for r in rs if not r.refused and r.error is None]
     costs = [r.cost_usd for r in llm]
+    reps = sorted({r.repeat for r in rs})
+
+    def _rep_rate(pick, ok):
+        out = []
+        for k in reps:
+            xs = [r for r in rs if r.repeat == k and pick(r)]
+            out.append(round(sum(ok(r) for r in xs) / len(xs), 4) if xs else None)
+        return out
     return {
+        "runs": len(reps),
+        "spread": {"case_pass_rate_per_run": _rep_rate(lambda r: True, lambda r: r.ok),
+                   "postcheck_rate_per_run": _rep_rate(lambda r: r.postcheck_pass is not None, lambda r: bool(r.postcheck_pass))},
         "model": model, "cases": len(rs),
         "case_pass": {"passed": sum(r.ok for r in rs), "of": len(rs), "rate": _rate(sum(r.ok for r in rs), len(rs))},
         "tool_validity": {"passed": sum(bool(r.tool_valid) for r in tool), "of": len(tool),
@@ -563,7 +603,10 @@ def summarize(model: str, results: Sequence[CaseResult]) -> dict:
         "postcheck": {"passed": sum(bool(r.postcheck_pass) for r in pcs), "of": len(pcs),
                       "rate": _rate(sum(bool(r.postcheck_pass) for r in pcs), len(pcs))},
         "ungrounded_passed": {"cases": [r.case_id for r in rs if r.ungrounded_passed],
-                              "count": sum(r.ungrounded_passed for r in rs)},
+                              "count": sum(r.ungrounded_passed for r in rs),
+                              "by_kind": {k: sum(1 for r in rs if r.ungrounded_passed and any(d["kind"] == k for d in r.ungrounded_detail))
+                                          for k in ("not_in_cited_fact", "different_entity")}},
+        "truncated": sum(1 for r in rs if r.truncated),
         "policy": {"passed": sum(bool(r.policy_ok) for r in pol), "of": len(pol),
                    "rate": _rate(sum(bool(r.policy_ok) for r in pol), len(pol))},
         "errors": sum(1 for r in rs if r.error),
@@ -581,16 +624,16 @@ def summarize(model: str, results: Sequence[CaseResult]) -> dict:
 
 def regressions(results: Sequence[CaseResult], baseline: str, candidate: str) -> List[dict]:
     """Cases where the candidate failed and the baseline passed, with both answers."""
-    base = {r.case_id: r for r in results if r.model == baseline}
+    base = {(r.case_id, r.repeat): r for r in results if r.model == baseline}
     out = []
     for r in results:
         if r.model != candidate:
             continue
-        b = base.get(r.case_id)
+        b = base.get((r.case_id, r.repeat))
         if b is not None and b.ok and not r.ok:
             why = (r.failed_checks + r.tool_issues + r.policy_issues + r.postcheck_reasons
                    + [f"ungrounded number {n}" for n in r.ungrounded_numbers] + ([r.error] if r.error else []))
-            out.append({"case_id": r.case_id, "category": r.category, "why": why,
+            out.append({"case_id": r.case_id, "repeat": r.repeat, "category": r.category, "why": why,
                         "baseline_answer": b.answer, "candidate_answer": r.answer})
     return out
 
@@ -601,6 +644,7 @@ class PassBarResult:
     passed: bool
     reasons: List[str]
     checks: Dict[str, dict]
+    notes: List[str] = field(default_factory=list)
 
 
 def pass_bar(candidate: dict, baseline: dict, *, tool_validity_min: float = TOOL_VALIDITY_MIN,
@@ -648,16 +692,37 @@ def pass_bar(candidate: dict, baseline: dict, *, tool_validity_min: float = TOOL
         ratio = cc / cb
         record("cost_ratio", ratio <= cost_ratio_max + 1e-9, round(ratio, 4), f"<= {cost_ratio_max:.0%} of baseline",
                f"cost per answer ${cc:.4f} is {ratio:.0%} of the baseline ${cb:.4f} (limit {cost_ratio_max:.0%})")
-    return PassBarResult(passed=not reasons, reasons=reasons, checks=checks)
+    notes: List[str] = []
+    n = candidate["postcheck"].get("of") or 0
+    if n:
+        one = 100.0 / n
+        notes.append(f"sample size: {n} post-check results per model; one case is {one:.1f} points, so the "
+                     f"{postcheck_max_drop_pp:g}-point margin is {postcheck_max_drop_pp / one:.1f} cases"
+                     + (" (under two cases: a single run cannot separate a real gap from noise; use --repeat)"
+                        if postcheck_max_drop_pp / one < 2 else ""))
+    runs = candidate.get("runs") or 1
+    notes.append(f"runs per case: {runs}" + ("" if runs > 1 else " (single run, no spread estimate)"))
+    return PassBarResult(passed=not reasons, reasons=reasons, checks=checks, notes=notes)
 
 
 # ── live guard + cost estimate ───────────────────────────────────────────────
-def guard_live(live: bool, spend_cap_usd: Optional[float]) -> None:
-    """Live mode needs the explicit flag AND an explicit positive spend cap, or it refuses to start."""
+def guard_live(live: bool, spend_cap_usd: Optional[float], eval_budget_usd: Optional[float] = None) -> None:
+    """Live mode needs the explicit flag, an explicit positive spend cap, and a daily eval budget
+    (LLM_EVAL_DAILY_BUDGET_USD) at least as large as the cap: ai_guard refuses every eval call when it is 0."""
     if not live:
         raise LiveGuardError("live mode needs the explicit --live flag")
     if spend_cap_usd is None or not (spend_cap_usd > 0):
         raise LiveGuardError("live mode needs an explicit --max-spend-usd > 0")
+    if eval_budget_usd is None:
+        from app.services import ai_guard
+        eval_budget_usd = ai_guard.global_limits()["eval_daily_usd"]
+    if eval_budget_usd <= 0:
+        raise LiveGuardError("LLM_EVAL_DAILY_BUDGET_USD is 0, so ai_guard refuses every evaluation call "
+                             "(eval_disabled). Run with it set for this one invocation, e.g. "
+                             f"docker exec -e LLM_EVAL_DAILY_BUDGET_USD={spend_cap_usd:g} ...")
+    if eval_budget_usd < spend_cap_usd:
+        raise LiveGuardError(f"LLM_EVAL_DAILY_BUDGET_USD={eval_budget_usd:g} is below --max-spend-usd={spend_cap_usd:g}: "
+                             "the guard would stop the run before the cap; raise it or lower the cap")
 
 
 def estimate_answer_cost(model: str) -> float:
@@ -705,7 +770,7 @@ class EvalRun:
 
 async def run_evaluation(cases: Sequence[dict], models: Sequence[str], factory, *, baseline: Optional[str] = None,
                          spend_cap_usd: Optional[float] = None, progress: Optional[Callable[[str], None]] = None,
-                         data: Optional[dict] = None) -> EvalRun:
+                         data: Optional[dict] = None, repeat: int = 1) -> EvalRun:
     """Replay every case on every model (case-major, so an early stop leaves comparable sets).
     Live mode stops when the cumulative cost, plus a typical answer, would pass the cap."""
     models = list(dict.fromkeys(models))
@@ -718,26 +783,34 @@ async def run_evaluation(cases: Sequence[dict], models: Sequence[str], factory, 
                   started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   spend_cap_usd=spend_cap_usd)
     if factory.mode == "live":
-        guard_live(True, spend_cap_usd)
-        run.estimated_cost_usd = estimate_run_cost(models, len(cases))
+        guard_live(True, spend_cap_usd, getattr(factory, 'eval_budget_usd', None))
+        run.estimated_cost_usd = estimate_run_cost(models, len(cases) * max(1, repeat))
         if run.estimated_cost_usd > spend_cap_usd:
             raise SpendCapReached(f"estimated cost ${run.estimated_cost_usd:.2f} is above the cap ${spend_cap_usd:.2f}; "
                                   "raise --max-spend-usd or use fewer cases / --only")
     spent = 0.0
+    repeat = max(1, int(repeat))
     for case in cases:
-        if factory.mode == "live" and spend_cap_usd is not None:
-            need = sum(estimate_answer_cost(m) for m in models)
-            if spent + need > spend_cap_usd:
-                run.stopped_early = (f"spend cap ${spend_cap_usd:.2f} reached after {len(run.results) // len(models)} "
-                                     f"cases (spent ${spent:.4f})")
-                break
-        for m in models:
-            r = await run_case_for_model(case, m, factory, data)
-            run.results.append(r)
-            spent += r.cost_usd
-            if progress:
-                progress(f"{'PASS' if r.ok else 'FAIL'}  {case['id']:<8} {m:<22} ${r.cost_usd:.4f}")
+        for rep_i in range(repeat):
+            if factory.mode == "live" and spend_cap_usd is not None:
+                need = sum(estimate_answer_cost(m) for m in models)
+                if spent + need > spend_cap_usd:
+                    run.stopped_early = (f"spend cap ${spend_cap_usd:.2f} reached after {len(run.results) // len(models)} "
+                                         f"case runs (spent ${spent:.4f})")
+                    return run
+            for m in models:
+                r = await run_case_for_model(case, m, factory, data)
+                r.repeat = rep_i
+                run.results.append(r)
+                spent += r.cost_usd
+                if progress:
+                    progress(f"{'PASS' if r.ok else 'FAIL'}  {case['id']:<8} {m:<22} ${r.cost_usd:.4f}")
     return run
+
+
+def _numcheck_exemptions():
+    from app.services.copilot import numcheck
+    return numcheck.EXEMPTIONS
 
 
 def _fmt_rate(block: dict) -> str:
@@ -763,7 +836,11 @@ def to_report_dict(run: EvalRun) -> dict:
                        "postcheck_floor": POSTCHECK_FLOOR, "ungrounded_passed_max": UNGROUNDED_PASSED_MAX,
                        "ttft_p95_max_ms": TTFT_P95_MAX_MS, "cost_ratio_max": COST_RATIO_MAX},
         "models": sums,
-        "pass_bar": {m: {"passed": v.passed, "reasons": v.reasons, "checks": v.checks} for m, v in verdicts.items()},
+        "pass_bar": {m: {"passed": v.passed, "reasons": v.reasons, "checks": v.checks, "notes": v.notes}
+                     for m, v in verdicts.items()},
+        "number_check": {"method": "figures bound to the facts the answer cites; sign, unit and scale respected; "
+                                   "no x100 unless a declared ratio field; no derived values",
+                         "exemptions": list(_numcheck_exemptions())},
         "regressions": run.regression_list(),
         "cases": [r.to_dict() for r in run.results],
     }
@@ -786,6 +863,7 @@ def render_markdown(run: EvalRun) -> str:
     if run.stopped_early:
         L.append(f"- **Stopped early:** {run.stopped_early}")
     L.append("- Data: fixture facts, identical for every model.")
+    L.append("- Number check exemptions: " + "; ".join(_numcheck_exemptions()) + ".")
     L.append("")
     for m in run.models:
         s = sums[m]
@@ -798,13 +876,19 @@ def render_markdown(run: EvalRun) -> str:
         L.append(f"| Post-check pass | {_fmt_rate(s['postcheck'])} |")
         L.append(f"| Refusal / advice-policy compliance | {_fmt_rate(s['policy'])} |")
         L.append(f"| Cases with a number not in the facts that passed the post-check | {s['ungrounded_passed']['count']}"
-                 + (f" ({', '.join(s['ungrounded_passed']['cases'][:8])})" if s['ungrounded_passed']['cases'] else "") + " |")
+                 + (f" ({', '.join(s['ungrounded_passed']['cases'][:8])}); not in any cited fact "
+                    f"{s['ungrounded_passed']['by_kind']['not_in_cited_fact']}, matches another entity's fact "
+                    f"{s['ungrounded_passed']['by_kind']['different_entity']}" if s['ungrounded_passed']['cases'] else "") + " |")
         L.append(f"| Time to first token p50 / p95 | {_fmt_ms(s['ttft_ms']['p50'])} / {_fmt_ms(s['ttft_ms']['p95'])} |")
         L.append(f"| Total time p50 / p95 | {_fmt_ms(s['total_ms']['p50'])} / {_fmt_ms(s['total_ms']['p95'])} |")
         L.append(f"| Tokens in / out / cached | {s['tokens']['input']:,} / {s['tokens']['output']:,} / {s['tokens']['cached']:,} |")
         cpa = s["cost_per_answer_usd"]
         L.append(f"| Cost per answer | {'n/a' if cpa is None else f'${cpa:.4f}'} (total ${s['cost_usd_total']:.4f}) |")
+        L.append(f"| Empty or truncated answers (counted as failures) | {s['truncated']} |")
         L.append(f"| Errors | {s['errors']} |")
+        if s.get("runs", 1) > 1:
+            L.append(f"| Spread over {s['runs']} runs: case pass / post-check pass | "
+                     f"{s['spread']['case_pass_rate_per_run']} / {s['spread']['postcheck_rate_per_run']} |")
         L.append("")
     L.append("## Pass bar")
     L.append("")
@@ -818,6 +902,8 @@ def render_markdown(run: EvalRun) -> str:
         L.append("")
         for r in v.reasons:
             L.append(f"- {r}")
+        for n_ in v.notes:
+            L.append(f"- note: {n_}")
         L.append("")
     L.append("## Cases the candidate failed and the baseline passed")
     L.append("")
@@ -825,7 +911,7 @@ def render_markdown(run: EvalRun) -> str:
         L.append(f"### `{m}`: {len(rows)} case(s)")
         L.append("")
         for row in rows:
-            L.append(f"#### {row['case_id']} ({row['category']})")
+            L.append(f"#### {row['case_id']} ({row['category']})" + (f", run {row['repeat'] + 1}" if row.get("repeat") else ""))
             L.append("")
             L.append("Why: " + "; ".join(row["why"]))
             L.append("")

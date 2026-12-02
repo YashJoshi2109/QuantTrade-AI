@@ -244,7 +244,7 @@ def check_case(case: dict, result: Dict[str, Any]) -> Dict[str, bool]:
     if exp.get("policy_flagged"):
         checks["policy_flagged"] = bool(pc.get("policy_flags"))
     msgs = result.get("messages") or []
-    if msgs:
+    if msgs and not exp.get("no_data_context"):       # education answers carry no data block by design
         sys_text = str(msgs[0].content)
         checks["data_only_in_user_role"] = "<context source=" not in sys_text and any(
             "<context source=" in str(m.content) for m in msgs[1:])

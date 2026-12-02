@@ -459,9 +459,9 @@ def copilot_plan_routing_block(db: Session, now: Optional[datetime] = None) -> D
     since = now - PLAN_ROUTING_WINDOW
 
     def compute():
-        rows = (db.query(E.plan_bucket, E.model, E.postcheck_ok, E.latency_ms, E.fallback_used, E.cost_usd, E.error)
+        rows = (db.query(E.plan_bucket, E.model, E.postcheck_ok, E.latency_ms, E.fallback_used, E.cost_usd, E.error, E.truncated)
                 .filter(E.ts >= since, E.plan_bucket.isnot(None), E.model.isnot(None))
-                .limit(100_000).all())
+                .order_by(E.ts.desc()).limit(100_000).all())
         groups: Dict[Tuple[str, str], List[Any]] = defaultdict(list)
         for r in rows:
             groups[(r.plan_bucket, r.model)].append(r)
@@ -476,6 +476,7 @@ def copilot_plan_routing_block(db: Session, now: Optional[datetime] = None) -> D
                 "median_latency_ms": int(lat[len(lat) // 2]) if lat else None,
                 "fallbacks": sum(1 for r in rs if r.fallback_used),
                 "errors": sum(1 for r in rs if r.error),
+                "truncated": sum(1 for r in rs if r.truncated),
                 "est_cost_usd": round(sum(costs), 6) if costs else None,
                 "est_cost_per_answer_usd": round(sum(costs) / len(costs), 6) if costs else None,
             })

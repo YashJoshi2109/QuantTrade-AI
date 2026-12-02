@@ -11,6 +11,7 @@ export type PlanRoutingGroup = {
   median_latency_ms: number | null
   fallbacks: number
   errors: number
+  truncated: number
   est_cost_usd: number | null
   est_cost_per_answer_usd: number | null
 }
@@ -20,7 +21,10 @@ export type PlanRoutingData = {
   available: boolean
   groups: PlanRoutingGroup[]
   feature: { on: boolean; model: string | null; rollout_pct: number; fallback: string }
-  brake: { open: boolean; seconds_left?: number; reason?: string | null; cooloff_s?: number }
+  brake: {
+    open: boolean; seconds_left?: number; reason?: string | null; permanent?: boolean; stage?: number
+    stage_known?: boolean; relative_skipped?: string | null
+  }
 }
 
 export const BUCKET_LABEL: Record<string, string> = {
@@ -31,9 +35,14 @@ export const BUCKET_LABEL: Record<string, string> = {
 
 /** Brake wording shared by the table and its tests. */
 export function brakeText(b: PlanRoutingData['brake']): string {
-  if (!b?.open) return 'armed'
+  const extra = [
+    b?.stage_known === false ? 'trip history unknown (Redis unavailable since restart)' : null,
+    b?.relative_skipped || null,
+  ].filter(Boolean).join('; ')
+  if (!b?.open) return `armed${extra ? ` (${extra})` : ''}`
+  if (b.permanent) return `OFF until an operator re-enables it${b.reason ? `: ${b.reason}` : ''}${extra ? ` (${extra})` : ''}`
   const min = Math.max(1, Math.round((b.seconds_left || 0) / 60))
-  return `OPEN, ${min} min left${b.reason ? `: ${b.reason}` : ''}`
+  return `OPEN, ${min} min left, stage ${b.stage ?? 1}${b.reason ? `: ${b.reason}` : ''}${extra ? ` (${extra})` : ''}`
 }
 
 /** GET /admin/ai/plan-routing: answers, post-check pass rate, median latency, fallbacks and cost per plan bucket and model (24 h). */
@@ -48,7 +57,7 @@ export function PlanRoutingCard() {
         right={data ? (
           <StatusPill
             status={!f?.on ? 'not_configured' : data.brake.open ? 'down' : 'ok'}
-            label={!f?.on ? 'Off' : data.brake.open ? 'Brake open' : `On · ${f.rollout_pct}%`}
+            label={!f?.on ? 'Off' : data.brake.open ? (data.brake.permanent ? 'Brake: off until re-enabled' : 'Brake open') : `On · ${f.rollout_pct}%`}
           />
         ) : undefined}
       >
@@ -71,7 +80,7 @@ export function PlanRoutingCard() {
                 <div className="hidden md:block">
                   <TableWrap>
                     <thead>
-                      <tr>{['Bucket', 'Model', 'Answers', 'Post-check pass', 'Median latency', 'Fallbacks', 'Est. cost', 'Per answer'].map((h) => <th key={h} className={th}>{h}</th>)}</tr>
+                      <tr>{['Bucket', 'Model', 'Answers', 'Post-check pass', 'Median latency', 'Fallbacks', 'Empty / cut', 'Est. cost', 'Per answer'].map((h) => <th key={h} className={th}>{h}</th>)}</tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                       {data.groups.map((g) => (
@@ -82,6 +91,7 @@ export function PlanRoutingCard() {
                           <td className={td}><Val v={g.postcheck_pass_rate == null ? null : fmtPct(g.postcheck_pass_rate)} reason="No post-check results" /></td>
                           <td className={td}><Val v={g.median_latency_ms == null ? null : fmtMs(g.median_latency_ms)} /></td>
                           <td className={td}>{fmtInt(g.fallbacks)}</td>
+                          <td className={td}>{fmtInt(g.truncated)}</td>
                           <td className={td}><Val v={g.est_cost_usd == null ? null : fmtUsd(g.est_cost_usd, 4)} /></td>
                           <td className={td}><Val v={g.est_cost_per_answer_usd == null ? null : fmtUsd(g.est_cost_per_answer_usd, 4)} /></td>
                         </tr>
@@ -100,14 +110,16 @@ export function PlanRoutingCard() {
                         <dt className="text-slate-500">Post-check pass</dt><dd className="text-right tabular-nums">{g.postcheck_pass_rate == null ? '—' : fmtPct(g.postcheck_pass_rate)}</dd>
                         <dt className="text-slate-500">Median latency</dt><dd className="text-right tabular-nums">{g.median_latency_ms == null ? '—' : fmtMs(g.median_latency_ms)}</dd>
                         <dt className="text-slate-500">Fallbacks</dt><dd className="text-right tabular-nums">{fmtInt(g.fallbacks)}</dd>
+                        <dt className="text-slate-500">Empty / cut</dt><dd className="text-right tabular-nums">{fmtInt(g.truncated)}</dd>
                         <dt className="text-slate-500">Est. cost</dt><dd className="text-right tabular-nums">{g.est_cost_usd == null ? '—' : fmtUsd(g.est_cost_usd, 4)}</dd>
+                        <dt className="text-slate-500">Per answer</dt><dd className="text-right tabular-nums">{g.est_cost_per_answer_usd == null ? '—' : fmtUsd(g.est_cost_per_answer_usd, 4)}</dd>
                       </dl>
                     </li>
                   ))}
                 </ul>
               </>
             )}
-            <Note>The brake stops new free requests going to the cheaper model when its post-check failure rate runs more than 5 points above the control, or more than 10% of its requests fail or fail over, for 30 minutes (at least 30 answers in the last hour).</Note>
+            <Note>The brake stops new free requests going to the cheaper model when its failure rate (post-check, errors, failovers, empty or cut answers) is significantly above the control by at least 5 points, or above 10% hard errors, or under 85% passing when no control is available. Cool-off grows 30 min, 2 h, 6 h, then stays off until the settings change (at least 30 answers in the last hour).</Note>
           </>
         )}
       </Card>

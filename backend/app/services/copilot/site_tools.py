@@ -84,7 +84,7 @@ def load_account(db, user_id: int, tier: Optional[str] = None) -> AccountFact:
             from app.models.user import User
             user = db.query(User).filter(User.id == user_id).first()
             tier = resolve_tier(db, user) if user is not None else None
-        fact.tier = tier
+        fact.tier = "free" if tier == "unknown" else tier
     except Exception as e:  # noqa: BLE001
         notes.append(f"plan lookup failed ({type(e).__name__})")
     try:

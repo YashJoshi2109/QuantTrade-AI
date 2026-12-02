@@ -545,7 +545,7 @@ def _deep_model_allowed(tier: str | None, is_eval: bool) -> bool:
     if is_eval or tier is None:
         return True
     tiers = [t.strip() for t in os.getenv("COPILOT_DEEP_MODEL_TIERS", ",".join(DEEP_MODEL_TIERS)).split(",")]
-    return tier in tiers
+    return ("free" if tier == "unknown" else tier) in tiers      # an undetermined plan is treated as free
 
 
 def copilot_deep_candidates(tier: str | None = None, is_eval: bool = False) -> list[LLMCandidate]:
@@ -581,6 +581,14 @@ def build_copilot_llm(candidate: LLMCandidate, max_tokens: int | None = None, de
     models get an explicit effort and room for thinking (model_traits)."""
     cap = deep_max_tokens() if deep else _caps()["max_tokens_sonnet"]
     cap = thinking_max_tokens(candidate.model, cap)
+    free = os.getenv("COPILOT_FREE_MODEL", "").strip()
+    if free and candidate.model == free:
+        # The free-user model's output cap (answer + thinking tokens): a named setting; the live evaluation
+        # (scripts/eval_copilot_models.py, "Empty or truncated answers") is what validates the value.
+        try:
+            cap = max(cap, int(os.getenv("COPILOT_FREE_MODEL_MAX_TOKENS", "") or thinking_max_tokens(free, 0)))
+        except ValueError:
+            pass
     mt = min(max_tokens or cap, cap)
     effort = copilot_effort(candidate.model, deep=deep)
     if candidate.provider == "bedrock":

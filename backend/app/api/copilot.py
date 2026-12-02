@@ -222,7 +222,7 @@ def copilot_usage(db: Session = Depends(get_db), current_user: User = Depends(re
         "is_pro": tier in ("pro", "admin"),
         "free_limit": u["requests_limit"],
         "free_remaining": u["requests_remaining"],
-        "tier": tier,
+        "tier": ai_guard.effective_tier(tier),
         "paused": u["paused"],
         "paused_message": u["paused_message"],
         "tokens_limit": u["tokens_limit"],
@@ -236,9 +236,12 @@ def llm_status(user: User = Depends(require_auth), db: Session = Depends(get_db)
     user in the rollout sees the cheaper model first; otherwise exactly the configured chain."""
     from app.services.agentic.bedrock_client import BEDROCK_HAIKU_MODEL, embedding_spec, rerank_configured
     from app.services.copilot import plan_routing
-    tier = resolve_tier(db, user)
-    decision = plan_routing.decide("standard", user_tier=tier, user_id=user.id)
-    chain = [{"provider": c.provider, "model": c.model} for c in decision.candidates]
+    if plan_routing.free_model():           # feature off: no plan lookup, no extra queries, exactly the old answer
+        cands = plan_routing.decide("standard", user_tier=resolve_tier(db, user), user_id=user.id).candidates
+    else:
+        from app.services.agentic.bedrock_client import copilot_llm_candidates
+        cands = copilot_llm_candidates()
+    chain = [{"provider": c.provider, "model": c.model} for c in cands]
     return {"answer_chain": chain, "active_provider": chain[0]["provider"] if chain else "none",
             "active_model": chain[0]["model"] if chain else "No LLM provider configured",
             "helper_model": BEDROCK_HAIKU_MODEL, "embedding": embedding_spec().key,

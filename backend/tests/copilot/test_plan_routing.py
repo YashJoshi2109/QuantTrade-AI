@@ -308,3 +308,45 @@ def test_deploy_wiring_has_every_new_variable():
         assert f'write_env "{v}" "${v}"' in text                  # unset writes nothing (write_env skips blanks)
     for v in ("PREFER_OPENAI", "COPILOT_BEDROCK", "COPILOT_MODEL_PRIMARY", "COPILOT_MODEL_FALLBACK", "COPILOT_MODEL_ANTHROPIC"):
         assert v in envs
+
+
+def test_free_model_output_cap_is_a_named_setting(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(bc, "_anthropic_llm", lambda model, mt, t, streaming=False, effort=None: seen.update(mt=mt) or object())
+    monkeypatch.setenv("COPILOT_FREE_MODEL", FREE)
+    bc.build_copilot_llm(bc.LLMCandidate("anthropic", FREE))
+    assert seen["mt"] == 3072                                     # default: the thinking headroom
+    monkeypatch.setenv("COPILOT_FREE_MODEL_MAX_TOKENS", "6000")
+    bc.build_copilot_llm(bc.LLMCandidate("anthropic", FREE))
+    assert seen["mt"] == 6000
+    bc.build_copilot_llm(bc.LLMCandidate("anthropic", "claude-sonnet-5"))
+    assert seen["mt"] < 6000                                      # only the free model
+
+
+def test_rollout_overflow_and_garbage_are_zero_with_one_warning(monkeypatch, caplog):
+    import logging
+    monkeypatch.setattr(pr, "_warned_rollout", False)
+    monkeypatch.setenv("COPILOT_FREE_MODEL", FREE)
+    with caplog.at_level(logging.WARNING, logger=pr.logger.name):
+        for raw in ("1e999", "inf", "nan", "garbage"):
+            monkeypatch.setenv("COPILOT_FREE_MODEL_ROLLOUT", raw)
+            assert pr.rollout_pct() == 0
+    assert sum("treating it as 0" in r.getMessage() for r in caplog.records) == 1
+    d = pr.decide("standard", user_tier="free", user_id=1)
+    assert d.bucket == pr.PAID_CHAIN_FREE_USER
+
+
+def test_llm_status_adds_no_queries_when_the_feature_is_off(monkeypatch):
+    from types import SimpleNamespace
+    from app.api import copilot as api
+    monkeypatch.delenv("COPILOT_FREE_MODEL", raising=False)
+
+    def no_lookup(db, u):
+        raise AssertionError("resolve_tier must not run when the feature is off")
+    monkeypatch.setattr(api, "resolve_tier", no_lookup)
+    from app.services.agentic import bedrock_client as bcm
+    monkeypatch.setattr(bcm, "embedding_spec", lambda: SimpleNamespace(key="e"))
+    monkeypatch.setattr(bcm, "rerank_configured", lambda: False)
+    monkeypatch.setattr(api, "_rerank_mode", lambda: "off")
+    out = api.llm_status(user=SimpleNamespace(id=1), db=None)
+    assert out["answer_chain"] == [{"provider": c.provider, "model": c.model} for c in bc.copilot_llm_candidates()]
