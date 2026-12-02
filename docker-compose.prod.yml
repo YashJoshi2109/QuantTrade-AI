@@ -42,7 +42,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 1024M
     expose:
       - "3000"
     env_file:
@@ -91,7 +91,7 @@ services:
         limits:
           # t3.medium (4 GB). Was 768M on t3.small, where the API sat at 94%
           # (721 MiB) and the lazily loaded Plaid SDK (+37 MB) had no room.
-          memory: 1536M
+          memory: 4096M
     expose:
       - "8000"
     env_file:
@@ -239,7 +239,7 @@ services:
       resources:
         limits:
           # t3.medium (4 GB). Was 512M, where it was OOM-killed on 2026-11-29.
-          memory: 768M
+          memory: 2048M
     env_file:
       - .env
     environment:
