@@ -36,23 +36,31 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
     placeholderData: keepPreviousData,
   })
 
-  const forecastList = alerts.length > 0 && !alerts.every(isSessionMove)
-  const HeaderIcon = forecastList ? Target : Activity
+  // Rows actually shown (symbol scope, then the 6-row cut). Icon, chip and confidence
+  // column describe these rows. The heading uses the full fetched list, as the bell does:
+  // it is either the generic "Alerts" or true for every subset, so it cannot contradict the rows.
+  const scoped =
+    contextSymbols?.size && contextSymbols.size > 0 ? alerts.filter((a) => contextSymbols.has(a.symbol)) : alerts
+  const display = (contextSymbols?.size && contextSymbols.size > 0 && scoped.length === 0 ? alerts : scoped).slice(0, 6)
+  const hasRows = !isLoading && display.length > 0
+  const forecastRows = hasRows && display.some((a) => !isSessionMove(a))
+  const HeaderIcon = forecastRows ? Target : Activity
 
   return (
     <div className="hud-panel h-full flex flex-col">
       <div className="p-4 border-b border-line-subtle flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
-          <HeaderIcon className={forecastList ? 'w-4 h-4 text-violet-400' : 'w-4 h-4 text-fg-secondary'} />
-          <h3 className="font-bold text-fg-primary text-sm">{alertsHeading(alerts)}</h3>
-          {/* "LIVE" here means live quotes: the chip says so for moves; forecasts keep LIVE */}
-          {forecastList ? (
-            <span className="px-1.5 py-0.5 text-[9px] bg-violet-500/20 text-violet-400 rounded font-bold">LIVE</span>
-          ) : (
-            <span className="px-1.5 py-0.5 text-[9px] bg-surface-raised text-fg-muted rounded font-bold">
-              LIVE QUOTES
-            </span>
-          )}
+          <HeaderIcon className={forecastRows ? 'w-4 h-4 text-violet-400' : 'w-4 h-4 text-fg-secondary'} />
+          <h3 className="font-bold text-fg-primary text-sm">{isLoading ? 'Alerts' : alertsHeading(alerts)}</h3>
+          {/* No chip until there are rows. "LIVE QUOTES" means the moves come from live quotes; forecasts keep LIVE. */}
+          {hasRows &&
+            (forecastRows ? (
+              <span className="px-1.5 py-0.5 text-[9px] bg-violet-500/20 text-violet-400 rounded font-bold">LIVE</span>
+            ) : (
+              <span className="px-1.5 py-0.5 text-[9px] bg-surface-raised text-fg-muted rounded font-bold">
+                LIVE QUOTES
+              </span>
+            ))}
         </div>
         <Link
           href="/research"
@@ -70,12 +78,6 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
             ))}
           </div>
         ) : (() => {
-            const scoped =
-              contextSymbols?.size && contextSymbols.size > 0
-                ? alerts.filter((a) => contextSymbols.has(a.symbol))
-                : alerts
-            const display =
-              contextSymbols?.size && contextSymbols.size > 0 && scoped.length === 0 ? alerts : scoped
             if (display.length === 0) {
               return (
                 <div className="flex flex-col items-center justify-center h-full py-8 text-center px-4">
@@ -84,7 +86,7 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
                 </div>
               )
             }
-            return display.slice(0, 6).map((alert, idx) => (
+            return display.map((alert, idx) => (
               <Link
                 prefetch={false}
                 key={`${alert.symbol}-${idx}`}

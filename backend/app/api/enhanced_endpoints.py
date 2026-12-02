@@ -1364,25 +1364,36 @@ def _alert_symbols_and_names(db: Session, user_id: Optional[int], max_symbols: i
     return symbols, name_map
 
 
-def _session_move_date(q: dict) -> str:
-    """Trading day (ET, YYYY-MM-DD) of a quote's move: the last-trade date when the
-    quote carries one, else today during the regular session, else the last completed one."""
-    from datetime import timezone
-    from app.services import market_calendar as mc
+def _session_move(q: dict, now: Optional[datetime] = None):
+    """(change_percent, session_date) for a quote that can be called "today's move", else None.
 
-    mt = q.get("market_time")
-    if mt:
-        try:
-            dt = datetime.fromisoformat(str(mt).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(mc.ET).date().isoformat()
-        except Exception:
-            pass
-    now = datetime.now(timezone.utc)
-    if mc.session_at(now) == mc.REGULAR:
-        return now.astimezone(mc.ET).date().isoformat()
-    return mc.last_completed_session(now).isoformat()
+    Uses the app's own contract (canonical_quote.canonicalize: parses market_time, derives the
+    quote's own regular session) and calendar (expected_session). A quote is only a move "today"
+    when its session is the one in progress or the last completed one. A quote from an older
+    session, or one with no trade time at all (session_source "fetch_time", so its date is only
+    the wall clock), is not emitted.
+    """
+    from datetime import date
+    from app.services import canonical_quote as cq
+
+    now = now or cq._now()
+    c = cq.canonicalize(q, now)
+    if not c or c.get("unavailable"):
+        return None
+    regular = c.get("regular")
+    if not isinstance(regular, dict) or c.get("session_source") == "fetch_time":
+        return None
+    try:
+        session_date = date.fromisoformat(str(regular.get("session_date")))
+        pct = float(c.get("change_percent"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(pct):
+        return None
+    expected, _live = cq.expected_session(now)
+    if session_date != expected:
+        return None
+    return pct, session_date.isoformat()
 
 
 @router.get("/alerts/predictions", response_model=List[PredictionAlertResponse])
@@ -1467,8 +1478,11 @@ async def get_prediction_alerts(
             q = await cache.get_quote(sym_u, force_refresh=False)
             if q.get("unavailable"):
                 continue
-            pct = float(q.get("change_percent") or 0.0)
-            if not math.isfinite(pct) or abs(pct) < min_pulse_pct:
+            move = _session_move(q)
+            if move is None:
+                continue
+            pct, session_date = move
+            if abs(pct) < min_pulse_pct:
                 continue
             direction = "UP" if pct > 0 else "DOWN"
             if abs(pct) >= 3.0:
@@ -1484,7 +1498,7 @@ async def get_prediction_alerts(
                     direction=direction,
                     kind="session_move",
                     change_percent=round(pct, 2),
-                    session_date=_session_move_date(q),
+                    session_date=session_date,
                     severity=severity,
                     message=f"{sym_u} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% today (live quote)",
                     name=name_map.get(sym_u),

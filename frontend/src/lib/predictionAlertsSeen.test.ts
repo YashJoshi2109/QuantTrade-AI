@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PredictionAlert } from '@/lib/api'
-import { alertKey, markAlertsSeen, readLegacyCutoff, readSeenAlerts, SEEN_ALERTS_KEY, unseenHighAlerts, usMarketDate } from '@/lib/predictionAlertsSeen'
+import { alertKey, markAlertsSeen, readLegacyCutoff, readSeenAlerts, SEEN_ALERTS_KEY, unseenHighAlerts, usMarketDate, LEGACY_CUTOFF_KEY } from '@/lib/predictionAlertsSeen'
 
 const alert = (symbol: string, severity: PredictionAlert['severity'] = 'high'): PredictionAlert => ({
   symbol,
@@ -63,6 +63,77 @@ describe('prediction alert badge', () => {
 
     it('formats the US market date', () => {
       expect(usMarketDate(new Date('2026-12-03T02:00:00Z'))).toBe('2026-12-02')
+    })
+  })
+
+  describe('seen list housekeeping', () => {
+    const mv = (symbol: string, d: string): PredictionAlert => ({
+      symbol, timeframe: '1d', direction: 'UP', kind: 'session_move', change_percent: 4,
+      confidence: null, expected_return: null, session_date: d, severity: 'high', message: '',
+    })
+    const day = (n: number) => new Date(Date.UTC(2026, 0, 1 + n)).toISOString().slice(0, 10)
+    const stored = () => JSON.parse(window.localStorage.getItem(SEEN_ALERTS_KEY) ?? '[]') as string[]
+    afterEach(() => vi.restoreAllMocks())
+
+    it('prunes move keys older than 7 days', () => {
+      const old = new Set(['A|1d|up|2026-01-01', 'B|1d|up|2026-01-12'])
+      const next = markAlertsSeen(old, [mv('C', '2026-01-15')], '2026-01-15')
+      expect(Array.from(next)).toEqual(['B|1d|up|2026-01-12', 'C|1d|up|2026-01-15'])
+    })
+
+    it('move keys never evict model keys', () => {
+      const models = Array.from({ length: 100 }, (_, i) => `M${i}|7d|up`)
+      let seen: Set<string> = new Set(models)
+      for (let i = 0; i < 150; i++) seen = markAlertsSeen(seen, [mv(`S${i}`, day(i % 7))], day(6))
+      expect(models.every((k) => seen.has(k))).toBe(true)
+      expect(Array.from(seen).filter((k) => /\|\d{4}-\d{2}-\d{2}$/.test(k)).length).toBeLessThanOrEqual(100)
+    })
+
+    it('over the move cap the oldest-dated moves go first', () => {
+      let seen: Set<string> = new Set()
+      for (let i = 0; i < 110; i++) seen = markAlertsSeen(seen, [mv(`S${i}`, i < 10 ? '2026-01-10' : '2026-01-14')], '2026-01-14')
+      expect(seen.size).toBe(100)
+      expect(seen.has('S0|1d|up|2026-01-10')).toBe(false)
+      expect(seen.has('S109|1d|up|2026-01-14')).toBe(true)
+    })
+
+    it('marking a key again refreshes its recency', () => {
+      let seen: Set<string> = new Set(Array.from({ length: 100 }, (_, i) => `M${i}|7d|up`))
+      seen = markAlertsSeen(seen, [{ ...alert('M0'), symbol: 'M0', timeframe: '7d' }], '2026-01-14')
+      seen = markAlertsSeen(seen, [{ ...alert('NEW'), timeframe: '7d' }], '2026-01-14')
+      expect(seen.has('M0|7d|up')).toBe(true)
+      expect(seen.has('M1|7d|up')).toBe(false)
+    })
+  })
+
+  describe('date and storage robustness', () => {
+    afterEach(() => vi.restoreAllMocks())
+
+    it('usMarketDate is always YYYY-MM-DD', () => {
+      expect(usMarketDate(new Date('2026-12-02T15:00:00Z'))).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      expect(usMarketDate(new Date(NaN))).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    })
+
+    it('readLegacyCutoff survives storage throwing on read and on write', () => {
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
+      expect(readLegacyCutoff('2026-12-02')).toBe('2026-12-02')
+      vi.restoreAllMocks()
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+      expect(readLegacyCutoff('2026-12-02')).toBe('2026-12-02')
+    })
+
+    it('ignores a corrupt stored cutoff and never writes an invalid one', () => {
+      window.localStorage.setItem(LEGACY_CUTOFF_KEY, 'garbage')
+      expect(readLegacyCutoff('2026-12-02')).toBe('2026-12-02')
+      expect(window.localStorage.getItem(LEGACY_CUTOFF_KEY)).toBe('2026-12-02')
+      window.localStorage.clear()
+      expect(readLegacyCutoff('bad-date')).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      expect(window.localStorage.getItem(LEGACY_CUTOFF_KEY)).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    })
+
+    it('markAlertsSeen still returns the set when the write fails', () => {
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+      expect(markAlertsSeen(new Set(), [alert('NVDA')]).size).toBe(1)
     })
   })
 })

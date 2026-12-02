@@ -1,6 +1,6 @@
-import { render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PredictionAlert } from '@/lib/api'
 
 const alerts: { current: PredictionAlert[] } = { current: [] }
@@ -30,6 +30,7 @@ const BANNED = /conf|N\/A|expected|\bmay\b|predict|signal|forecast/i
 
 describe('alerts surfaces with session moves', () => {
   beforeEach(() => window.localStorage.clear())
+  afterEach(cleanup)
 
   it('widget reads as moves that happened, with no forecast wording', async () => {
     alerts.current = [move('NVDA', 3.1), move('AMD', -2.04, 'medium')]
@@ -38,8 +39,73 @@ describe('alerts surfaces with session moves', () => {
     expect(screen.getByText('Big moves today')).toBeInTheDocument()
     expect(screen.getByText('AMD down 2.0% today')).toBeInTheDocument()
     expect(container.textContent).not.toMatch(BANNED)
-    // chip colour must not be red/green severity against direction
-    expect(container.innerHTML).not.toMatch(/text-red-400 bg-red-500/)
+    expect(container.textContent).toMatch(/LIVE QUOTES/)
+    expect(container.querySelector('svg.lucide-activity')).not.toBeNull()
+    expect(container.querySelector('svg.lucide-target')).toBeNull()
+    // size chips are neutral: no red/amber/yellow/green severity class on any chip
+    const chips = Array.from(container.querySelectorAll('span')).filter((e) => /^(LARGE|NOTABLE|SMALL)$/.test(e.textContent ?? ''))
+    expect(chips).toHaveLength(2)
+    for (const c of chips) expect(c.className).not.toMatch(/red|amber|yellow|green|emerald/)
+  })
+
+  it('mixed list: generic title, forecast icon and LIVE chip, confidence only on the model row', async () => {
+    alerts.current = [model, move('NVDA', 3.1)]
+    const { container } = render(wrap(<PredictionAlertsWidget />))
+    await screen.findByText('NVDA up 3.1% today')
+    expect(screen.getByText('Alerts')).toBeInTheDocument()
+    expect(container.querySelector('svg.lucide-target')).not.toBeNull()
+    expect(screen.getByText('LIVE')).toBeInTheDocument()
+    expect(container.textContent).not.toMatch(/LIVE QUOTES/)
+    expect(container.textContent?.match(/conf/g)).toHaveLength(1)
+  })
+
+  it('header describes the rows shown: a model item filtered out by contextSymbols leaves a moves-only header', async () => {
+    alerts.current = [model, move('NVDA', 3.1)]
+    const { container } = render(wrap(<PredictionAlertsWidget contextSymbols={new Set(['NVDA'])} />))
+    await screen.findByText('NVDA up 3.1% today')
+    expect(container.querySelector('svg.lucide-target')).toBeNull()
+    expect(container.querySelector('svg.lucide-activity')).not.toBeNull()
+    expect(container.textContent).toMatch(/LIVE QUOTES/)
+    expect(container.textContent).not.toMatch(/conf|signal/i)
+    expect(screen.getByText('Alerts')).toBeInTheDocument() // generic, true for any subset
+  })
+
+  it('header follows rows cut by the 6-row limit', async () => {
+    alerts.current = [
+      ...Array.from({ length: 6 }, (_, i) => move(`M${i}`, 3 + i)),
+      model,
+    ]
+    const { container } = render(wrap(<PredictionAlertsWidget />))
+    await screen.findByText('M0 up 3.0% today')
+    expect(container.querySelector('svg.lucide-target')).toBeNull()
+    expect(container.textContent).not.toMatch(/conf/)
+  })
+
+  it('shows a neutral header with no chip while loading', () => {
+    alerts.current = [move('NVDA', 3.1)]
+    const { container } = render(wrap(<PredictionAlertsWidget />))
+    expect(screen.getByText('Alerts')).toBeInTheDocument()
+    expect(container.textContent).not.toMatch(/LIVE/)
+    expect(container.querySelector('svg.lucide-target')).toBeNull()
+  })
+
+  it('widget and bell show the same heading on the same data', async () => {
+    for (const data of [[move('NVDA', 3.1)], [model], [model, move('NVDA', 3.1)], []]) {
+      alerts.current = data
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const { container, unmount } = render(
+        <QueryClientProvider client={client}>
+          <PredictionAlertsWidget />
+          <PredictionAlertCenter />
+        </QueryClientProvider>
+      )
+      await screen.findByRole('button', { name: /./ })
+      await new Promise((r) => setTimeout(r, 20))
+      const widgetHeading = container.querySelector('h3')!.textContent
+      const bell = screen.getByRole('button', { name: /./ })
+      expect(bell.getAttribute('aria-label')!.startsWith(widgetHeading!)).toBe(true)
+      unmount()
+    }
   })
 
   it('widget keeps forecast presentation for model items', async () => {
@@ -64,6 +130,7 @@ describe('alerts surfaces with session moves', () => {
     btn.click()
     await screen.findByText('NVDA up 3.1% today')
     expect(container.textContent).not.toMatch(BANNED)
-    expect(container.innerHTML).not.toMatch(/bg-red-500\/15/)
+    const chip = Array.from(container.querySelectorAll('span')).find((e) => /^large$/i.test(e.textContent ?? ''))!
+    expect(chip.className).not.toMatch(/red|amber|yellow|green|emerald/)
   })
 })

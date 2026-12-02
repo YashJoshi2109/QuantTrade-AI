@@ -7,13 +7,34 @@ import type { PredictionAlert } from '@/lib/api'
 import { isSessionMove } from '@/lib/predictionAlertCopy'
 
 export const SEEN_ALERTS_KEY = 'qt.predictionAlerts.seen'
-const MAX_SEEN = 100
 
 export const LEGACY_CUTOFF_KEY = 'qt.predictionAlerts.legacyCutoff'
 
-/** Current US-market (New York) calendar date, YYYY-MM-DD. */
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+const isIsoDate = (v: unknown): v is string => typeof v === 'string' && ISO_DATE.test(v)
+
+/** Current US-market (New York) calendar date, YYYY-MM-DD (validated; UTC date if Intl fails). */
 export function usMarketDate(now: Date = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(now)
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now)
+    const get = (t: string) => parts.find((p) => p.type === t)?.value
+    const out = `${get('year')}-${get('month')}-${get('day')}`
+    if (isIsoDate(out)) return out
+  } catch {
+    /* fall through */
+  }
+  const t = Number.isNaN(now.getTime()) ? new Date() : now
+  return t.toISOString().slice(0, 10)
+}
+
+function shiftDays(date: string, days: number): string {
+  const [y, m, d] = date.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
 }
 
 const baseKey = (a: Pick<PredictionAlert, 'symbol' | 'timeframe' | 'direction'>): string =>
@@ -54,12 +75,14 @@ export function isAlertSeen(a: KeyedAlert, seen: ReadonlySet<string>, opts: Seen
 export function readLegacyCutoff(today: string): string {
   try {
     const stored = window.localStorage.getItem(LEGACY_CUTOFF_KEY)
-    if (stored && /^\d{4}-\d{2}-\d{2}$/.test(stored)) return stored
-    window.localStorage.setItem(LEGACY_CUTOFF_KEY, today)
+    if (isIsoDate(stored)) return stored
+    const valid = isIsoDate(today) ? today : usMarketDate()
+    window.localStorage.setItem(LEGACY_CUTOFF_KEY, valid)
+    return valid
   } catch {
     /* storage unavailable: fall through to today */
   }
-  return today
+  return isIsoDate(today) ? today : usMarketDate()
 }
 
 /** High-severity alerts the user has not opened yet. */
@@ -77,14 +100,36 @@ export function readSeenAlerts(): Set<string> {
   }
 }
 
-/** Add `alerts` to the seen set (newest kept, capped) and persist it. */
+const MAX_MODEL_KEYS = 100
+const MAX_MOVE_KEYS = 100
+const MOVE_KEY_DAYS = 7
+const DATED = /\|(\d{4}-\d{2}-\d{2})$/
+
+/**
+ * Add `alerts` to the seen set and persist it. Marking an existing key again
+ * refreshes its recency. Dated move keys older than 7 days are dropped, and
+ * moves and model keys are capped separately, so a burst of moves can never
+ * evict a model alert's key.
+ */
 export function markAlertsSeen(seen: ReadonlySet<string>, alerts: PredictionAlert[], today?: string): Set<string> {
   const next = Array.from(seen)
   for (const a of alerts) {
     const k = alertKey(a, today)
-    if (!next.includes(k)) next.push(k)
+    const i = next.indexOf(k)
+    if (i >= 0) next.splice(i, 1)
+    next.push(k)
   }
-  const capped = next.slice(-MAX_SEEN)
+  const oldest = shiftDays(isIsoDate(today) ? today : usMarketDate(), -MOVE_KEY_DAYS)
+  const models: string[] = []
+  const moves: Array<{ k: string; d: string }> = []
+  for (const k of next) {
+    const m = DATED.exec(k)
+    if (!m) models.push(k)
+    else if (m[1] >= oldest) moves.push({ k, d: m[1] })
+  }
+  // oldest-dated first (stable), so the cap drops the oldest days before newer ones
+  moves.sort((x, y) => (x.d < y.d ? -1 : x.d > y.d ? 1 : 0))
+  const capped = [...models.slice(-MAX_MODEL_KEYS), ...moves.slice(-MAX_MOVE_KEYS).map((x) => x.k)]
   try {
     window.localStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify(capped))
   } catch {
