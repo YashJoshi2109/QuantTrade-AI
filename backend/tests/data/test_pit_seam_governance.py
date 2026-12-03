@@ -275,12 +275,15 @@ def _loaded_after(statement: str) -> set:
 def test_the_web_app_imports_no_offline_pipeline_module():
     """``app/`` may use ``ml.governance`` (gate evaluation runs in API handlers).
     It must not import the data pipeline, the research backtest or the
-    security-master models (those tables are not created at startup)."""
+    security-master and rename-lifecycle models (those tables are not created at startup)."""
+    offline_models = {"security_master.py", "security_lifecycle.py"}     # the two offline model files themselves
     offenders = []
     for path in (BACKEND / "app").rglob("*.py"):
+        if path.parent.name == "models" and path.name in offline_models:
+            continue
         for name in _imports(path):
             if (name == "data" or name.startswith("data.") or name.startswith("ml.research_backtest")
-                    or name == "app.models.security_master"):
+                    or name in ("app.models.security_master", "app.models.security_lifecycle")):
                 offenders.append(f"{path.relative_to(BACKEND)}: {name}")
     assert offenders == []
 

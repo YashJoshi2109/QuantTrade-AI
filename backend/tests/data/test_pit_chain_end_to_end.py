@@ -1,6 +1,6 @@
 """The whole point-in-time chain in one test, offline: discovery -> security master ->
-raw bars -> corporate actions -> total returns -> history status -> research backtest ->
-11-gate evaluation.
+rename reconciliation -> raw bars -> corporate actions -> total returns -> history status ->
+research backtest -> 11-gate evaluation.
 
 Every hop uses the real module of the pull request that owns it and asserts what
 it hands to the next hop, so the test fails at the seam that broke. The world is
@@ -14,11 +14,13 @@ from datetime import date, datetime
 import pytest
 
 import pit_chain_fixture as fx
-from alpaca_fake import make_http, weekdays
-from app.models.security_master import RawPriceBar
+from alpaca_fake import make_http, now_fn, weekdays
+from app.models.security_lifecycle import SECURITY_LIFECYCLE_TABLES, AliasTransition
+from app.models.security_master import SECURITY_MASTER_TABLES, RawPriceBar, SecurityReviewFlag
 from data.ingestion.alpaca_actions import ingest_corporate_actions
 from data.ingestion.alpaca_raw import AlpacaRawIngestion, RawIngestTarget
 from data.security_master.adapters import apply_delisting_evidence
+from data.security_master.alias_reconcile import AliasReconciler, State
 from data.security_master.alpaca_actions import SOURCE as ALPACA_ACTION_SOURCE
 from data.security_master.corporate_actions import ActionType, CorporateActionRecord, CorporateActionStore
 from data.security_master.identifiers import IdentifierMapping, IdentifierType, ValidationStatus
@@ -108,11 +110,60 @@ def hop_resolution(session, ids: dict) -> None:
                        knowledge_date=date(2024, 2, 1)).outcome is ResolutionOutcome.UNKNOWN
 
 
-# ── hop 4: raw bars through the Alpaca provider and the bounded ingest (#236) ─
+# ── hop 4: the rename goes through the reconciliation state machine (#238) ───
 
-def hop_raw_bars(session, ids: dict):
-    fake = fx.alpaca_world()
-    provider = fx.raw_provider(fake)
+def hop_rename_reconciliation(session, ids: dict, fake, provider) -> None:
+    north = ids[fx.NORTH]
+    ingest = AlpacaRawIngestion(session, provider)
+    rec = AliasReconciler(session, provider, now=now_fn)
+
+    # Detected from the registry: one security whose ticker changes with no session in between.
+    (found,) = rec.detect_from_registry()
+    assert (found.registered, found.old_symbol, found.new_symbol, found.effective_date) == (
+        True, "OLDN", "NEWN", fx.RENAME_DAY)
+    (transition,) = session.query(AliasTransition).all()
+    assert transition.security_id == north and rec.state(transition.id) is State.PENDING
+    # The reused ticker is two securities with a gap between them: not a rename, however it is proposed.
+    canonical, why = rec.canonical_security("RUSE", "RUSE", fx.REUSE_DAY)
+    assert canonical is None and "alias not resolved to one security" in why
+    refused = rec.register(ids[fx.FAILCO], "RUSE", "GONE", fx.REUSE_DAY, detected_by="fixture")
+    assert (refused.registered, refused.transition_id) == (False, None)
+    assert session.query(AliasTransition).count() == 1
+    assert rec.detect_from_registry()[0].reason == "already registered"
+
+    # While PENDING: bars before the rename are ordinary; anything reaching it is refused unfetched.
+    last_old = date(2024, 2, 29)
+    (before,) = ingest.run([RawIngestTarget("OLDN")], fx.FIRST_DAY.isoformat(), last_old.isoformat()).outcomes
+    assert (before.state, before.security_id, before.inserted) == ("stored", north, len(weekdays(fx.FIRST_DAY, last_old)))
+    n_calls = len(fake.calls)
+    (after,) = ingest.run([RawIngestTarget("NEWN")], fx.RENAME_DAY.isoformat(), fx.LAST_DAY.isoformat()).outcomes
+    (across,) = ingest.run([RawIngestTarget("NEWN", security_id=north)], "2024-02-01", "2024-03-28").outcomes
+    assert (after.state, across.state) == ("blocked_pending_rename", "blocked_pending_rename")
+    assert "lies after" in after.detail and "crosses" in across.detail and "state pending" in after.detail
+    assert len(fake.calls) == n_calls
+    store = RawPriceStore(session)
+    assert store.get_bars(north, fx.SOURCE)[-1].bar_date == last_old
+
+    # One attempt: all four checks pass, both aliases are appended under the one security ID.
+    out = rec.advance(transition.id)
+    assert out.state is State.VERIFIED and [(c.name, c.outcome) for c in out.checks] == [
+        ("identity", "pass"), ("calendar", "pass"), ("coverage", "pass"), ("fingerprint", "pass")]
+    window_start, window_end = rec.window(fx.RENAME_DAY)
+    n_old, n_new = len(weekdays(window_start, last_old)), len(weekdays(fx.RENAME_DAY, window_end))
+    assert (n_old, n_new) == (30, 30)
+    assert out.appended == {"old_inserted": 0, "old_unchanged": n_old, "old_restated": 0,      # already stored above
+                            "new_inserted": n_new, "new_unchanged": 0, "new_restated": 0}
+    assert [e.to_state for e in rec.history(transition.id)] == ["pending", "reconciling", "verified"]
+    assert [b.bar_date for b in store.get_bars(north, fx.SOURCE)] == weekdays(fx.FIRST_DAY, window_end)
+    assert {r.security_id for r in session.query(RawPriceBar).all()} == {north}
+    assert all(c["params"]["adjustment"] == "raw" for c in fake.calls)
+    assert session.query(SecurityReviewFlag).filter_by(kind="rename_not_reconciled").count() == 1   # the refused proposal
+    assert rec.advance(transition.id).changed is False                 # VERIFIED is final
+
+
+# ── hop 5: raw bars through the Alpaca provider and the bounded ingest (#236) ─
+
+def hop_raw_bars(session, ids: dict, fake, provider) -> None:
     ingest = AlpacaRawIngestion(session, provider)
 
     def run(symbol, start: date, end: date):
@@ -120,15 +171,15 @@ def hop_raw_bars(session, ids: dict):
         return outcome
 
     expected = [
-        ("OLDN", fx.FIRST_DAY, date(2024, 2, 29), fx.NORTH),
-        ("NEWN", fx.RENAME_DAY, fx.LAST_DAY, fx.NORTH),
-        ("RUSE", fx.FIRST_DAY, fx.FAILCO_LAST_BAR, fx.FAILCO),
-        ("RUSE", fx.REUSE_DAY, fx.LAST_DAY, fx.REUSER),
-        ("GONE", fx.FIRST_DAY, fx.GONECO_LAST_BAR, fx.GONECO),
+        ("NEWN", fx.RENAME_DAY, fx.LAST_DAY, fx.NORTH, 30),          # no longer blocked; 30 bars came with the rename
+        ("RUSE", fx.FIRST_DAY, fx.FAILCO_LAST_BAR, fx.FAILCO, 0),
+        ("RUSE", fx.REUSE_DAY, fx.LAST_DAY, fx.REUSER, 0),
+        ("GONE", fx.FIRST_DAY, fx.GONECO_LAST_BAR, fx.GONECO, 0),
     ]
-    for symbol, start, end, cusip in expected:
+    for symbol, start, end, cusip, already in expected:
         o = run(symbol, start, end)
-        assert (o.state, o.security_id, o.inserted) == ("stored", ids[cusip], len(weekdays(start, end))), symbol
+        assert (o.state, o.security_id) == ("stored", ids[cusip]), (symbol, o.detail)
+        assert (o.inserted, o.unchanged, o.restated) == (len(weekdays(start, end)) - already, already, 0), symbol
         assert (o.source_id, o.adjustment, o.asof) == (fx.SOURCE, "raw", end.isoformat())
     assert all(c["params"]["adjustment"] == "raw" for c in fake.calls)
 
@@ -146,10 +197,9 @@ def hop_raw_bars(session, ids: dict):
     assert store.get_bars(ids[fx.FAILCO], fx.SOURCE)[-1].bar_date == fx.FAILCO_LAST_BAR
     assert store.get_bars(ids[fx.REUSER], fx.SOURCE)[0].bar_date == fx.REUSE_DAY
     assert {r.source for r in session.query(RawPriceBar).all()} == {fx.SOURCE}
-    return fake, provider
 
 
-# ── hop 5: corporate actions with known-at dates (#236 adapter, #234 store) ───
+# ── hop 6: corporate actions with known-at dates (#236 adapter, #234 store) ───
 
 def hop_corporate_actions(session, ids: dict, fake) -> None:
     north = ids[fx.NORTH]
@@ -170,7 +220,7 @@ def hop_corporate_actions(session, ids: dict, fake) -> None:
         ActionType.SPLIT, ActionType.CASH_DIVIDEND]
 
 
-# ── hop 6: point-in-time total returns (#234) ────────────────────────────────
+# ── hop 7: point-in-time total returns (#234) ────────────────────────────────
 
 def hop_total_returns(session, ids: dict) -> None:
     north = ids[fx.NORTH]
@@ -210,7 +260,7 @@ def hop_total_returns(session, ids: dict) -> None:
         total_return_frame(session, north, fx.SOURCE, date(2024, 5, 17))["tri"].iloc[-1] - 1.0)
 
 
-# ── hop 7: history status and terminal evidence (#232 records, #234 status) ──
+# ── hop 8: history status and terminal evidence (#232 records, #234 status) ──
 
 def hop_history_status(session, ids: dict, d: fx.Discovery, provider) -> None:
     applied = apply_delisting_evidence(session, d.delisting_records)
@@ -253,7 +303,7 @@ def hop_history_status(session, ids: dict, d: fx.Discovery, provider) -> None:
     assert status(fx.REUSER).status is HistoryStatus.UNRESOLVED
 
 
-# ── hop 8: research backtest by security ID (#233) ───────────────────────────
+# ── hop 9: research backtest by security ID (#233) ───────────────────────────
 
 def hop_backtest(session, ids: dict):
     north, failco, reuser, goneco = (ids[c] for c in (fx.NORTH, fx.FAILCO, fx.REUSER, fx.GONECO))
@@ -279,7 +329,8 @@ def hop_backtest(session, ids: dict):
     assert set(events) == {failco, goneco}
     last_close = RawPriceStore(session).get_bars(failco, fx.SOURCE)[-1].close
     f = events[failco]
-    assert (f.session, f.status, f.basis, f.treatment) == (date(2024, 3, 29), "delisted", "final_trading_price",
+    # 2024-03-29 is Good Friday: the first session after FAILCO's last bar is the Monday.
+    assert (f.session, f.status, f.basis, f.treatment) == (date(2024, 4, 1), "delisted", "final_trading_price",
                                                            "evidence")
     assert f.terminal_return == pytest.approx(FINAL_PRICE / last_close - 1.0)
     assert (f.estimated, f.confirmed_failure, f.evidence_source) == (False, False, "fixture:otc-last-trade")
@@ -307,7 +358,7 @@ def hop_backtest(session, ids: dict):
     return signals, payload
 
 
-# ── hop 9: the 11 gates (#235) ───────────────────────────────────────────────
+# ── hop 10: the 11 gates (#235) ───────────────────────────────────────────────
 
 def hop_gates(session, signals: dict, payload: dict) -> dict:
     snapshots = [universe_as_of(session, t, status_as_of=fx.LAST_DAY, price_source=fx.SOURCE) for t in sorted(signals)]
@@ -343,11 +394,31 @@ EXPECTED_GATES = {
 }
 
 
-def test_point_in_time_chain_end_to_end(sm_session):
+@pytest.fixture
+def chain_session():
+    """In-memory SQLite with the security-master and the rename-lifecycle tables (neither is created at app startup)."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import Base
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[m.__table__ for m in SECURITY_MASTER_TABLES + SECURITY_LIFECYCLE_TABLES])
+    session = sessionmaker(bind=engine)()
+    yield session
+    session.close()
+    engine.dispose()
+
+
+def test_point_in_time_chain_end_to_end(chain_session):
+    sm_session = chain_session
     discovery = hop_discovery()
     ids = hop_registry(sm_session, discovery)
     hop_resolution(sm_session, ids)
-    fake, provider = hop_raw_bars(sm_session, ids)
+    fake = fx.alpaca_world()
+    provider = fx.raw_provider(fake)
+    hop_rename_reconciliation(sm_session, ids, fake, provider)
+    hop_raw_bars(sm_session, ids, fake, provider)
     hop_corporate_actions(sm_session, ids, fake)
     hop_total_returns(sm_session, ids)
     hop_history_status(sm_session, ids, discovery, provider)
