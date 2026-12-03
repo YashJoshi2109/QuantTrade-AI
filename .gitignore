@@ -49,6 +49,9 @@ logs/
 # Data files (large)
 data/raw/
 data/processed/
+# FreeDataConfig writes its raw downloads and parquet here (SEC lists carry a CUSIP redistribution notice)
+backend/data/raw/
+backend/data/processed/
 *.csv
 *.parquet
 # retrieval eval: local embedding cache (fixtures/ + cases.jsonl are tracked)
