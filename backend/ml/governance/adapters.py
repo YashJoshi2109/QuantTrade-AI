@@ -9,7 +9,7 @@ Pure Python: inputs are plain dicts (JSON documents), not DataFrames.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 
 def _finite(v: Any) -> Optional[float]:
@@ -114,7 +114,120 @@ def universe_from_history_status(status_counts: dict, *, point_in_time: bool, so
     return out
 
 
+def universe_from_snapshots(snapshots: Iterable[Any], *, targets_by_date: Mapping[Any, Iterable[str]],
+                            source: str) -> dict:
+    """The ``universe`` section from security-master universe snapshots
+    (``data.security_master.status.universe_as_of``, one per signal date), read
+    by attribute so this module does not import the offline data package.
+
+    Each snapshot must have ``membership_date``, ``status_as_of``,
+    ``status_counts`` (every history status, zero included) and ``members``
+    (each with ``security_id`` and ``status``). All snapshots must read status
+    on the same ``status_as_of`` date, normally the end of the evaluation.
+
+    A snapshot proves who was in the universe on its ``membership_date``. It
+    does not prove that the evaluation used that universe, so the caller states
+    what the evaluation targeted: ``targets_by_date`` maps each signal date to
+    the security IDs it could hold (the backtest's signals). ``point_in_time``
+    is true only when every signal date has a snapshot for that date and every
+    security targeted on it is a member of that snapshot. Otherwise it is
+    false, a note says why and the survivorship gate fails.
+
+    ``n_securities`` is the number of distinct members over all snapshots;
+    ``n_delisted`` counts those whose status is delisted, acquired/merged or
+    bankrupt on ``status_as_of``.
+
+    Snapshots whose counts do not describe their members, that carry a status
+    this module does not know, that disagree on ``status_as_of`` or on a
+    security's status, or whose statuses are read before a membership date,
+    raise ``ValueError``: that is not evidence."""
+    known = set(ENDED_STATUSES) | set(UNPROVEN_STATUSES) | {"active"}
+    by_date: dict = {}
+    status_of: dict = {}
+    status_dates = set()
+    for snap in snapshots:
+        counts = {str(k): v for k, v in dict(getattr(snap, "status_counts")).items()}
+        if set(counts) - known:
+            raise ValueError(f"unknown history status in a snapshot: {sorted(set(counts) - known)}")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in counts.values()):
+            raise ValueError("snapshot status counts must be non-negative integers")
+        members = {}
+        for m in getattr(snap, "members"):
+            st = getattr(m, "status")
+            members[str(getattr(m, "security_id"))] = str(getattr(st, "value", st))
+        tally = {s: sum(1 for v in members.values() if v == s) for s in counts}
+        if len(members) != len(list(getattr(snap, "members"))) or tally != counts:
+            raise ValueError("snapshot status counts do not describe its members")
+        membership, status_date = getattr(snap, "membership_date"), getattr(snap, "status_as_of")
+        if status_date < membership:
+            raise ValueError(f"snapshot statuses are as of {status_date}, before its membership date {membership}")
+        if membership in by_date:
+            raise ValueError(f"two snapshots for membership date {membership}")
+        for sid, st in members.items():
+            if status_of.setdefault(sid, st) != st:
+                raise ValueError(f"snapshots disagree on the status of {sid}")
+        by_date[membership] = set(members)
+        status_dates.add(status_date)
+    if not by_date:
+        raise ValueError("no universe snapshot was supplied")
+    if len(status_dates) != 1:
+        raise ValueError(f"snapshots read status on different dates: {sorted(str(d) for d in status_dates)}")
+
+    targets = {d: {str(s) for s in ids} for d, ids in dict(targets_by_date).items()}
+    uncovered = sorted(str(d) for d in targets if d not in by_date)
+    outside = sorted({s for d, ids in targets.items() if d in by_date for s in ids - by_date[d]})
+    problems = []
+    if not targets or not any(targets.values()):
+        problems.append("no targeted securities were stated for the universe snapshots")
+    if uncovered:
+        problems.append(f"{len(uncovered)} signal date(s) have no universe snapshot")
+    if outside:
+        problems.append(f"{len(outside)} targeted securities were not universe members on their signal date")
+
+    counts = {s: 0 for s in sorted(known)}
+    for st in status_of.values():
+        counts[st] += 1
+    out = universe_from_history_status(counts, point_in_time=not problems, source=source)
+    out["universe"]["membership_dates"] = sorted(d.isoformat() for d in by_date)
+    out["universe"]["status_as_of"] = next(iter(status_dates)).isoformat()
+    out["universe"]["n_targeted"] = len({s for ids in targets.values() for s in ids})
+    if problems:
+        flags = dict(out.get("data_flags") or {})
+        flags.setdefault("estimated", False)
+        flags["notes"] = sorted(set(flags.get("notes") or []) | set(problems))
+        out["data_flags"] = flags
+    return out
+
+
 # ── research backtest (cost gate input) ──────────────────────────────────────
+
+# What the benchmark gate needs that ``BacktestReport.gate_payload()`` does not
+# carry: the research backtest runs the strategy only. These have to come from a
+# benchmark run over the same sessions and a naive-benchmark test.
+BENCHMARK_INPUTS_NOT_IN_BACKTEST_PAYLOAD = (
+    "benchmark_cumulative_return", "benchmark_sharpe", "benchmark_max_drawdown", "naive_benchmark")
+
+
+def benchmark_strategy_side(payload: dict) -> dict:
+    """The strategy half of the ``benchmark`` section from the research
+    backtest's ``gate_payload()`` (base case, net of costs). The benchmark half
+    (``BENCHMARK_INPUTS_NOT_IN_BACKTEST_PAYLOAD``) is not in the payload and is
+    not invented here, so with this alone the benchmark gate is
+    ``not_evaluated`` and names the first missing input. Combine with a
+    benchmark bundle through ``merge``."""
+    base = payload.get("base") or {}
+    side = _drop_none({
+        "strategy_net_cumulative_return": _finite(base.get("net_total_return")),
+        "strategy_net_sharpe": _finite(base.get("net_sharpe")),
+        "strategy_max_drawdown": _finite(base.get("net_max_drawdown")),
+    })
+    if not side:
+        return {}
+    if bool(payload.get("estimated")) or bool(base.get("estimated")):
+        side["estimated"] = True
+    return {"benchmark": side}
+
+
 
 def from_backtest_gate_payload(payload: dict) -> dict:
     """``cost`` section + estimated-data flags from the research backtest's
