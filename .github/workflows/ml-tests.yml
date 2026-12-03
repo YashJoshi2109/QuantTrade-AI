@@ -9,6 +9,49 @@ on:
       - main
 
 jobs:
+  # The whole backend suite (backend/tests, ~3,800 tests): API, Copilot, market snapshot, email,
+  # risk, alerts, redaction, linked accounts, ML. It needs no secrets and no services: tests use
+  # SQLite and in-memory fakes. Python matches the production image (backend/Dockerfile: 3.11).
+  # TZ=UTC is what the runners have; the second entry runs the same suite under a UTC+offset
+  # zone so a test that depends on the machine's local timezone fails here instead of on a laptop.
+  backend-full-tests:
+    name: Backend full test suite (py${{ matrix.python }}, TZ=${{ matrix.tz }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11'
+            tz: UTC
+          - python: '3.11'
+            tz: Asia/Kolkata
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: ./backend
+        run: |
+          python -m pip install --upgrade pip
+          # CPU-only torch wheel, as in the production image (the default wheel bundles CUDA).
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+          pip install pytest
+
+      - name: Run the full backend test suite
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          TZ: ${{ matrix.tz }}
+        run: python -m pytest tests -q -p no:cacheprovider --durations=15
+
   backend-ml-unit-tests:
     name: Backend ML & RAG tests
     runs-on: ubuntu-latest
@@ -19,7 +62,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'  # production image (backend/Dockerfile)
 
       - name: Install backend dependencies
         working-directory: ./backend
