@@ -596,8 +596,9 @@ def free_model_max_tokens() -> int:
         pass
     if not _warned_free_cap:
         _warned_free_cap = True
-        logger.warning("COPILOT_FREE_MODEL_MAX_TOKENS=%r is not an integer in %d-%d; using %d",
-                       raw[:20], lo, hi, FREE_MODEL_MAX_TOKENS_DEFAULT)
+        # The raw value is not logged: a value pasted into the wrong variable could be a credential.
+        logger.warning("COPILOT_FREE_MODEL_MAX_TOKENS is set (%d characters) but is not an integer in %d-%d; "
+                       "using %d", len(raw), lo, hi, FREE_MODEL_MAX_TOKENS_DEFAULT)
     return FREE_MODEL_MAX_TOKENS_DEFAULT
 
 

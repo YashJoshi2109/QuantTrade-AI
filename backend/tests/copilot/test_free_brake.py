@@ -1,5 +1,6 @@
 """Brake on the cheaper free-user model, and the per-answer telemetry that feeds it."""
 import asyncio
+import contextlib
 import json
 import logging
 
@@ -10,6 +11,19 @@ from app.services.copilot import evalkit, free_brake as fb, plan_routing as pr, 
 from app.services.copilot.engine import CopilotEngine, CopilotRequest, LLMHandle
 
 FREE = "claude-haiku-5-5"
+
+
+@contextlib.contextmanager
+def _trace_capture(caplog):
+    """The trace logger owns its handler and does not propagate (app.logging_setup), so caplog's
+    root handler never sees it. Attach caplog's handler to the trace logger itself."""
+    lg = logging.getLogger("copilot.trace")
+    lg.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger="copilot.trace"):
+            yield
+    finally:
+        lg.removeHandler(caplog.handler)
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +98,7 @@ def test_engine_free_model_answer_is_counted_as_answered(monkeypatch):
 def test_engine_trace_log_line_carries_the_fields_when_on(monkeypatch, caplog):
     case = next(c for c in evalkit.load_golden() if c["id"] == "Q03")
     dec = pr.ChainDecision(_cands("claude-sonnet-5"), pr.PAID, reason="t")
-    with caplog.at_level(logging.INFO, logger="copilot.trace"):
+    with _trace_capture(caplog):
         _run_engine(monkeypatch, {"claude-sonnet-5": evalkit.ScriptedLLM(case["script"])}, dec,
                     user_tier="pro", user_id=2)
     data = json.loads(next(r.getMessage() for r in caplog.records if r.name == "copilot.trace"))
@@ -99,7 +113,7 @@ def test_feature_off_writes_nothing_new(monkeypatch, caplog):
     monkeypatch.setattr(fb, "record", lambda *a, **k: seen.append(1))
     case = next(c for c in evalkit.load_golden() if c["id"] == "Q03")
     dec = pr.ChainDecision(_cands("claude-sonnet-5"), pr.PAID, reason="t")
-    with caplog.at_level(logging.INFO, logger="copilot.trace"):
+    with _trace_capture(caplog):
         _case, eng, out, events = _run_engine(monkeypatch, {"claude-sonnet-5": evalkit.ScriptedLLM(case["script"])},
                                               dec, user_tier="pro", user_id=2)
     data = json.loads(next(r.getMessage() for r in caplog.records if r.name == "copilot.trace"))
