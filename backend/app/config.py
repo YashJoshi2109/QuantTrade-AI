@@ -180,11 +180,9 @@ class Settings(BaseSettings):
     # Comma-separated allowed origins for verify_registration_response / verify_authentication_response
     WEBAUTHN_ORIGINS: str = os.getenv("WEBAUTHN_ORIGINS", "http://localhost:3000,http://localhost:3001")
 
-    # Email — Brevo (https://www.brevo.com) + optional Resend fallback (https://resend.com)
+    # Email — Brevo (https://www.brevo.com), the only transactional provider
     BREVO_API_KEY: Optional[str] = None
     BREVO_FROM_EMAIL: str = "QuantTrade AI <noreply@quanttrade.us>"
-    RESEND_API_KEY: Optional[str] = None
-    RESEND_FROM_EMAIL: Optional[str] = None  # e.g. QuantTrade AI <notify@yourdomain.com>
     
     # Data sources
     DEFAULT_SYMBOLS: str = "AAPL,MSFT,GOOGL,AMZN,TSLA,META,NVDA,JPM,V,JNJ"

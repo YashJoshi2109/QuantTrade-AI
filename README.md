@@ -554,7 +554,7 @@ sequenceDiagram
     participant FE as Frontend
     participant BE as auth.py
     participant DB as PostgreSQL (RDS)
-    participant Email as Brevo/Resend
+    participant Email as Brevo
     participant Google as Google OAuth
 
     alt Email + Password

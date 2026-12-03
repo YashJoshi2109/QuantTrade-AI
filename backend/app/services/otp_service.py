@@ -1,7 +1,7 @@
 """
 OTP (One-Time Password) service for email verification.
 Uses Redis when available, with an in-memory fallback for local dev.
-Email delivery via Brevo with optional Resend fallback / dual send for account deletion.
+Email delivery via Brevo.
 """
 import os
 import secrets
@@ -329,8 +329,8 @@ def verify_delete_account_otp(user_id: int, otp: str) -> bool:
 
 
 def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
-    """Email for account deletion confirmation (Brevo + optional Resend redundancy)."""
-    from app.services.email_service import send_redundant_transactional_email_sync
+    """Email for account deletion confirmation (via Brevo)."""
+    from app.services.email_service import send_email_sync
 
     html = f"""
     <div style="font-family: -apple-system, 'Segoe UI', sans-serif; max-width: 440px; margin: 0 auto; background: #060B12; padding: 40px 20px;">
@@ -358,7 +358,7 @@ def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
         f"Your confirmation code is {otp}. It expires in {DELETE_OTP_EXPIRY_MINUTES} minutes. "
         f"If you did not request this, secure your account."
     )
-    ok, err = send_redundant_transactional_email_sync(
+    ok, err = send_email_sync(
         email,
         "QuantTrade AI - Confirm account deletion",
         html,

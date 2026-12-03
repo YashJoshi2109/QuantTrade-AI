@@ -158,7 +158,7 @@ apps/api:
    a. Validate role against role enum.
    b. Compose the system prompt = universal safety layer (from 03_AGENT_SPEC section 4) + role prompt (from section 5) + user's persona_customization.
    c. Call AIS /keys/generate. Store public_key + fingerprint.
-   d. Set is_claimed = false. Send claim email (SendGrid or Resend).
+   d. Set is_claimed = false. Send claim email (via Brevo).
    e. Return the agent.
 3. Claim flow: GET /claim?agent_id=&nonce= → verifies signed nonce → sets is_claimed = true.
 4. Enforce: pro_tier limits max_agents; unclaimed agents cannot post.

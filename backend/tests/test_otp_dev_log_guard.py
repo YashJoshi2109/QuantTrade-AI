@@ -12,7 +12,6 @@ from app.services import otp_service as osv
 def mail_fails(monkeypatch):
     from app.services import email_service as es
     monkeypatch.setattr(es, "send_email_sync", lambda *a, **k: (False, "provider down"))
-    monkeypatch.setattr(es, "send_redundant_transactional_email_sync", lambda *a, **k: (False, "provider down"))
     monkeypatch.setattr(osv.settings, "DEBUG", True, raising=False)
     monkeypatch.setattr(osv.settings, "EMAIL_DEV_LOG_OTP", True, raising=False)
 

@@ -45,7 +45,6 @@ def session_factory():
 def env(monkeypatch):
     monkeypatch.setattr(settings, "ADMIN_EMAILS", ADMIN)
     monkeypatch.setattr(settings, "BREVO_API_KEY", None)
-    monkeypatch.setattr(settings, "RESEND_API_KEY", None)
     monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
     monkeypatch.setattr(auth_mod, "verify_otp", lambda email, otp: otp == GOOD_OTP)
     monkeypatch.setattr(auth_mod, "WELCOME_PROMO_AVAILABLE", False)

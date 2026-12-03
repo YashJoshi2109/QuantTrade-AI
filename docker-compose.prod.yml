@@ -177,11 +177,9 @@ services:
       - NASA_FIRMS_API_KEY=${NASA_FIRMS_API_KEY:-}
       - USGS_API_KEY=${USGS_API_KEY:-}
       - USGS_API_KEY=${USGS_API_KEY:-}
-      # Email / Auth (Brevo; optional Resend — verify senders in each dashboard)
+      # Email / Auth (Brevo — verify the sender in the Brevo dashboard)
       - BREVO_API_KEY=${BREVO_API_KEY:-}
       - BREVO_FROM_EMAIL=${BREVO_FROM_EMAIL:-QuantTrade AI <noreply@quanttrade.us>}
-      - RESEND_API_KEY=${RESEND_API_KEY:-}
-      - RESEND_FROM_EMAIL=${RESEND_FROM_EMAIL:-}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       # ElevenLabs game audio
