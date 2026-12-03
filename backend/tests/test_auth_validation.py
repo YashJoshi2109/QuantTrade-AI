@@ -38,7 +38,6 @@ def otp_calls():
 @pytest.fixture
 def client(session_factory, monkeypatch, otp_calls):
     monkeypatch.setattr(settings, "BREVO_API_KEY", None)
-    monkeypatch.setattr(settings, "RESEND_API_KEY", None)
     monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
 
     def fake_verify(email, otp):

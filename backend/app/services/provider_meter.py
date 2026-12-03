@@ -47,7 +47,6 @@ HOST_PROVIDERS: Tuple[Tuple[str, str], ...] = (
     ("api.public.com", "public"),
     ("sec.gov", "sec_edgar"),
     ("api.brevo.com", "brevo"),
-    ("api.resend.com", "resend"),
     ("anthropic.com", "anthropic"),
     ("openrouter.ai", "openrouter"),
     ("openai.com", "openai"),
@@ -301,9 +300,9 @@ _PLAN_MARKERS = {
 }
 
 
-# For these a 4xx is a refused call (a rejected key answers HTTP 400 at Resend,
-# a refused send answers 400/422), never "reachable, unknown symbol".
-_STRICT_4XX = frozenset({"brevo", "resend"})
+# For these a 4xx is a refused call (a refused send answers 400/422), never
+# "reachable, unknown symbol".
+_STRICT_4XX = frozenset({"brevo"})
 
 
 def _soft_error(provider: str, body: Optional[bytes]) -> Optional[str]:

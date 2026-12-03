@@ -163,7 +163,7 @@
                 <mxCell id="l6_goauth" value="Google OAuth" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;arcSize=20;" parent="1" vertex="1">
                     <mxGeometry x="975" y="1085" width="130" height="50" as="geometry"/>
                 </mxCell>
-                <mxCell id="l6_brevo" value="Brevo and fallback (Resend)&lt;br&gt;email" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;arcSize=20;" parent="1" vertex="1">
+                <mxCell id="l6_brevo" value="Brevo&lt;br&gt;email" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;arcSize=20;" parent="1" vertex="1">
                     <mxGeometry x="1120" y="1085" width="130" height="50" as="geometry"/>
                 </mxCell>
                 <mxCell id="l6_el" value="ElevenLabs&#xa;TTS" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;arcSize=20;" parent="1" vertex="1">

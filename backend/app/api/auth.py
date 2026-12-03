@@ -350,7 +350,7 @@ def find_user_by_email(db: Session, email: Optional[str]) -> Optional[User]:
 
 def email_verification_configured() -> bool:
     """True when a transactional email provider is configured, so OTP can be required."""
-    return bool(getattr(settings, "BREVO_API_KEY", None) or getattr(settings, "RESEND_API_KEY", None))
+    return bool(getattr(settings, "BREVO_API_KEY", None))
 
 
 def _admin_emails() -> set:
@@ -1331,7 +1331,6 @@ def test_email(req: TestEmailRequest):
     import os
 
     brevo_key_set = bool(getattr(_cfg, "BREVO_API_KEY", None))
-    resend_key_set = bool(getattr(_cfg, "RESEND_API_KEY", None))
     from_email = getattr(_cfg, "BREVO_FROM_EMAIL", "NOT SET")
 
     html = """
@@ -1345,13 +1344,11 @@ def test_email(req: TestEmailRequest):
         "success": ok,
         "error": detail if not ok else None,
         "brevo_key_set": brevo_key_set,
-        "resend_key_set": resend_key_set,
         "from_email": from_email,
         "hint": (
             "Email sent successfully." if ok
             else (
-                "Check BREVO_FROM_EMAIL in Brevo (Senders & IPs) and/or RESEND_FROM_EMAIL in Resend; "
-                "at least one provider must succeed."
+                "Check BREVO_API_KEY and that BREVO_FROM_EMAIL is a verified sender in Brevo (Senders & IPs)."
             )
         ),
     }

@@ -18,50 +18,49 @@ from app.services import email_service as es
     ],
 )
 def test_failure_hint_matches_status(status, needle):
-    assert needle in es._failure_hint("Brevo", status, "BREVO_API_KEY", "BREVO_FROM_EMAIL")
+    assert needle in es._failure_hint(status)
 
 
 def test_auth_failure_hint_does_not_blame_sender():
-    hint = es._failure_hint("Brevo", 401, "BREVO_API_KEY", "BREVO_FROM_EMAIL")
+    hint = es._failure_hint(401)
     assert "BREVO_API_KEY" in hint and "BREVO_FROM_EMAIL" not in hint
 
 
 @pytest.fixture(autouse=True)
 def _reset_cache():
-    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
+    es._key_check_cache.update(at=0.0, result=None, detail="")
     yield
-    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
+    es._key_check_cache.update(at=0.0, result=None, detail="")
 
 
-def _keys(monkeypatch, brevo, resend):
+def _key(monkeypatch, brevo):
     monkeypatch.setattr(es.settings, "BREVO_API_KEY", brevo, raising=False)
-    monkeypatch.setattr(es.settings, "RESEND_API_KEY", resend, raising=False)
 
 
 def test_status_not_configured(monkeypatch):
-    _keys(monkeypatch, None, None)
+    _key(monkeypatch, None)
     assert es.email_provider_status() == "not_configured"
 
 
-def test_status_ok_when_any_provider_valid(monkeypatch):
-    _keys(monkeypatch, "b", "r")
-    monkeypatch.setattr(es, "_check_key", lambda name, key: ("ok" if name == "resend" else "rejected", "HTTP 401"))
+def test_status_ok_when_key_accepted(monkeypatch):
+    _key(monkeypatch, "b")
+    monkeypatch.setattr(es, "_check_key", lambda key: ("ok", "HTTP 200"))
     assert es.email_provider_status() == "ok"
 
 
-def test_status_degraded_when_all_rejected(monkeypatch):
-    _keys(monkeypatch, "b", "r")
-    monkeypatch.setattr(es, "_check_key", lambda name, key: ("rejected", "HTTP 401 unauthorized"))
+def test_status_degraded_when_key_rejected(monkeypatch):
+    _key(monkeypatch, "b")
+    monkeypatch.setattr(es, "_check_key", lambda key: ("degraded", "HTTP 401 unauthorized"))
     assert es.email_provider_status() == "degraded"
 
 
 def test_status_is_cached(monkeypatch):
-    _keys(monkeypatch, "b", None)
+    _key(monkeypatch, "b")
     calls = []
-    monkeypatch.setattr(es, "_check_key", lambda name, key: calls.append(name) or ("ok", "HTTP 200"))
+    monkeypatch.setattr(es, "_check_key", lambda key: calls.append(key) or ("ok", "HTTP 200"))
     es.email_provider_status()
     es.email_provider_status()
-    assert calls == ["brevo"]
+    assert calls == ["b"]
 
 
 def test_shadowed_secret_is_warned_by_name_only(monkeypatch, caplog):

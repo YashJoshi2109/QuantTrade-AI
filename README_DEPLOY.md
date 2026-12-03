@@ -107,6 +107,17 @@ Go to **Repository Settings → Secrets and variables → Actions** and add:
 | `EC2_USER` | SSH username | `ubuntu` |
 | `EC2_SSH_KEY` | Private SSH key content | (full key file content) |
 
+### Email provider
+
+Brevo is the single transactional email provider (sign-up and delete-account codes, password reset, login alerts, price alerts, billing notices). There is no fallback provider by design: when Brevo fails, the send returns a failure to the caller and the user sees an error. Nothing reads `RESEND_API_KEY`; a leftover value in the environment is ignored.
+
+When the Brevo key is rejected (revoked, wrong, or the server IP is not allowed in Brevo):
+
+- `/health` reports `checks.email: "degraded"`, the status page shows the Email row as down with the HTTP status and Brevo code (for example `HTTP 401 unauthorized`), and the deploy workflow prints a warning. Sign-up codes and password resets stop working.
+- Brevo's own message, which can name the server IP, is only in the backend log (search "Email key check").
+- Fix: create or re-enable the key in Brevo, update the `BREVO_API_KEY` GitHub Actions secret (it overrides AWS Secrets Manager) and redeploy. If the log names an unrecognised IP, add the server IP under Brevo "Authorised IPs".
+- A timeout or 5xx from Brevo shows as `degraded`/"could not be reached" and is re-checked every minute; the key is not blamed.
+
 ### EC2 Initial Setup (One-Time)
 
 SSH into your EC2 instance:
