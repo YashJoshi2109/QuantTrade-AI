@@ -229,6 +229,8 @@ ALLOW = {
     ("main.py", "_db_logger.exception('Unhandled error %s %s: %s', request.method, request.url.path, type(exc).__name__)"):
         "request path only, exception class only",
     ("services/agentic/bedrock_client.py", "logger.info('Embedder pinned: %s', spec.key)"): "model identifier",
+    ("services/agentic/bedrock_client.py", "logger.warning('COPILOT_FREE_MODEL_MAX_TOKENS is set (%d characters) but is not an integer in %d-%d; using %d', len(raw), lo, hi, FREE_MODEL_MAX_TOKENS_DEFAULT)"):
+        "a token-count setting; logs the value's length and the allowed range, never the value",
     ("services/copilot/filings_rag/edgar.py", "logger.warning('edgar cache write failed for %s: %s', key, e)"): "cache key of a public filing",
     ("services/copilot/retrieval.py", "logger.error('dropping %s: embed_model %s != pinned %s', h.id, p.get('embed_model'), spec.key)"):
         "model identifier",

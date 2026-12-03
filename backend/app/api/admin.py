@@ -340,6 +340,32 @@ def ai_observability(range: RangeKey = "7d", db: Session = Depends(get_db)):
             "telemetry": svc.copilot_telemetry_block(db, w)}
 
 
+@router.get("/ai/plan-routing")
+def ai_plan_routing(db: Session = Depends(get_db)):
+    """Free-model rollout: answers, post-check pass rate, median latency, fallbacks and cost per plan bucket and model (24 h) + brake state."""
+    return svc.copilot_plan_routing_block(db)
+
+
+@router.post("/ai/plan-routing/reset-brake")
+def reset_free_model_brake(body: ReasonBody, request: Request, admin: User = Depends(require_admin_console),
+                           db: Session = Depends(get_db)):
+    """Operator re-enable of the free-user model brake (clears the trip count, a cool-off or a permanent hold).
+    The free-model settings themselves are unchanged; audited."""
+    from app.services.copilot import free_brake
+    before = free_brake.state()
+    info = {"trips_before": before.get("trips"), "permanent_before": before.get("permanent"),
+            "reason_before": before.get("reason")}
+    try:
+        after = free_brake.operator_reset()
+    except free_brake.BrakeStoreError as exc:
+        audit(db, admin, request, "ai.free_brake_reset_failed", "free_model_brake", None, body.reason,
+              {**info, "error": str(exc)[:200]})
+        raise HTTPException(status_code=503, detail="Could not reset the brake: its shared store (Redis) is not "
+                                                    "available right now, so nothing was changed. Try again shortly.")
+    audit(db, admin, request, free_brake.RESET_ACTION, "free_model_brake", None, body.reason, info)
+    return {"brake": after}
+
+
 @router.get("/ai/briefs")
 def ai_stock_briefs(db: Session = Depends(get_db)):
     """Nightly AI stock brief job: config, recent batch runs, cost, reject reasons."""

@@ -66,6 +66,8 @@ scripts/*
 !scripts/seed_community_bots.py
 # copilot SEC index rebuild (run inside the news-worker / backend container)
 !scripts/reindex_copilot_filings.py
+# copilot model comparison (free-user model decision); run by hand inside the backend container
+!scripts/eval_copilot_models.py
 
 # Git
 .git/

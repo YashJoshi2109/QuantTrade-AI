@@ -534,7 +534,8 @@ def tier_candidates(tier: Optional[str], user_tier: Optional[str] = None, is_eva
 _LABELS: Sequence[Tuple[str, str]] = (
     ("opus-5-5", "Claude Opus 5.5"), ("opus-5", "Claude Opus 5"), ("opus", "Claude Opus"),
     ("sonnet-5-5", "Claude Sonnet 5.5"), ("sonnet-5", "Claude Sonnet 5"), ("sonnet-4-6", "Claude Sonnet 4.6"),
-    ("sonnet", "Claude Sonnet"), ("haiku-4-5", "Claude Haiku 4.5"), ("haiku", "Claude Haiku"),
+    ("sonnet", "Claude Sonnet"), ("haiku-5-5", "Claude Haiku 5.5"), ("haiku-4-5", "Claude Haiku 4.5"),
+    ("haiku", "Claude Haiku"),
     ("gpt-4o-mini", "GPT-4o mini"), ("gpt-4o", "GPT-4o"), ("nova", "Amazon Nova"),
 )
 

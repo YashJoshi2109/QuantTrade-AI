@@ -133,7 +133,7 @@ def effective_rerank_mode() -> str:
     ctx = current_context()
     if ctx is None:
         return "off"
-    if ctx.is_eval or (ctx.tier or "free").lower() in rerank_tiers():
+    if ctx.is_eval or ("free" if ctx.tier == "unknown" else (ctx.tier or "free")).lower() in rerank_tiers():
         return mode
     return "off"
 

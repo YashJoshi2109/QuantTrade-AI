@@ -13,7 +13,10 @@ FastAPI side of the AI usage guard.
 """
 from __future__ import annotations
 
+import logging
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -28,6 +31,7 @@ from app.models.user import User
 from app.services import ai_guard
 from app.services.ai_guard import GuardContext
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ai-usage"])
 
 
@@ -40,12 +44,41 @@ def client_ip(request: Request) -> str:
     )
 
 
+_WARN_EVERY_S = 60.0
+_warned: dict = {}            # exception class name -> [last logged monotonic time, suppressed since]
+_warn_lock = threading.Lock()
+
+
+def _warn_limited(what: str, exc: BaseException) -> None:
+    """At most one WARNING a minute per exception class (a database outage would otherwise log once per request),
+    with the number of lines suppressed since the last one."""
+    name = type(exc).__name__
+    now = time.monotonic()
+    with _warn_lock:
+        last, suppressed = _warned.get(name, [None, 0])
+        if last is not None and now - last < _WARN_EVERY_S:
+            _warned[name] = [last, suppressed + 1]
+            return
+        _warned[name] = [now, 0]
+    logger.warning("resolve_tier: %s lookup failed (%s); plan unknown%s", what, name,
+                   f" ({suppressed} similar lines suppressed in the last minute)" if suppressed else "")
+
+
 def resolve_tier(db: Session, user: User) -> str:
-    """admin (ADMIN_EMAILS + verified) > admin plan override > Stripe entitlement."""
+    """admin (ADMIN_EMAILS + verified) > admin plan override > Stripe entitlement.
+
+    "unknown" = a lookup failed, so the plan could not be determined.  Every consumer treats it exactly as
+    "free" (quotas, daily limits, deep tier, rerank: ai_guard.effective_tier) so a billing blip never grants
+    paid limits, EXCEPT plan-aware model routing, which keeps today's chain for it so a paying user is never
+    sent to the cheaper free-user model by mistake."""
     if is_admin_user(user):
         return "admin"
     from app.services.account_controls import PLAN_OVERRIDES, get_controls
-    c = get_controls(db, user.id)
+    try:
+        c = get_controls(db, user.id)
+    except Exception as exc:  # noqa: BLE001
+        _warn_limited("account controls", exc)
+        return ai_guard.UNKNOWN_TIER
     if c is not None and c.plan_override in PLAN_OVERRIDES:
         return c.plan_override
     try:
@@ -53,8 +86,9 @@ def resolve_tier(db: Session, user: User) -> str:
 
         if is_premium(db, user.id):
             return "pro"
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _warn_limited("billing", exc)
+        return ai_guard.UNKNOWN_TIER
     return "free"
 
 

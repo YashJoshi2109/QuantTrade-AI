@@ -166,6 +166,11 @@ def _create_db_tables():
         except Exception as e:
             print(f"⚠️ price_alerts column migration failed (run scripts/add_price_alert_event_key_column.py): {e}")
         try:
+            from app.models.copilot_route_event import ensure_copilot_route_event_columns
+            ensure_copilot_route_event_columns(engine)
+        except Exception as e:
+            print(f"⚠️ copilot_route_events column migration failed: {e}")
+        try:
             from app.models.symbol import ensure_symbol_lifecycle_columns
             ensure_symbol_lifecycle_columns(engine)
         except Exception as e:

@@ -306,13 +306,13 @@ function RiskCard({ data }: { data: StockAnalysisData }) {
       {enhanced && (
         <div className="grid grid-cols-2 gap-x-4 gap-y-2">
           {[
-            { label: 'Sharpe Ratio', value: enhanced.sharpe_ratio?.toFixed(2) },
-            { label: 'VaR (95%)', value: `${enhanced.var_95?.toFixed(2)}%` },
-            { label: 'Ann. Volatility', value: `${enhanced.annualized_volatility?.toFixed(1)}%` },
-            { label: 'Max Drawdown', value: `${enhanced.max_drawdown_pct?.toFixed(1)}%` },
-            { label: 'Beta', value: enhanced.beta?.toFixed(2) },
+            { label: 'Sharpe Ratio', value: enhanced.sharpe_ratio != null ? enhanced.sharpe_ratio.toFixed(2) : 'N/A', note: enhanced.sharpe_unavailable_reason },
+            { label: 'VaR (95%)', value: enhanced.var_95 != null ? `${enhanced.var_95.toFixed(2)}%` : 'N/A' },
+            { label: 'Ann. Volatility', value: enhanced.annualized_volatility != null ? `${enhanced.annualized_volatility.toFixed(1)}%` : 'N/A' },
+            { label: 'Max Drawdown', value: enhanced.max_drawdown_pct != null ? `${enhanced.max_drawdown_pct.toFixed(1)}%` : 'N/A' },
+            { label: 'Beta', value: enhanced.beta != null ? enhanced.beta.toFixed(2) : 'N/A', note: enhanced.beta_unavailable_reason },
           ].map((m) => (
-            <div key={m.label}>
+            <div key={m.label} title={'note' in m && m.note ? String(m.note) : undefined}>
               <div className="text-[10px] text-fg-muted">{m.label}</div>
               <div className="text-xs text-fg-primary font-mono">{m.value}</div>
             </div>
