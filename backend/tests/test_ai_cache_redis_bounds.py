@@ -5,6 +5,7 @@ import json
 import math
 import pathlib
 import random
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -38,6 +39,7 @@ class FakeRedis:
         self.kv, self.ttls, self.cmds = {}, {}, []
         self.fail = False
         self.fail_n = 0
+        self.fail_eval = False
 
     def _chk(self):
         if self.fail:
@@ -91,6 +93,8 @@ class FakeRedis:
     def eval(self, script, numkeys, bkey, ckey, size, budget, ttl, value, day_ttl):
         """Python mirror of ai_guard._LUA_CACHE_PUT (atomic by construction)."""
         self._chk()
+        if self.fail_eval:
+            raise RuntimeError("unknown command EVAL")
         assert script == ai_guard._LUA_CACHE_PUT and numkeys == 2
         self._w("eval")
         used = int(self.kv.get(bkey, 0))
@@ -120,6 +124,8 @@ def redis_fake(monkeypatch):
     monkeypatch.setattr(ai_guard, "_redis_client", lambda: r)
     ai_guard._mem_cache.clear()
     ai_guard._warn_at.clear()
+    ai_guard._rewarm_skip.clear()
+    ai_guard._last_sweep = time.time()      # sweep is exercised explicitly
     for k in ai_guard._cache_stats:
         ai_guard._cache_stats[k] = 0
     for n in ("AI_CACHE_REDIS_MAX_TTL_S", "AI_CACHE_REDIS_MAX_VALUE_BYTES", "AI_CACHE_REDIS_DAILY_BYTES"):
@@ -263,6 +269,14 @@ def test_budget_is_charged_in_bytes_not_characters(redis_fake, monkeypatch):
     assert ai_guard.cache_get("u") == v
 
 
+def test_charge_and_threshold_use_bytes_for_multibyte_values(redis_fake, monkeypatch):
+    monkeypatch.setattr(ai_guard, "cache_encode", lambda v: v)                 # keep the multibyte value plain
+    v = "\u4e2d" * 1000                                                         # 1000 chars, 3000 bytes
+    ai_guard.cache_set("mb", v, 3600)
+    assert redis_fake.write_cmds() == ["eval"]                                 # >= 2048 bytes: went through the budget
+    assert redis_fake.kv[ai_guard._k("cachebytes", ai_guard._day())] == 3000
+
+
 def test_refused_write_removes_the_older_value(redis_fake, monkeypatch):
     first, second = _noise_big(1), _noise_big(2)
     sz = len(ai_guard.cache_encode(first).encode("utf-8"))
@@ -380,18 +394,21 @@ def test_db_rewarm_counts_only_written_rewarms(redis_fake, pg, monkeypatch):
     assert ai_guard.cache_stats()["db_rewarm"] == 1
 
 
-def test_large_blob_like_tts_lives_in_postgres(redis_fake, pg):
+def test_large_blob_like_tts_is_process_cached_only_and_never_touches_postgres(redis_fake, monkeypatch):
     import base64
+    from app.db import database
+    calls = []
+    monkeypatch.setattr(database, "SessionLocal", lambda: calls.append(1))
     random.seed(9)
     audio = base64.b64encode(bytes(random.getrandbits(8) for _ in range(225_000))).decode()    # ~300 KB text
     assert len(audio) > 290_000
-    ai_guard.cache_set("tts:abc", audio, 7 * 86400, persistent=True)
-    assert _rkey("tts:abc") not in redis_fake.kv                               # Redis refused as designed
-    ai_guard._mem_cache.clear()
-    assert ai_guard.cache_get("tts:abc", persistent=True) == audio
+    ai_guard.cache_set("tts:abc", audio, 7 * 86400)
+    assert _rkey("tts:abc") not in redis_fake.kv                               # Redis refused as oversize
+    assert ai_guard.cache_get("tts:abc") == audio                              # in-process copy
+    assert calls == []
 
 
-def test_tts_synthesize_uses_persistent_cache(monkeypatch):
+def test_tts_synthesize_is_not_persistent(monkeypatch):
     from app.services import tts_service
     seen = {}
     monkeypatch.setattr(tts_service, "_api_key", lambda: "k")
@@ -414,7 +431,7 @@ def test_tts_synthesize_uses_persistent_cache(monkeypatch):
     monkeypatch.setattr(ai_guard, "reserve", lambda *a, **kw: Res())
     monkeypatch.setattr(tts_service.httpx, "Client", Client)
     assert tts_service.synthesize("hello", "voice1") == b"mp3"
-    assert seen == {"get": True, "set": True}
+    assert seen == {"get": False, "set": False}
 
 
 # -- document vs query embeddings ---------------------------------------------------
@@ -447,6 +464,11 @@ def test_document_embeddings_are_not_cached_but_query_embeddings_are(redis_fake,
     assert emb.n == 5
     ttls = [t for k, t in redis_fake.ttls.items() if k.startswith(ai_guard._k("cache", ""))]
     assert ttls == [86400]
+    passed = []
+    real_set = ai_guard.cache_set
+    monkeypatch.setattr(ai_guard, "cache_set", lambda k, v, ttl, **kw: (passed.append(ttl), real_set(k, v, ttl, **kw)))
+    bc.embed_query("another question")
+    assert passed == [86400]                                                   # the constant the caller passes, not the Redis cap
 
 
 # -- status probe -------------------------------------------------------------
@@ -467,8 +489,10 @@ class InfoRedis:
         return self.cb
 
 
-def _probe(r):
+def _probe(r, fresh=True):
     from app.services import system_probes as sp
+    if fresh:
+        sp._REDIS_LAST["at"] = 0.0                                             # extras are cached for 30 s
     return asyncio.run(sp.probe_redis(sp.ProbeContext(redis=r)))
 
 
@@ -595,13 +619,13 @@ def test_script_retries_then_continues_and_gives_up_cleanly():
     out, sleeps = [], []
     r.fail_n = 2                                                               # two blips, third attempt works
     st = _script().trim(r, prefix=ai_guard._PREFIX, apply=True, sleep=sleeps.append, out=out.append)
-    assert st["errors"] == 2 and st["expired"] == 3 and sleeps
+    assert st["errors"] == 0 and st["retries"] == 2 and st["expired"] == 3 and sleeps    # recovered blips are not errors
     r2 = FakeRedis()
     _seed(r2)
     r2.fail = True
     out2 = []
     st2 = _script().trim(r2, prefix=ai_guard._PREFIX, apply=True, sleep=lambda s: None, out=out2.append)
-    assert st2["errors"] == 3 and st2["expired"] == 0
+    assert st2["errors"] == 1 and st2["expired"] == 0                           # one unrecovered batch
     assert any("summary" in line for line in out2)                             # summary printed in finally
 
 
@@ -626,3 +650,269 @@ def test_script_main_dry_run_and_apply(capsys):
     assert m.main(["--apply", "--pause", "0", "--delete-over", "16384"], client_factory=lambda: r) == 0
     assert f"{ai_guard._PREFIX}:cache:big" not in r.kv
     assert "APPLY" in capsys.readouterr().out
+
+
+# == round 3 =====================================================================
+
+# -- bounded in-process cache ---------------------------------------------------
+
+def test_mem_cache_byte_cap_evicts_oldest_by_utf8_bytes(monkeypatch):
+    monkeypatch.setenv("AI_MEM_CACHE_MAX_BYTES", "10000")
+    ai_guard._mem_cache.clear()
+    for i in range(5):
+        ai_guard._mem_put(f"k{i}", "x" * 3000, 60)
+    assert list(ai_guard._mem_cache) == ["k2", "k3", "k4"]
+    assert ai_guard._mem_bytes == 9000
+    ai_guard._mem_cache.clear()
+    ai_guard._mem_put("u1", "\u00e9" * 2000, 60)                                # 4000 bytes
+    ai_guard._mem_put("u2", "\u00e9" * 2000, 60)
+    ai_guard._mem_put("u3", "\u00e9" * 2000, 60)                                # 12000 > cap: u1 goes
+    assert list(ai_guard._mem_cache) == ["u2", "u3"]
+
+
+def test_mem_cache_refuses_single_value_over_limit_and_drops_stale_entry(monkeypatch):
+    monkeypatch.setenv("AI_MEM_CACHE_MAX_VALUE_BYTES", "5000")
+    ai_guard._mem_cache.clear()
+    ai_guard._mem_put("k", "small", 60)
+    ai_guard._mem_put("k", "y" * 6000, 60)
+    assert "k" not in ai_guard._mem_cache and ai_guard._mem_bytes == 0
+    ai_guard._mem_put("big", "y" * 6000, 60)
+    assert "big" not in ai_guard._mem_cache
+
+
+def test_mem_cache_count_cap_still_holds_and_replace_does_not_leak_bytes(monkeypatch):
+    monkeypatch.setattr(ai_guard, "_MEM_MAX", 3)
+    ai_guard._mem_cache.clear()
+    for i in range(5):
+        ai_guard._mem_put(f"k{i}", "v" * 10, 60)
+    assert list(ai_guard._mem_cache) == ["k2", "k3", "k4"] and ai_guard._mem_bytes == 30
+    ai_guard._mem_put("k4", "v" * 25, 60)
+    assert ai_guard._mem_bytes == 10 + 10 + 25
+
+
+# -- do not pay to encode what will be refused -----------------------------------
+
+def _boom(*a, **k):
+    raise AssertionError("encoder must not run")
+
+
+def test_hopeless_value_is_refused_without_encoding_and_unlinks(redis_fake, monkeypatch):
+    monkeypatch.setenv("AI_CACHE_REDIS_MAX_VALUE_BYTES", "4096")              # raw refusal bound = 4 x 4096
+    redis_fake.setex(_rkey("h"), 60, "old")
+    monkeypatch.setattr(ai_guard, "cache_encode", _boom)
+    ai_guard.cache_set("h", "a" * 20000, 60)
+    assert _rkey("h") not in redis_fake.kv
+    assert ai_guard.cache_stats()["oversize_refused"] == 1
+
+
+def test_rewarm_of_hopeless_value_skips_encoding_and_redis_commands(redis_fake, pg, monkeypatch):
+    monkeypatch.setenv("AI_CACHE_REDIS_MAX_VALUE_BYTES", "4096")
+    ai_guard.cache_set("h", "a" * 20000, 3600, persistent=True)
+    redis_fake.cmds.clear()
+    ai_guard._mem_cache.clear()
+    monkeypatch.setattr(ai_guard, "cache_encode", _boom)
+    assert ai_guard.cache_get("h", persistent=True) == "a" * 20000
+    assert redis_fake.write_cmds() == []
+
+
+def test_rewarm_refusal_after_encoding_is_remembered_in_process(redis_fake, pg, monkeypatch):
+    monkeypatch.setenv("AI_CACHE_REDIS_MAX_VALUE_BYTES", "4096")
+    big = _noise(6000, 21)                                                     # not hopeless raw, too big once encoded
+    ai_guard.cache_set("r", big, 3600, persistent=True)
+    redis_fake.cmds.clear()
+    ai_guard._mem_cache.clear()
+    assert ai_guard.cache_get("r", persistent=True) == big
+    assert "r" in ai_guard._rewarm_skip and redis_fake.write_cmds() == []      # refused, remembered; no UNLINK on a read
+    ai_guard._mem_cache.clear()
+    monkeypatch.setattr(ai_guard, "cache_encode", _boom)                       # second read must not even encode
+    assert ai_guard.cache_get("r", persistent=True) == big
+    assert redis_fake.write_cmds() == []
+
+
+def test_rewarm_skipped_when_under_60s_left(redis_fake, pg):
+    _insert_row(pg, "soon", _doc(), datetime.now(timezone.utc) + timedelta(seconds=30))
+    assert ai_guard.cache_get("soon", persistent=True) == _doc()
+    assert _rkey("soon") not in redis_fake.kv and ai_guard.cache_stats()["db_rewarm"] == 0
+    _insert_row(pg, "later", _doc(), datetime.now(timezone.utc) + timedelta(seconds=300))
+    ai_guard.cache_get("later", persistent=True)
+    assert _rkey("later") in redis_fake.kv
+
+
+def test_eval_failure_warns_once_without_key_or_value(redis_fake, caplog):
+    import logging
+    redis_fake.fail_eval = True
+    val = _noise(3000, 31)
+    with caplog.at_level(logging.WARNING, logger=ai_guard.logger.name):
+        for _ in range(3):
+            ai_guard.cache_set("secretkeyname", val, 60)                       # must not raise
+    msgs = [r.getMessage() for r in caplog.records if "EVAL" in r.getMessage()]
+    assert len(msgs) == 1 and "secretkeyname" not in msgs[0] and val[:30] not in msgs[0]
+    assert ai_guard.cache_stats()["redis_errors"] == 3
+
+
+# -- expired row sweep ----------------------------------------------------------
+
+def _row_keys(pg):
+    from app.models.ai_usage import AIResultCache
+    with pg() as db:
+        return sorted(r.key for r in db.query(AIResultCache).all())
+
+
+def test_sweep_deletes_expired_keeps_live_and_null(redis_fake, pg):
+    now = datetime.now(timezone.utc)
+    _insert_row(pg, "dead1", "v", now - timedelta(days=2))
+    _insert_row(pg, "dead2", "v", (now - timedelta(hours=1)).replace(tzinfo=None))
+    _insert_row(pg, "live", "v", now + timedelta(days=2))
+    _insert_row(pg, "forever", "v", None)
+    ai_guard._last_sweep = 0.0
+    ai_guard.cache_set("new", "v", 60, persistent=True)
+    assert _row_keys(pg) == ["forever", "live", "new"]
+
+
+def test_sweep_runs_at_most_once_per_interval_and_is_bounded(redis_fake, pg, monkeypatch):
+    now = datetime.now(timezone.utc)
+    ai_guard._last_sweep = 0.0
+    ai_guard.cache_set("a", "v", 60, persistent=True)
+    _insert_row(pg, "dead", "v", now - timedelta(days=1))
+    ai_guard.cache_set("b", "v", 60, persistent=True)                          # same hour: no sweep
+    assert "dead" in _row_keys(pg)
+    ai_guard._last_sweep = time.time() - 3601
+    monkeypatch.setattr(ai_guard, "_SWEEP_BATCH", 2)
+    for i in range(5):
+        _insert_row(pg, f"d{i}", "v", now - timedelta(days=1))
+    ai_guard.cache_set("c", "v", 60, persistent=True)
+    left = [k for k in _row_keys(pg) if k == "dead" or k.startswith("d")]
+    assert len(left) == 6 - 2                                                  # one bounded statement: at most 2 rows
+
+
+def test_sweep_errors_are_swallowed_and_counted(redis_fake, pg, monkeypatch):
+    from sqlalchemy.orm import Session
+    ai_guard._last_sweep = 0.0
+    real = Session.execute
+    monkeypatch.setattr(Session, "execute", lambda self, stmt, *a, **k: (_ for _ in ()).throw(RuntimeError("db")) if "DELETE" in str(stmt) else real(self, stmt, *a, **k))
+    ai_guard.cache_set("a", "v", 60, persistent=True)                          # must not raise
+    assert ai_guard.cache_stats()["sweep_errors"] == 1
+
+
+# -- status probe: PING decides, extras are time-boxed and cached ------------------------
+
+class SlowInfo(InfoRedis):
+    def __init__(self, delay):
+        super().__init__(10 * MB, 384 * MB, 0)
+        self.delay, self.info_calls = delay, 0
+
+    async def info(self, section):
+        self.info_calls += 1
+        await asyncio.sleep(self.delay)
+        return await super().info(section)
+
+
+def test_slow_info_does_not_change_the_ping_verdict(monkeypatch):
+    monkeypatch.setenv("REDIS_EXTRAS_TIMEOUT_S", "0.05")
+    res = _probe(SlowInfo(5))
+    assert res.status == "ok" and "PING in" in res.detail and "memory stats unavailable" in res.detail
+
+
+def test_extras_collected_at_most_every_30s():
+    r = SlowInfo(0)
+    first = _probe(r)
+    n = r.info_calls
+    again = _probe(r, fresh=False)
+    assert r.info_calls == n and again.detail.split(" · ", 1)[1] == first.detail.split(" · ", 1)[1]
+    from app.services import system_probes as sp
+    sp._REDIS_LAST["at"] -= 31
+    _probe(r, fresh=False)
+    assert r.info_calls > n
+
+
+def test_failed_extras_are_not_retried_every_probe(monkeypatch):
+    monkeypatch.setenv("REDIS_EXTRAS_TIMEOUT_S", "0.05")
+    r = SlowInfo(5)
+    _probe(r)
+    n = r.info_calls
+    res = _probe(r, fresh=False)
+    assert r.info_calls == n and "memory stats unavailable" in res.detail
+
+
+# -- trim script guards -------------------------------------------------------------
+
+def test_script_delete_over_below_1024_is_rejected():
+    m = _script()
+    with pytest.raises(SystemExit) as e:
+        m.main(["--apply", "--delete-over", "1023"], client_factory=lambda: FakeRedis())
+    assert e.value.code == 2
+    r = FakeRedis()
+    assert m.main(["--delete-over", "1024", "--pause", "0"], client_factory=lambda: r) == 0
+
+
+def test_script_delete_over_boundary_is_strictly_greater():
+    r = FakeRedis()
+    p = ai_guard._PREFIX
+    r.setex(f"{p}:cache:eq", 100, "a" * 1024)
+    r.setex(f"{p}:cache:gt", 100, "a" * 1025)
+    st = _script().trim(r, prefix=p, apply=True, delete_over=1024, sleep=lambda s: None, out=lambda s: None)
+    assert f"{p}:cache:eq" in r.kv and f"{p}:cache:gt" not in r.kv and st["deleted"] == 1 and st["bytes_freed"] == 1025
+
+
+def test_script_skips_vanished_keys():
+    r = FakeRedis()
+    p = ai_guard._PREFIX
+    r.kv[f"{p}:cache:gone"] = "x"
+    orig = r.ttl
+    r.ttl = lambda k: -2 if k.endswith("gone") else orig(k)                    # expired between SCAN and TTL
+    st = _script().trim(r, prefix=p, apply=True, delete_over=2000, sleep=lambda s: None, out=lambda s: None)
+    assert st["expired"] == 0 and st["deleted"] == 0 and r.write_cmds() == [] and st["bytes_before"] == 0
+
+
+@pytest.mark.parametrize("bad", ["a*b", "a b", "a[1]", "", "a\nb", "a?"])
+def test_script_rejects_unsafe_prefix_before_scanning(bad):
+    r = FakeRedis()
+    scanned = []
+    r.scan_iter = lambda **kw: scanned.append(1) or iter([])
+    with pytest.raises(ValueError):
+        _script().trim(r, prefix=bad, apply=False, sleep=lambda s: None, out=lambda s: None)
+    assert scanned == []
+
+
+def test_script_main_exits_nonzero_on_bad_prefix(monkeypatch, capsys):
+    monkeypatch.setattr(ai_guard, "_PREFIX", "bad*prefix")
+    r = FakeRedis()
+    assert _script().main(["--pause", "0"], client_factory=lambda: r) == 1
+    assert "prefix" in capsys.readouterr().out.lower()
+
+
+def test_script_dedupes_keys_within_a_batch():
+    r = FakeRedis()
+    p = ai_guard._PREFIX
+    r.setex(f"{p}:cache:dup", 100, "a" * 2000)
+    r.scan_iter = lambda **kw: iter([f"{p}:cache:dup"] * 3)
+    st = _script().trim(r, prefix=p, apply=True, delete_over=1024, sleep=lambda s: None, out=lambda s: None)
+    assert st["scanned"] == 1 and st["deleted"] == 1 and st["bytes_freed"] == 2000
+
+
+def test_script_one_bad_key_falls_back_to_per_key_and_continues(capsys):
+    from redis.exceptions import ResponseError
+    r = FakeRedis()
+    p = ai_guard._PREFIX
+    for k in ("a", "bad", "c"):
+        r.setex(f"{p}:cache:{k}", 30 * 86400, "v")
+    orig = r.strlen
+
+    def strlen(k):
+        if k.endswith("bad"):
+            raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+        return orig(k)
+    r.strlen = strlen
+    out = []
+    st = _script().trim(r, prefix=p, apply=True, sleep=lambda s: None, out=out.append)
+    assert st["errors"] == 1 and st["expired"] == 2 and st["scanned"] == 3
+    assert r.ttls[f"{p}:cache:a"] == 86400 and r.ttls[f"{p}:cache:c"] == 86400 and r.ttls[f"{p}:cache:bad"] == 30 * 86400
+    assert not any("bad" in line for line in out)                              # key names are not printed
+    assert _script().main(["--pause", "0"], client_factory=lambda: r) == 1     # unrecovered error: non-zero
+
+
+def test_script_exit_code_zero_when_every_error_was_recovered():
+    r = FakeRedis()
+    _seed(r)
+    r.fail_n = 1
+    assert _script().main(["--apply", "--pause", "0"], client_factory=lambda: r) == 0

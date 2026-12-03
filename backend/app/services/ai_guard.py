@@ -1296,7 +1296,7 @@ class StreamMeter:
 
 # ─── Deterministic-result cache (memory → Redis → DB) ───────────────────────
 
-_mem_cache: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
+_mem_cache: "OrderedDict[str, Tuple[float, str, int]]" = OrderedDict()
 _mem_lock = threading.Lock()
 _MEM_MAX = 2000
 
@@ -1331,8 +1331,14 @@ def _cache_redis_daily_budget() -> int:
 
 
 _cache_stats: Dict[str, int] = {"oversize_refused": 0, "budget_refused": 0, "redis_errors": 0,
-                                "writes": 0, "bytes_written": 0, "db_rewarm": 0}
+                                "writes": 0, "bytes_written": 0, "db_rewarm": 0, "sweep_deleted": 0,
+                                "sweep_errors": 0}
 _warn_at: Dict[str, float] = {}
+# Raw values above this many times the Redis value limit are refused without compressing: zlib on the large
+# values we see (base64 audio, float vectors) saves well under 4x, so they would be refused after encoding too.
+_RAW_REFUSE_FACTOR = 4
+_rewarm_skip: "OrderedDict[str, float]" = OrderedDict()    # key -> until: Redis refused its re-warm for size
+_REWARM_MIN_TTL_S = 60
 
 
 def cache_stats() -> Dict[str, int]:
@@ -1388,23 +1394,38 @@ return {1, used + size}
 """
 
 
-def _cache_redis_put(cli, key: str, value: str, ttl: int) -> bool:
+def _remember_rewarm_skip(key: str) -> None:
+    _rewarm_skip[key] = time.time() + 3600
+    while len(_rewarm_skip) > 1000:
+        _rewarm_skip.popitem(last=False)
+
+
+def _cache_redis_put(cli, key: str, value: str, ttl: int, *, rewarm: bool = False) -> bool:
     """Best-effort bounded write of the Redis hot copy. True when the value was written."""
     ttl = min(int(ttl), _cache_redis_ttl_cap())
     if ttl <= 0:
         return False
     rkey = _k("cache", key)
-    enc = cache_encode(value)
-    size = len(enc.encode("utf-8"))
-    if size < _SMALL_BYTES:
-        cli.setex(rkey, ttl, enc)
-        _cache_stats["writes"] += 1
-        return True
-    if size > _cache_redis_max_value():
+    limit = _cache_redis_max_value()
+    raw_len = len(value.encode("utf-8"))
+    if raw_len > _RAW_REFUSE_FACTOR * limit:             # refuse without paying to compress
+        size = raw_len
+        enc = None
+    else:
+        enc = cache_encode(value)
+        size = len(enc.encode("utf-8"))
+        if size < _SMALL_BYTES:
+            cli.setex(rkey, ttl, enc)
+            _cache_stats["writes"] += 1
+            return True
+    if enc is None or size > limit:
         _cache_stats["oversize_refused"] += 1
-        cli.unlink(rkey)
+        if rewarm:
+            _remember_rewarm_skip(key)
+        else:
+            cli.unlink(rkey)
         _warn_limited("oversize", "ai_guard cache: refusing %d-byte value for Redis (limit %d); %d refused so far",
-                      size, _cache_redis_max_value(), _cache_stats["oversize_refused"])
+                      size, limit, _cache_stats["oversize_refused"])
         return False
     budget = _cache_redis_daily_budget()
     if budget <= 0:
@@ -1412,7 +1433,12 @@ def _cache_redis_put(cli, key: str, value: str, ttl: int) -> bool:
         _cache_stats["writes"] += 1
         _cache_stats["bytes_written"] += size
         return True
-    ok, used = cli.eval(_LUA_CACHE_PUT, 2, _k("cachebytes", _day()), rkey, size, budget, ttl, enc, _DAY_TTL)
+    try:
+        ok, used = cli.eval(_LUA_CACHE_PUT, 2, _k("cachebytes", _day()), rkey, size, budget, ttl, enc, _DAY_TTL)
+    except Exception as exc:  # noqa: BLE001
+        _warn_limited("eval", "ai_guard cache: Redis EVAL failed (%s); large cache values are not being stored in Redis",
+                      type(exc).__name__)
+        raise
     if int(ok) != 1:
         _cache_stats["budget_refused"] += 1
         _warn_limited("budget", "ai_guard cache: daily Redis budget spent (%d of %d bytes used); refusing %d-byte writes "
@@ -1457,7 +1483,9 @@ def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
                         _mem_put(key, row.value, 3600)
                         remaining = int((exp - _now()).total_seconds()) if exp is not None else _cache_redis_ttl_cap()
                         try:                        # read-through: re-warm the capped hot copy
-                            if cli is not None and remaining > 0 and _cache_redis_put(cli, key, row.value, remaining):
+                            skip_until = _rewarm_skip.get(key, 0.0)
+                            if (cli is not None and remaining >= _REWARM_MIN_TTL_S and skip_until <= time.time()
+                                    and _cache_redis_put(cli, key, row.value, remaining, rewarm=True)):
                                 _cache_stats["db_rewarm"] += 1
                         except Exception:  # noqa: BLE001
                             _cache_stats["redis_errors"] += 1
@@ -1469,12 +1497,35 @@ def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
     return None
 
 
+_mem_bytes = 0
+
+
+def _mem_max_bytes() -> int:
+    return max(1024, _env_int("AI_MEM_CACHE_MAX_BYTES", 64 * 1024 * 1024))
+
+
+def _mem_max_value_bytes() -> int:
+    return max(1024, _env_int("AI_MEM_CACHE_MAX_VALUE_BYTES", 4 * 1024 * 1024))
+
+
 def _mem_put(key: str, value: str, ttl: int) -> None:
+    """Process cache bounded by entry count AND total UTF-8 bytes; one value over the per-value limit is not stored."""
+    global _mem_bytes
+    size = len(value.encode("utf-8"))
     with _mem_lock:
-        _mem_cache[key] = (time.time() + ttl, value)
-        _mem_cache.move_to_end(key)
-        while len(_mem_cache) > _MEM_MAX:
-            _mem_cache.popitem(last=False)
+        if not _mem_cache:
+            _mem_bytes = 0                       # tests (and nothing else) clear the dict directly
+        old = _mem_cache.pop(key, None)
+        if old is not None:
+            _mem_bytes -= old[2]
+        if size > _mem_max_value_bytes():
+            return
+        _mem_cache[key] = (time.time() + ttl, value, size)
+        _mem_bytes += size
+        cap = _mem_max_bytes()
+        while len(_mem_cache) > _MEM_MAX or _mem_bytes > cap:
+            _, ev = _mem_cache.popitem(last=False)
+            _mem_bytes -= ev[2]
 
 
 def cache_set(key: str, value: str, ttl: int, *, persistent: bool = False) -> None:
@@ -1503,6 +1554,40 @@ def cache_set(key: str, value: str, ttl: int, *, persistent: bool = False) -> No
                 db.close()
         except Exception as exc:  # noqa: BLE001
             logger.debug("ai_guard cache db write failed: %s", exc)
+        _maybe_sweep_expired()
+
+
+_SWEEP_BATCH = 500
+_SWEEP_EVERY_S = 3600
+_last_sweep = 0.0
+_sweep_lock = threading.Lock()
+
+
+def _maybe_sweep_expired() -> None:
+    """Opportunistic cleanup of ai_result_cache rows past expires_at: at most once per hour per process, one
+    bounded DELETE in its own short transaction, best effort (nothing is ever raised to the caller)."""
+    global _last_sweep
+    with _sweep_lock:
+        if time.time() - _last_sweep < _SWEEP_EVERY_S:
+            return
+        _last_sweep = time.time()
+    try:
+        from sqlalchemy import select
+
+        from app.db.database import SessionLocal
+        from app.models.ai_usage import AIResultCache
+
+        db = SessionLocal()
+        try:
+            doomed = select(AIResultCache.key).where(AIResultCache.expires_at < _now()).limit(_SWEEP_BATCH)
+            n = db.query(AIResultCache).filter(AIResultCache.key.in_(doomed)).delete(synchronize_session=False)
+            db.commit()
+            _cache_stats["sweep_deleted"] += int(n or 0)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        _cache_stats["sweep_errors"] += 1
+        logger.debug("ai_guard cache sweep failed: %s", exc)
 
 
 def cache_key(*parts: Any) -> str:

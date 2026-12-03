@@ -56,7 +56,7 @@ def synthesize(
     voice_settings = voice_settings or {}
 
     key = "tts:" + ai_guard.cache_key(voice_id, model_id, voice_settings, output_format, text)
-    hit = ai_guard.cache_get(key, persistent=True)
+    hit = ai_guard.cache_get(key)
     if hit:
         return base64.b64decode(hit)
 
@@ -79,7 +79,7 @@ def synthesize(
     audio = resp.content
     res.commit(units=len(text))
     try:
-        ai_guard.cache_set(key, base64.b64encode(audio).decode(), _CACHE_TTL_S, persistent=True)
+        ai_guard.cache_set(key, base64.b64encode(audio).decode(), _CACHE_TTL_S)
     except Exception:  # noqa: BLE001
         pass
     return audio

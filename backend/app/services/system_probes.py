@@ -227,6 +227,47 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     return ProbeResult(status, detail, latency_ms=ms, meta=cmeta)
 
 
+_EXTRAS_EVERY_S = 30.0
+
+
+async def _redis_extras(r) -> Dict[str, Any]:
+    """INFO memory/stats + today's ai-cache byte counter, under one short timeout, re-read at most every 30 s.
+    Failures are cached for the same interval so a slow node is not hammered."""
+    now = time.time()
+    if now - _REDIS_LAST.get("at", 0.0) < _EXTRAS_EVERY_S and "reading" in _REDIS_LAST:
+        return _REDIS_LAST["reading"]
+    _REDIS_LAST["at"] = now
+
+    async def _read() -> Dict[str, Any]:
+        from app.services import ai_guard
+        mem = await r.info("memory")
+        stats = await r.info("stats")
+        raw = await r.get(ai_guard._k("cachebytes", ai_guard._day()))
+        return {"mem": mem, "stats": stats, "raw": raw}
+
+    try:        # INFO is O(1); never scan keys in a probe
+        got = await asyncio.wait_for(_read(), _env_float("REDIS_EXTRAS_TIMEOUT_S", 1.0))
+        used, cap = int(got["mem"].get("used_memory", 0)), int(got["mem"].get("maxmemory", 0))
+        evicted = int(got["stats"].get("evicted_keys", 0))
+        rd: Dict[str, Any] = {"ok": True, "used": used, "cap": cap, "evicted": evicted,
+                              "prev_evicted": _REDIS_LAST.get("evicted")}
+        _REDIS_LAST["evicted"] = evicted
+        try:
+            from app.services import ai_guard
+            today = int(got["raw"] or 0)
+            cs = ai_guard.cache_stats()
+            rd["ai_bytes"] = today
+            rd["ai_cache"] = (f" · ai cache today: {today / 1048576:.1f}/{ai_guard._cache_redis_daily_budget() / 1048576:.0f} MB, "
+                              f"refused {cs['oversize_refused']} oversize / {cs['budget_refused']} budget")
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception as e:  # noqa: BLE001  (includes TimeoutError)
+        logger.debug("redis extras unavailable: %s", type(e).__name__)
+        rd = {"ok": False}
+    _REDIS_LAST["reading"] = rd
+    return rd
+
+
 async def probe_redis(ctx: ProbeContext) -> ProbeResult:
     r = ctx.redis
     if r is None:
@@ -237,16 +278,14 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
     except Exception as e:
         return ProbeResult(DOWN, f"PING failed: {type(e).__name__}", latency_ms=_ms(t0))
     ms = _ms(t0)
-    status = OK if ms < 200 else DEGRADED
+    status = OK if ms < 200 else DEGRADED          # PING alone decides ok/down; the extras below can only add detail
     detail = f"PING in {ms:.1f} ms"
     meta: Dict[str, Any] = {}
-    try:        # INFO is O(1); never scan keys in a probe
-        mem = await r.info("memory")
-        stats = await r.info("stats")
-        used, cap = int(mem.get("used_memory", 0)), int(mem.get("maxmemory", 0))
-        evicted = int(stats.get("evicted_keys", 0))
-        prev = _REDIS_LAST.get("evicted")
-        _REDIS_LAST["evicted"] = evicted
+    rd = await _redis_extras(r)
+    if not rd.get("ok"):
+        detail += " · memory stats unavailable"
+    else:
+        used, cap, evicted, prev = rd["used"], rd["cap"], rd["evicted"], rd.get("prev_evicted")
         meta.update({"used_memory": used, "maxmemory": cap, "evicted_keys": evicted})
         if cap > 0:
             pct = round(100.0 * used / cap, 1)
@@ -259,19 +298,9 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
                     detail += f", {evicted - prev} keys evicted since the last probe"
         else:
             detail += f" · memory {used / 1048576:.0f} MB (no maxmemory) · evicted_keys {evicted}"
-    except Exception as e:  # noqa: BLE001
-        logger.debug("redis INFO unavailable: %s", e)
-    try:        # ai result cache: today's Redis bytes (one GET) + this process's refusal counters
-        from app.services import ai_guard
-        raw = await r.get(ai_guard._k("cachebytes", ai_guard._day()))
-        today = int(raw or 0)
-        cs = ai_guard.cache_stats()
-        budget = ai_guard._cache_redis_daily_budget()
-        meta["ai_cache_bytes_today"] = today
-        detail += (f" · ai cache today: {today / 1048576:.1f}/{budget / 1048576:.0f} MB, refused "
-                   f"{cs['oversize_refused']} oversize / {cs['budget_refused']} budget")
-    except Exception as e:  # noqa: BLE001
-        logger.debug("ai cache gauge unavailable: %s", e)
+        if rd.get("ai_cache"):
+            detail += rd["ai_cache"]
+            meta["ai_cache_bytes_today"] = rd["ai_bytes"]
     return ProbeResult(status, detail, latency_ms=ms, meta=meta)
 
 
