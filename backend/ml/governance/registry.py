@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from sqlalchemy import func, inspect, update
 from sqlalchemy.orm import Session
@@ -27,7 +27,16 @@ from ml.governance import gates
 from ml.governance.config import GateConfig, load_config, sha256_json
 
 GENESIS_HASH = "0" * 64
-EVENT_TYPES = ("evaluation", "promotion", "rejection", "threshold_change", "rollback")
+EVENT_TYPES = ("evaluation", "promotion", "rejection", "threshold_change", "rollback",
+               # serving surfaces other than the pointer (ml.governance.edge)
+               "edge_sync", "edge_reconcile",
+               # monitoring (ml.monitoring) and change proposals (ml.governance.proposals)
+               "monitoring_report", "proposal_opened", "proposal_evidence", "proposal_approved",
+               "proposal_rejected", "proposal_executed", "proposal_withdrawn", "proposal_execution_refused")
+
+# A data snapshot of this kind is the dataset manifest the model was trained
+# on; its ``sha256`` is the manifest's content hash (required for this kind).
+DATASET_MANIFEST_KIND = "dataset_manifest"
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
@@ -161,6 +170,9 @@ def validate_version_fields(*, model_name: Any, version_id: Any, artifact_uri: A
             or not all(isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"].strip()
                        for s in data_snapshots)):
         problems.append("data_snapshots (non-empty list of {id, ...})")
+    elif any(s.get("kind") == DATASET_MANIFEST_KIND
+             and not (isinstance(s.get("sha256"), str) and _SHA256.match(s["sha256"])) for s in data_snapshots):
+        problems.append("data_snapshots: a dataset_manifest entry needs its sha256 (64 lowercase hex characters)")
     if not isinstance(config, dict) or not config:
         problems.append("config")
     if (not isinstance(feature_list, list) or not feature_list
@@ -283,12 +295,19 @@ def _mirror_legacy_status(db: Session, new_version: str, old_version: Optional[s
 
 
 def promote(db: Session, *, version_id: str, actor: str, trigger: str, reason: str = "",
-            gate_config: Optional[GateConfig] = None) -> MLModelVersionRecord:
+            gate_config: Optional[GateConfig] = None, proposal_id: Optional[str] = None,
+            before_commit: Optional[Callable[[Session, MLGovernanceAuditLog], None]] = None
+            ) -> MLModelVersionRecord:
     """Make ``version_id`` the production version of its model.
 
     Refused (``PromotionBlocked`` + a ``rejection`` audit entry) unless the
     stored gate report passes all 11 gates when re-evaluated under the
-    current approved gate config. Atomic: audit entry + pointer in one commit."""
+    current approved gate config. Atomic: audit entry + pointer in one commit.
+
+    ``before_commit(db, audit_entry)`` runs inside that transaction, after the
+    pointer moved and before the commit: what it writes is committed with the
+    promotion or not at all (used to mark a change proposal executed). It
+    cannot skip a check: every refusal above happens before it is called."""
     actor, trigger = _require(actor, "actor"), _require(trigger, "trigger")
     cfg = gate_config or load_config()
     rec = db.get(MLModelVersionRecord, version_id)
@@ -318,11 +337,13 @@ def promote(db: Session, *, version_id: str, actor: str, trigger: str, reason: s
                         trigger=trigger,
                         inputs={"from_version": previous, "to_version": version_id, "reason": reason,
                                 "artifact_sha256": rec.artifact_sha256, "record_sha256": rec.record_sha256,
-                                "gate_config_sha256": cfg.sha256},
+                                "gate_config_sha256": cfg.sha256, **({"proposal_id": proposal_id} if proposal_id else {})},
                         outcome={"promoted": True, "production_version": version_id, "previous_version": previous,
                                  "gate": gates.summary(rec.gate_report)})
         _set_pointer(db, ptr, model_name=rec.model_name, version_id=version_id, audit_seq=entry.seq, actor=actor)
         _mirror_legacy_status(db, version_id, previous, actor)
+        if before_commit is not None:
+            before_commit(db, entry)
         db.commit()
     except Exception:
         db.rollback()
@@ -330,7 +351,10 @@ def promote(db: Session, *, version_id: str, actor: str, trigger: str, reason: s
     return rec
 
 
-def rollback(db: Session, *, model_name: str, actor: str, trigger: str, reason: str) -> MLModelVersionRecord:
+def rollback(db: Session, *, model_name: str, actor: str, trigger: str, reason: str,
+             proposal_id: Optional[str] = None,
+             before_commit: Optional[Callable[[Session, MLGovernanceAuditLog], None]] = None
+             ) -> MLModelVersionRecord:
     """Make the previously promoted version current again.
 
     The target is the version that was production immediately before the
@@ -355,12 +379,15 @@ def rollback(db: Session, *, model_name: str, actor: str, trigger: str, reason: 
     try:
         entry = _append(db, event_type="rollback", model_name=model_name, version_id=target, actor=actor,
                         trigger=trigger,
-                        inputs={"from_version": current, "to_version": target, "reason": reason},
+                        inputs={"from_version": current, "to_version": target, "reason": reason,
+                                **({"proposal_id": proposal_id} if proposal_id else {})},
                         outcome={"rolled_back": True, "production_version": target, "previous_version": current,
                                  "artifact_sha256": rec.artifact_sha256,
                                  "target_gate_config_sha256": rec.gate_config_sha256})
         _set_pointer(db, ptr, model_name=model_name, version_id=target, audit_seq=entry.seq, actor=actor)
         _mirror_legacy_status(db, target, current, actor)
+        if before_commit is not None:
+            before_commit(db, entry)
         db.commit()
     except Exception:
         db.rollback()

@@ -1,7 +1,9 @@
 """
 Create the model governance tables and their database guards:
 ml_model_version_records (immutable), ml_governance_audit_log (append-only),
-ml_production_pointer (current production version per model).
+ml_production_pointer (current production version per model),
+ml_monitoring_reports, ml_change_proposals and ml_change_proposal_events
+(all three append-only).
 
 New tables only: no existing table or column is changed, so it is safe to run
 before or after the new backend image is live. The app also creates them on

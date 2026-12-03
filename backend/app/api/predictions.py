@@ -2,31 +2,38 @@
 
 GET /api/v1/predictions/{symbol}?horizon=7
 
-Loads the latest local checkpoint for the requested horizon, computes features
-via FeatureStore, runs LSTM inference, and returns a structured prediction.
-Results are cached in memory for 1 hour to avoid redundant computation.
+Serves the model version the governance registry's production pointer names
+for the horizon (``ml.governance.serving``), and only that one: the artifact
+is looked up by the version record's file name, its sha256 is checked against
+the record before it is loaded, and the response says which version answered
+(``served_version_id``, ``governance``).
+
+With no governed model (no pointer, no passing gate report, a hash mismatch,
+a missing artifact, registry unreachable) the answer is the 200 ``not_ready``
+body with ``governance.status`` saying which. There is no fallback to the
+newest checkpoint on disk.
+
+Results are cached in memory for 1 hour per (symbol, horizon); a cached
+result is returned only while the pointer still names the version that
+produced it.
 """
 
 import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ml.constants import DEFAULT_CHECKPOINT_DIR, DEFAULT_SEQ_LEN, DEFAULT_HORIZONS
+from ml.governance import serving
 
 logger = logging.getLogger(__name__)
 
 # torch (and ml.checkpoint, which imports it) are loaded lazily on the first
 # prediction request: importing the API must not pull ~300MB of torch into the
 # 768M API container (tests/copilot/test_no_torch_import.py).
-
-
-def find_latest_checkpoint(*a, **kw):
-    from ml.checkpoint import find_latest_checkpoint as _f
-    return _f(*a, **kw)
 
 
 def load_checkpoint(*a, **kw):
@@ -36,37 +43,62 @@ def load_checkpoint(*a, **kw):
 router = APIRouter()
 
 # ── In-memory prediction cache ────────────────────────────────────────
-# Keys: (symbol, horizon) → {"result": dict, "expires_at": float}
+# Keys: (symbol, horizon) → {"result": dict, "expires_at": float, "version": (version_id, pointer_revision)}
 _prediction_cache: dict[tuple[str, int], dict[str, Any]] = {}
 _CACHE_TTL_SECONDS = 3600  # 1 hour
 
 # ── Model cache — keep loaded checkpoints in memory across requests ───
-# Keys: horizon → (model, scaler, metadata, calibration, path_mtime)
-_model_cache: dict[int, tuple[Any, Any, Any, Any, float]] = {}
+# Keys: horizon → (model, scaler, metadata, calibration, path_mtime, version_id, artifact_sha256)
+_model_cache: dict[int, tuple[Any, Any, Any, Any, float, str, str]] = {}
 
 
-def _load_model_for_horizon(horizon: int):
-    """Load (or return cached) model for the given horizon.
+class NotServable(Exception):
+    """The governed artifact could not be used; carries the refusal."""
 
-    Returns (model, scaler, metadata, calibration) or raises HTTPException.
-    Reloads if the checkpoint file has been updated since last load.
+    def __init__(self, decision: serving.ServingDecision):
+        super().__init__(decision.status)
+        self.decision = decision
+
+
+def _registry_db():
+    """A session for the registry read, or None when no database is
+    configured (the answer is then ``registry_unavailable``, not a 500)."""
+    from app.db import database
+    if database.SessionLocal is None:
+        yield None
+        return
+    db = database.SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _load_model_for_horizon(horizon: int, decision: serving.ServingDecision):
+    """Load (or return cached) the governed model for the horizon.
+
+    Returns (model, scaler, metadata, calibration). The artifact's sha256 is
+    verified against the version record every time the file is (re)loaded: on
+    the first use, when the live version changes and when the file changes.
     """
-    checkpoint_path = find_latest_checkpoint(DEFAULT_CHECKPOINT_DIR, horizon=horizon)
-    if checkpoint_path is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No checkpoint found for horizon={horizon}. "
-                   f"Run training first or check {DEFAULT_CHECKPOINT_DIR}.",
-        )
-
-    current_mtime = checkpoint_path.stat().st_mtime
+    checkpoint_path = Path(decision.artifact_path)
+    try:
+        current_mtime = checkpoint_path.stat().st_mtime
+    except OSError:
+        raise NotServable(serving.verify_artifact_hash(decision))   # -> artifact_missing
     cached = _model_cache.get(horizon)
     if cached is not None:
-        model, scaler, metadata, calibration, cached_mtime = cached
-        if cached_mtime == current_mtime:
+        model, scaler, metadata, calibration, cached_mtime, version_id, sha = cached
+        if (cached_mtime, version_id, sha) == (current_mtime, decision.version_id, decision.artifact_sha256):
             return model, scaler, metadata, calibration
+        _model_cache.pop(horizon, None)
 
-    logger.info("Loading checkpoint for h%d: %s", horizon, checkpoint_path.name)
+    verified = serving.verify_artifact_hash(decision)
+    if not verified.servable:
+        raise NotServable(verified)
+
+    logger.info("Loading governed checkpoint for h%d: version %s (%s)", horizon, decision.version_id,
+                checkpoint_path.name)
     try:
         model, scaler, metadata, calibration = load_checkpoint(
             checkpoint_path, device="cpu", strict_features=True
@@ -78,36 +110,14 @@ def _load_model_for_horizon(horizon: int):
             detail=f"Prediction model unavailable for horizon={horizon}",
         )
 
-    _model_cache[horizon] = (model, scaler, metadata, calibration, current_mtime)
+    _model_cache[horizon] = (model, scaler, metadata, calibration, current_mtime, decision.version_id,
+                             decision.artifact_sha256)
     return model, scaler, metadata, calibration
 
 
-def _model_version_from_path(checkpoint_path: Path) -> str:
-    """Extract a model version string from the checkpoint filename.
-
-    Files are named like: lstm_prod_300_h1_20260508_230517.pt
-    Returns e.g. 'v20260508_2305'.
-    """
-    stem = checkpoint_path.stem  # e.g. lstm_prod_300_h1_20260508_230517
-    parts = stem.split("_")
-    # Look for a date-like part (8 digits)
-    date_part = next((p for p in parts if len(p) == 8 and p.isdigit()), None)
-    time_part = next((p for p in parts if len(p) == 6 and p.isdigit()), None)
-    if date_part and time_part:
-        return f"v{date_part}_{time_part[:4]}"
-    return f"v{stem[-14:]}" if len(stem) >= 14 else f"v{stem}"
-
-
-def _run_inference(symbol: str, horizon: int) -> dict:
+def _run_inference(symbol: str, horizon: int, decision: serving.ServingDecision) -> dict:
     """Core inference logic — blocking, runs in FastAPI thread pool."""
-    # Load model
-    checkpoint_path = find_latest_checkpoint(DEFAULT_CHECKPOINT_DIR, horizon=horizon)
-    if checkpoint_path is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No checkpoint found for horizon={horizon}.",
-        )
-    model, scaler, metadata, calibration = _load_model_for_horizon(horizon)
+    model, scaler, metadata, calibration = _load_model_for_horizon(horizon, decision)
 
     # Fetch features
     seq_len = metadata.seq_len if metadata.seq_len else DEFAULT_SEQ_LEN
@@ -165,8 +175,9 @@ def _run_inference(symbol: str, horizon: int) -> dict:
         except Exception:
             confidence = None
 
-    version = _model_version_from_path(checkpoint_path)
     computed_at = datetime.now(timezone.utc).isoformat()
+    logger.info("prediction served: symbol=%s horizon=%d model=%s version_id=%s", symbol, horizon,
+                decision.model_name, decision.version_id)
 
     return {
         "symbol": symbol.upper(),
@@ -174,7 +185,9 @@ def _run_inference(symbol: str, horizon: int) -> dict:
         "predicted_return": round(predicted_return, 6),
         "predicted_direction": predicted_direction,
         "confidence": confidence,
-        "model_version": version,
+        "model_version": decision.version_id,
+        "served_version_id": decision.version_id,
+        "governance": decision.public(),
         "computed_at": computed_at,
         "experimental": not promoted,
         "label": EXPERIMENTAL_LABEL,
@@ -185,23 +198,15 @@ def _run_inference(symbol: str, horizon: int) -> dict:
 METHODOLOGY_URL = "/methodology"
 
 
-def _checkpoint_present(horizon: int) -> bool:
-    """Same file pattern as ml.checkpoint.find_latest_checkpoint, without
-    importing torch."""
-    d = Path(DEFAULT_CHECKPOINT_DIR)
-    try:
-        return d.is_dir() and any(d.glob(f"*_h{horizon}_*.pt"))
-    except OSError:
-        return False
-
-
-def not_ready(symbol: str, horizon: int) -> dict:
-    """200 body when no model is deployed for this horizon."""
+def not_ready(symbol: str, horizon: int, decision: Optional[serving.ServingDecision] = None) -> dict:
+    """200 body when no governed model can be served for this horizon."""
     try:
         from app.services.model_status import ml_status_summary
         status_summary = ml_status_summary()
     except Exception:  # noqa: BLE001
         status_summary = None
+    if decision is None:
+        decision = serving.resolve(None, serving.prediction_model_name(horizon))
     return {
         "symbol": symbol,
         "horizon": horizon,
@@ -215,6 +220,8 @@ def not_ready(symbol: str, horizon: int) -> dict:
         "confidence": None,
         "experimental": True,
         "model_status": status_summary,
+        "served_version_id": None,
+        "governance": decision.public(),
     }
 
 
@@ -222,6 +229,7 @@ def not_ready(symbol: str, horizon: int) -> dict:
 def get_prediction(
     symbol: str,
     horizon: int = Query(default=7, description="Forecast horizon in days (7 supported; h=1 deprecated)"),
+    db=Depends(_registry_db),
 ):
     """Return LSTM prediction for a single symbol at the given horizon.
 
@@ -236,22 +244,34 @@ def get_prediction(
             detail=f"horizon must be one of {DEFAULT_HORIZONS}, got {horizon}.",
         )
 
-    # No deployed checkpoint: answer at once (no torch import, which took ~15 s
-    # on the first call) with a 200 the UI can render, instead of a slow 404.
-    if not _checkpoint_present(horizon):
-        return not_ready(symbol, horizon)
+    # Which version is live? The registry decides; the artifact's content hash
+    # is checked when the file is loaded (_load_model_for_horizon). No governed
+    # model: answer at once with a 200 the UI can render (no torch import).
+    decision = serving.resolve(db, serving.prediction_model_name(horizon),
+                               artifact_dir=DEFAULT_CHECKPOINT_DIR, verify_artifact=False)
+    if not decision.servable:
+        if decision.status != serving.NO_POINTER:
+            logger.error("no governed model for h%d: %s (%s)", horizon, decision.status, decision.reason)
+        return not_ready(symbol, horizon, decision)
 
     cache_key = (symbol, horizon)
+    live = (decision.version_id, decision.pointer_revision)
     now = time.monotonic()
     cached = _prediction_cache.get(cache_key)
-    if cached is not None and cached["expires_at"] > now:
+    if cached is not None and cached["expires_at"] > now and cached.get("version") == live:
         logger.debug("Cache hit for %s h%d", symbol, horizon)
         return cached["result"]
 
-    result = _run_inference(symbol, horizon)
+    try:
+        result = _run_inference(symbol, horizon, decision)
+    except NotServable as exc:
+        logger.error("no governed model for h%d: %s (%s)", horizon, exc.decision.status, exc.decision.reason)
+        _prediction_cache.pop(cache_key, None)
+        return not_ready(symbol, horizon, exc.decision)
 
     _prediction_cache[cache_key] = {
         "result": result,
         "expires_at": now + _CACHE_TTL_SECONDS,
+        "version": live,
     }
     return result
