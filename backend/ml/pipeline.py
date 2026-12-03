@@ -240,28 +240,14 @@ class MLPipeline:
             result.stages["training"] = {"status": "failed", "error": str(e)}
             result.errors.append(f"Training stage failed: {e}")
 
-        # ── Stage 5: Auto-Promote ──────────────────────────────
-        try:
-            for horizon in horizons:
-                model_name = f"lstm_h{horizon}"
-                versions = model_registry.list_versions(model_name)
-                if len(versions) >= 1:
-                    latest = versions[-1]
-                    current_prod = model_registry.get_production_model(model_name)
-
-                    should_promote = False
-                    if current_prod is None:
-                        should_promote = True  # First model, auto-promote
-                    elif latest.metrics.get("directional_accuracy", 0) > current_prod.metrics.get("directional_accuracy", 0):
-                        should_promote = True  # Better than current
-
-                    if should_promote and latest.stage != "production":
-                        model_registry.promote(model_name, latest.version, "production")
-                        logger.info(f"Auto-promoted {model_name} v{latest.version} to production")
-
-            result.stages["promotion"] = {"status": "completed"}
-        except Exception as e:
-            result.stages["promotion"] = {"status": "failed", "error": str(e)}
+        # ── Stage 5: Promotion ─────────────────────────────────
+        # Removed: this stage used to promote the first model, or any model with a
+        # higher directional accuracy, with no threshold. A model now reaches
+        # production only through ml.governance (passing 11-gate report).
+        result.stages["promotion"] = {
+            "status": "skipped",
+            "reason": "promotion requires a passing 11-gate report (ml.governance); new versions stay in staging",
+        }
 
         result.status = "completed" if not result.errors else "partial"
         result.completed_at = datetime.now(timezone.utc).isoformat()

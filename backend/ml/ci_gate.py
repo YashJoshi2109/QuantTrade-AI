@@ -11,7 +11,9 @@ Invariants checked (exit 1 if violated):
 * placebo IC (predictions shuffled within each date) is ~0 for every variant
   (|placebo| < 0.02): a larger value means the IC computation is leaking;
 * the panel's sha256 matches the pinned one (the "fixed" panel really is fixed);
-* the verdict is NOT_READY unless the robustness rule holds (never READY by accident).
+* the verdict is NOT_READY unless the robustness rule holds (never READY by accident);
+* the run carries an 11-gate promotion report (ml.governance) and the verdict is
+  READY only if that report passes all 11 gates.
 """
 from __future__ import annotations
 
@@ -73,6 +75,11 @@ def check(res: dict, pinned_sha: str | None, panel_dir: Path) -> list[str]:
     rec = res["record"]
     if rec["verdict"] == "READY" and not (rec["robust"] and res["robustness"]["all_pass"]):
         errs.append("verdict READY without a passing robustness rule")
+    pg = rec.get("promotion_gate") or {}
+    if pg.get("gates_total") != 11 or len(pg.get("gates") or {}) != 11:
+        errs.append("no 11-gate promotion report on the record")
+    if rec["verdict"] == "READY" and pg.get("verdict") != "PASS":
+        errs.append("verdict READY without a passing 11-gate promotion report")
     if pinned_sha:
         got = sha256_file(panel_dir / "panel.parquet")
         if got != pinned_sha:
@@ -112,7 +119,9 @@ def main(argv=None) -> int:
         print("tracked", experiments.record_gate_run(res, out_dir=a.out, source=source,
                                                       cli_args={"panel_id": a.panel_id, "ci": True}))
     rec = res["record"]
-    print(f"CI gate: best {rec['variant']} {rec['gates_passed']}/10 -> {rec['verdict']} "
+    pg = rec.get("promotion_gate") or {}
+    print(f"CI gate: best {rec['variant']} research scorecard {rec['gates_passed']}/10, promotion gate "
+          f"{pg.get('gates_passed')}/{pg.get('gates_total')} -> {rec['verdict']} "
           f"(IC {rec['mean_ic']:+.4f}, placebo {rec['placebo_ic']:+.4f})")
     for e in errs:
         print("INVARIANT FAILED:", e)

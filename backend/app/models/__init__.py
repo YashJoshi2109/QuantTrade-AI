@@ -36,6 +36,7 @@ from app.models.ml_model import MLModel
 from app.models.ml_monitoring import MLFeatureStat, MLPredictionStat
 from app.models.ml_training import TrainingRun, TrainingShard, TrainingArtifact, ModelVersion
 from app.models.ml_experiment import MLExperiment, MLShadowScore, MLShadowIC
+from app.models.ml_governance import MLModelVersionRecord, MLGovernanceAuditLog, MLProductionPointer
 from app.models.messaging import DMConversation, ConversationParticipant, Message, UserBlock
 from app.models.sec_usage import SecAPIUsage
 

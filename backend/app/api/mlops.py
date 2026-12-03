@@ -82,31 +82,56 @@ def get_model_card(model_name: str, version: int = Query(None)):
 @router.post("/mlops/models/{model_name}/promote", dependencies=[Depends(require_admin)])
 def promote_model(
     model_name: str,
-    version: int = Query(...),
+    version: str = Query(...),
     stage: str = Query("production"),
     user: User = Depends(require_auth),
+    db: Session = Depends(get_db),
 ):
-    """Promote a model version to a stage."""
-    from ml.model_registry import model_registry
-    from dataclasses import asdict
-    mv = model_registry.promote(model_name, version, stage)
-    if not mv:
-        raise HTTPException(status_code=404, detail="Model version not found")
-    return {"message": f"Promoted {model_name} v{version} to {stage}", "model": asdict(mv)}
+    """Promote a registered model version to production.
+
+    Goes through ml.governance: refused (409) unless the version has a
+    governance record whose 11-gate report passes under the current approved
+    gate configuration. Every attempt is written to the audit log."""
+    if stage != "production":
+        raise HTTPException(status_code=400, detail="Only stage=production is supported here")
+    from ml.governance import registry
+    actor = getattr(user, "username", None) or getattr(user, "email", None) or "admin"
+    try:
+        rec = registry.promote(db, version_id=version, actor=actor, trigger="admin_api")
+    except registry.PromotionBlocked as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except registry.GovernanceError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if rec.model_name != model_name:
+        # The version id is unique; the path name is informational. Say what was promoted.
+        logger.warning("promote: version %s belongs to model %s, not %s", version, rec.model_name, model_name)
+    return {"message": f"Promoted {rec.model_name} {rec.version_id} to production",
+            "model": {"model_name": rec.model_name, "version_id": rec.version_id,
+                      "artifact_sha256": rec.artifact_sha256, "gate_verdict": rec.gate_verdict}}
 
 
 @router.post("/mlops/models/{model_name}/rollback", dependencies=[Depends(require_admin)])
 def rollback_model(
     model_name: str,
+    reason: str = Query(..., min_length=3, description="Why production is being rolled back"),
     user: User = Depends(require_auth),
+    db: Session = Depends(get_db),
 ):
-    """Rollback to previous production version."""
-    from ml.model_registry import model_registry
-    from dataclasses import asdict
-    mv = model_registry.rollback(model_name)
-    if not mv:
-        raise HTTPException(status_code=400, detail="No previous version to rollback to")
-    return {"message": f"Rolled back {model_name} to v{mv.version}", "model": asdict(mv)}
+    """Make the previously promoted version production again (ml.governance).
+
+    One atomic operation: the audit entry and the production pointer change
+    in the same transaction."""
+    from ml.governance import registry
+    actor = getattr(user, "username", None) or getattr(user, "email", None) or "admin"
+    try:
+        rec = registry.rollback(db, model_name=model_name, actor=actor, trigger="admin_api", reason=reason)
+    except registry.NoPreviousVersion as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except registry.GovernanceError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"message": f"Rolled back {model_name} to {rec.version_id}",
+            "model": {"model_name": rec.model_name, "version_id": rec.version_id,
+                      "artifact_sha256": rec.artifact_sha256}}
 
 
 # ── Experiments ─────────────────────────────────────────────────────────

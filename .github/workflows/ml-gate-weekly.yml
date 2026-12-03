@@ -1,12 +1,16 @@
 name: ML Gate (weekly)
 
-# Runs the unchanged 10-point walk-forward gate (backend/ml/gate_pipeline.py) on
-# the point-in-time SEC panel. Replaces the paused LSTM nightly as the scheduled
-# ML job.
+# Runs the research gate pipeline (backend/ml/gate_pipeline.py) on the
+# point-in-time SEC panel: the 10-condition research scorecard (a diagnostic) and
+# the 11-gate promotion framework (backend/ml/governance, thresholds in
+# backend/configs/promotion_gates.yaml), which alone decides READY / NOT_READY.
+# The 11-gate report is uploaded with the run as promotion_gate_report.json.
+# This workflow never promotes a model.
 #
 #   ci   (weekly + manual): fixed small panel pinned below (S3, sha256-checked);
 #        ~10 min; checks pipeline invariants (placebo IC ~0, 10-check gate vector,
-#        no READY without robustness). A model failing the gate does NOT fail CI.
+#        an 11-gate promotion report on the record, no READY without robustness and a
+#        passing 11-gate report). A model failing the gate does NOT fail CI.
 #   full (manual only): a full panel id from the S3 registry, 5 seeds x 3 fold
 #        offsets; hours on a 4-core runner.
 #
@@ -60,6 +64,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+
+      - name: Verify promotion gate config (change control)
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python -m ml.governance verify-config
 
       - name: Decide panel source
         id: src

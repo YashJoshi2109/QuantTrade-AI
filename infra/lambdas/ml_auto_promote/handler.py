@@ -1,8 +1,13 @@
 """Lambda: ml-auto-promote
-Queries run artifact metrics, promotes model if thresholds pass,
-writes metadata to Cloudflare KV.
+Reads a run's artifact metrics and asks the backend to register the model.
 
-Thresholds (both required): avg_DA >= 0.51 AND avg_IC >= -0.05
+This function decides nothing. The backend evaluates the 11-gate promotion
+framework (backend/ml/governance, thresholds in
+backend/configs/promotion_gates.yaml) and answers whether the version became
+production. The Cloudflare KV pointer is written only when it did.
+
+The PROMOTE_DA_THRESHOLD / PROMOTE_IC_THRESHOLD environment variables are no
+longer read: thresholds live in one place, the gate config.
 """
 import json
 import logging
@@ -18,8 +23,6 @@ CALLBACK_SECRET = os.environ.get("ML_CALLBACK_SECRET", "")
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "3d56c23139466e58267b4bfe956956e5")
 CF_KV_NAMESPACE_ID = os.environ.get("CF_KV_NAMESPACE_ID", "")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
-DA_THRESHOLD = float(os.environ.get("PROMOTE_DA_THRESHOLD", "0.51"))
-IC_THRESHOLD = float(os.environ.get("PROMOTE_IC_THRESHOLD", "-0.05"))
 HORIZONS = [1, 7]
 
 
@@ -70,31 +73,28 @@ def handler(event, context):
 
     avg_da = sum(das) / len(das)
     avg_ic = sum(ics) / len(ics)
-    logger.info("avg_DA=%.3f (thresh=%.3f) avg_IC=%.3f (thresh=%.3f)", avg_da, DA_THRESHOLD, avg_ic, IC_THRESHOLD)
-
-    thresholds_met = avg_da >= DA_THRESHOLD and avg_ic >= IC_THRESHOLD
-    promotion_status = "production" if thresholds_met else "staging"
-    if not thresholds_met:
-        logger.info(
-            "Thresholds not met (DA=%.3f<%.3f OR IC=%.3f<%.3f) — registering as staging",
-            avg_da, DA_THRESHOLD, avg_ic, IC_THRESHOLD,
-        )
+    logger.info("avg_DA=%.3f avg_IC=%.3f: asking the backend for a promotion decision", avg_da, avg_ic)
 
     version = f"v{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}"
     try:
         resp = requests.post(
             f"{API_BASE}/api/v1/internal/ml/runs/{run_id}/promote",
-            json={"model_version": version, "avg_da": avg_da, "avg_ic": avg_ic, "promotion_status": promotion_status},
+            json={"model_version": version, "avg_da": avg_da, "avg_ic": avg_ic, "promotion_status": "production"},
             headers={"X-ML-Callback-Secret": CALLBACK_SECRET},
             timeout=15,
         )
         resp.raise_for_status()
-        logger.info("Registered version %s as %s", version, promotion_status)
+        decision = resp.json()
     except Exception as e:
         logger.error("DB registration failed: %s", e)
         return {"promoted": False, "reason": f"register failed: {e}"}
 
-    if thresholds_met:
+    # Only an explicit "promoted": true from the backend counts. Anything else is staging.
+    promoted = isinstance(decision, dict) and decision.get("promoted") is True
+    reason = decision.get("reason") if isinstance(decision, dict) else None
+    logger.info("Registered version %s: promoted=%s (%s)", version, promoted, reason)
+
+    if promoted:
         now_iso = datetime.now(timezone.utc).isoformat()
         for h in HORIZONS:
             try:
@@ -107,4 +107,5 @@ def handler(event, context):
             except Exception as e:
                 logger.error("KV write failed h=%d: %s", h, e)
 
-    return {"promoted": thresholds_met, "staged": not thresholds_met, "version": version, "avg_da": avg_da, "avg_ic": avg_ic}
+    return {"promoted": promoted, "staged": not promoted, "version": version, "avg_da": avg_da, "avg_ic": avg_ic,
+            "reason": reason}

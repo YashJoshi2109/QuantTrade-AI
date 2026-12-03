@@ -65,15 +65,35 @@ SEC_RECENCY_FEATURES = [
     "sec_filings_count_30d", "sec_filings_count_90d",
 ]
 
-# ── Gate: identical conditions + thresholds to the Phase 7 gate ───────────────
+# ── Research scorecard: the Phase 7 ten conditions ────────────────────────────
+# A DIAGNOSTIC since the 11-gate framework (ml.governance): it describes a
+# research run, it does not decide promotion. Promotion is decided only by
+# ml.governance from backend/configs/promotion_gates.yaml.
+#
+# The six thresholds this scorecard shares with the framework are read from
+# that config (one definition). Two values exist only here, for continuity of
+# the research record:
+#   promo_min_ic 0.03      the research IC bar. The promotion minimum is
+#                          G05 = 0.05 (stricter); a run that clears 0.03 but
+#                          not 0.05 is not promotable.
+#   promote_threshold 8    "8 of 10" research bar. Promotion needs all 11 gates.
+def _shared_thresholds() -> dict:
+    from ml.governance import load_config
+    cfg = load_config()
+    return {
+        "promo_min_ic_hit_rate": cfg.threshold("G06_ic_consistency", "min_ic_hit_rate"),
+        "promo_max_symbol_freq": cfg.threshold("G09_concentration_limits", "max_symbol_frequency"),
+        "promo_max_symbol_return_contribution":
+            cfg.threshold("G09_concentration_limits", "max_symbol_return_contribution"),
+        "promo_max_sector_contribution": cfg.threshold("G09_concentration_limits", "max_sector_return_contribution"),
+        "min_correction_ic": cfg.threshold("G10_regime_robustness", "min_correction_ic"),
+        "min_regime_positive_fraction": cfg.threshold("G10_regime_robustness", "min_regime_positive_fraction"),
+    }
+
+
 GATE_THRESHOLDS = {
     "promo_min_ic": 0.03,
-    "promo_min_ic_hit_rate": 0.55,
-    "promo_max_symbol_freq": 0.40,
-    "promo_max_symbol_return_contribution": 0.20,
-    "promo_max_sector_contribution": 0.35,
-    "min_correction_ic": -0.05,
-    "min_regime_positive_fraction": 0.60,
+    **_shared_thresholds(),
     "promote_threshold": 8,
 }
 
@@ -683,7 +703,10 @@ def promotion_status(best: dict, summaries: list[dict], meta: dict) -> dict:
         "gates_passed": best["gate"]["n_passed"],
         "gates_total": 10,
         "gates_required": GATE_THRESHOLDS["promote_threshold"],
-        "verdict": "READY" if best["gate"]["production_candidate"] else "NOT_READY",
+        # Never READY from here: READY is the 11-gate framework's verdict (ml.gate_pipeline
+        # runs it). "research_candidate" keeps the old 8-of-10 result as a diagnostic.
+        "verdict": "NOT_READY",
+        "research_candidate_8_of_10": bool(best["gate"]["production_candidate"]),
         "mean_ic": round(best["mean_ic"], 4),
         "ic_hit_rate": round(best["ic_hit_rate"], 4),
         "failed_gates": [GATE_LABELS[k] for k, v in best["gate"]["checks"].items() if not v],

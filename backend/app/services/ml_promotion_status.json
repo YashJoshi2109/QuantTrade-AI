@@ -2,10 +2,10 @@
   "served_model": "lstm_prod_300 (h7) - not deployed: /api/v1/predictions returns not_ready, nightly retraining paused",
   "verdict": "NOT_READY",
   "gates_passed": null,
-  "gates_total": 10,
-  "gates_required": 8,
+  "gates_total": 11,
+  "gates_required": 11,
   "evaluated_at": "2026-11-26",
-  "reason": "The served LSTM has never passed the 10-condition walk-forward promotion gate. The latest research candidate (Phase 11: h20 LightGBM on point-in-time SEC features, monthly top-1,000 liquidity universe, 2014-2026 out of sample) is NOT_READY: the pre-registered pick fails the IC gate (0.029 vs 0.03), Sharpe and drawdown, its IC stays between 0.023 and 0.032 across 15 seed/fold re-runs, no variant beats SPY's Sharpe, and the free price data has no delisted names (survivor-biased). See docs/ML_PIT_FEATURES.md.",
+  "reason": "Promotion requires all 11 gates of the promotion framework (backend/configs/promotion_gates.yaml); the served LSTM has never been evaluated by it, and never passed the earlier 10-condition walk-forward gate either. The latest research candidate (Phase 11: h20 LightGBM on point-in-time SEC features, monthly top-1,000 liquidity universe, 2014-2026 out of sample) is NOT_READY: the pre-registered pick fails the IC gate (0.029 vs 0.03), Sharpe and drawdown, its IC stays between 0.023 and 0.032 across 15 seed/fold re-runs, no variant beats SPY's Sharpe, and the free price data has no delisted names (survivor-biased). See docs/ML_PIT_FEATURES.md.",
   "research_candidate": {
     "phase": "phase11_pit",
     "evaluated_at": "2026-11-28",

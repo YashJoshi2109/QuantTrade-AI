@@ -430,16 +430,25 @@ def promote_db_model_version(
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
 ):
-    """Promote a model version to production (archives current prod)."""
-    promoted_by = getattr(user, "username", None) or getattr(user, "email", "api")
-    mv = mds.promote_model_version(db, version, promoted_by=promoted_by)
-    if not mv:
-        raise HTTPException(404, f"Model version '{version}' not found")
+    """Promote a model version to production.
+
+    Goes through ml.governance: refused (409) unless the version has a
+    governance record whose 11-gate report passes under the current approved
+    gate configuration. Every attempt is written to the audit log."""
+    from ml.governance import registry
+    promoted_by = getattr(user, "username", None) or getattr(user, "email", None) or "api"
+    try:
+        rec = registry.promote(db, version_id=version, actor=promoted_by, trigger="admin_api")
+    except registry.PromotionBlocked as e:
+        raise HTTPException(409, str(e))
+    except registry.GovernanceError as e:
+        raise HTTPException(400, str(e))
     return {
         "message": f"Version {version} promoted to production",
-        "model_version": mv.model_version,
-        "promotion_status": mv.promotion_status,
-        "promoted_by": mv.promoted_by,
+        "model_version": rec.version_id,
+        "model_name": rec.model_name,
+        "promotion_status": "production",
+        "promoted_by": promoted_by,
     }
 
 
@@ -735,7 +744,48 @@ class PromoteRunRequest(BaseModel):
     model_version: str
     avg_da: float
     avg_ic: float
-    promotion_status: str = "production"  # "production" | "staging"
+    promotion_status: str = "production"  # what the caller ASKS for; the server decides
+    # Evidence for the 11-gate framework (ml/governance/gates.py). Without it only
+    # avg_da / avg_ic are known, most gates are not evaluated and nothing is promoted.
+    gate_inputs: Optional[dict] = None
+    # Version record fields (all required before a version can be promoted).
+    model_name: str = "lstm"
+    artifact_uri: Optional[str] = None
+    artifact_sha256: Optional[str] = None
+    code_commit: Optional[str] = None
+    data_snapshots: Optional[List[dict]] = None
+    config: Optional[dict] = None
+    feature_list: Optional[List[str]] = None
+
+
+def _decide_promotion(db: Session, req: PromoteRunRequest, actor: str) -> dict:
+    """Evaluate the 11 gates server-side and promote only on a PASS.
+    Returns {"promoted", "reason", "gate"}; never raises for a refusal."""
+    from ml.governance import adapters, gates as gov_gates, registry
+    from ml.governance.config import GateConfigError
+
+    bundle = adapters.merge(adapters.from_metric_averages(req.avg_da, req.avg_ic), req.gate_inputs or {})
+    try:
+        rec = registry.register_version(
+            db, model_name=req.model_name, version_id=req.model_version, artifact_uri=req.artifact_uri,
+            artifact_sha256=req.artifact_sha256, code_commit=req.code_commit, data_snapshots=req.data_snapshots,
+            config=req.config, feature_list=req.feature_list, gate_inputs=bundle, actor=actor,
+            trigger="auto_promote")
+    except GateConfigError as e:
+        logger.error("PROMOTION BLOCKED: gate configuration is not usable: %s", e)
+        return {"promoted": False, "reason": f"gate configuration error: {type(e).__name__}", "gate": None}
+    except registry.GovernanceError as e:
+        registry.log_rejection(db, model_name=req.model_name, version_id=req.model_version, actor=actor,
+                               trigger="auto_promote", reason=str(e),
+                               inputs={"avg_da": req.avg_da, "avg_ic": req.avg_ic})
+        return {"promoted": False, "reason": str(e), "gate": None}
+    gate = gov_gates.summary(rec.gate_report)
+    try:
+        registry.promote(db, version_id=rec.version_id, actor=actor, trigger="auto_promote",
+                         reason="automatic promotion request")
+    except registry.GovernanceError as e:      # PromotionBlocked already wrote its rejection entry
+        return {"promoted": False, "reason": str(e), "gate": gate}
+    return {"promoted": True, "reason": "all 11 gates pass", "gate": gate}
 
 
 @internal_router.post("/internal/ml/runs/{run_id}/promote")
@@ -745,7 +795,13 @@ def promote_run_model(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Called by ml-auto-promote Lambda to register new model version (staging or production)."""
+    """Register a trained model version; promote it only if ml.governance allows.
+
+    Called by the ml-auto-promote Lambda and the training workflow. The
+    caller's ``promotion_status`` is a request, not a decision: the version is
+    registered as staging, and becomes production only when the 11-gate
+    framework passes on the submitted evidence (evaluated here, server-side).
+    The response says what happened; callers must read it."""
     expected_secret = _get_callback_secret()
     provided_secret = request.headers.get("X-ML-Callback-Secret", "")
     if not expected_secret:
@@ -759,6 +815,8 @@ def promote_run_model(
         uid = uuid.UUID(run_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid run_id")
+    if req.promotion_status not in ("production", "staging"):
+        raise HTTPException(status_code=400, detail="promotion_status must be 'production' or 'staging'")
 
     from app.models.ml_training import ModelVersion as MV, TrainingRun
     from datetime import datetime, timezone
@@ -767,32 +825,34 @@ def promote_run_model(
     run = db.query(TrainingRun).filter(TrainingRun.run_id == uid).first()
     symbol_count = (run.total_symbols or 0) if run else 0
 
-    # Only demote current production when promoting a new production version
-    if req.promotion_status == "production":
-        current_prod = db.query(MV).filter(MV.promotion_status == "production").first()
-        if current_prod:
-            current_prod.promotion_status = "archived"
-            db.commit()
-
+    actor = "auto-promote"
     new_mv = MV(
         model_version=req.model_version,
         run_id=uid,
-        promotion_status=req.promotion_status,
+        promotion_status="staging",
         avg_directional_accuracy=req.avg_da,
         avg_information_coefficient=req.avg_ic,
         horizons=[7],
         symbol_count=symbol_count,
         promoted_at=datetime.now(timezone.utc),
-        promoted_by="auto-promote-lambda",
+        promoted_by=actor,
     )
     db.add(new_mv)
     db.commit()
 
+    decision = {"promoted": False, "reason": "staging requested", "gate": None}
+    if req.promotion_status == "production":
+        decision = _decide_promotion(db, req, actor)
+    final_status = "production" if decision["promoted"] else "staging"
+
     logger.info(
-        "Registered model %s as %s (DA=%.3f IC=%.3f symbols=%d)",
-        req.model_version, req.promotion_status, req.avg_da, req.avg_ic, symbol_count,
+        "Registered model %s: requested=%s final=%s (DA=%.3f IC=%.3f symbols=%d) %s",
+        req.model_version, req.promotion_status, final_status, req.avg_da, req.avg_ic, symbol_count,
+        decision["reason"],
     )
-    return {"status": "accepted", "model_version": req.model_version, "promotion_status": req.promotion_status}
+    return {"status": "accepted", "model_version": req.model_version, "requested_status": req.promotion_status,
+            "promotion_status": final_status, "promoted": decision["promoted"], "reason": decision["reason"],
+            "gate": decision["gate"]}
 
 
 @router.post("/internal/ml/runs/{run_id}/register-staging", dependencies=[Depends(require_admin)])
