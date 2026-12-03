@@ -176,6 +176,7 @@ class StockPredictor:
         self._trained_models: Dict[int, Any] = {}
         self._trained_scalers: Dict[int, Any] = {}
         self._trained_calibrations: Dict[int, Any] = {}
+        self._governance: Dict[int, Any] = {}   # horizon -> serving decision
         self._trained = False
 
         if _ML_AVAILABLE:
@@ -195,23 +196,27 @@ class StockPredictor:
             self.scaler = MinMaxScaler()
 
     def _get_checkpoint_path(self, horizon: int) -> Optional[str]:
-        """Get best checkpoint: registry production model > latest checkpoint."""
-        # Try model registry first
-        try:
-            from ml.model_registry import model_registry
-            prod_model = model_registry.get_production_model(f"lstm_h{horizon}")
-            if prod_model and prod_model.checkpoint_path:
-                if os.path.exists(prod_model.checkpoint_path):
-                    return prod_model.checkpoint_path
-        except Exception:
-            pass
+        """The governed checkpoint for the horizon, or None.
 
-        # Fall back to latest checkpoint
+        Only the version the governance registry's production pointer names
+        is used, and only after its sha256 matched the version record
+        (ml.governance.serving). There is no fallback to the newest file on
+        disk: without a governed model this returns None and the caller keeps
+        its existing untrained path, labelled ``model_source="untrained"``."""
         try:
-            ckpt = find_latest_checkpoint(DEFAULT_CHECKPOINT_DIR, horizon=horizon)
-            return str(ckpt) if ckpt else None
-        except Exception:
+            from ml.governance import serving
+            decision = serving.resolve_with_own_session(
+                serving.prediction_model_name(horizon), artifact_dir=DEFAULT_CHECKPOINT_DIR)
+        except Exception as exc:  # noqa: BLE001  (fail closed)
+            logger.error("governed checkpoint lookup failed for h=%d: %s", horizon, type(exc).__name__)
             return None
+        self._governance[horizon] = decision.public()
+        if not decision.servable:
+            if decision.status != serving.NO_POINTER:
+                logger.error("no governed model for h=%d: %s (%s)", horizon, decision.status, decision.reason)
+            return None
+        logger.info("governed checkpoint for h=%d: version %s", horizon, decision.version_id)
+        return decision.artifact_path
 
     def _load_all_checkpoints(self) -> None:
         """Attempt to load trained models for each horizon."""

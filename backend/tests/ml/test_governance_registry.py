@@ -696,8 +696,11 @@ def test_auto_promote_endpoint_evaluates_gates_server_side(api, cfg, Session):
     assert s.get(MLProductionPointer, MODEL).version_id == "v-b"
     assert s.get(ModelVersion, "v-b").promotion_status == "production"
     assert s.get(ModelVersion, "v-a").promotion_status == "staging"
-    assert [e["event_type"] for e in registry.audit_entries(s, model_name=MODEL)][:2] == ["promotion", "evaluation"]
-    assert registry.audit_entries(s, model_name=MODEL)[0]["trigger"] == "auto_promote"
+    # the promotion is followed by the recorded outcome of the edge-key write (no edge client in tests)
+    assert [e["event_type"] for e in registry.audit_entries(s, model_name=MODEL)][:3] == [
+        "edge_sync", "promotion", "evaluation"]
+    assert registry.audit_entries(s, model_name=MODEL)[1]["trigger"] == "auto_promote"
+    assert r["edge_sync"]["status"] == "not_configured"
     s.close()
 
 
@@ -772,8 +775,10 @@ def test_admin_promote_and_rollback_endpoints(api, cfg, db, Session):
     assert r.status_code == 200 and r.json()["model"]["version_id"] == "v1"
     assert _pointer(Session) == "v1"
     s = Session()
-    e = registry.audit_entries(s, model_name=MODEL)[0]
+    sync, e = registry.audit_entries(s, model_name=MODEL)[:2]
     assert e["event_type"] == "rollback" and e["actor"] == "ops-admin" and e["inputs"]["reason"] == "bad live IC"
+    assert sync["event_type"] == "edge_sync" and sync["outcome"]["version"] == "v1"
+    assert r.json()["edge_sync"]["status"] == "not_configured"
     s.close()
     r = api.post(f"/api/v1/mlops/models/{MODEL}/rollback", params={"reason": "again"})
     assert r.status_code == 400 and _pointer(Session) == "v1"
@@ -786,6 +791,10 @@ def test_cli_promote_rollback_and_audit(db, cfg, Session, monkeypatch, capsys):
     from ml.governance import config as gconfig
     monkeypatch.setattr(cli_mod, "_session", lambda: Session())
     monkeypatch.setattr(gconfig, "load_config", lambda *a, **k: cfg)
+    from governance_fakes import FakeKV
+    from ml.governance import edge
+    kv = FakeKV()
+    monkeypatch.setattr(edge, "default_kv", lambda: kv)
     _three_versions(db, cfg)
     _register(db, cfg, "v-bad", inputs=_failing_inputs())
 
@@ -795,6 +804,7 @@ def test_cli_promote_rollback_and_audit(db, cfg, Session, monkeypatch, capsys):
     assert cli_mod.main(["promote", "--version-id", "v2", "--actor", "ops"]) == 0
     assert cli_mod.main(["rollback", "--model", MODEL, "--actor", "on-call", "--reason", "regression"]) == 0
     assert _pointer(Session) == "v1"
+    assert kv.store[edge.kv_key(MODEL)]["version"] == "v1"        # the edge key followed the rollback
     assert cli_mod.main(["rollback", "--model", MODEL, "--actor", "on-call", "--reason", "again"]) == 2
     capsys.readouterr()
     assert cli_mod.main(["audit", "--model", MODEL]) == 0

@@ -94,10 +94,11 @@ def promote_model(
     gate configuration. Every attempt is written to the audit log."""
     if stage != "production":
         raise HTTPException(status_code=400, detail="Only stage=production is supported here")
-    from ml.governance import registry
+    from ml.governance import edge, registry
     actor = getattr(user, "username", None) or getattr(user, "email", None) or "admin"
     try:
-        rec = registry.promote(db, version_id=version, actor=actor, trigger="admin_api")
+        rec, edge_sync = edge.governed_promote(db, version_id=version, actor=actor, trigger="admin_api",
+                                               kv=edge.default_kv())
     except registry.PromotionBlocked as e:
         raise HTTPException(status_code=409, detail=str(e))
     except registry.GovernanceError as e:
@@ -107,7 +108,8 @@ def promote_model(
         logger.warning("promote: version %s belongs to model %s, not %s", version, rec.model_name, model_name)
     return {"message": f"Promoted {rec.model_name} {rec.version_id} to production",
             "model": {"model_name": rec.model_name, "version_id": rec.version_id,
-                      "artifact_sha256": rec.artifact_sha256, "gate_verdict": rec.gate_verdict}}
+                      "artifact_sha256": rec.artifact_sha256, "gate_verdict": rec.gate_verdict},
+            "edge_sync": edge_sync}
 
 
 @router.post("/mlops/models/{model_name}/rollback", dependencies=[Depends(require_admin)])
@@ -121,17 +123,19 @@ def rollback_model(
 
     One atomic operation: the audit entry and the production pointer change
     in the same transaction."""
-    from ml.governance import registry
+    from ml.governance import edge, registry
     actor = getattr(user, "username", None) or getattr(user, "email", None) or "admin"
     try:
-        rec = registry.rollback(db, model_name=model_name, actor=actor, trigger="admin_api", reason=reason)
+        rec, edge_sync = edge.governed_rollback(db, model_name=model_name, actor=actor, trigger="admin_api",
+                                                reason=reason, kv=edge.default_kv())
     except registry.NoPreviousVersion as e:
         raise HTTPException(status_code=400, detail=str(e))
     except registry.GovernanceError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"message": f"Rolled back {model_name} to {rec.version_id}",
             "model": {"model_name": rec.model_name, "version_id": rec.version_id,
-                      "artifact_sha256": rec.artifact_sha256}}
+                      "artifact_sha256": rec.artifact_sha256},
+            "edge_sync": edge_sync}
 
 
 # ── Experiments ─────────────────────────────────────────────────────────
@@ -483,3 +487,129 @@ def mlops_overview(db: Session = Depends(get_db)):
         db.rollback()
 
     return result
+
+
+# ── Governance: serving, monitoring, proposals, lineage (admin only) ────────────
+# Reads plus the three human decisions on a proposal. The acting identity is the
+# signed-in admin; it is never taken from the request body.
+
+governance_router = APIRouter(prefix="/mlops/governance",
+                              dependencies=[Depends(require_auth), Depends(require_admin), Depends(no_store)])
+
+
+class ProposalDecision(BaseModel):
+    reason: str
+    reference: Optional[str] = None   # execute (retrain / data_source_change): the work carried out
+
+
+def _human(user: User):
+    from ml.governance import proposals
+    return proposals.human(getattr(user, "email", None) or getattr(user, "username", None) or "")
+
+
+def _governance_call(fn):
+    """Map governance refusals to HTTP: 404 unknown, 403 not a human act,
+    409 refused by the state machine / gates / config lock."""
+    from ml.governance import proposals, registry
+    from ml.governance.config import GateConfigError
+    try:
+        return fn()
+    except (proposals.ProposalNotFound, registry.VersionNotFound) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except proposals.HumanRequired as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except (registry.GovernanceError, GateConfigError) as e:
+        raise HTTPException(status_code=409, detail=f"{type(e).__name__}: {e}")
+
+
+@governance_router.get("/summary")
+def governance_summary(model: str = Query("lstm_h7"), db: Session = Depends(get_db)):
+    """Everything the MLOps page shows for one model: the live version (or why
+    there is none), the edge key state, the newest monitoring report and the
+    proposals."""
+    from ml.governance import edge, proposals, serving
+    from ml.monitoring import job
+    return {
+        "model_name": model,
+        "serving": serving.resolve(db, model).public(),
+        "edge": edge.edge_status(db, model),
+        "monitoring": job.latest_report(db, model),
+        "proposals": proposals.list_proposals(db, model_name=model, limit=25),
+    }
+
+
+@governance_router.get("/monitoring/latest")
+def governance_monitoring_latest(model: Optional[str] = Query(None), db: Session = Depends(get_db)):
+    from ml.monitoring import job
+    return {"report": job.latest_report(db, model)}
+
+
+@governance_router.get("/monitoring/reports")
+def governance_monitoring_reports(model: Optional[str] = Query(None), limit: int = Query(20, ge=1, le=100),
+                                  db: Session = Depends(get_db)):
+    from ml.monitoring import job
+    return {"reports": job.list_reports(db, model, limit)}
+
+
+@governance_router.get("/proposals")
+def governance_proposals(model: Optional[str] = Query(None), status: Optional[str] = Query(None),
+                         limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)):
+    from ml.governance import proposals
+    return {"proposals": proposals.list_proposals(db, model_name=model, status_in=(status,) if status else None,
+                                                  limit=limit)}
+
+
+@governance_router.get("/proposals/{proposal_id}")
+def governance_proposal(proposal_id: str, db: Session = Depends(get_db)):
+    from ml.governance import proposals
+    return _governance_call(lambda: proposals.describe(db, proposal_id))
+
+
+@governance_router.post("/proposals/{proposal_id}/approve")
+def governance_proposal_approve(proposal_id: str, body: ProposalDecision, user: User = Depends(require_auth),
+                                db: Session = Depends(get_db)):
+    from ml.governance import proposals
+    _governance_call(lambda: proposals.approve(db, proposal_id, actor=_human(user), reason=body.reason,
+                                               trigger="admin_api"))
+    return proposals.describe(db, proposal_id)
+
+
+@governance_router.post("/proposals/{proposal_id}/reject")
+def governance_proposal_reject(proposal_id: str, body: ProposalDecision, user: User = Depends(require_auth),
+                               db: Session = Depends(get_db)):
+    from ml.governance import proposals
+    _governance_call(lambda: proposals.reject(db, proposal_id, actor=_human(user), reason=body.reason,
+                                              trigger="admin_api"))
+    return proposals.describe(db, proposal_id)
+
+
+@governance_router.post("/proposals/{proposal_id}/execute")
+def governance_proposal_execute(proposal_id: str, body: ProposalDecision, user: User = Depends(require_auth),
+                                db: Session = Depends(get_db)):
+    from ml.governance import edge, proposals
+    out = _governance_call(lambda: proposals.execute(db, proposal_id, actor=_human(user), reason=body.reason,
+                                                     reference=body.reference, trigger="admin_api",
+                                                     kv=edge.default_kv()))
+    return {**out, "proposal": proposals.describe(db, proposal_id)}
+
+
+@governance_router.get("/lineage")
+def governance_lineage(version_id: Optional[str] = Query(None), model: Optional[str] = Query(None),
+                       db: Session = Depends(get_db)):
+    """Lineage of one version (``version_id``) or of the live version of ``model``."""
+    from ml.governance import lineage
+    if not version_id and not model:
+        raise HTTPException(status_code=400, detail="give version_id or model")
+    return _governance_call(lambda: lineage.lineage(db, version_id=version_id, model_name=model))
+
+
+@governance_router.post("/edge/reconcile")
+def governance_edge_reconcile(repair: bool = Query(False), model: Optional[str] = Query(None),
+                              user: User = Depends(require_auth), db: Session = Depends(get_db)):
+    """Compare the production pointer with the edge key; ``repair=true``
+    rewrites a drifted key from the pointer."""
+    from ml.governance import edge
+    actor = getattr(user, "email", None) or getattr(user, "username", None) or "admin"
+    rows = _governance_call(lambda: edge.reconcile(db, edge.default_kv(), [model] if model else None,
+                                                   repair=repair, actor=actor, trigger="admin_api"))
+    return {"results": rows, "in_sync": all(r["in_sync"] or r["repaired"] for r in rows)}

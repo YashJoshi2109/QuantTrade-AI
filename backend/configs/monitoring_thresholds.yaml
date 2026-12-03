@@ -1,0 +1,71 @@
+# Monitoring thresholds for the live model (backend/ml/monitoring).
+#
+# PROVISIONAL. These are conventional starting points, not values calibrated on
+# this product's data: nothing has been live long enough to calibrate them.
+# Each monitoring report stores this file's content hash and the thresholds it
+# applied, so a report can always be read against the values in force when it
+# was written. Change them in a reviewed pull request.
+#
+# These thresholds only decide a report's status (ok / warn / breach). A breach
+# opens a change proposal for a human; it never moves the production pointer.
+# The realized-quality check has no thresholds here on purpose: it applies the
+# promotion gates' own minimums (configs/promotion_gates.yaml: G04 directional
+# accuracy, G05 information coefficient, G06 IC hit rate).
+
+schema_version: 1
+status: provisional
+
+freshness:
+  # Age of the newest row of each input, in calendar days. A weekend plus a
+  # market holiday is 3 days without any new daily bar, so warn only after that.
+  warn_age_days: 4
+  breach_age_days: 7
+
+coverage:
+  # Share of the expected universe that has data.
+  warn_below: 0.95
+  breach_below: 0.80
+
+data_quality:
+  # Open data-quality events and quarantined items reported by the data layer.
+  # Any open item is worth a look; the breach levels are a guess at "systemic".
+  warn_open_events: 1
+  breach_open_events: 25
+  warn_quarantined: 1
+  breach_quarantined: 25
+
+input_drift:
+  # Population stability index per feature, training snapshot vs recent
+  # serving inputs, 10 quantile bins of the training distribution. 0.10 / 0.25
+  # are the conventional "moderate" / "significant" bands.
+  psi_warn: 0.10
+  psi_breach: 0.25
+  # Two-sample Kolmogorov-Smirnov test as a second opinion. With large samples
+  # KS rejects on tiny shifts, so a feature drifts only when PSI crosses a band
+  # AND the KS p-value is below alpha. Alpha is small because many features
+  # are tested in one run.
+  ks_alpha: 0.01
+  min_samples: 100
+  # Report status: warn when any feature is at the warn band, breach when at
+  # least this share of features is at the breach band.
+  breach_feature_share: 0.25
+
+prediction_drift:
+  # Same statistics on the score distribution: reference window vs recent.
+  psi_warn: 0.10
+  psi_breach: 0.25
+  ks_alpha: 0.01
+  min_samples: 100
+
+realized_quality:
+  # Minimum number of scored days with known outcomes before rolling IC and
+  # directional accuracy are judged. Fewer days: not evaluated (never "ok").
+  min_days: 20
+  min_names_per_day: 10
+
+operational:
+  warn_p95_ms: 2000
+  breach_p95_ms: 10000
+  warn_error_rate: 0.01
+  breach_error_rate: 0.05
+  min_requests: 20

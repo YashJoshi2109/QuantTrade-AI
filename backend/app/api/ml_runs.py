@@ -435,10 +435,11 @@ def promote_db_model_version(
     Goes through ml.governance: refused (409) unless the version has a
     governance record whose 11-gate report passes under the current approved
     gate configuration. Every attempt is written to the audit log."""
-    from ml.governance import registry
+    from ml.governance import edge, registry
     promoted_by = getattr(user, "username", None) or getattr(user, "email", None) or "api"
     try:
-        rec = registry.promote(db, version_id=version, actor=promoted_by, trigger="admin_api")
+        rec, edge_sync = edge.governed_promote(db, version_id=version, actor=promoted_by, trigger="admin_api",
+                                               kv=edge.default_kv())
     except registry.PromotionBlocked as e:
         raise HTTPException(409, str(e))
     except registry.GovernanceError as e:
@@ -449,6 +450,7 @@ def promote_db_model_version(
         "model_name": rec.model_name,
         "promotion_status": "production",
         "promoted_by": promoted_by,
+        "edge_sync": edge_sync,
     }
 
 
@@ -760,8 +762,9 @@ class PromoteRunRequest(BaseModel):
 
 def _decide_promotion(db: Session, req: PromoteRunRequest, actor: str) -> dict:
     """Evaluate the 11 gates server-side and promote only on a PASS.
-    Returns {"promoted", "reason", "gate"}; never raises for a refusal."""
-    from ml.governance import adapters, gates as gov_gates, registry
+    Returns {"promoted", "reason", "gate", "edge_sync"}; never raises for a refusal.
+    On a promotion the edge key is written here (ml.governance.edge), not by the caller."""
+    from ml.governance import adapters, edge, gates as gov_gates, registry
     from ml.governance.config import GateConfigError
 
     bundle = adapters.merge(adapters.from_metric_averages(req.avg_da, req.avg_ic), req.gate_inputs or {})
@@ -781,11 +784,11 @@ def _decide_promotion(db: Session, req: PromoteRunRequest, actor: str) -> dict:
         return {"promoted": False, "reason": str(e), "gate": None}
     gate = gov_gates.summary(rec.gate_report)
     try:
-        registry.promote(db, version_id=rec.version_id, actor=actor, trigger="auto_promote",
-                         reason="automatic promotion request")
+        _, edge_sync = edge.governed_promote(db, version_id=rec.version_id, actor=actor, trigger="auto_promote",
+                                             reason="automatic promotion request", kv=edge.default_kv())
     except registry.GovernanceError as e:      # PromotionBlocked already wrote its rejection entry
         return {"promoted": False, "reason": str(e), "gate": gate}
-    return {"promoted": True, "reason": "all 11 gates pass", "gate": gate}
+    return {"promoted": True, "reason": "all 11 gates pass", "gate": gate, "edge_sync": edge_sync}
 
 
 @internal_router.post("/internal/ml/runs/{run_id}/promote")
@@ -852,7 +855,7 @@ def promote_run_model(
     )
     return {"status": "accepted", "model_version": req.model_version, "requested_status": req.promotion_status,
             "promotion_status": final_status, "promoted": decision["promoted"], "reason": decision["reason"],
-            "gate": decision["gate"]}
+            "gate": decision["gate"], "edge_sync": decision.get("edge_sync")}
 
 
 @router.post("/internal/ml/runs/{run_id}/register-staging", dependencies=[Depends(require_admin)])

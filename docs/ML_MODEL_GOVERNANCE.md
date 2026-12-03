@@ -101,7 +101,8 @@ settings).
 id is never reused; re-evaluating means registering a new version id.
 
 **Audit log** (append-only): one row per `evaluation`, `promotion`,
-`rejection`, `threshold_change`, `rollback`, with `actor` (who), `trigger`
+`rejection`, `threshold_change`, `rollback`, `edge_sync`, `edge_reconcile`,
+`monitoring_report` and each proposal move, with `actor` (who), `trigger`
 (what: `admin_api`, `auto_promote`, `workflow`, `cli`), `occurred_at`,
 `inputs`, `outcome`, and a hash chain (`prev_hash`, `entry_hash`).
 
@@ -140,9 +141,148 @@ it is refused and the refusal is logged. Rollback does not read the gate
 config, so it works even when that file is broken. Repeating it steps back
 one promotion at a time.
 
-Rollback moves the registry pointer. The Cloudflare KV key the edge worker
-reads (`model:lstm_h{h}:production`) and the checkpoint file the API process
-loads are separate copies of "current model"; see "Not done".
+Rollback moves the registry pointer, and with it every serving surface: the
+API resolves the pointer on each request, and the Cloudflare KV key the edge
+worker reads is rewritten in the same governed operation (see "Serving").
+
+## Serving
+
+The registry's production pointer is the only answer to "which version is
+live". `ml/governance/serving.py` `resolve(db, model_name)` returns one of:
+
+| Status | Meaning | What is served |
+|---|---|---|
+| `governed` | pointer -> version record with a passing stored report, record hash intact, pointer explained by a promotion / rollback audit entry, artifact present and its sha256 equal to the record's | that version |
+| `no_pointer` | nothing was ever promoted | nothing |
+| `no_version_record`, `gate_report_not_passing`, `record_hash_mismatch`, `pointer_not_audited` | the registry state is not trustworthy | nothing |
+| `artifact_missing`, `artifact_hash_mismatch` | the file on this host is absent or is not the promoted artifact | nothing |
+| `registry_unavailable` | the database could not be read | nothing |
+
+There is no fallback to the newest file on disk. Model names: `lstm_h{horizon}`
+for `/api/v1/predictions` (the same name as the edge key).
+
+* `GET /api/v1/predictions/{symbol}`: resolves the pointer per request (two
+  primary-key reads), verifies the artifact hash whenever the file is loaded
+  (first use, version change, file change), and adds `served_version_id` and
+  `governance` to the response. Anything but `governed` returns the existing
+  200 `not_ready` body with `governance.status` saying why. `model_version`
+  is now the registry version id. The 1-hour result cache is reused only
+  while the pointer still names the version that produced the result.
+* `app/services/lstm_prediction_service.py`: loads only the governed
+  checkpoint; otherwise its existing untrained path.
+* The stored report is not re-evaluated under today's gate config on the
+  request path. Promotion did that; a later threshold change reaches serving
+  through a proposal, not as a silent outage.
+
+**Edge key.** `ml/governance/edge.py` mirrors the pointer to Cloudflare KV
+(`model:<model_name>:production`). Every promote and rollback path (admin
+API, auto-promote callback, CLI, proposal execution) goes through
+`governed_promote` / `governed_rollback`: the registry operation, then the
+KV write with up to 3 attempts, then an `edge_sync` audit entry with the
+outcome (`ok`, `failed`, `not_configured`). The auto-promote Lambda no longer
+writes KV itself.
+
+A KV write cannot be in the database transaction. When it fails after the
+pointer moved: the pointer stays (the promotion was valid), the caller's
+result and the log say so, the audit log records it, `edge_status` reports
+`pending`, and the worker detects it on its own (it compares the KV version
+with the version the origin says it served; on a mismatch it returns the
+origin's version, flags `edge.consistent: false` and does not cache).
+Repair:
+
+```
+cd backend && python -m ml.governance edge-reconcile            # report drift, exit 3 if any
+cd backend && python -m ml.governance edge-reconcile --repair --actor <who>
+POST /api/v1/mlops/governance/edge/reconcile?repair=true        (admin)
+```
+
+Repair rewrites the key from the pointer; it cannot move the pointer.
+Client configuration: `CF_ACCOUNT_ID`, `CF_KV_NAMESPACE_ID`, `CF_API_TOKEN`.
+
+## Monitoring
+
+`python -m ml.monitoring run --model <name> [--bundle evidence.json]
+[--shadow-history <dir>]` (offline; never scheduled inside the API process)
+computes for the live version and stores one immutable row in
+`ml_monitoring_reports` plus a `monitoring_report` audit entry:
+
+| Check | Statistic | Threshold source |
+|---|---|---|
+| `freshness` | age of the newest row per input | `configs/monitoring_thresholds.yaml` |
+| `coverage` | share of the expected universe with data | same |
+| `data_quality` | open quality events, quarantined items (or `not_exposed`) | same |
+| `input_drift` | per-feature PSI (10 quantile bins of the training snapshot) and two-sample KS; a feature drifts only when PSI crosses a band and KS rejects | same |
+| `prediction_drift` | PSI + KS on the score distribution | same |
+| `realized_quality` | rolling daily cross-sectional Spearman IC, IC hit rate, directional accuracy (`ml.phase9_ic.daily_spearman`, `ml.evaluate.compute_metrics`), judged by the gates' own evaluators G04 / G05 / G06 | `configs/promotion_gates.yaml` |
+| `operational` | p95 latency, error rate | `configs/monitoring_thresholds.yaml` |
+
+The monitoring thresholds are provisional (conventional values, not
+calibrated on live data) and say so in the file and in every report. Status:
+`breach` if any check breaches, `warn` if any warns or could not be evaluated
+(missing evidence is never `ok`), else `ok`; `no_live_model` without a
+governed version. The shadow scorer (`ml/shadow_scorer.py`,
+`ml-shadow-score.yml`) stays the producer of scores and realized daily IC;
+`--shadow-history` reads its history files.
+
+A breach never moves the production pointer. It opens a proposal as the
+automated identity `monitoring-job` (rollback when a previous promoted
+version exists and realized quality or operations breached, retrain for
+drift, data_source_change for data health) or adds the report as evidence to
+the one already open.
+
+## Change proposals
+
+`ml/governance/proposals.py`. `ml_change_proposals` is the immutable record;
+`ml_change_proposal_events` is its append-only history. Status only moves
+`opened -> evidence_attached -> approved -> executed`, with `rejected` from
+`opened` / `evidence_attached` and `withdrawn` from any non-final state. Any
+other move raises `IllegalTransition`. Every move is an audit entry.
+
+| Act | Who |
+|---|---|
+| open, attach evidence, withdraw own unapproved proposal | anyone, including automation |
+| approve, reject, execute | a human only |
+
+"Human" is enforced in four places: `Actor.kind` plus a reserved list of
+automation identities in the library (`HumanRequired`); a CHECK constraint on
+the events table; the admin API takes the identity from the signed-in admin,
+never from the request; the CLI treats any run inside CI (`CI` /
+`GITHUB_ACTIONS` set) as automation. What code cannot prove is that the
+person holding an admin session or a shell is a person.
+
+Approval needs the required evidence (`promote`: `gate_report`, read from the
+registry; `threshold_change`: `config_diff`; others: `justification`).
+Executing bypasses nothing: `promote` calls `registry.promote` (11 gates
+re-verified under an approved gate config), `rollback` calls
+`registry.rollback`, `threshold_change` only verifies that the config on disk
+has the proposed hash and an `approve-config` record, `retrain` and
+`data_source_change` record a reference to work a person carried out.
+
+```
+python -m ml.governance proposal list | show <id>
+python -m ml.governance proposal approve|reject <id> --by <person> --reason "<why>"
+python -m ml.governance proposal execute <id> --by <person> --reason "<why>" [--reference <ref>]
+GET  /api/v1/mlops/governance/proposals[/{id}]                  (admin)
+POST /api/v1/mlops/governance/proposals/{id}/approve|reject|execute   (admin)
+```
+
+The MLOps page shows the live version, the edge state, the newest report and
+the proposals, with Approve / Reject. It has no execute button.
+
+## Lineage
+
+```
+python -m ml.governance lineage --model <name> | --version-id <id>
+GET /api/v1/mlops/governance/lineage?model=<name> | ?version_id=<id>   (admin)
+```
+
+One document: code commit, config, feature list, data snapshots, dataset
+manifest, gate report, gate config and its approval, promotions and
+rollbacks, proposals and approvals, edge writes, monitoring reports. A
+reference that was never recorded is `{"status": "not_recorded"}`. The
+dataset manifest slot is a `data_snapshots` entry
+`{"id", "kind": "dataset_manifest", "sha256"}`; the hash is required for that
+kind and is covered by the record hash.
 
 ## Old mechanisms
 
@@ -203,16 +343,33 @@ report = evaluate(bundle)
 | `ml-gate-weekly.yml` | weekly cron (already there) + manual | reads the PIT panel from S3, records the run | + `verify-config`; run now includes `promotion_gate_report.json`. Never promotes. |
 | `ml-train-nightly.yml` | **manual only** (cron stays commented out) | runner hours, S3, production API | inline thresholds removed; backend decides |
 | `ml-shadow-score.yml` | cron gated by repo variable `ML_SHADOW_ENABLED` (off) + manual | S3 | unchanged (no promotion logic) |
-| `ml-lambda-deploy.yml` | push to `main` touching `infra/lambdas/**` | **deploys Lambda code** | unchanged; merging this change will redeploy `ml-auto-promote` |
+| `ml-lambda-deploy.yml` | push to `main` touching `infra/lambdas/**` | **deploys Lambda code** | unchanged; any merge that touches `infra/lambdas/**` (tests included) redeploys the Lambdas |
+| `ml-worker-deploy.yml` | push to `main` touching `workers/ml-inference/**` | **deploys the edge worker** | unchanged; a merge that touches the worker redeploys it |
+| `ml-monitoring.yml` | **manual only** | governance database; S3 read with a shadow model id | new. Runs `python -m ml.monitoring run`. Cannot approve or execute a proposal. |
+
+`ml-tests.yml` also runs `python -m ml.monitoring verify-config`, the whole
+`infra/lambdas/tests` directory and the edge worker's unit tests.
 
 ## Not done
 
-* The serving path does not read the registry pointer.
-  `app/api/predictions.py` loads the newest checkpoint file on local disk;
-  the edge worker reads Cloudflare KV. No checkpoint is deployed today, so
-  nothing is served. Wiring serving to the pointer touches the request path
-  and was left out on purpose.
-* Rollback does not rewrite the Cloudflare KV key.
+* Nothing copies a promoted artifact onto the API host. Serving looks for the
+  version record's file name in `ml/checkpoints/`; until a deploy step puts it
+  there the answer is `artifact_missing` (fail closed), never another file.
+* The backend host has no Cloudflare credentials, so an edge write from the
+  API is recorded as `not_configured` until the owner provides them or runs
+  `edge-reconcile --repair` from a machine that has them.
+* The monitoring job has no adapter over the real data-layer tables yet
+  (coverage intervals, quality events and quarantine are being built in
+  `backend/data/security_master`). It reads `DataHealthSource`
+  (`ml/monitoring/interfaces.py`); evidence is handed in as a JSON bundle.
+* The app records no per-prediction error count. `operational` uses the
+  request ring buffer summary or the prediction logger when given, and says
+  `not_recorded` otherwise.
+* `app/services/model_status.py` (the committed status JSON) still decides
+  the `experimental` label and whether a confidence is shown. It is a second,
+  stricter label, not a second source of "which version is live".
+* The untrained LSTM fallback in `app/services/lstm_prediction_service.py`
+  is unchanged (labelled `model_source="untrained"`).
 * No pipeline yet produces a complete evidence bundle: directional accuracy
   for the ranker, a feature / label timing audit, universe proof with delisted
   names and a naive-benchmark test are not emitted by `ml/gate_pipeline.py`.
