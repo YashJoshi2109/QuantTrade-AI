@@ -513,6 +513,33 @@ def test_universe_evidence_shape():
     assert r["verdict"] == "PASS" and r["estimated_sections"] == ["universe"]
 
 
+def test_universe_from_security_master_history_status_counts():
+    base = {k: v for k, v in passing_inputs().items() if k not in ("universe", "data_flags")}
+    clean = adapters.universe_from_history_status(
+        {"active": 900, "delisted": 40, "acquired_merged": 50, "bankrupt": 10}, point_in_time=True, source="fake")
+    assert clean["universe"]["n_securities"] == 1000 and clean["universe"]["n_delisted"] == 100
+    r = gates.evaluate(adapters.merge(base, clean, {"data_flags": {"estimated": False}}))
+    assert r["verdict"] == "PASS" and r["estimated_data"] is False
+
+    # survivors only: cannot prove delisted names are in the universe
+    survivors = adapters.universe_from_history_status({"active": 500}, point_in_time=True, source="fake")
+    assert _status(gates.evaluate(adapters.merge(base, survivors)), "G03_survivorship_bias_control") == "fail"
+
+    # unproven histories are not counted as delisted, and flag the result as estimated
+    unproven = adapters.universe_from_history_status({"active": 500, "unresolved": 30, "missing_data": 5},
+                                                     point_in_time=True, source="fake")
+    assert unproven["universe"]["n_delisted"] == 0
+    r = gates.evaluate(adapters.merge(base, unproven))
+    assert _status(r, "G03_survivorship_bias_control") == "fail" and r["estimated_data"] is True
+    assert r["estimated_fields"] == ["history_status:missing_data", "history_status:unresolved"]
+
+    mixed = adapters.universe_from_history_status({"active": 500, "delisted": 3, "unresolved": 2},
+                                                  point_in_time=True, source="fake")
+    r = gates.evaluate(adapters.merge(base, mixed))
+    assert r["verdict"] == "PASS" and r["estimated_data"] is True and r["estimated_sections"] == ["universe"]
+    assert next(g for g in r["gates"] if g["id"] == "G03_survivorship_bias_control")["estimated"] is True
+
+
 # ── research scorecard reads its shared thresholds from the one config ───────
 
 def test_research_scorecard_shares_thresholds_with_the_framework():

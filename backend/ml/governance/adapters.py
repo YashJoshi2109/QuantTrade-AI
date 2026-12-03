@@ -88,6 +88,32 @@ def universe_evidence(*, point_in_time: bool, n_securities: int, n_delisted: int
     return {"universe": sec}
 
 
+# Security-master history statuses (data.security_master.status.HistoryStatus values)
+# that mean "no longer trading": the names a survivor-biased universe is missing.
+ENDED_STATUSES = ("delisted", "acquired_merged", "bankrupt")
+UNPROVEN_STATUSES = ("missing_data", "unresolved")
+
+
+def universe_from_history_status(status_counts: dict, *, point_in_time: bool, source: str) -> dict:
+    """The ``universe`` section from a count of securities per history status
+    (``{"active": n, "delisted": n, "acquired_merged": n, "bankrupt": n,
+    "missing_data": n, "unresolved": n}``).
+
+    Securities whose history is ``missing_data`` or ``unresolved`` are counted
+    in the universe but not as delisted (unproven is not evidence), and they
+    mark the section as resting on estimated data."""
+    counts = {str(k): int(v) for k, v in (status_counts or {}).items()}
+    ended = sum(counts.get(s, 0) for s in ENDED_STATUSES)
+    unproven = sum(counts.get(s, 0) for s in UNPROVEN_STATUSES)
+    out = universe_evidence(point_in_time=point_in_time, n_securities=sum(counts.values()), n_delisted=ended,
+                            source=source, estimated=unproven > 0)
+    out["universe"]["status_counts"] = counts
+    if unproven:
+        out["data_flags"] = {"estimated": True, "estimated_sections": ["universe"],
+                             "estimated_fields": [f"history_status:{s}" for s in UNPROVEN_STATUSES if counts.get(s)]}
+    return out
+
+
 # ── research backtest (cost gate input) ──────────────────────────────────────
 
 def from_backtest_gate_payload(payload: dict) -> dict:
