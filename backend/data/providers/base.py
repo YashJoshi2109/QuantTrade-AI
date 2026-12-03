@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import pandas as pd
+
+from data.providers.outcome import FetchResult, FetchStatus
 
 
 class OHLCVProvider(ABC):
     """Fetch daily OHLCV bars for a list of symbols."""
 
     name: str = "base_ohlcv"
+    # "raw" (unadjusted), "adjusted" or "unknown". Only "raw" series may be
+    # written to the raw price store or fingerprinted.
+    price_basis: str = "unknown"
 
     @abstractmethod
     def fetch_daily_bars(
@@ -31,17 +36,52 @@ class OHLCVProvider(ABC):
         start_date: str,
         end_date: str,
     ) -> pd.DataFrame:
-        """Default: loop over symbols.  Override for bulk APIs."""
+        """Default: loop over symbols.  Override for bulk APIs.
+
+        Returns only the bars. A symbol missing from the frame is NOT known to
+        be absent: use ``fetch_batch_results`` to see why each one has no rows.
+        """
         log = logging.getLogger(self.name)
         frames: list[pd.DataFrame] = []
-        for sym in symbols:
-            try:
-                df = self.fetch_daily_bars(sym, start_date, end_date)
-                if df is not None and not df.empty:
-                    frames.append(df)
-            except Exception as e:
-                log.warning("%s: fetch failed — %s", sym, e)
+        for sym, res in self.fetch_batch_results(symbols, start_date, end_date).items():
+            if res.has_data:
+                frames.append(res.bars)
+            else:
+                log.warning("%s: no bars — %s (%s)", sym, res.status.value, res.detail)
         return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+    def fetch_daily_bars_result(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+    ) -> FetchResult:
+        """Fetch with an explicit outcome (see data.providers.outcome).
+
+        Default for providers that only implement ``fetch_daily_bars``: an
+        empty frame is EMPTY_200 (unresolved, retryable), never "does not
+        exist", because such a provider cannot say why it returned nothing.
+        Providers that can tell not-found, rate-limited and errors apart
+        override this.
+        """
+        try:
+            df = self.fetch_daily_bars(symbol, start_date, end_date)
+        except Exception as e:
+            return FetchResult(FetchStatus.ERROR, self.name, symbol, price_basis=self.price_basis,
+                               detail=f"{type(e).__name__}: {e}")
+        if df is None or df.empty:
+            return FetchResult(FetchStatus.EMPTY_200, self.name, symbol, price_basis=self.price_basis,
+                               detail="provider returned no rows and did not report why")
+        return FetchResult(FetchStatus.DATA, self.name, symbol, bars=df, price_basis=self.price_basis)
+
+    def fetch_batch_results(
+        self,
+        symbols: List[str],
+        start_date: str,
+        end_date: str,
+    ) -> Dict[str, FetchResult]:
+        """One explicit outcome per requested symbol; no symbol is dropped."""
+        return {sym: self.fetch_daily_bars_result(sym, start_date, end_date) for sym in symbols}
 
 
 class SECProvider(ABC):
