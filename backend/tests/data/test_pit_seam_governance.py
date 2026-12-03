@@ -276,14 +276,15 @@ def test_the_web_app_imports_no_offline_pipeline_module():
     """``app/`` may use ``ml.governance`` (gate evaluation runs in API handlers).
     It must not import the data pipeline, the research backtest or the
     security-master and rename-lifecycle models (those tables are not created at startup)."""
-    offline_models = {"security_master.py", "security_lifecycle.py"}     # the two offline model files themselves
+    offline_models = {"security_master.py", "security_lifecycle.py", "pit_data.py"}   # the offline model files themselves
     offenders = []
     for path in (BACKEND / "app").rglob("*.py"):
         if path.parent.name == "models" and path.name in offline_models:
             continue
         for name in _imports(path):
             if (name == "data" or name.startswith("data.") or name.startswith("ml.research_backtest")
-                    or name in ("app.models.security_master", "app.models.security_lifecycle")):
+                    or name in ("app.models.security_master", "app.models.security_lifecycle",
+                                "app.models.pit_data")):
                 offenders.append(f"{path.relative_to(BACKEND)}: {name}")
     assert offenders == []
 
@@ -319,3 +320,48 @@ def test_the_bridge_is_the_only_data_module_that_imports_the_backtest_and_it_sta
     for heavy in ("app.main", "fastapi", "apscheduler", "redis", "app.services.alpaca_client", "ml.governance"):
         assert heavy not in loaded, heavy
     assert "ml.research_backtest.terminal" in loaded
+
+
+def test_the_point_in_time_tables_exist_only_through_their_script():
+    """``app.models.pit_data`` is not registered at app startup; the idempotent script creates
+    exactly its tables, twice without error, and drops only them."""
+    import importlib.util
+
+    from sqlalchemy import create_engine, inspect
+
+    from app.models.pit_data import PIT_DATA_TABLES
+    from app.models.security_master import SECURITY_MASTER_TABLES
+
+    init = (BACKEND / "app" / "models" / "__init__.py").read_text(encoding="utf-8")
+    assert "pit_data" not in init
+    loaded = _loaded_after("import app.models")
+    assert "app.models.pit_data" not in loaded and "app.models.security_master" not in loaded
+
+    spec = importlib.util.spec_from_file_location("create_pit_data_tables",
+                                                  BACKEND / "scripts" / "create_pit_data_tables.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    engine = create_engine("sqlite://")
+    for model in SECURITY_MASTER_TABLES:
+        model.__table__.create(bind=engine)
+    master = set(inspect(engine).get_table_names())
+    script.migrate(bind=engine)
+    script.migrate(bind=engine)
+    names = {m.__tablename__ for m in PIT_DATA_TABLES}
+    assert set(inspect(engine).get_table_names()) == master | names and all(n.startswith("pit_") for n in names)
+    script.rollback(bind=engine)
+    assert set(inspect(engine).get_table_names()) == master
+    engine.dispose()
+
+
+def test_the_point_in_time_service_starts_no_web_app_and_the_web_app_never_reaches_it():
+    loaded = _loaded_after("import data.security_master.market_data, data.security_master.action_reconcile")
+    for heavy in ("app.main", "fastapi", "apscheduler", "redis", "app.services.alpaca_client", "ml.governance",
+                  "ml.research_backtest"):
+        assert heavy not in loaded, heavy
+    pipeline = ("market_data", "snapshot", "quality", "action_reconcile", "alpaca_adjusted_evidence")
+    offenders = [str(p.relative_to(BACKEND)) for p in (BACKEND / "app").rglob("*.py")
+                 if p.name != "pit_data.py" and any(f"security_master.{m}" in p.read_text(encoding="utf-8") or
+                                                    "alpaca_adjusted_evidence" in p.read_text(encoding="utf-8")
+                                                    for m in pipeline)]
+    assert offenders == []
