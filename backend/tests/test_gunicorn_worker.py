@@ -8,6 +8,7 @@ def _gunicorn_stub(monkeypatch):
     """gunicorn is only installed in the production image; a stub is enough to import the worker class."""
     try:
         import gunicorn  # noqa: F401
+        yield          # a generator fixture must yield even when there is nothing to stub
         return
     except ImportError:
         pass

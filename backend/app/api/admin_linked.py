@@ -243,6 +243,23 @@ def connection_detail(
     }
 
 
+def _connection_facts(db: Session, connection_id: str) -> tuple[int, str, Optional[str]]:
+    """Owner, provider and institution of a connection (404 if gone). Blocking: call off the loop."""
+    conn = _connection_or_404(db, connection_id)
+    return conn.user_id, conn.provider, conn.institution_name
+
+
+def _record_admin_sync(db: Session, admin: User, request: Request, connection_id: str, owner_id: int,
+                       prov_name: str, inst_name: Optional[str], status: str) -> None:
+    """Event row, commit and audit row for an admin sync. Blocking: call off the loop."""
+    db.expire_all()
+    record_event(db, "admin_sync", user_id=owner_id, actor_user_id=admin.id, connection_id=connection_id,
+                 provider=prov_name, institution_name=inst_name, detail=status)
+    db.commit()
+    audit(db, admin, request, "linked.sync", "linked_connection", connection_id, None,
+          {"user_id": owner_id, "provider": prov_name, "result": status})
+
+
 @router.post("/connections/{connection_id}/sync")
 async def sync_now(
     connection_id: str, request: Request, admin: User = Depends(require_admin_console),
@@ -251,12 +268,12 @@ async def sync_now(
 ):
     from starlette.concurrency import run_in_threadpool
     _require_ready()
-    conn = _connection_or_404(db, connection_id)
-    if conn.provider == "snaptrade" and not settings.SNAPTRADE_ENABLED:
-        raise _err(409, "provider_off", "SnapTrade is switched off, so nothing can be sent to it.")
-    provider = snaptrade if conn.provider == "snaptrade" else plaid
     # Captured now: a concurrent removal must not turn the report below into a 500.
-    owner_id, prov_name, inst_name = conn.user_id, conn.provider, conn.institution_name
+    # The lookup is a blocking DB call, so it runs off the event loop.
+    owner_id, prov_name, inst_name = await run_in_threadpool(_connection_facts, db, connection_id)
+    if prov_name == "snaptrade" and not settings.SNAPTRADE_ENABLED:
+        raise _err(409, "provider_off", "SnapTrade is switched off, so nothing can be sent to it.")
+    provider = snaptrade if prov_name == "snaptrade" else plaid
     # The users' cooldown applies to admins too: it protects the provider's per-call cost.
     key = linked_api._sync_key(connection_id)
     if not await linked_api._set_once(request, key, linked_api.SYNC_COOLDOWN_SECONDS):
@@ -268,12 +285,8 @@ async def sync_now(
     finally:
         if not succeeded:
             await linked_api._hold_key(request, key, linked_api.SYNC_FAILURE_COOLDOWN_SECONDS)
-    db.expire_all()
-    record_event(db, "admin_sync", user_id=owner_id, actor_user_id=admin.id, connection_id=connection_id,
-                 provider=prov_name, institution_name=inst_name, detail=result.status)
-    db.commit()
-    audit(db, admin, request, "linked.sync", "linked_connection", connection_id, None,
-          {"user_id": owner_id, "provider": prov_name, "result": result.status})
+    await run_in_threadpool(_record_admin_sync, db, admin, request, connection_id, owner_id, prov_name,
+                            inst_name, result.status)
     return {"status": result.status, "holdings": result.holdings, "transactions": result.transactions}
 
 

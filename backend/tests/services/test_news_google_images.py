@@ -20,7 +20,6 @@ import httpx
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.db.database import Base
 
@@ -291,10 +290,15 @@ def test_find_logo_rejects_private_logo_host_and_skips_wrappers():
 # ── pipeline: all four paths end to end (fake enricher + recorded feeds) ─
 
 @pytest.fixture
-def sf():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+def sf(tmp_path):
+    # A file database, not "sqlite://" + StaticPool: the pipeline reads and writes from several
+    # asyncio.to_thread workers at once, and StaticPool hands them all ONE sqlite connection, which
+    # is not safe for concurrent use ("bad parameter or other API misuse", failing only under load).
+    # A file database gives each thread its own connection, as Postgres does in production.
+    engine = create_engine(f"sqlite:///{tmp_path / 'news.db'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(bind=engine, tables=[NewsItem.__table__])
-    return sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    yield sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    engine.dispose()
 
 
 def _row(sf, cid, title, source, sources, *, url=None, image=None, hours_ago=1):

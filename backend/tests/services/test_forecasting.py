@@ -278,6 +278,9 @@ def api_env(monkeypatch, rw_returns):
     from app.api import forecast as api
     import time as _time
     api._warm_state["last_fit"] = _time.monotonic()
+    # These tests assert on a finished fit.  The production 10 s wait is a latency budget, not part
+    # of the contract under test: a slow runner needs 17 s for the fit and would get 202 "pending".
+    monkeypatch.setattr(api, "INTERACTIVE_WAIT_S", 300.0)
 
     close = _close(rw_returns)
     calls = {"closes": 0, "evals_passed": []}
