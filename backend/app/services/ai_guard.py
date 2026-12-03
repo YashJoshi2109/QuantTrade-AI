@@ -107,6 +107,14 @@ logger = logging.getLogger("ai_guard")
 BUDGET_PAUSED_DETAIL = "AI features are paused for today (budget reached)."
 PROVIDERS = ("anthropic", "bedrock", "openai", "openrouter", "groq", "cohere", "fal", "elevenlabs")
 TIERS = ("free", "pro", "admin")
+# resolve_tier could not determine the plan (a billing / controls lookup failed): behaves as "free" everywhere
+# except plan-aware model routing (copilot/plan_routing.py), which keeps the normal chain for it.
+UNKNOWN_TIER = "unknown"
+
+
+def effective_tier(tier: Optional[str]) -> Optional[str]:
+    """The tier to use for limits, lists and display: "unknown" is "free"."""
+    return "free" if tier == UNKNOWN_TIER else tier
 
 # ─── Configuration ───────────────────────────────────────────────────────────
 
@@ -154,7 +162,7 @@ _PROVIDER_BUDGET_DEFAULTS: Dict[str, float] = {
 def tier_limits(tier: str) -> Dict[str, int]:
     """Per-user limits for a tier (env: LLM_<TIER>_REQ_PER_MIN / _REQ_PER_DAY /
     _TOKENS_PER_DAY, AI_<TIER>_IMAGES_PER_DAY, AI_<TIER>_TTS_CHARS_PER_DAY)."""
-    tier = tier if tier in _TIER_DEFAULTS else "free"
+    tier = tier if tier in _TIER_DEFAULTS else "free"          # "unknown" is not a key: free
     d = _TIER_DEFAULTS[tier]
     T = tier.upper()
     return {
@@ -381,6 +389,7 @@ _REASON_MESSAGES = {
 
 
 def _user_error(reason: str, tier: str = "free", limit: Any = "") -> AIQuotaError:
+    tier = effective_tier(tier) or "free"
     msg, retry = _REASON_MESSAGES[reason]
     return AIQuotaError(
         status.HTTP_429_TOO_MANY_REQUESTS,
@@ -808,7 +817,7 @@ def admit_feature(ctx: GuardContext, feature: str, per_day: int, per_min: int = 
         _record_denial(ctx, reason)
         if reason == "feature_day":
             raise AIQuotaError(status.HTTP_429_TOO_MANY_REQUESTS,
-                               f"Daily limit reached for this AI feature ({per_day}/day on the {ctx.tier} tier).",
+                               f"Daily limit reached for this AI feature ({per_day}/day on the {effective_tier(ctx.tier)} tier).",
                                reason, retry_after=_seconds_to_midnight())
         raise _user_error(reason, ctx.tier)
 
@@ -1409,7 +1418,7 @@ def usage_summary(user_id: int, tier: str, limits_override: Optional[Dict[str, i
         return -1 if limit < 0 else max(0, limit - used)  # -1 = unlimited
 
     return {
-        "tier": tier,
+        "tier": effective_tier(tier),
         "unlimited": req_lim < 0 and tok_lim < 0,
         "paused": bool(paused),
         "paused_message": BUDGET_PAUSED_DETAIL if paused else None,
