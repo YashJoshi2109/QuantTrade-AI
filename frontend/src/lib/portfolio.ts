@@ -198,7 +198,7 @@ export const portfolioKeys = {
 // ── formatting helpers ──────────────────────────────────────────────────────
 
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const usdCompact = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 2 })
+const usdCompact = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 2 })
 
 export function fmtMoney(v: number | null | undefined, opts: { compact?: boolean; signed?: boolean } = {}): string {
   if (v == null || !Number.isFinite(v)) return '—'

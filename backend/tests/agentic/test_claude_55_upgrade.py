@@ -75,7 +75,11 @@ def test_opus_55_deep_direct_api(monkeypatch):
     assert llm.max_tokens >= 6144
     payload = llm._get_request_payload([("human", "q")])
     assert payload["output_config"] == {"effort": "medium"}
-    assert "thinking" not in payload and "temperature" not in payload and "tool_choice" not in payload
+    # We never set `thinking` ourselves.  langchain-anthropic releases that default it when an effort
+    # is set send the adaptive shape, which is what Opus 5.5 does anyway; "disabled" and a fixed
+    # budget are the shapes the model rejects.
+    assert payload.get("thinking", {}).get("type") in (None, "adaptive")
+    assert "temperature" not in payload and "tool_choice" not in payload
 
 
 def test_helper_factories_drop_sampling_for_55(monkeypatch):

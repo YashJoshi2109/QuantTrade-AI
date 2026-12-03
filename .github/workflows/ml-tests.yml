@@ -50,7 +50,9 @@ jobs:
           python -m pip install --upgrade pip
           # CPU-only torch wheel, as in the production image (the default wheel bundles CUDA).
           pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
-          pip install pytest
+          # pytest-asyncio: backend/pytest.ini sets asyncio_mode = auto; without the plugin every
+          # `async def` test fails with "async def functions are not natively supported".
+          pip install pytest pytest-asyncio
 
       - name: Run the full backend test suite
         working-directory: ./backend
