@@ -16,6 +16,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import SignInPrompt from '@/components/ui/SignInPrompt'
 import { Skeleton } from '@/components/Skeleton'
 import MLStatusPanels, { EmptyReason } from '@/components/mlops/MLStatusPanels'
+import GovernancePanels from '@/components/mlops/GovernancePanels'
 
 const API = process.env.NEXT_PUBLIC_API_URL || ''
 
@@ -270,6 +271,7 @@ export default function MobileMLOps() {
               {activeTab === 'overview' && (
                 <>
                   <MLStatusPanels compact />
+                  <GovernancePanels compact />
                   <div className="grid grid-cols-2 gap-3">
                     <StatCard icon={Layers} label="Models" value={overview?.models?.registered || 0} sub={`${prodCount} in production`} color="text-purple-400" />
                     <StatCard icon={Database} label="Symbols" value={overview?.feature_store?.symbols || 0} sub={`Schema v${overview?.feature_store?.schema_version || '?'}`} />
