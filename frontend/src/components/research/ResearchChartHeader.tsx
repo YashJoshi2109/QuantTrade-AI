@@ -29,6 +29,9 @@ export type ResearchChartPeriod = '1D' | '5D' | '1M' | '3M' | '6M' | '1Y' | '2Y'
 /**
  * Renders a popover on document.body, anchored under its button. Rendering it
  * inline left it clipped by the card (overflow hidden / own stacking context).
+ * The inner wrapper is required: globals.css forces `body > div > div` to
+ * `background: transparent !important`, so a panel rendered directly inside the
+ * portal root lost its background and the chart showed straight through it.
  * Marked with data-chart-settings-portal so outside-click handlers treat
  * clicks inside it as "inside".
  */
@@ -74,13 +77,10 @@ export function AnchoredPopover({
         top: pos.top,
         left: pos.left,
         right: pos.right,
-        maxHeight: pos.maxHeight,
-        display: 'flex',
-        flexDirection: 'column',
         zIndex: 1000,
       }}
     >
-      {children}
+      <div style={{ maxHeight: pos.maxHeight, display: 'flex', flexDirection: 'column' }}>{children}</div>
     </div>,
     document.body,
   )
@@ -117,7 +117,7 @@ export function ChartSettingsPanel(p: ChartSettingsProps) {
   const maAllowed = p.chartSeriesType === 'candlestick' || p.chartSeriesType === 'heikin-ashi'
   return (
     <div
-      className="rs-card w-[min(100vw-2rem,22rem)] max-h-[70vh] space-y-4 overflow-y-auto p-4 text-left shadow-theme-lg"
+      className="qt-popover-glass w-[min(100vw-2rem,22rem)] max-h-[70vh] space-y-4 overflow-y-auto rounded-2xl p-4 text-left"
       role="dialog"
       aria-label="Chart options"
     >

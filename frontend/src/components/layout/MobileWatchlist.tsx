@@ -122,7 +122,7 @@ export default function MobileWatchlist() {
                 <MoreHorizontal className="h-4 w-4" />
               </button>
               {menu && (
-                <div role="menu" className="absolute right-0 top-full z-40 mt-1 w-56 rounded-xl border border-line-default bg-white py-1 text-sm shadow-xl dark:bg-slate-900">
+                <div role="menu" className="qt-popover-glass absolute right-0 top-full z-40 mt-1 w-56 rounded-xl py-1 text-sm">
                   <p className="px-3 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-fg-muted">Sort</p>
                   {(Object.keys(SORT_LABEL) as SortMode[]).map((k) => (
                     <button key={k} type="button" role="menuitemradio" aria-checked={c.sort === k} onClick={() => { c.setSort(k); setMenu(false) }} className="flex w-full items-center justify-between px-3 py-2 text-left text-fg-secondary">

@@ -237,7 +237,7 @@ export default function UnifiedNotificationCenter() {
 
       {/* Dropdown panel */}
       {open && (
-        <div className="absolute right-0 top-full mt-2 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl border border-line-default bg-surface-overlay/98 shadow-theme-lg backdrop-blur-xl z-[60] overflow-hidden">
+        <div className="qt-popover-glass absolute right-0 top-full mt-2 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl z-[60] overflow-hidden">
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-3 border-b border-line-default bg-surface-raised/80">
             <div className="flex items-center gap-2">

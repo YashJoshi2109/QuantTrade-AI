@@ -189,7 +189,7 @@ export default function SystemStatusPill({
         <div
           role="dialog"
           aria-label="System status"
-          className="absolute right-0 top-[calc(100%+8px)] z-[60] w-[26rem] max-w-[calc(100vw-2rem)] max-h-[min(75vh,40rem)] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          className="qt-popover-glass absolute right-0 top-[calc(100%+8px)] z-[60] w-[26rem] max-w-[calc(100vw-2rem)] max-h-[min(75vh,40rem)] overflow-y-auto rounded-2xl p-4"
         >
           <div className="mb-2 flex items-center justify-between">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">

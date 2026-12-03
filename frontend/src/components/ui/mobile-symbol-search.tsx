@@ -109,7 +109,7 @@ export default function MobileSymbolSearch({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.98 }}
             transition={{ duration: 0.2, ease: 'easeOut' }}
-            className="absolute top-full left-0 right-0 mt-1 z-50 max-h-72 overflow-y-auto rounded-xl border border-line-subtle bg-surface-overlay backdrop-blur-xl shadow-theme-lg"
+            className="qt-popover-glass absolute top-full left-0 right-0 mt-1 z-50 max-h-72 overflow-y-auto rounded-xl"
           >
             {isLoading ? (
               <div className="flex items-center justify-center gap-2 py-6 text-fg-muted text-sm">

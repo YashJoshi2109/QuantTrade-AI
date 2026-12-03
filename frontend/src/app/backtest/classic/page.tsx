@@ -514,7 +514,7 @@ function DesktopBacktestPage() {
                               initial={{ opacity: 0, y: -4 }}
                               animate={{ opacity: 1, y: 0 }}
                               exit={{ opacity: 0, y: -4 }}
-                              className="absolute z-50 left-0 right-0 mt-1 bg-surface-overlay border border-line-default rounded-xl shadow-2xl shadow-black/40 overflow-hidden max-h-64 overflow-y-auto"
+                              className="qt-popover-glass absolute z-50 left-0 right-0 mt-1 rounded-xl overflow-hidden max-h-64 overflow-y-auto"
                             >
                               {suggestions.map((s, i) => (
                                 <button

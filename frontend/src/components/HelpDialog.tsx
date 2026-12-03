@@ -51,7 +51,7 @@ export default function HelpDialog({ open, onClose }: HelpDialogProps) {
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="relative w-full max-w-lg rounded-2xl border border-line-default bg-surface-raised/98 shadow-theme-lg outline-none"
+        className="qt-popover-glass relative w-full max-w-lg rounded-2xl outline-none"
       >
         <div className="flex items-start justify-between gap-3 border-b border-line-subtle px-4 py-3">
           <div>

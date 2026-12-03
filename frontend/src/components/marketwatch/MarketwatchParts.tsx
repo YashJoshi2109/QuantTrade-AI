@@ -335,7 +335,7 @@ export function ListToolbar({
           <MoreHorizontal className="h-4 w-4" />
         </button>
         {menu && (
-          <div role="menu" className="absolute right-0 top-full z-30 mt-1 w-44 rounded-lg border border-line-default bg-white py-1 text-xs shadow-xl dark:bg-slate-900">
+          <div role="menu" className="qt-popover-glass absolute right-0 top-full z-30 mt-1 w-44 rounded-lg py-1 text-xs">
             <MenuItem icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => { setEditing(true); setMenu(false) }}>Rename</MenuItem>
             <MenuItem icon={<ChevronLeft className="h-3.5 w-3.5" />} disabled={isFirst} onClick={() => { onShift(-1); setMenu(false) }}>Move tab left</MenuItem>
             <MenuItem icon={<ChevronRight className="h-3.5 w-3.5" />} disabled={isLast} onClick={() => { onShift(1); setMenu(false) }}>Move tab right</MenuItem>

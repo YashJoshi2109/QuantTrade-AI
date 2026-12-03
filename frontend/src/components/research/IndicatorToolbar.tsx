@@ -87,7 +87,7 @@ export default function IndicatorToolbar({
           <div
             ref={popoverRef}
             data-testid="indicator-menu"
-            className="w-56 min-h-0 flex flex-col rounded-lg border border-line-default bg-surface-overlay backdrop-blur-xl shadow-theme-lg overflow-hidden"
+            className="qt-popover-glass w-56 min-h-0 flex flex-col rounded-xl overflow-hidden"
           >
             {/* Search */}
             <div className="px-2 py-2 border-b border-line-subtle">

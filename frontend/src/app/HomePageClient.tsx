@@ -408,7 +408,7 @@ function CurrencySelector({
             initial={{ opacity: 0, y: -4, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.95 }}
-            className="absolute right-0 top-full mt-1 z-50 w-44 rounded-xl border border-line-subtle bg-surface-raised shadow-2xl overflow-hidden"
+            className="qt-popover-glass absolute right-0 top-full mt-1 z-50 w-44 rounded-xl overflow-hidden"
           >
             <div className="max-h-64 overflow-y-auto py-1">
               {DISPLAY_CURRENCIES.map((c) => (
@@ -507,7 +507,7 @@ function ExchangeSessionsPopover({ continent }: { continent: Continent }) {
         </span>
       </button>
       {open && (
-      <div className="absolute right-0 top-full mt-2 w-[min(100vw-2rem,22rem)] max-h-[min(70vh,420px)] overflow-y-auto rounded-2xl border border-line-default bg-surface-overlay backdrop-blur-xl px-3 py-3 text-[10px] shadow-theme-lg z-[60]">
+      <div className="qt-popover-glass absolute right-0 top-full mt-2 w-[min(100vw-2rem,22rem)] max-h-[min(70vh,420px)] overflow-y-auto rounded-2xl px-3 py-3 text-[10px] z-[60]">
         <div className="text-[9px] font-black uppercase tracking-[0.2em] text-cyan-600 dark:text-cyan-400 mb-2 px-1">
           Exchange local time
         </div>
