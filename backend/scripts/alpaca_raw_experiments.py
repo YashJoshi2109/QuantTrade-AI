@@ -17,6 +17,9 @@ Credentials: ALPACA_API_KEY / ALPACA_SECRET_KEY as resolved by the app's own
 config loader (environment or backend/.env). Without them it exits with code 2
 and requests nothing.
 
+Needs the backend requirements installed, in particular httpx (the transport the
+shared Alpaca REST core uses); a bare interpreter fails on the first request.
+
 Run: cd backend && python scripts/alpaca_raw_experiments.py [--feed sip|iex] [--out DIR] [--db FILE]
 """
 import argparse
