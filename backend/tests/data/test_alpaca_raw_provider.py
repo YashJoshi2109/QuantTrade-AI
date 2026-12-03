@@ -230,7 +230,7 @@ def test_pages_are_followed_with_next_page_token_and_joined():
     fake = world(page_size=25)
     f = provider(fake).fetch_raw("ACME", START, END)
     n = len(f.result.bars)
-    assert n == 63 and f.pages == 3 and f.pagination_complete
+    assert n == 61 and f.pages == 3 and f.pagination_complete
     assert [c["params"].get("page_token") for c in fake.calls] == [None, "25", "50"]
     assert f.result.bars["date"].is_monotonic_increasing and not f.result.bars["date"].duplicated().any()
 

@@ -15,6 +15,11 @@ Rules it keeps:
 * Only a DATA outcome writes rows. empty_200, rate_limited and error are
   reported as unresolved (retry later); not_found is reported as such. None of
   them is recorded as "does not exist".
+* A security with a ticker rename that is not yet VERIFIED
+  (``data.security_master.alias_reconcile``) is refused for any range that
+  reaches the rename's effective date: state ``blocked_pending_rename`` with
+  the reason, nothing fetched, nothing stored. Ranges ending before it are
+  unaffected.
 * The symbol is interpreted on the last day of the requested range (``asof``),
   not on the day of the run, unless the caller says otherwise.
 * Each stored bar carries ``source = alpaca:<feed>:raw`` and the fetch time as
@@ -34,6 +39,7 @@ from sqlalchemy.orm import Session
 
 from app.models.security_master import SecurityReviewFlag
 from data.providers.ohlcv.alpaca import AlpacaRawFetch, AlpacaRawProvider
+from data.security_master.alias_reconcile import ingest_block_reason
 from data.security_master.fingerprint import (FINGERPRINT_BARS, FLAG_FINGERPRINT_MISMATCH, FingerprintOutcome,
                                               FingerprintStore, canonical_line)
 from data.security_master.identifiers import IdentifierType
@@ -61,7 +67,7 @@ class RawIngestTarget:
 class SymbolIngestOutcome:
     symbol: str
     security_id: Optional[str]
-    state: str                            # stored | unresolved_security | fingerprint_mismatch | <FetchStatus>
+    state: str                            # stored | unresolved_security | blocked_pending_rename | fingerprint_mismatch | <FetchStatus>
     detail: str = ""
     source_id: str = ""
     feed: str = ""
@@ -159,6 +165,11 @@ class AlpacaRawIngestion:
         security_id, why = self._security_for(target, start, end)
         if security_id is None:
             return SymbolIngestOutcome(sym, None, "unresolved_security", why, source_id=self.provider.source_id)
+
+        blocked = ingest_block_reason(self.session, security_id, start, end)
+        if blocked:
+            return SymbolIngestOutcome(sym, security_id, "blocked_pending_rename", blocked,
+                                       source_id=self.provider.source_id)
 
         # Interpret the symbol on the last day of the range, the same day the registry
         # resolved it on. Alpaca's default is "today", when a delisted ticker may have

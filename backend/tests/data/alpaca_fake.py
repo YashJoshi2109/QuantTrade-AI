@@ -28,12 +28,10 @@ KEY, SECRET = "PKFAKEKEY000", "fake-secret-value-000"
 
 
 def weekdays(start: date, end: date) -> List[date]:
-    out, d = [], start
-    while d <= end:
-        if d.weekday() < 5:
-            out.append(d)
-        d += timedelta(days=1)
-    return out
+    """Real trading sessions (weekends, holidays and special closures left out), like the vendor."""
+    from data.security_master.trading_calendar import TradingCalendar
+
+    return TradingCalendar().sessions(start, end)
 
 
 def stamp(d: date) -> str:
@@ -119,6 +117,7 @@ class FakeAlpaca:
         self.calls: List[dict] = []                   # {"url", "path", "params"} (headers checked, not kept)
         self.queue: List[FakeResponse] = []           # forced responses, used first
         self.bad_auth = 0
+        self.empty_symbols: set = set()               # symbols the vendor has nothing for yet (200, no bars)
 
     # -------------------------------------------------------------- transport
 
@@ -165,6 +164,8 @@ class FakeAlpaca:
         if params.get("adjustment") not in ("raw", "split", "dividend", "all"):
             return FakeResponse(400, {"message": "invalid adjustment"})
         symbol = params["symbols"]
+        if symbol in self.empty_symbols:
+            return FakeResponse(200, {"bars": {}, "next_page_token": None})
         start = datetime.fromisoformat(params["start"].replace("Z", "+00:00")).date()
         end = datetime.fromisoformat(params["end"].replace("Z", "+00:00")).date()
         rows = [b for d, b in self._series(symbol, params.get("asof"), params.get("feed", "sip"),

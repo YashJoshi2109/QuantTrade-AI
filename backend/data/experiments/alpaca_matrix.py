@@ -32,12 +32,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from data.providers.alpaca_http import BARS_PATH, CORPORATE_ACTIONS_PATH, AlpacaMarketDataHttp
 from data.providers.ohlcv.alpaca import AlpacaRawFetch, AlpacaRawProvider, et_date
 from data.providers.outcome import FetchStatus
+from data.security_master.alias_join import check_calendar
 from data.security_master.alpaca_actions import map_corporate_actions
 from data.security_master.fingerprint import (FINGERPRINT_BARS, FingerprintOutcome, FingerprintStore,
                                               compare_fingerprints, compute_fingerprint)
 from data.security_master.identifiers import IdentifierMapping, IdentifierType, ValidationStatus
 from data.security_master.raw_prices import RawBar, RawPriceStore, bars_from_frame
 from data.security_master.registry import SecurityRegistry
+from data.security_master.trading_calendar import TradingCalendar
 
 PASS, FAIL, INCONCLUSIVE, NOT_RUN = "pass", "fail", "inconclusive", "not_run"
 
@@ -106,6 +108,7 @@ class AlpacaExperimentMatrix:
         self.registry = SecurityRegistry(session)
         self.store = RawPriceStore(session)
         self.fingerprints = FingerprintStore(session)
+        self.calendar = TradingCalendar()
 
     # ------------------------------------------------------------------ requests
 
@@ -288,10 +291,13 @@ class AlpacaExperimentMatrix:
         a, b = _bars(old_pre), _bars(new_post)
         overlap = {x.bar_date for x in a} & {x.bar_date for x in b}
         gap = (b[0].bar_date - a[-1].bar_date).days
-        joined = not overlap and 1 <= gap <= 5 and b[0].bar_date >= day > a[-1].bar_date
+        # The same adjacency rule the rename reconciliation workflow uses (trading sessions, not days).
+        adjacency = check_calendar([x.bar_date for x in a], [x.bar_date for x in b], self.calendar.on_or_after(day),
+                                   self.calendar)
+        joined = not overlap and adjacency.passed
         row.fact(f"join with asof='-': {old} ends {a[-1].bar_date}, {new} starts {b[0].bar_date} "
                  f"(gap {gap} calendar days, {len(overlap)} overlapping dates): "
-                 f"{'continuous' if joined else 'NOT continuous'}")
+                 f"{'continuous' if joined else 'NOT continuous'} ({adjacency.reason})")
 
         # Same security across the rename: one ID, the fingerprint must corroborate.
         sid = self._new_security(f"{old}->{new}")
