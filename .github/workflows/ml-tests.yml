@@ -37,6 +37,13 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
 
+      - name: Install redis-server (tests/test_ai_cache_lua_real_redis.py runs a real Lua script)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          # The tests start their own instance on a free port; do not leave the default one on 6379.
+          sudo systemctl stop redis-server || true
+
       - name: Install backend dependencies
         working-directory: ./backend
         run: |
@@ -50,7 +57,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
           TZ: ${{ matrix.tz }}
-        run: python -m pytest tests -q -p no:cacheprovider --durations=15
+        run: python -m pytest tests -q -p no:cacheprovider -rs --durations=15
 
   backend-ml-unit-tests:
     name: Backend ML & RAG tests
