@@ -39,7 +39,7 @@ def _mock_get(artifacts):
     return m
 
 
-def _mock_post(promoted=None):
+def _mock_post(promoted=None, edge_status="ok"):
     """Backend answer to the promote request. ``promoted=None`` = an old backend
     that does not return a decision."""
     m = MagicMock()
@@ -48,6 +48,8 @@ def _mock_post(promoted=None):
     if promoted is not None:
         body.update({"promoted": promoted, "promotion_status": "production" if promoted else "staging",
                      "reason": "all 11 gates pass" if promoted else "gates not passed"})
+        if promoted:
+            body["edge_sync"] = {"status": edge_status, "key": "model:lstm:production"}
     m.json.return_value = body
     return m
 
@@ -61,9 +63,7 @@ def _mock_put():
 def _run(artifacts, post):
     with patch.object(handler.requests, "get", return_value=_mock_get(artifacts)), \
          patch.object(handler.requests, "post", return_value=post) as mock_post, \
-         patch.object(handler.requests, "put", return_value=_mock_put()) as mock_put, \
-         patch.object(handler, "CF_KV_NAMESPACE_ID", "ns123"), \
-         patch.object(handler, "CF_API_TOKEN", "tok123"):
+         patch.object(handler.requests, "put", return_value=_mock_put()) as mock_put:
         result = handler.handler({"run_id": "run-1"}, None)
     return result, mock_post, mock_put
 
@@ -72,14 +72,22 @@ def test_handler_has_no_thresholds_of_its_own():
     assert not hasattr(handler, "DA_THRESHOLD") and not hasattr(handler, "IC_THRESHOLD")
 
 
-def test_kv_pointer_written_only_when_backend_says_promoted():
+def test_handler_never_writes_the_edge_key_itself():
+    """The backend writes the KV key with the pointer move; the Lambda only reports the outcome."""
     result, mock_post, mock_put = _run(GOOD_ARTIFACTS, _mock_post(promoted=True))
     assert result["promoted"] is True and result["staged"] is False
-    assert mock_put.call_count == len(handler.HORIZONS)
-    urls = [c[0][0] for c in mock_put.call_args_list]
-    assert all(any(f"lstm_h{h}" in u for u in urls) for h in handler.HORIZONS)
+    mock_put.assert_not_called()
+    assert not hasattr(handler, "_kv_put") and not hasattr(handler, "CF_API_TOKEN")
+    assert result["edge_sync"]["status"] == "ok"
     # the handler forwards the metrics; it does not decide
     assert mock_post.call_args.kwargs["json"]["avg_da"] == (0.56 + 0.55) / 2
+
+
+def test_failed_edge_write_is_reported_not_hidden(caplog):
+    result, _, mock_put = _run(GOOD_ARTIFACTS, _mock_post(promoted=True, edge_status="failed"))
+    assert result["promoted"] is True and result["edge_sync"]["status"] == "failed"
+    mock_put.assert_not_called()
+    assert any("edge key was not confirmed" in r.getMessage() for r in caplog.records)
 
 
 def test_good_metrics_do_not_promote_when_backend_refuses():
