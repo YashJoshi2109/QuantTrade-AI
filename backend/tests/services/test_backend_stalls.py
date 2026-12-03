@@ -24,8 +24,21 @@ from sqlalchemy.pool import StaticPool
 from app.db.database import Base
 from app.models.quote_snapshot import QuoteSnapshot
 from app.services.market_breadth import breadth_counts
+from app.services import canonical_quote as cq
+from app.services import quote_freshness as qf
 from app.services.market_snapshot import MarketSnapshotService, build_snapshot
 from app.services.swr_cache import SWRCache
+
+# Wednesday 2026-12-02 15:00 UTC = 10:00 ET, regular session. The snapshot service refuses to refresh a
+# current snapshot while the market is closed, so these tests must not depend on when they run.
+NOW = datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _regular_session_clock(monkeypatch):
+    monkeypatch.setattr(qf, "_now", lambda: NOW)
+    monkeypatch.setattr(cq, "_now", lambda: NOW)
+
 
 UNIVERSE = [(f"S{i:02d}", f"Stock {i}", "Tech" if i % 2 else "Energy") for i in range(24)]
 
@@ -39,7 +52,7 @@ def _session_factory(rows_age: timedelta, ttl: int = 3600, pct=_pct):
     Base.metadata.create_all(bind=engine, tables=[QuoteSnapshot.__table__])
     Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     db = Session()
-    fetched = datetime.now(timezone.utc) - rows_age
+    fetched = NOW - rows_age
     for i, (sym, _n, _s) in enumerate(UNIVERSE):
         db.add(QuoteSnapshot(
             symbol=sym,

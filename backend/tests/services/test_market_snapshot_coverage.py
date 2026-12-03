@@ -4,13 +4,16 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.database import Base
 from app.models.quote_snapshot import QuoteSnapshot
+from app.services import canonical_quote as cq
 from app.services import market_snapshot as ms
+from app.services import quote_freshness as qf
 from app.services.market_snapshot import MarketSnapshotService, build_snapshot, latest_session_date
 
 UNIVERSE = [(f"S{i:02d}", f"Stock {i}", "Tech" if i % 2 else "Energy") for i in range(40)]
@@ -19,6 +22,14 @@ UNIVERSE = [(f"S{i:02d}", f"Stock {i}", "Tech" if i % 2 else "Energy") for i in 
 NOW = datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc)
 TODAY_TRADE = "2026-12-02T14:30:00+00:00"
 YESTERDAY_TRADE = "2026-12-01T20:59:00+00:00"
+
+
+@pytest.fixture(autouse=True)
+def _regular_session_clock(monkeypatch):
+    """Pin the quote clock to NOW (regular session): a refresh only runs when the market is open
+    or the snapshot is not current, so tests that expect one must not depend on the real time."""
+    monkeypatch.setattr(qf, "_now", lambda: NOW)
+    monkeypatch.setattr(cq, "_now", lambda: NOW)
 
 
 def _q(i, market_time=TODAY_TRADE, pct=None):
@@ -94,7 +105,7 @@ def test_payload_flags_partial_and_complete():
 
 
 def test_partial_refresh_keeps_previous_same_session_quotes():
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now - timedelta(hours=1)) for i in range(40)]
     fetched = []
 
@@ -116,7 +127,7 @@ def test_partial_refresh_keeps_previous_same_session_quotes():
 
 
 def test_refresh_continues_with_stalest_symbols_after_deadline(monkeypatch):
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now - timedelta(hours=1 + i)) for i in range(40)]
     seen = []
 
@@ -147,7 +158,7 @@ def test_refresh_continues_with_stalest_symbols_after_deadline(monkeypatch):
 
 def test_restart_loads_persisted_snapshot_with_its_real_time():
     store = MemStore()
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now) for i in range(40)]
     svc1 = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=lambda s: {},
                                  ttl_fn=lambda: 3600, store=store)
@@ -171,7 +182,7 @@ def test_restart_loads_persisted_snapshot_with_its_real_time():
 
 def test_restored_snapshot_drops_rows_from_an_older_session():
     store = MemStore()
-    old = datetime.now(timezone.utc) - timedelta(days=3)
+    old = NOW - timedelta(days=3)
     store.d[ms.PERSIST_KEY] = {"v": 1, "built_at": old.isoformat(), "universe_size": 40,
                                "rows": [[f"S{i:02d}", {"price": 10, "change_percent": 1.0,
                                                        "market_time": old.isoformat()}, old.isoformat()]
@@ -184,7 +195,7 @@ def test_restored_snapshot_drops_rows_from_an_older_session():
 
 def test_partial_snapshot_never_overwrites_the_persisted_complete_one():
     store = MemStore()
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now) for i in range(40)]
     svc = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=lambda s: {},
                                 ttl_fn=lambda: 3600, store=store)
@@ -252,7 +263,7 @@ def test_holiday_describes_the_last_trading_day():
 
 
 def test_requests_do_not_wait_on_a_refresh_when_a_snapshot_exists():
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now - timedelta(hours=2)) for i in range(5)]   # < 12 rows
     started = []
 
@@ -273,7 +284,7 @@ def test_requests_do_not_wait_on_a_refresh_when_a_snapshot_exists():
 
 
 def test_snapshot_is_rebuilt_after_every_chunk():
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now - timedelta(hours=1)) for i in range(40)]
     seen = []
 
@@ -315,7 +326,7 @@ def test_persist_is_off_the_request_path_and_only_marked_when_it_succeeded():
         async def set_strict(self, k, v, ttl=60):
             return False
     store = FailingStore()
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(f"S{i:02d}", _q(i, now.isoformat()), now) for i in range(40)]
     svc = MarketSnapshotService(UNIVERSE, session_factory=_factory(rows), fetch_quotes=lambda s: {},
                                 ttl_fn=lambda: 3600, store=store)
@@ -330,7 +341,7 @@ def test_persist_is_off_the_request_path_and_only_marked_when_it_succeeded():
 
 def test_two_first_requests_do_not_let_the_restored_copy_overwrite_a_rebuild():
     store = MemStore()
-    now = datetime.now(timezone.utc)
+    now = NOW
     old = now - timedelta(minutes=1)
     store.d[ms.PERSIST_KEY] = {"v": 1, "built_at": old.isoformat(), "universe_size": 40, "rows": [
         [f"S{i:02d}", {"price": 1.0, "change_percent": 1.0, "market_time": now.isoformat()}, now.isoformat()]
@@ -389,7 +400,7 @@ def _big_universe(n=700):
 def test_outage_bounds_the_per_symbol_fan_out(monkeypatch):
     c = _Counting(monkeypatch)
     uni = _big_universe()
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(s, {"price": 10.0, "change_percent": 1.0, "market_time": now.isoformat()}, now - timedelta(hours=3))
             for s, _, _ in uni]
     svc = MarketSnapshotService(uni, session_factory=_factory(rows), ttl_fn=lambda: 60, store=MemStore(),
@@ -425,7 +436,7 @@ def test_failed_passes_back_off_exponentially_and_force_cannot_bypass_it(monkeyp
     c = _Counting(monkeypatch)
     clock = {"t": 1000.0}
     uni = _big_universe(50)
-    now = datetime.now(timezone.utc)
+    now = NOW
     rows = [(s, {"price": 10.0, "change_percent": 1.0, "market_time": now.isoformat()}, now - timedelta(hours=3))
             for s, _, _ in uni]
     svc = MarketSnapshotService(uni, session_factory=_factory(rows), ttl_fn=lambda: 60, store=MemStore(),

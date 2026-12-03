@@ -151,10 +151,20 @@ def instrument(svc, sim):
 
 
 async def settle(svc):
+    """Wait until the service is idle. A finished rebuild's done-callback (which may start a refresh pass)
+    runs one loop turn AFTER the task is done. Polling can wake in the very turn the task finishes, see
+    "no pass running" and return before that callback ran; asyncio.run then cancels the pass it was about
+    to start. So idleness must hold across a few loop turns, not at one instant."""
+    quiet = 0
     for _ in range(4000):
-        if not svc._alive_any() and not (svc._rebuild_task and not svc._rebuild_task.done()):
+        if svc._alive_any() or (svc._rebuild_task and not svc._rebuild_task.done()):
+            quiet = 0
+            await asyncio.sleep(0.005)
+            continue
+        quiet += 1
+        if quiet >= 3:
             break
-        await asyncio.sleep(0.005)
+        await asyncio.sleep(0)
     await asyncio.sleep(0)
 
 
