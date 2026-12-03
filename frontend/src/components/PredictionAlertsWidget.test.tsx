@@ -16,7 +16,7 @@ import PredictionAlertCenter from '@/components/PredictionAlertCenter'
 
 const move = (symbol: string, change: number, severity: PredictionAlert['severity'] = 'high'): PredictionAlert => ({
   symbol, timeframe: '1d', direction: change >= 0 ? 'UP' : 'DOWN', kind: 'session_move',
-  change_percent: change, expected_return: null, confidence: null, session_date: '2026-12-02',
+  change_percent: change, expected_return: null, confidence: null, session_date: '2026-12-02', session_live: true,
   severity, message: `${symbol} up ${Math.abs(change).toFixed(2)}% today (live quote)`,
 })
 const model: PredictionAlert = {
@@ -29,8 +29,15 @@ const wrap = (ui: React.ReactElement) => (
 const BANNED = /conf|N\/A|expected|\bmay\b|predict|signal|forecast/i
 
 describe('alerts surfaces with session moves', () => {
-  beforeEach(() => window.localStorage.clear())
-  afterEach(cleanup)
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-02T17:00:00Z'))
+  })
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+  })
 
   it('widget reads as moves that happened, with no forecast wording', async () => {
     alerts.current = [move('NVDA', 3.1), move('AMD', -2.04, 'medium')]
@@ -132,5 +139,48 @@ describe('alerts surfaces with session moves', () => {
     expect(container.textContent).not.toMatch(BANNED)
     const chip = Array.from(container.querySelectorAll('span')).find((e) => /^large$/i.test(e.textContent ?? ''))!
     expect(chip.className).not.toMatch(/red|amber|yellow|green|emerald/)
+  })
+
+  describe('after the close / on a later day', () => {
+    const closed = (symbol: string, change: number): PredictionAlert => ({
+      ...move(symbol, change), session_date: '2026-12-04', session_live: false,
+      message: `${symbol} up on Fri, Dec 4 (at the close)`,
+    })
+
+    beforeEach(() => vi.setSystemTime(new Date('2026-12-05T17:00:00Z'))) // Saturday
+
+    it('widget names the session, drops "today" and the LIVE chip', async () => {
+      alerts.current = [closed('NVDA', 3.1)]
+      const { container } = render(wrap(<PredictionAlertsWidget />))
+      await screen.findByText('NVDA up 3.1% on Fri, Dec 4')
+      expect(screen.getByText('Big moves, last session')).toBeInTheDocument()
+      expect(container.textContent).not.toMatch(/today|LIVE/i)
+      expect(container.textContent).not.toMatch(BANNED)
+    })
+
+    it('bell shows the same heading and wording', async () => {
+      alerts.current = [closed('NVDA', 3.1)]
+      const { container } = render(wrap(<PredictionAlertCenter />))
+      const btn = await screen.findByRole('button', { name: /Big moves, last session/ })
+      btn.click()
+      await screen.findByText('NVDA up 3.1% on Fri, Dec 4')
+      expect(container.textContent).not.toMatch(/today/i)
+    })
+
+    it('widget and bell agree on both states', async () => {
+      for (const [data, heading] of [[[closed('NVDA', 3.1)], 'Big moves, last session'], [[move('NVDA', 3.1)], 'Big moves, last session']] as const) {
+        alerts.current = [...data]
+        const { container, unmount } = render(
+          <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+            <PredictionAlertsWidget />
+            <PredictionAlertCenter />
+          </QueryClientProvider>
+        )
+        await new Promise((r) => setTimeout(r, 20))
+        expect(container.querySelector('h3')!.textContent).toBe(heading)
+        expect(screen.getByRole('button', { name: /./ }).getAttribute('aria-label')!.startsWith(heading)).toBe(true)
+        unmount()
+      }
+    })
   })
 })

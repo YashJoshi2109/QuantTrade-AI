@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { Activity, Target } from 'lucide-react'
 import TickerLogo from '@/components/TickerLogo'
 import { fetchPredictionAlerts } from '@/lib/api'
+import { usMarketDate } from '@/lib/predictionAlertsSeen'
 import { formatPercent } from '@/lib/format'
 import {
   alertBadgeLabel,
@@ -12,6 +13,7 @@ import {
   alertSummary,
   alertsEmptyText,
   alertsHeading,
+  isLiveMove,
   isSessionMove,
   moveText,
 } from '@/lib/predictionAlertCopy'
@@ -23,6 +25,7 @@ import {
  * fetched list, the same as the header bell, so the two cannot disagree.
  */
 export default function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<string> }) {
+  const today = usMarketDate()
   const alertDirectionUp = (d: string | undefined) =>
     String(d ?? '')
       .trim()
@@ -44,6 +47,7 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
   const display = (contextSymbols?.size && contextSymbols.size > 0 && scoped.length === 0 ? alerts : scoped).slice(0, 6)
   const hasRows = !isLoading && display.length > 0
   const forecastRows = hasRows && display.some((a) => !isSessionMove(a))
+  const rowsLive = hasRows && !forecastRows && display.every((a) => isLiveMove(a, today))
   const HeaderIcon = forecastRows ? Target : Activity
 
   return (
@@ -51,16 +55,16 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
       <div className="p-4 border-b border-line-subtle flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
           <HeaderIcon className={forecastRows ? 'w-4 h-4 text-violet-400' : 'w-4 h-4 text-fg-secondary'} />
-          <h3 className="font-bold text-fg-primary text-sm">{isLoading ? 'Alerts' : alertsHeading(alerts)}</h3>
-          {/* No chip until there are rows. "LIVE QUOTES" means the moves come from live quotes; forecasts keep LIVE. */}
+          <h3 className="font-bold text-fg-primary text-sm">{isLoading ? 'Alerts' : alertsHeading(alerts, today)}</h3>
+          {/* No chip until there are rows. "LIVE QUOTES" only while the session is in progress; after the close nothing says live. */}
           {hasRows &&
             (forecastRows ? (
               <span className="px-1.5 py-0.5 text-[9px] bg-violet-500/20 text-violet-400 rounded font-bold">LIVE</span>
-            ) : (
+            ) : rowsLive ? (
               <span className="px-1.5 py-0.5 text-[9px] bg-surface-raised text-fg-muted rounded font-bold">
                 LIVE QUOTES
               </span>
-            ))}
+            ) : null)}
         </div>
         <Link
           href="/research"
@@ -114,7 +118,7 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
                     </span>
                   </div>
                   <p className="text-[10px] text-fg-muted line-clamp-1 mt-0.5">
-                    {isSessionMove(alert) ? `${alert.symbol} ${alertSummary(alert)}` : alert.message}
+                    {isSessionMove(alert) ? `${alert.symbol} ${alertSummary(alert, today)}` : alert.message}
                   </p>
                 </div>
                 {!isSessionMove(alert) && typeof alert.confidence === 'number' && (

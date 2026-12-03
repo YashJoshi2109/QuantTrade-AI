@@ -37,7 +37,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
   const topAlerts = useMemo(() => alerts.slice(0, 8), [alerts])
   const unseen = useMemo(() => unseenHighAlerts(topAlerts, seen, { today, legacyCutoff }), [topAlerts, seen, today, legacyCutoff])
   // Same input as the home widget (the full fetched list) so the two titles agree.
-  const heading = alertsHeading(alerts)
+  const heading = alertsHeading(alerts, today ?? usMarketDate())
 
   useEffect(() => {
     if (!open) return
@@ -111,7 +111,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
                     ) : (
                       <TrendingDown className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" aria-hidden />
                     )}
-                    {isSessionMove(a) ? `${a.symbol} ${alertSummary(a)}` : alertSummary(a)}
+                    {isSessionMove(a) ? `${a.symbol} ${alertSummary(a, today ?? usMarketDate())}` : alertSummary(a)}
                   </div>
                 </Link>
               ))

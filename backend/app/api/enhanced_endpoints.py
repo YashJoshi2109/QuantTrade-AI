@@ -482,6 +482,8 @@ class PredictionAlertResponse(BaseModel):
     change_percent: Optional[float] = None
     # US-market trading day (YYYY-MM-DD) a session_move belongs to.
     session_date: Optional[str] = None
+    # True only while that session is in progress (quotes are live); False after the close.
+    session_live: Optional[bool] = None
     severity: str
     message: str
     name: Optional[str] = None
@@ -1365,7 +1367,7 @@ def _alert_symbols_and_names(db: Session, user_id: Optional[int], max_symbols: i
 
 
 def _session_move(q: dict, now: Optional[datetime] = None):
-    """(change_percent, session_date) for a quote that can be called "today's move", else None.
+    """(change_percent, session_date, session_live) for a quote that can be called "today's move", else None.
 
     Uses the app's own contract (canonical_quote.canonicalize: parses market_time, derives the
     quote's own regular session) and calendar (expected_session). A quote is only a move "today"
@@ -1390,10 +1392,23 @@ def _session_move(q: dict, now: Optional[datetime] = None):
         return None
     if not math.isfinite(pct):
         return None
-    expected, _live = cq.expected_session(now)
+    expected, live = cq.expected_session(now)
     if session_date != expected:
         return None
-    return pct, session_date.isoformat()
+    return pct, session_date.isoformat(), bool(live)
+
+
+def _session_move_message(sym: str, pct: float, session_date: str, live: bool, now: Optional[datetime] = None) -> str:
+    """"NVDA up 3.10% today (live quote)", or "... on Fri, Dec 4 (at the close)" when the
+    session is over. True on its own: older clients show only this text."""
+    from datetime import date
+    from app.services import canonical_quote as cq, market_calendar as mc
+
+    d = date.fromisoformat(session_date)
+    today = mc._to_et(now or cq._now()).date()
+    when = "today" if d == today else f"on {d.strftime('%a, %b')} {d.day}"
+    tail = "(live quote)" if live else "(at the close)"
+    return f"{sym} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% {when} {tail}"
 
 
 @router.get("/alerts/predictions", response_model=List[PredictionAlertResponse])
@@ -1481,7 +1496,7 @@ async def get_prediction_alerts(
             move = _session_move(q)
             if move is None:
                 continue
-            pct, session_date = move
+            pct, session_date, session_live = move
             if abs(pct) < min_pulse_pct:
                 continue
             direction = "UP" if pct > 0 else "DOWN"
@@ -1499,8 +1514,9 @@ async def get_prediction_alerts(
                     kind="session_move",
                     change_percent=round(pct, 2),
                     session_date=session_date,
+                    session_live=session_live,
                     severity=severity,
-                    message=f"{sym_u} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% today (live quote)",
+                    message=_session_move_message(sym_u, pct, session_date, session_live),
                     name=name_map.get(sym_u),
                 )
             )

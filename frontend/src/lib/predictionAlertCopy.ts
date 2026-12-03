@@ -24,26 +24,55 @@ export function moveText(a: Pick<PredictionAlert, 'change_percent'>): string {
   return `${v >= 0 ? '+' : '-'}${Math.abs(v).toFixed(1)}%`
 }
 
-/** One line for an alert: "up 3.1% today" for a move, the model message for a forecast. */
-export function alertSummary(a: PredictionAlert): string {
+/** "Fri, Dec 4" from a YYYY-MM-DD string, built from its parts so no timezone can shift the day. */
+export function formatSessionDate(isoDate: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate)
+  if (!m) return isoDate
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  return new Date(Date.UTC(y, mo - 1, d)).toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  })
+}
+
+/** Is this move from the current US-market date? (No date: the API gave none, taken as current.) */
+function isCurrentDay(a: Pick<PredictionAlert, 'session_date'>, today?: string): boolean {
+  return !a.session_date || !today || a.session_date === today
+}
+
+/** Live quotes: the backend says the session is in progress and it is the current date. */
+export function isLiveMove(a: PredictionAlert, today?: string): boolean {
+  return isSessionMove(a) && a.session_live === true && isCurrentDay(a, today)
+}
+
+/**
+ * One line for an alert: "up 3.1% today" or "up 3.1% on Fri, Dec 4" for a move,
+ * the model message for a forecast. `today` is the US-market date (usMarketDate()).
+ */
+export function alertSummary(a: PredictionAlert, today?: string): string {
   if (!isSessionMove(a)) return a.message
   const v = realisedPct(a)
   if (v == null) return a.message
-  return `${v >= 0 ? 'up' : 'down'} ${Math.abs(v).toFixed(1)}% today`
+  const when = isCurrentDay(a, today) ? 'today' : `on ${formatSessionDate(a.session_date as string)}`
+  return `${v >= 0 ? 'up' : 'down'} ${Math.abs(v).toFixed(1)}% ${when}`
 }
 
 /**
  * Section title that is true for what the list holds. Compute it from the full
  * fetched list on every surface so the widget and the bell cannot disagree.
  */
-export function alertsHeading(alerts: PredictionAlert[]): string {
+export function alertsHeading(alerts: PredictionAlert[], today?: string): string {
   if (alerts.length === 0) return 'Alerts'
-  const moves = alerts.filter(isSessionMove).length
-  if (moves === alerts.length) return 'Big moves today'
-  return moves === 0 ? 'Signal alerts' : 'Alerts'
+  const moves = alerts.filter(isSessionMove)
+  if (moves.length === 0) return 'Signal alerts'
+  if (moves.length < alerts.length) return 'Alerts'
+  const current = moves.filter((a) => isCurrentDay(a, today)).length
+  return current === moves.length ? 'Big moves today' : current === 0 ? 'Big moves, last session' : 'Big moves'
 }
 
-/** True whether the list is empty because nothing moved or because no model fired. */
+/** Neutral: an empty list says nothing about why (no moves, or no model signal). */
 export function alertsEmptyText(): string {
   return 'Nothing to show right now.'
 }

@@ -190,3 +190,37 @@ def test_stale_quote_is_not_emitted_by_the_endpoint():
     out = _run({"OLD": _q(5.0, "2026-12-01T21:00:00+00:00"), "NEW": _q(3.0)})
     assert [a.symbol for a in out] == ["NEW"]
     assert out[0].session_date == "2026-12-02"
+
+
+# (id, now, market_time, session_live, session_date, message)
+MESSAGE_CASES = [
+    ("live", NOW, TODAY_PRINT, True, "2026-12-02", "NVDA up 3.00% today (live quote)"),
+    ("after-hours-same-day", _utc(2026, 12, 2, 22), "2026-12-02T21:00:00+00:00", False, "2026-12-02",
+     "NVDA up 3.00% today (at the close)"),
+    ("weekend", _utc(2026, 12, 5, 15), "2026-12-04T21:00:00+00:00", False, "2026-12-04",
+     "NVDA up 3.00% on Fri, Dec 4 (at the close)"),
+    ("holiday", _utc(2026, 11, 26, 15), "2026-11-25T21:00:00+00:00", False, "2026-11-25",
+     "NVDA up 3.00% on Wed, Nov 25 (at the close)"),
+    ("pre-market", _utc(2026, 12, 3, 13), "2026-12-02T21:00:00+00:00", False, "2026-12-02",
+     "NVDA up 3.00% on Wed, Dec 2 (at the close)"),
+]
+
+
+@pytest.mark.parametrize("now,mt,live,sdate,msg", [c[1:] for c in MESSAGE_CASES], ids=[c[0] for c in MESSAGE_CASES])
+def test_message_and_live_flag_follow_the_session(now, mt, live, sdate, msg):
+    out = _run({"NVDA": _q(3.0, mt)}, now=now)
+    assert len(out) == 1
+    assert out[0].message == msg
+    assert out[0].session_live is live
+    assert out[0].session_date == sdate
+
+
+def test_down_move_message_when_not_today():
+    out = _run({"NVDA": _q(-3.0, "2026-12-04T21:00:00+00:00")}, now=_utc(2026, 12, 5, 15))
+    assert out[0].message == "NVDA down 3.00% on Fri, Dec 4 (at the close)"
+
+
+def test_session_date_after_utc_midnight_but_before_et_midnight_is_still_today():
+    # 2026-12-03 02:00Z is 21:00 ET on Dec 2: the message must say "today", not name Dec 3.
+    out = _run({"NVDA": _q(3.0, "2026-12-02T21:00:00+00:00")}, now=_utc(2026, 12, 3, 2))
+    assert out[0].message.endswith("today (at the close)")
