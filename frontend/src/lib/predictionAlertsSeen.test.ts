@@ -81,6 +81,15 @@ describe('prediction alert badge', () => {
       expect(Array.from(next)).toEqual(['B|1d|up|2026-01-12', 'C|1d|up|2026-01-15'])
     })
 
+    it('keeps a move key exactly 7 days old and drops one 8 days old', () => {
+      // "within 7 days" is inclusive: a move from 2026-01-08 is still shown on 2026-01-15 (the
+      // backend only emits the current/last session, so this is slack, not a visible window).
+      const seen = new Set(['A|1d|up|2026-01-08', 'B|1d|up|2026-01-07'])
+      const next = markAlertsSeen(seen, [mv('C', '2026-01-15')], '2026-01-15')
+      expect(next.has('A|1d|up|2026-01-08')).toBe(true)
+      expect(next.has('B|1d|up|2026-01-07')).toBe(false)
+    })
+
     it('move keys never evict model keys', () => {
       const models = Array.from({ length: 100 }, (_, i) => `M${i}|7d|up`)
       let seen: Set<string> = new Set(models)
@@ -108,6 +117,13 @@ describe('prediction alert badge', () => {
 
   describe('date and storage robustness', () => {
     afterEach(() => vi.restoreAllMocks())
+
+    it('usMarketDate is the actual New York date', () => {
+      expect(usMarketDate(new Date('2026-12-03T02:00:00Z'))).toBe('2026-12-02') // 21:00 EST, UTC already Dec 3
+      expect(usMarketDate(new Date('2026-12-03T05:30:00Z'))).toBe('2026-12-03') // 00:30 EST
+      expect(usMarketDate(new Date('2026-07-01T03:30:00Z'))).toBe('2026-06-30') // 23:30 EDT
+      expect(usMarketDate(new Date('2026-07-01T04:00:00Z'))).toBe('2026-07-01') // 00:00 EDT
+    })
 
     it('usMarketDate is always YYYY-MM-DD', () => {
       expect(usMarketDate(new Date('2026-12-02T15:00:00Z'))).toMatch(/^\d{4}-\d{2}-\d{2}$/)

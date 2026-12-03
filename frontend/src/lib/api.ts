@@ -1135,8 +1135,6 @@ export interface MarketMovers {
   /** The lists describe the previous trading session (today's is not covered well enough yet). */
   previous_session?: boolean
   session_date?: string | null
-  /** True only while that session is in progress. */
-  session_live?: boolean | null
 }
 
 export interface IpoCalendarEntry {

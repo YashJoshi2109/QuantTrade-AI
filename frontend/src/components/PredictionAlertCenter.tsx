@@ -7,6 +7,7 @@ import { Bell, TrendingDown, TrendingUp } from 'lucide-react'
 import { fetchPredictionAlerts, type PredictionAlert } from '@/lib/api'
 import { markAlertsSeen, readLegacyCutoff, readSeenAlerts, unseenHighAlerts, usMarketDate } from '@/lib/predictionAlertsSeen'
 import { alertBadgeLabel, alertChipClass, alertSummary, alertsEmptyText, alertsHeading, isSessionMove } from '@/lib/predictionAlertCopy'
+import { useAlertsToday } from '@/lib/useAlertsToday'
 import { cn } from '@/lib/utils'
 
 /**
@@ -18,18 +19,17 @@ export default function PredictionAlertCenter({ className }: { className?: strin
   const [open, setOpen] = useState(false)
   const [seen, setSeen] = useState<Set<string>>(() => new Set())
   const ref = useRef<HTMLDivElement>(null)
-  const { data: alerts = [] } = useQuery<PredictionAlert[]>({
+  const { data: alerts = [], dataUpdatedAt } = useQuery<PredictionAlert[]>({
     queryKey: ['predictionAlerts'],
     queryFn: () => fetchPredictionAlerts(0.65, 2.0),
     refetchInterval: 90000,
     staleTime: 45000,
   })
 
-  const [today, setToday] = useState<string | undefined>(undefined)
+  const today = useAlertsToday(dataUpdatedAt)
   const [legacyCutoff, setLegacyCutoff] = useState<string | null>(null)
   useEffect(() => {
     const d = usMarketDate()
-    setToday(d)
     setLegacyCutoff(readLegacyCutoff(d))
     setSeen(readSeenAlerts())
   }, [])
@@ -37,7 +37,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
   const topAlerts = useMemo(() => alerts.slice(0, 8), [alerts])
   const unseen = useMemo(() => unseenHighAlerts(topAlerts, seen, { today, legacyCutoff }), [topAlerts, seen, today, legacyCutoff])
   // Same input as the home widget (the full fetched list) so the two titles agree.
-  const heading = alertsHeading(alerts, today ?? usMarketDate())
+  const heading = alertsHeading(alerts, today)
 
   useEffect(() => {
     if (!open) return
@@ -111,7 +111,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
                     ) : (
                       <TrendingDown className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" aria-hidden />
                     )}
-                    {isSessionMove(a) ? `${a.symbol} ${alertSummary(a, today ?? usMarketDate())}` : alertSummary(a)}
+                    {isSessionMove(a) ? `${a.symbol} ${alertSummary(a, today)}` : alertSummary(a)}
                   </div>
                 </Link>
               ))

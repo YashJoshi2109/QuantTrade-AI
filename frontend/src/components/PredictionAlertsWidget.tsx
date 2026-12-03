@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { Activity, Target } from 'lucide-react'
 import TickerLogo from '@/components/TickerLogo'
 import { fetchPredictionAlerts } from '@/lib/api'
-import { usMarketDate } from '@/lib/predictionAlertsSeen'
+import { useAlertsToday } from '@/lib/useAlertsToday'
 import { formatPercent } from '@/lib/format'
 import {
   alertBadgeLabel,
@@ -25,13 +25,12 @@ import {
  * fetched list, the same as the header bell, so the two cannot disagree.
  */
 export default function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<string> }) {
-  const today = usMarketDate()
   const alertDirectionUp = (d: string | undefined) =>
     String(d ?? '')
       .trim()
       .toLowerCase() === 'up'
 
-  const { data: alerts = [], isLoading } = useQuery({
+  const { data: alerts = [], isLoading, dataUpdatedAt } = useQuery({
     queryKey: ['predictionAlerts'],
     queryFn: () => fetchPredictionAlerts(0.65, 2.0),
     refetchInterval: 90_000,
@@ -39,6 +38,7 @@ export default function PredictionAlertsWidget({ contextSymbols }: { contextSymb
     placeholderData: keepPreviousData,
   })
 
+  const today = useAlertsToday(dataUpdatedAt)
   // Rows actually shown (symbol scope, then the 6-row cut). Icon, chip and confidence
   // column describe these rows. The heading uses the full fetched list, as the bell does:
   // it is either the generic "Alerts" or true for every subset, so it cannot contradict the rows.

@@ -224,3 +224,115 @@ def test_session_date_after_utc_midnight_but_before_et_midnight_is_still_today()
     # 2026-12-03 02:00Z is 21:00 ET on Dec 2: the message must say "today", not name Dec 3.
     out = _run({"NVDA": _q(3.0, "2026-12-02T21:00:00+00:00")}, now=_utc(2026, 12, 3, 2))
     assert out[0].message.endswith("today (at the close)")
+
+
+# ---- boundaries: 15:59 vs 16:00 ET, 12:59 vs 13:00 ET on an early-close day -------------------
+BOUNDARY_CASES = [
+    # id, now, market_time, live, message suffix
+    ("1559-et", _utc(2026, 12, 2, 20, 59), "2026-12-02T20:58:00+00:00", True, "today (live quote)"),
+    ("1600-et", _utc(2026, 12, 2, 21, 0), "2026-12-02T21:00:00+00:00", False, "today (at the close)"),
+    ("early-1259-et", _utc(2026, 11, 27, 17, 59), "2026-11-27T17:58:00+00:00", True, "today (live quote)"),
+    ("early-1300-et", _utc(2026, 11, 27, 18, 0), "2026-11-27T18:00:00+00:00", False, "today (at the close)"),
+]
+
+
+@pytest.mark.parametrize("now,mt,live,suffix", [c[1:] for c in BOUNDARY_CASES], ids=[c[0] for c in BOUNDARY_CASES])
+def test_close_boundaries(now, mt, live, suffix):
+    out = _run({"NVDA": _q(3.0, mt)}, now=now)
+    assert len(out) == 1
+    assert out[0].session_live is live
+    assert out[0].message.endswith(suffix)
+
+
+# ---- already-canonical (v3) Public payloads: the regular-session percent, never the extended one ----
+def _public_v3(now, printed, session):
+    raw = {"symbol": "X", "price": 109.5, "previous_close": 103.0, "market_time": printed, "session": session,
+           "reference_close": 103.0, "reference_prior_close": 100.0, "reference_close_date": "2026-12-02",
+           "data_source": "public"}
+    c = cq.canonicalize(raw, now)
+    assert c["quote_version"] == cq.QUOTE_VERSION and c["extended"]["change_percent"] > 6
+    return c
+
+
+@pytest.mark.parametrize("now,printed,session,live", [
+    (_utc(2026, 12, 2, 22, 30), "2026-12-02T22:20:00+00:00", "after-hours", False),
+    (_utc(2026, 12, 3, 13, 0), "2026-12-03T12:30:00+00:00", "pre-market", False),
+], ids=["after-hours", "pre-market"])
+def test_canonical_v3_public_payload_uses_regular_percent(now, printed, session, live):
+    out = _run({"NVDA": _public_v3(now, printed, session)}, now=now)
+    assert len(out) == 1
+    assert out[0].change_percent == 3.0
+    assert out[0].session_date == "2026-12-02"
+    assert out[0].session_live is live
+    assert "6.31" not in out[0].message and "9.5" not in out[0].message
+
+
+# ---- silent drops are logged once, with counts ------------------------------------------------
+import logging  # noqa: E402
+
+
+@pytest.fixture
+def skip_log(caplog):
+    lg = logging.getLogger(ee.__name__)
+    lg.addHandler(caplog.handler)
+    old = (lg.level, lg.propagate)
+    lg.setLevel(logging.INFO)
+    lg.propagate = False  # the handler is attached directly; avoid a second copy via root
+    ee._alert_skip_last_log = None
+    yield caplog
+    lg.removeHandler(caplog.handler)
+    lg.setLevel(old[0])
+    lg.propagate = old[1]
+    ee._alert_skip_last_log = None
+
+
+def _route_get(quotes, now=NOW):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.db.database import get_db
+    from app.api.auth import get_current_user
+
+    app = FastAPI()
+    app.include_router(ee.router)
+    app.dependency_overrides[get_db] = lambda: MagicMock()
+    app.dependency_overrides[get_current_user] = lambda: None
+    route = next(r.path for r in ee.router.routes if r.path.endswith("/alerts/predictions"))
+    syms = list(quotes)
+    with patch.object(cq, "_now", return_value=now), \
+         patch.object(ee, "_alert_symbols_and_names", return_value=(syms, {s: None for s in syms})), \
+         patch.object(ee, "QuoteCacheService", return_value=_quote_cache(quotes)), \
+         patch.object(ee, "ml_model_promoted", return_value=False):
+        return TestClient(app).get(route)
+
+
+@pytest.mark.parametrize("source", ["fmp", "twelve_data", "tradingview", "robinhood"])
+def test_undated_quote_from_each_source_yields_no_item(source):
+    resp = _route_get({"X": _q(4.0, None, source=source)})
+    assert resp.status_code == 200 and resp.json() == []
+
+
+def test_skips_are_logged_once_with_counts_and_rate_limited(skip_log):
+    clock = [1000.0]
+    quotes = {
+        "A": _q(4.0, None, "fmp"), "B": _q(4.0, None, "fmp"), "C": _q(4.0, None, "fmp"),
+        "D": _q(4.0, None, "twelve_data"),
+        "E": _q(4.0, "2026-12-01T21:00:00+00:00"),  # older session
+        "F": _q(3.0),  # fine
+    }
+    with patch.object(ee, "_alert_skip_clock", lambda: clock[0]):
+        resp = _route_get(quotes)
+        assert [a["symbol"] for a in resp.json()] == ["F"]
+        lines = [r.getMessage() for r in skip_log.records if "cannot be dated" in r.getMessage()]
+        assert lines == ["alerts: skipped 5 quote(s) that cannot be dated to the current session "
+                         "(undated: fmp 3, twelve_data 1; older_session: 1)"]
+        clock[0] += 299
+        _route_get(quotes)
+        assert len([r for r in skip_log.records if "cannot be dated" in r.getMessage()]) == 1
+        clock[0] += 2
+        _route_get(quotes)
+        assert len([r for r in skip_log.records if "cannot be dated" in r.getMessage()]) == 2
+
+
+def test_no_log_when_nothing_was_skipped_for_dating(skip_log):
+    _route_get({"F": _q(3.0), "N": _q(float("nan"))})
+    assert not [r for r in skip_log.records if "cannot be dated" in r.getMessage()]

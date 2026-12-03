@@ -9,6 +9,7 @@ from datetime import datetime
 from pydantic import BaseModel
 import asyncio
 import math
+import time
 from functools import partial
 
 from app.db.database import get_db
@@ -1366,14 +1367,16 @@ def _alert_symbols_and_names(db: Session, user_id: Optional[int], max_symbols: i
     return symbols, name_map
 
 
-def _session_move(q: dict, now: Optional[datetime] = None):
-    """(change_percent, session_date, session_live) for a quote that can be called "today's move", else None.
+def _session_move_checked(q: dict, now: Optional[datetime] = None):
+    """((change_percent, session_date, session_live) | None, reason, source).
+
+    reason is None when a move is returned, else "unavailable", "undated" (no trade time, so its
+    date would only be the wall clock), "older_session" or "non_finite". source is the quote's
+    provider, for the skip log.
 
     Uses the app's own contract (canonical_quote.canonicalize: parses market_time, derives the
     quote's own regular session) and calendar (expected_session). A quote is only a move "today"
-    when its session is the one in progress or the last completed one. A quote from an older
-    session, or one with no trade time at all (session_source "fetch_time", so its date is only
-    the wall clock), is not emitted.
+    when its session is the one in progress or the last completed one.
     """
     from datetime import date
     from app.services import canonical_quote as cq
@@ -1381,21 +1384,53 @@ def _session_move(q: dict, now: Optional[datetime] = None):
     now = now or cq._now()
     c = cq.canonicalize(q, now)
     if not c or c.get("unavailable"):
-        return None
+        return None, "unavailable", None
+    source = str(c.get("data_source") or q.get("data_source") or "unknown")
     regular = c.get("regular")
     if not isinstance(regular, dict) or c.get("session_source") == "fetch_time":
-        return None
+        return None, "undated", source
     try:
         session_date = date.fromisoformat(str(regular.get("session_date")))
         pct = float(c.get("change_percent"))
     except (TypeError, ValueError):
-        return None
+        return None, "non_finite", source
     if not math.isfinite(pct):
-        return None
+        return None, "non_finite", source
     expected, live = cq.expected_session(now)
     if session_date != expected:
-        return None
-    return pct, session_date.isoformat(), bool(live)
+        return None, "older_session", source
+    return (pct, session_date.isoformat(), bool(live)), None, source
+
+
+def _session_move(q: dict, now: Optional[datetime] = None):
+    """(change_percent, session_date, session_live) or None; see _session_move_checked."""
+    return _session_move_checked(q, now)[0]
+
+
+_ALERT_SKIP_LOG_INTERVAL = 300.0
+_alert_skip_last_log: Optional[float] = None
+
+
+def _alert_skip_clock() -> float:  # patched in tests
+    return time.monotonic()
+
+
+def _log_undated_skips(undated: dict, older: int) -> None:
+    """One INFO line (at most one per 5 minutes per process) when quotes were dropped because
+    they cannot be dated to the current session. Counts only: no symbols, no values."""
+    global _alert_skip_last_log
+    total = sum(undated.values()) + older
+    if total == 0:
+        return
+    now = _alert_skip_clock()
+    if _alert_skip_last_log is not None and now - _alert_skip_last_log < _ALERT_SKIP_LOG_INTERVAL:
+        return
+    _alert_skip_last_log = now
+    by_src = ", ".join(f"{k} {v}" for k, v in sorted(undated.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"
+    logger.info(
+        "alerts: skipped %d quote(s) that cannot be dated to the current session (undated: %s; older_session: %d)",
+        total, by_src, older,
+    )
 
 
 def _session_move_message(sym: str, pct: float, session_date: str, live: bool, now: Optional[datetime] = None) -> str:
@@ -1435,6 +1470,8 @@ async def get_prediction_alerts(
     cache = QuoteCacheService(db)
     alerts: List[PredictionAlertResponse] = []
     min_pulse_pct = 0.55
+    undated_by_source: dict = {}
+    older_session = 0
 
     for sym in symbols:
         sym_u = sym.upper().strip()
@@ -1493,8 +1530,12 @@ async def get_prediction_alerts(
             q = await cache.get_quote(sym_u, force_refresh=False)
             if q.get("unavailable"):
                 continue
-            move = _session_move(q)
+            move, reason, source = _session_move_checked(q)
             if move is None:
+                if reason == "undated":
+                    undated_by_source[source] = undated_by_source.get(source, 0) + 1
+                elif reason == "older_session":
+                    older_session += 1
                 continue
             pct, session_date, session_live = move
             if abs(pct) < min_pulse_pct:
@@ -1523,6 +1564,7 @@ async def get_prediction_alerts(
         except Exception:
             continue
 
+    _log_undated_skips(undated_by_source, older_session)
     alerts.sort(
         key=lambda a: (
             a.severity == "high",

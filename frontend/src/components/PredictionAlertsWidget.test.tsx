@@ -4,9 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PredictionAlert } from '@/lib/api'
 
 const alerts: { current: PredictionAlert[] } = { current: [] }
+const gate: { p: Promise<void> } = { p: Promise.resolve() }
 vi.mock('@/lib/api', async (orig) => ({
   ...(await orig<typeof import('@/lib/api')>()),
-  fetchPredictionAlerts: vi.fn(async () => alerts.current),
+  fetchPredictionAlerts: vi.fn(async () => {
+    await gate.p
+    return alerts.current
+  }),
 }))
 vi.mock('@/components/TickerLogo', () => ({ default: () => null }))
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }))
@@ -35,6 +39,7 @@ describe('alerts surfaces with session moves', () => {
     vi.setSystemTime(new Date('2026-12-02T17:00:00Z'))
   })
   afterEach(() => {
+    gate.p = Promise.resolve()
     cleanup()
     vi.useRealTimers()
   })
@@ -139,6 +144,28 @@ describe('alerts surfaces with session moves', () => {
     expect(container.textContent).not.toMatch(BANNED)
     const chip = Array.from(container.querySelectorAll('span')).find((e) => /^large$/i.test(e.textContent ?? ''))!
     expect(chip.className).not.toMatch(/red|amber|yellow|green|emerald/)
+  })
+
+  it('data arriving after the New York date changed reads "last session" on both surfaces', async () => {
+    let release!: () => void
+    gate.p = new Promise<void>((r) => (release = r))
+    alerts.current = [move('NVDA', 3.1)] // session_date 2026-12-02
+    const { container } = render(
+      wrap(
+        <>
+          <PredictionAlertsWidget />
+          <PredictionAlertCenter />
+        </>
+      )
+    )
+    vi.setSystemTime(new Date('2026-12-03T15:00:00Z')) // midnight ET passed while the tab was open
+    release()
+    await screen.findByText('NVDA up 3.1% on Wed, Dec 2')
+    expect(container.querySelector('h3')!.textContent).toBe('Big moves, last session')
+    const bell = screen.getByRole('button', { name: /Big moves, last session/ })
+    bell.click()
+    await screen.findAllByText('NVDA up 3.1% on Wed, Dec 2')
+    expect(container.textContent).not.toMatch(/today/i)
   })
 
   describe('after the close / on a later day', () => {
