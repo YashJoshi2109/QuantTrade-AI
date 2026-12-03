@@ -3,6 +3,7 @@ what could not be verified says so, and the research backtest takes its sessions
 from __future__ import annotations
 
 from datetime import date, time, timedelta
+from urllib.parse import urlparse
 
 import pytest
 
@@ -31,8 +32,9 @@ def test_every_source_names_a_publisher_a_url_and_the_day_it_was_read():
     assert set(tc.SOURCES) == {"NYSE_RULE_7_2", "NYSE_HOURS_2026_2028", "ICE_2018_12_01", "ICE_2024_12_30"}
     for s in tc.SOURCES.values():
         assert s.publisher and s.title and s.url.startswith("https://") and s.read_on == date(2026, 12, 3)
-    assert "nyse.com" in tc.SOURCES["NYSE_HOURS_2026_2028"].url
-    assert "ir.theice.com" in tc.SOURCES["ICE_2018_12_01"].url and "ir.theice.com" in tc.SOURCES["ICE_2024_12_30"].url
+    hosts = {key: urlparse(s.url).hostname for key, s in tc.SOURCES.items()}
+    assert hosts == {"NYSE_RULE_7_2": "www.govinfo.gov", "NYSE_HOURS_2026_2028": "www.nyse.com",
+                     "ICE_2018_12_01": "ir.theice.com", "ICE_2024_12_30": "ir.theice.com"}
     assert "34-93183" in tc.SOURCES["NYSE_RULE_7_2"].title
 
 
