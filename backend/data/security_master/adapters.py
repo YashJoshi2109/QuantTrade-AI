@@ -64,8 +64,19 @@ def _to_date(v: Any) -> Optional[date]:
     return date.fromisoformat(str(v)[:10])
 
 
+# Discovery flags that put the identity of the record itself in doubt. A record
+# carrying one is reported and not ingested: a person decides.
+_BLOCKING_FLAGS = frozenset({"possible_cusip_reuse"})
+
+
+def _flags(rec: Any) -> frozenset:
+    return frozenset(f.strip() for f in str(getattr(rec, "flags", "") or "").split(";") if f.strip())
+
+
 def mappings_from_discovery_records(
     records: Iterable[Any],
+    *,
+    security_classes: Optional[Iterable[str]] = None,
 ) -> Tuple[List[IdentifierMapping], List[Tuple[Any, str]]]:
     """Discovery mapping records -> (rows for ``SecurityRegistry.ingest``, skipped with reason).
 
@@ -74,21 +85,33 @@ def mappings_from_discovery_records(
     * records whose ``validation_status`` is not ``ok``/``mapped`` or that have
       no ``knowable_at`` are skipped (ambiguous, unmapped, bad check digit,
       error, never fetched): no row is emitted, nothing is guessed
+    * a record flagged ``possible_cusip_reuse`` (the same CUSIP under two
+      issuer names that share no word) is skipped: it may be two securities
+    * ``security_classes``: when given, a ``sec_13f_list`` record whose
+      ``security_class`` attribute is not in it is skipped (pass the discovery
+      layer's mappable classes to keep notes, warrants and options out)
     * CINS is carried as a CUSIP (same format and check digit)
     * ``known_at`` = ``knowable_at``. For OpenFIGI (``pit_safe=False``) that is
       the fetch date, so a point-in-time resolve with an earlier
       ``knowledge_date`` does not see it
-    * ``sec_13f_list``: one validated CUSIP row from ``valid_from``; ``valid_to``
-      is set only when the record carries a ``deleted_quarter`` (the source's
-      ``valid_to`` means "last seen", not "ended")
+    * ``sec_13f_list``: a validated CUSIP row from ``valid_from``, open-ended
+      (the source's ``valid_to`` means "last seen", not "ended"). Only when the
+      LAST list that shows the CUSIP marks it deleted (``deleted_quarter`` ==
+      ``last_quarter``) a second version closes the interval at ``valid_to``,
+      known on ``last_available_at`` (the day that list became public), never
+      on the day the CUSIP was first seen. A CUSIP deleted and listed again
+      gets a second open version known on ``last_available_at``.
     * ``sec_ftd``: a validated CUSIP row from the first settlement date, and a
       validated ticker row for exactly the observed settlement window
     * ``openfigi``: a validated CUSIP row, one FIGI row (composite FIGI, else
       share-class FIGI, else exchange-level FIGI), and the latest ticker as a
-      one-day observation on the fetch date
+      one-day observation on the fetch date. That ticker is UNVALIDATED: it is
+      what the security is called today, fetched today, so it is stored but it
+      never resolves a ticker and never decides universe membership.
     """
     out: List[IdentifierMapping] = []
     skipped: List[Tuple[Any, str]] = []
+    classes = None if security_classes is None else frozenset(security_classes)
     for rec in records:
         status = str(getattr(rec, "validation_status", "") or "")
         if status not in _DISCOVERY_OK:
@@ -98,16 +121,31 @@ def mappings_from_discovery_records(
         if known is None:
             skipped.append((rec, "no knowable_at"))
             continue
+        blocking = sorted(_flags(rec) & _BLOCKING_FLAGS)
+        if blocking:
+            skipped.append((rec, f"flagged {', '.join(blocking)}: needs review"))
+            continue
         id_type = str(rec.id_type).upper()
         source = str(rec.source)
         attrs = dict(getattr(rec, "attributes", None) or {})
+        pit_safe = bool(getattr(rec, "pit_safe", True))
         valid_from, valid_to = _to_date(rec.valid_from), _to_date(rec.valid_to)
         rows: List[dict] = []
         if id_type in ("CUSIP", "CINS"):
             subject = f"cusip:{str(rec.id_value).strip().upper()}"
-            ended = bool(str(attrs.get("deleted_quarter") or "").strip())
+            security_class = str(attrs.get("security_class") or "")
+            if classes is not None and source == "sec_13f_list" and security_class not in classes:
+                skipped.append((rec, f"security_class={security_class or 'missing'} is not ingested"))
+                continue
             rows.append(dict(id_type=IdentifierType.CUSIP, value=rec.id_value, valid_from=valid_from,
-                             valid_to=valid_to if ended else None))
+                             valid_to=None))
+            deleted_q = str(attrs.get("deleted_quarter") or "").strip()
+            if deleted_q:
+                last_q = str(attrs.get("last_quarter") or "").strip()
+                later = _to_date(attrs.get("last_available_at")) or known
+                ended = not last_q or deleted_q == last_q
+                rows.append(dict(id_type=IdentifierType.CUSIP, value=rec.id_value, valid_from=valid_from,
+                                 valid_to=valid_to if ended else None, known_at=later))
             if source == "sec_ftd" and attrs.get("ticker"):
                 rows.append(dict(id_type=IdentifierType.TICKER, value=attrs["ticker"],
                                  valid_from=valid_from, valid_to=valid_to))
@@ -117,7 +155,9 @@ def mappings_from_discovery_records(
                     rows.append(dict(id_type=IdentifierType.FIGI, value=figi))
                 if attrs.get("latest_ticker"):
                     rows.append(dict(id_type=IdentifierType.TICKER, value=attrs["latest_ticker"],
-                                     valid_from=known, valid_to=known, exchange=attrs.get("exch_code")))
+                                     valid_from=known, valid_to=known, exchange=attrs.get("exch_code"),
+                                     validation_status=(ValidationStatus.VALIDATED if pit_safe
+                                                        else ValidationStatus.UNVALIDATED)))
         elif id_type == "TICKER":
             subject = f"ticker:{str(rec.id_value).strip().upper()}"
             rows.append(dict(id_type=IdentifierType.TICKER, value=rec.id_value, valid_from=valid_from,
@@ -126,8 +166,8 @@ def mappings_from_discovery_records(
             skipped.append((rec, f"unsupported id_type {id_type}"))
             continue
         try:
-            built = [IdentifierMapping(subject_key=subject, known_at=known, source=source,
-                                       validation_status=ValidationStatus.VALIDATED, **r) for r in rows]
+            built = [IdentifierMapping(**{"subject_key": subject, "known_at": known, "source": source,
+                                          "validation_status": ValidationStatus.VALIDATED, **r}) for r in rows]
         except ValueError as e:
             skipped.append((rec, f"malformed identifier: {e}"))
             continue

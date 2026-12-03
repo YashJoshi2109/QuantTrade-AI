@@ -400,9 +400,12 @@ def test_discovery_records_become_mappings_and_bad_ones_are_skipped_with_a_reaso
         ("figi", "BBG000MM2P62", None, None, date(2026, 11, 30)),
         ("ticker", "META", date(2026, 11, 30), date(2026, 11, 30), date(2026, 11, 30)),
     }
-    (goog,) = [r for r in rows if r.subject_key == f"cusip:{CUSIP_GOOG}"]
-    assert goog.valid_to == date(2019, 12, 31)                                  # deleted from the list
-    assert all(r.validation_status is ValidationStatus.VALIDATED for r in rows)
+    # Deleted from the list: an open version, then the version that closes it.
+    goog_open, goog_closed = [r for r in rows if r.subject_key == f"cusip:{CUSIP_GOOG}"]
+    assert (goog_open.valid_to, goog_closed.valid_to) == (None, date(2019, 12, 31))
+    # The OpenFIGI ticker is today's name fetched today: stored, never validated.
+    assert [(r.id_type.value, r.source) for r in rows
+            if r.validation_status is not ValidationStatus.VALIDATED] == [("ticker", "openfigi")]
 
 
 def test_discovery_records_ingest_into_one_id_with_dated_tickers(sm_session):

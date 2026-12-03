@@ -124,6 +124,19 @@ class SecurityRegistry:
             if (latest.valid_to == mapping.valid_to
                     and latest.validation_status == mapping.validation_status.value):
                 return False
+            # Replaying a delivery that holds the whole history of a mapping (open
+            # version, then the version that closed it) offers the earlier versions
+            # again. A row that is exactly an earlier version, known_at included,
+            # is not a new fact.
+            replay = (
+                self.session.query(SecurityIdentifierMapping)
+                .filter_by(security_id=security_id, mapping_key=mapping.mapping_key,
+                           valid_to=mapping.valid_to, known_at=mapping.known_at,
+                           validation_status=mapping.validation_status.value)
+                .first()
+            )
+            if replay is not None:
+                return False
             if mapping.known_at < latest.known_at:
                 raise ValueError(
                     f"mapping {mapping.mapping_key} for {security_id}: new version known_at "
