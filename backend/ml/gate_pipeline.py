@@ -36,6 +36,11 @@ What the run does, in order
    ``--publish`` copies the record into ``app/services/ml_promotion_status.json``
    as the research candidate. Publishing never promotes the served model: the
    API only treats a model as a signal when it is gate-robust *and* deployed.
+6. Evaluates the 11-gate promotion framework (``ml.governance``, thresholds in
+   ``configs/promotion_gates.yaml``) on the best variant and writes
+   ``promotion_gate_report.json``. The record's ``verdict`` is READY only when
+   that report passes all 11 gates. The 10-condition scorecard above is a
+   research diagnostic; it no longer decides anything by itself.
 
 IC is always scored against the raw forward h-day log return, whatever target
 the model was trained on.
@@ -667,7 +672,8 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
             "walk_forward": {**asdict(cfg), "horizon": HORIZON, "purged": True},
             "portfolio_rule": portfolio_rule, "top_k": top_k, "thresholds": p9.GATE_THRESHOLDS,
             "n_variants_tested": len(variants), "runtime_s": None}
-    record = registry_record(best, rob, before, summaries, meta)
+    gate_report = promotion_gate(best, rob, meta)
+    record = registry_record(best, rob, before, summaries, meta, gate_report)
     record["reported_stats"] = {v: {"ic_p_holm": r["ic_p_holm"],
                                     "ff5_residual_ic": (r.get("ff5_residual") or {}).get("mean_ic"),
                                     "dsr_run": (r.get("dsr_run") or {}).get("dsr"),
@@ -680,8 +686,9 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
         {"meta": meta, "best": best["variant"], "robustness": rob, "variants": summaries,
          "reported_stats": reported}), indent=2))
     (out / "registry_record.json").write_text(json.dumps(p9._jsonable(record), indent=2))
+    (out / "promotion_gate_report.json").write_text(json.dumps(gate_report, indent=2))
     return {"meta": meta, "summaries": summaries, "best": best, "before": before,
-            "robustness": rob, "record": record, "reported_stats": reported}
+            "robustness": rob, "record": record, "reported_stats": reported, "promotion_gate": gate_report}
 
 
 def reported_stats(summaries: list[dict], n_trials_cumulative: int = 0) -> dict:
@@ -733,10 +740,36 @@ def render_reported(rep: dict) -> str:
     return "\n".join(L)
 
 
-def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: list[dict], meta: dict) -> dict:
-    """Machine-readable result the API reads (``research_candidate`` block)."""
+def backtest_cost_bps() -> float:
+    """Per-side cost ``p9.backtest`` charges on turnover (its default)."""
+    import inspect
+    return float(inspect.signature(p9.backtest).parameters["cost_bps"].default)
+
+
+def promotion_gate(best: dict, rob: dict, meta: dict, extra_evidence: Optional[dict] = None) -> dict:
+    """The 11-gate promotion report (``ml.governance``) for one variant.
+
+    This pipeline cannot supply every gate input (see
+    ``ml.governance.adapters.from_gate_pipeline``): those gates come back
+    ``not_evaluated`` and the verdict is FAIL until the evidence is supplied
+    through ``extra_evidence``."""
+    from ml.governance import adapters, evaluate
+    bundle = adapters.from_gate_pipeline(p9._jsonable(best), p9._jsonable(rob), p9._jsonable(meta),
+                                         cost_bps_per_side=backtest_cost_bps())
+    return evaluate(adapters.merge(bundle, extra_evidence or {}))
+
+
+def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: list[dict], meta: dict,
+                    gate_report: Optional[dict] = None) -> dict:
+    """Machine-readable result the API reads (``research_candidate`` block).
+
+    ``robust`` is the research result (8/10 on every re-run, IC mandatory).
+    ``verdict`` is READY only when the 11-gate promotion report also passes."""
+    from ml.governance import summary as gate_summary
     req = p9.GATE_THRESHOLDS["promote_threshold"]
     robust = bool(rob["all_pass"]) and best["gate"]["n_passed"] >= req and mandatory_ok(best)
+    gate_report = gate_report or promotion_gate(best, rob, meta)
+    promotable = robust and gate_report["verdict"] == "PASS"
     return {
         "phase": meta.get("phase", PHASE),
         "evaluated_at": meta["generated_at"][:10],
@@ -751,7 +784,8 @@ def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: li
                                                "min_gates", "max_gates", "median_gates",
                                                "runs_passing", "all_pass", "forced", "primary_note",
                                                "ic_min", "ic_median", "ic_max", "runs_ic_gt_threshold")},
-        "verdict": "READY" if robust else "NOT_READY",
+        "verdict": "READY" if promotable else "NOT_READY",
+        "promotion_gate": gate_summary(gate_report),
         "deployed": False,
         "mean_ic": round(best["mean_ic"], 4),
         "ic_tstat_nonoverlap": round(best["ic_tstat_nonoverlap"], 2),
@@ -885,8 +919,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rec_id = experiments.record_gate_run(res, out_dir=a.out, cli_args=vars(a))
         print(f"tracked experiment {rec_id}")
     rec = res["record"]
-    print(f"BEST {rec['variant']}: {rec['gates_passed']}/10 primary, robust min "
-          f"{rec['robustness']['min_gates']}/10 -> {rec['verdict']}")
+    pg = rec["promotion_gate"]
+    print(f"BEST {rec['variant']}: research scorecard {rec['gates_passed']}/10 primary, robust min "
+          f"{rec['robustness']['min_gates']}/10; promotion gate {pg['gates_passed']}/{pg['gates_total']} "
+          f"({pg['gates_not_evaluated']} not evaluated) -> {rec['verdict']}")
+    if pg["blocking_gates"]:
+        print("  blocking: " + ", ".join(pg["blocking_gates"]))
     if a.publish:
         publish(rec)
         print(f"published research candidate to {STATUS_FILE}")

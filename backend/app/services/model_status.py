@@ -1,7 +1,8 @@
 """Validation status of QuantTrade's ML models, and honesty labels for the API.
 
-The ML ranking model (h=20 LightGBM) is promoted only when it passes at least
-8 of the 10 walk-forward promotion gates (see docs/ML_PHASE9_IC_RESEARCH.md).
+A model is promoted only when it passes all 11 gates of the promotion
+framework (backend/ml/governance, thresholds in
+backend/configs/promotion_gates.yaml; see docs/ML_MODEL_GOVERNANCE.md).
 Until then every ML-derived number that reaches a user must say it is
 experimental, and nothing may present it as a reliable signal.
 
@@ -27,8 +28,8 @@ _SAFE_DEFAULT = {
     "served_model": "unknown",
     "verdict": "NOT_READY",
     "gates_passed": None,   # None = the served model has never been gate-tested
-    "gates_total": 10,
-    "gates_required": 8,
+    "gates_total": 11,
+    "gates_required": 11,
     "evaluated_at": None,
     "reason": "No validation record found.",
     "research_candidate": None,
@@ -57,12 +58,26 @@ def benchmark_edge() -> bool | None:
     return bool(bt["edge_any"])
 
 
+N_PROMOTION_GATES = 11
+
+
+def promotion_gate_passed(block: dict | None) -> bool:
+    """True only for a status block that carries a passing report from the
+    11-gate framework: all 11 gates listed and every one ``pass``. A block
+    without the report (every record written before the framework) is False."""
+    pg = (block or {}).get("promotion_gate")
+    if not isinstance(pg, dict) or pg.get("framework") != "ml.governance":
+        return False
+    gates = pg.get("gates")
+    return (pg.get("verdict") == "PASS" and isinstance(gates, dict) and len(gates) == N_PROMOTION_GATES
+            and all(v == "pass" for v in gates.values()))
+
+
 def ml_model_promoted() -> bool:
-    """Promoted only with enough gates AND, when a benchmark test exists, a
-    significant edge over the ARIMA(0,1,0) random walk."""
+    """Promoted only with a passing 11-gate report AND, when a benchmark test
+    exists, a significant edge over the ARIMA(0,1,0) random walk."""
     s = ml_model_status()
-    passed = s.get("gates_passed")
-    gates_ok = s["verdict"] == "READY" and passed is not None and passed >= s["gates_required"]
+    gates_ok = s["verdict"] == "READY" and promotion_gate_passed(s)
     return gates_ok and benchmark_edge() is not False
 
 
@@ -77,10 +92,11 @@ def research_candidate() -> dict | None:
 
 
 def ranker_servable() -> bool:
-    """The cross-sectional ranker may be shown as a signal only when its gate
-    holds on every robustness re-run AND an inference path is deployed."""
+    """The cross-sectional ranker may be shown as a signal only when it has a
+    passing 11-gate report, its research scorecard holds on every robustness
+    re-run AND an inference path is deployed."""
     rc = research_candidate()
-    if not rc:
+    if not rc or not promotion_gate_passed(rc):
         return False
     req = int(rc.get("gates_required") or 8)
     return (rc.get("verdict") == "READY" and bool(rc.get("robust")) and bool(rc.get("deployed"))

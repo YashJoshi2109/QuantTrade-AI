@@ -73,7 +73,8 @@ def build_record(res: Dict[str, Any], *, source: str = "local", cli_args: Option
                                                        "placebo_ic", "ff5_residual_ic", "gate_vector")}
                                 for r in rob.get("runs", [])]},
         "metrics": {"reported": rep, "oos_period": rec.get("oos_period"),
-                    "n_variants_tested": rec.get("n_variants_tested")},
+                    "n_variants_tested": rec.get("n_variants_tested"),
+                    "promotion_gate": rec.get("promotion_gate")},
         "seeds": sorted({tuple(r["seeds"]) for r in rob.get("runs", [])}) or None,
         "features": best["spec"].get("features"),
         "config": {"walk_forward": cfg, "portfolio_rule": meta.get("portfolio_rule"), "top_k": meta.get("top_k"),

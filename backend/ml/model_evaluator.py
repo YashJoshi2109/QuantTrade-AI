@@ -1,9 +1,13 @@
 """Model evaluator — reads train_summary.json, produces model_card.json.
 
-Thresholds (hard floor — below these the model should NOT go to production):
-  DA  >= 0.50   (must beat coin flip)
-  IC  >= -0.10  (tolerate mildly negative IC; promote lambda has tighter gate)
-  Sharpe >= -0.5 (extremely loss-making strategies blocked)
+This module defines no thresholds. The per-horizon checks use the production
+minimums from the 11-gate framework (backend/configs/promotion_gates.yaml:
+G04 directional accuracy, G05 information coefficient, G07 Sharpe), and
+``floor_passed`` is the framework's verdict on the evidence a training summary
+carries. A training summary alone has no walk-forward, leakage, universe, cost,
+benchmark, concentration, regime or robustness evidence, so those gates are
+"not_evaluated" and the verdict is FAIL: this card never clears a model for
+production by itself.
 
 Run standalone:
     python -m ml.model_evaluator [--summary ml/train_summary.json]
@@ -24,10 +28,15 @@ logger = logging.getLogger("ml.model_evaluator")
 SUMMARY_PATH = Path("ml/train_summary.json")
 CARD_PATH = Path("ml/model_card.json")
 
-# Hard floors — below any of these the CI eval step fails
-DA_FLOOR = 0.50
-IC_FLOOR = -0.10
-SHARPE_FLOOR = -0.5
+
+
+def _floors() -> tuple[float, float, float]:
+    """(DA minimum, IC minimum, Sharpe minimum) from the gate config."""
+    from ml.governance import load_config
+    cfg = load_config()
+    return (cfg.threshold("G04_directional_accuracy", "min_directional_accuracy"),
+            cfg.threshold("G05_information_coefficient", "min_information_coefficient"),
+            cfg.threshold("G07_cost_adjusted_performance", "min_net_sharpe"))
 
 
 @dataclass
@@ -61,8 +70,10 @@ def _grade(da: float, ic: float) -> str:
 def evaluate(summary_path: Path = SUMMARY_PATH) -> tuple[dict[str, Any], bool]:
     """
     Read train_summary.json, evaluate each horizon, return (card, passed).
-    `passed` is False if any horizon fails the hard floor.
+    `passed` is True only when the 11-gate framework passes on this evidence.
     """
+    from ml.governance import adapters, evaluate as evaluate_gates, summary as gate_summary
+    da_floor, ic_floor, sharpe_floor = _floors()
     if not summary_path.exists():
         logger.error("train_summary.json not found at %s", summary_path)
         return {}, False
@@ -89,13 +100,14 @@ def evaluate(summary_path: Path = SUMMARY_PATH) -> tuple[dict[str, Any], bool]:
             da=round(da, 4),
             ic=round(ic, 4),
             sharpe=round(sharpe, 4),
-            da_ok=da >= DA_FLOOR,
-            ic_ok=ic >= IC_FLOOR,
-            sharpe_ok=sharpe >= SHARPE_FLOOR,
+            da_ok=da >= da_floor,
+            ic_ok=ic >= ic_floor,
+            sharpe_ok=sharpe > sharpe_floor,
             grade=_grade(da, ic),
         ))
 
-    passed = all(e.pass_floor for e in horizon_evals) and len(horizon_evals) > 0
+    gate_report = evaluate_gates(adapters.from_train_summary(summary))
+    passed = gate_report["verdict"] == "PASS"
     overall_grade = min((e.grade for e in horizon_evals), key=lambda g: "ABCDF".index(g)) if horizon_evals else "F"
 
     card: dict[str, Any] = {
@@ -107,10 +119,12 @@ def evaluate(summary_path: Path = SUMMARY_PATH) -> tuple[dict[str, Any], bool]:
         "floor_passed": passed,
         "horizons": [asdict(e) for e in horizon_evals],
         "thresholds": {
-            "da_floor": DA_FLOOR,
-            "ic_floor": IC_FLOOR,
-            "sharpe_floor": SHARPE_FLOOR,
+            "da_floor": da_floor,
+            "ic_floor": ic_floor,
+            "sharpe_floor": sharpe_floor,
+            "source": "backend/configs/promotion_gates.yaml",
         },
+        "promotion_gate": gate_summary(gate_report),
         "failures": [
             {
                 "horizon": e.horizon,
@@ -118,9 +132,9 @@ def evaluate(summary_path: Path = SUMMARY_PATH) -> tuple[dict[str, Any], bool]:
                 "ic": e.ic,
                 "sharpe": e.sharpe,
                 "reason": (
-                    (f"DA {e.da:.3f} < floor {DA_FLOOR}" if not e.da_ok else "") + " " +
-                    (f"IC {e.ic:.3f} < floor {IC_FLOOR}" if not e.ic_ok else "") + " " +
-                    (f"Sharpe {e.sharpe:.3f} < floor {SHARPE_FLOOR}" if not e.sharpe_ok else "")
+                    (f"DA {e.da:.3f} < floor {da_floor}" if not e.da_ok else "") + " " +
+                    (f"IC {e.ic:.3f} < floor {ic_floor}" if not e.ic_ok else "") + " " +
+                    (f"Sharpe {e.sharpe:.3f} <= floor {sharpe_floor}" if not e.sharpe_ok else "")
                 ).strip()
             }
             for e in horizon_evals if not e.pass_floor
@@ -165,7 +179,7 @@ def _print_card(card: dict) -> None:
 
 
 def run(summary_path: Path = SUMMARY_PATH, card_path: Path = CARD_PATH) -> int:
-    """Returns 0 if floors passed, 1 if any horizon failed."""
+    """Returns 0 only if the 11-gate framework passes on this evidence, else 1."""
     card, passed = evaluate(summary_path)
     if not card:
         logger.error("No model card produced — train_summary.json missing or empty")
@@ -179,10 +193,12 @@ def run(summary_path: Path = SUMMARY_PATH, card_path: Path = CARD_PATH) -> int:
     _print_card(card)
 
     if not passed:
+        gate = card.get("promotion_gate", {})
         logger.error(
-            "EVAL GATE FAILED: %d horizon(s) below hard floor. "
-            "Model will NOT be promoted to production.",
-            len(card.get("failures", [])),
+            "PROMOTION GATE NOT PASSED: %s/%s gates pass (%d horizon(s) below the DA/IC/Sharpe minimums). "
+            "Blocking gates: %s. Model will NOT be promoted to production.",
+            gate.get("gates_passed"), gate.get("gates_total"), len(card.get("failures", [])),
+            ", ".join(gate.get("blocking_gates") or []),
         )
         return 1
 

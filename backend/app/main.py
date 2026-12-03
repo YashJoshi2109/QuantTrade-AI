@@ -156,6 +156,11 @@ def _create_db_tables():
         except Exception as e:
             print(f"⚠️ admin_audit_log guard not installed (run scripts/create_admin_console_tables.py): {e}")
         try:
+            from app.models.ml_governance import install_governance_guards
+            install_governance_guards(engine)
+        except Exception as e:
+            print(f"⚠️ ml governance guards not installed (run scripts/create_ml_governance_tables.py): {e}")
+        try:
             from app.services.admin_metrics import record_deploy
             record_deploy()
         except Exception as e:
