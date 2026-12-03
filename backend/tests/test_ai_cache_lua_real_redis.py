@@ -1,6 +1,7 @@
 """Runs the REAL ai_guard._LUA_CACHE_PUT script on a throwaway local redis-server (no network, no Docker).
 
 Skipped with a reason when the redis-server binary is not installed."""
+import os
 import shutil
 import socket
 import subprocess
@@ -10,7 +11,11 @@ import pytest
 
 from app.services import ai_guard
 
-pytestmark = pytest.mark.skipif(shutil.which("redis-server") is None, reason="redis-server binary not installed")
+_HAVE_SERVER = shutil.which("redis-server") is not None
+# On a developer machine without Redis these tests skip. In CI they must run: a skip there would
+# put the Lua script back to "never executed by any test".
+pytestmark = pytest.mark.skipif(not _HAVE_SERVER and not os.environ.get("CI"),
+                                reason="redis-server binary not installed")
 
 
 def _free_port():
@@ -22,11 +27,15 @@ def _free_port():
 @pytest.fixture(scope="module")
 def server():
     import redis
+    if not _HAVE_SERVER:
+        pytest.fail("redis-server is required in CI for the real Lua script tests (apt-get install redis-server)")
     port = _free_port()
     proc = subprocess.Popen(["redis-server", "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no",
                              "--daemonize", "no"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     cli = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=2)
     for _ in range(100):
+        if proc.poll() is not None:  # our server died (port taken?): never talk to whatever owns the port
+            pytest.fail(f"redis-server exited with code {proc.returncode} before accepting connections")
         try:
             cli.ping()
             break
@@ -34,10 +43,16 @@ def server():
             time.sleep(0.05)
     else:
         proc.kill()
-        pytest.skip("redis-server did not start")
-    yield cli
-    proc.terminate()
-    proc.wait(timeout=5)
+        pytest.fail("redis-server did not start")
+    try:
+        yield cli
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 @pytest.fixture

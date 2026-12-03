@@ -1579,8 +1579,13 @@ def _maybe_sweep_expired() -> None:
 
         db = SessionLocal()
         try:
-            doomed = select(AIResultCache.key).where(AIResultCache.expires_at < _now()).limit(_SWEEP_BATCH)
-            n = db.query(AIResultCache).filter(AIResultCache.key.in_(doomed)).delete(synchronize_session=False)
+            now = _now()
+            doomed = select(AIResultCache.key).where(AIResultCache.expires_at < now).limit(_SWEEP_BATCH)
+            # The expiry test is repeated on the DELETE itself: a row renewed by a concurrent cache_set
+            # after the subquery read it must not be deleted.
+            n = (db.query(AIResultCache)
+                 .filter(AIResultCache.key.in_(doomed), AIResultCache.expires_at < now)
+                 .delete(synchronize_session=False))
             db.commit()
             _cache_stats["sweep_deleted"] += int(n or 0)
         finally:
