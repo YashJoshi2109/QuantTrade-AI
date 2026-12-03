@@ -14,6 +14,7 @@ Cost rules (enforced here, documented in PROBE_DOCS / the PR):
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,8 @@ from typing import Any, Dict, List, Optional
 from app.services import provider_meter as pm
 from app.services.system_status import (DEGRADED, DOWN, NOT_CONFIGURED, OK, Probe, ProbeContext, ProbeResult,
                                         fmt_age, quota, worst)
+
+logger = logging.getLogger(__name__)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -232,7 +235,27 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
     except Exception as e:
         return ProbeResult(DOWN, f"PING failed: {type(e).__name__}", latency_ms=_ms(t0))
     ms = _ms(t0)
-    return ProbeResult(OK if ms < 200 else DEGRADED, f"PING in {ms:.1f} ms", latency_ms=ms)
+    status = OK if ms < 200 else DEGRADED
+    detail = f"PING in {ms:.1f} ms"
+    meta: Dict[str, Any] = {}
+    try:        # INFO is O(1); never scan keys in a probe
+        mem = await r.info("memory")
+        stats = await r.info("stats")
+        used, cap = int(mem.get("used_memory", 0)), int(mem.get("maxmemory", 0))
+        evicted = int(stats.get("evicted_keys", 0))
+        meta.update({"used_memory": used, "maxmemory": cap, "evicted_keys": evicted})
+        if cap > 0:
+            pct = round(100.0 * used / cap, 1)
+            meta["used_pct"] = pct
+            detail += f" · memory {used / 1048576:.0f}/{cap / 1048576:.0f} MB ({pct:.0f}%) · evicted_keys {evicted}"
+            if pct >= _env_float("REDIS_MEMORY_WARN_PCT", 85.0):
+                status = DEGRADED
+                detail += " · memory near maxmemory, keys are being evicted"
+        else:
+            detail += f" · memory {used / 1048576:.0f} MB (no maxmemory) · evicted_keys {evicted}"
+    except Exception as e:  # noqa: BLE001
+        logger.debug("redis INFO unavailable: %s", e)
+    return ProbeResult(status, detail, latency_ms=ms, meta=meta)
 
 
 async def probe_email(ctx: ProbeContext) -> ProbeResult:

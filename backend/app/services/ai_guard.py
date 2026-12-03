@@ -85,6 +85,7 @@ token counts are the guard's chars/4 estimate, Claude's tokenizer counts
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import contextvars
 import hashlib
@@ -94,6 +95,7 @@ import math
 import os
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1303,6 +1305,76 @@ def _redis_client():
     return getattr(st, "_client", None)
 
 
+# Redis footprint policy. Redis is a small shared node (quotas, rate limits, quotes live
+# beside this cache), so the hot copy is bounded three ways: values are compressed, the
+# Redis TTL is capped (the long-lived copy for ``persistent`` callers is the Postgres
+# row, which a Redis miss reads through and re-warms), and a daily byte budget plus a
+# per-value limit give a hard ceiling whatever the traffic.
+_Z_MARK = "~z1~"                      # compressed value = marker + base64(zlib); anything else is legacy plain text
+_Z_MIN_CHARS = 512                    # below this compression is not worth the CPU
+
+
+def _cache_redis_ttl_cap() -> int:
+    return max(60, _env_int("AI_CACHE_REDIS_MAX_TTL_S", 86400))
+
+
+def _cache_redis_max_value() -> int:
+    return max(1024, _env_int("AI_CACHE_REDIS_MAX_VALUE_BYTES", 131072))
+
+
+def _cache_redis_daily_budget() -> int:
+    return max(0, _env_int("AI_CACHE_REDIS_DAILY_BYTES", 32 * 1024 * 1024))
+
+
+_cache_stats: Dict[str, int] = {"oversize_refused": 0, "budget_refused": 0, "redis_errors": 0,
+                                "writes": 0, "bytes_written": 0, "db_rewarm": 0}
+
+
+def cache_stats() -> Dict[str, int]:
+    return dict(_cache_stats)
+
+
+def cache_encode(value: str) -> str:
+    """Compress for Redis when it pays off; otherwise return the value unchanged."""
+    if len(value) < _Z_MIN_CHARS:
+        return value
+    z = _Z_MARK + base64.b64encode(zlib.compress(value.encode("utf-8"), 6)).decode("ascii")
+    return z if len(z) < len(value) else value
+
+
+def cache_decode(raw: Optional[str]) -> Optional[str]:
+    """Inverse of cache_encode; legacy (uncompressed) values pass through. A corrupt compressed value reads as a miss."""
+    if raw is None or not raw.startswith(_Z_MARK):
+        return raw
+    try:
+        return zlib.decompress(base64.b64decode(raw[len(_Z_MARK):])).decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cache_redis_put(cli, key: str, value: str, ttl: int) -> None:
+    """Best-effort bounded write of the Redis hot copy."""
+    ttl = min(int(ttl), _cache_redis_ttl_cap())
+    if ttl <= 0:
+        return
+    enc = cache_encode(value)
+    size = len(enc)
+    if size > _cache_redis_max_value():
+        _cache_stats["oversize_refused"] += 1
+        logger.warning("ai_guard cache: refusing %d-byte value for Redis (limit %d)", size, _cache_redis_max_value())
+        return
+    budget = _cache_redis_daily_budget()
+    if budget:
+        used = int(cli.incrby(_k("cachebytes", _day()), size))
+        cli.expire(_k("cachebytes", _day()), _DAY_TTL)
+        if used > budget:
+            _cache_stats["budget_refused"] += 1
+            return
+    cli.setex(_k("cache", key), ttl, enc)
+    _cache_stats["writes"] += 1
+    _cache_stats["bytes_written"] += size
+
+
 def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
     now = time.time()
     with _mem_lock:
@@ -1310,15 +1382,16 @@ def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
         if hit and hit[0] > now:
             _mem_cache.move_to_end(key)
             return hit[1]
+    cli = None
     try:
         cli = _redis_client()
         if cli is not None:
-            v = cli.get(_k("cache", key))
+            v = cache_decode(cli.get(_k("cache", key)))
             if v is not None:
                 _mem_put(key, v, 3600)
                 return v
     except Exception:  # noqa: BLE001
-        pass
+        _cache_stats["redis_errors"] += 1
     if persistent:
         try:
             from app.db.database import SessionLocal
@@ -1327,9 +1400,20 @@ def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
             db = SessionLocal()
             try:
                 row = db.get(AIResultCache, key[:200])
-                if row and (row.expires_at is None or row.expires_at.replace(tzinfo=timezone.utc) > _now()):
-                    _mem_put(key, row.value, 3600)
-                    return row.value
+                if row:
+                    exp = row.expires_at
+                    if exp is not None and exp.tzinfo is None:
+                        exp = exp.replace(tzinfo=timezone.utc)
+                    if exp is None or exp > _now():
+                        _mem_put(key, row.value, 3600)
+                        remaining = int((exp - _now()).total_seconds()) if exp is not None else _cache_redis_ttl_cap()
+                        try:                        # read-through: re-warm the capped hot copy
+                            if cli is not None and remaining > 0:
+                                _cache_redis_put(cli, key, row.value, remaining)
+                                _cache_stats["db_rewarm"] += 1
+                        except Exception:  # noqa: BLE001
+                            _cache_stats["redis_errors"] += 1
+                        return row.value
             finally:
                 db.close()
         except Exception as exc:  # noqa: BLE001
@@ -1350,9 +1434,9 @@ def cache_set(key: str, value: str, ttl: int, *, persistent: bool = False) -> No
     try:
         cli = _redis_client()
         if cli is not None:
-            cli.setex(_k("cache", key), ttl, value)
+            _cache_redis_put(cli, key, value, ttl)
     except Exception:  # noqa: BLE001
-        pass
+        _cache_stats["redis_errors"] += 1
     if persistent:
         try:
             from app.db.database import SessionLocal
