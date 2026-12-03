@@ -8,6 +8,8 @@ from typing import List, Optional
 from datetime import datetime
 from pydantic import BaseModel
 import asyncio
+import math
+import time
 from functools import partial
 
 from app.db.database import get_db
@@ -472,8 +474,17 @@ class PredictionAlertResponse(BaseModel):
     symbol: str
     timeframe: str
     direction: str
-    expected_return: float
-    confidence: float
+    # "model": a forecast from a promoted ML model (expected_return/confidence set).
+    # "session_move": a move that already happened today (only change_percent set).
+    # Older clients that ignore `kind` still read the factual `message`.
+    kind: str = "model"
+    expected_return: Optional[float] = None
+    confidence: Optional[float] = None
+    change_percent: Optional[float] = None
+    # US-market trading day (YYYY-MM-DD) a session_move belongs to.
+    session_date: Optional[str] = None
+    # True only while that session is in progress (quotes are live); False after the close.
+    session_live: Optional[bool] = None
     severity: str
     message: str
     name: Optional[str] = None
@@ -1356,6 +1367,85 @@ def _alert_symbols_and_names(db: Session, user_id: Optional[int], max_symbols: i
     return symbols, name_map
 
 
+def _session_move_checked(q: dict, now: Optional[datetime] = None):
+    """((change_percent, session_date, session_live) | None, reason, source).
+
+    reason is None when a move is returned, else "unavailable", "undated" (no trade time, so its
+    date would only be the wall clock), "older_session" or "non_finite". source is the quote's
+    provider, for the skip log.
+
+    Uses the app's own contract (canonical_quote.canonicalize: parses market_time, derives the
+    quote's own regular session) and calendar (expected_session). A quote is only a move "today"
+    when its session is the one in progress or the last completed one.
+    """
+    from datetime import date
+    from app.services import canonical_quote as cq
+
+    now = now or cq._now()
+    c = cq.canonicalize(q, now)
+    if not c or c.get("unavailable"):
+        return None, "unavailable", None
+    source = str(c.get("data_source") or q.get("data_source") or "unknown")
+    regular = c.get("regular")
+    if not isinstance(regular, dict) or c.get("session_source") == "fetch_time":
+        return None, "undated", source
+    try:
+        session_date = date.fromisoformat(str(regular.get("session_date")))
+        pct = float(c.get("change_percent"))
+    except (TypeError, ValueError):
+        return None, "non_finite", source
+    if not math.isfinite(pct):
+        return None, "non_finite", source
+    expected, live = cq.expected_session(now)
+    if session_date != expected:
+        return None, "older_session", source
+    return (pct, session_date.isoformat(), bool(live)), None, source
+
+
+def _session_move(q: dict, now: Optional[datetime] = None):
+    """(change_percent, session_date, session_live) or None; see _session_move_checked."""
+    return _session_move_checked(q, now)[0]
+
+
+_ALERT_SKIP_LOG_INTERVAL = 300.0
+_alert_skip_last_log: Optional[float] = None
+
+
+def _alert_skip_clock() -> float:  # patched in tests
+    return time.monotonic()
+
+
+def _log_undated_skips(undated: dict, older: int) -> None:
+    """One INFO line (at most one per 5 minutes per process) when quotes were dropped because
+    they cannot be dated to the current session. Counts only: no symbols, no values."""
+    global _alert_skip_last_log
+    total = sum(undated.values()) + older
+    if total == 0:
+        return
+    now = _alert_skip_clock()
+    if _alert_skip_last_log is not None and now - _alert_skip_last_log < _ALERT_SKIP_LOG_INTERVAL:
+        return
+    _alert_skip_last_log = now
+    by_src = ", ".join(f"{k} {v}" for k, v in sorted(undated.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"
+    logger.info(
+        "alerts: skipped %d quote(s) that cannot be dated to the current session (undated: %s; older_session: %d)",
+        total, by_src, older,
+    )
+
+
+def _session_move_message(sym: str, pct: float, session_date: str, live: bool, now: Optional[datetime] = None) -> str:
+    """"NVDA up 3.10% today (live quote)", or "... on Fri, Dec 4 (at the close)" when the
+    session is over. True on its own: older clients show only this text."""
+    from datetime import date
+    from app.services import canonical_quote as cq, market_calendar as mc
+
+    d = date.fromisoformat(session_date)
+    today = mc._to_et(now or cq._now()).date()
+    when = "today" if d == today else f"on {d.strftime('%a, %b')} {d.day}"
+    tail = "(live quote)" if live else "(at the close)"
+    return f"{sym} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% {when} {tail}"
+
+
 @router.get("/alerts/predictions", response_model=List[PredictionAlertResponse])
 async def get_prediction_alerts(
     min_confidence: float = Query(0.65, ge=0.0, le=1.0),
@@ -1365,8 +1455,9 @@ async def get_prediction_alerts(
     db: Session = Depends(get_db),
 ):
     """
-    Hybrid alerts: ML predictions when the prediction service is up, otherwise (or in addition
-    for symbols without ML) live quote “session pulse” from QuoteCacheService.
+    Alerts: ML predictions (kind="model") only when the model is promoted; otherwise the
+    realised session move from QuoteCacheService (kind="session_move"). A session move is a
+    fact, not a forecast: it carries change_percent and never a confidence or expected_return.
 
     Works without authentication by scanning a default liquid universe; signed-in users with
     a watchlist get those symbols first.
@@ -1379,6 +1470,8 @@ async def get_prediction_alerts(
     cache = QuoteCacheService(db)
     alerts: List[PredictionAlertResponse] = []
     min_pulse_pct = 0.55
+    undated_by_source: dict = {}
+    older_session = 0
 
     for sym in symbols:
         sym_u = sym.upper().strip()
@@ -1420,6 +1513,7 @@ async def get_prediction_alerts(
                         symbol=sym_u,
                         timeframe=tf,
                         direction=direction,
+                        kind="model",
                         expected_return=expected_return,
                         confidence=confidence,
                         severity=severity,
@@ -1436,7 +1530,14 @@ async def get_prediction_alerts(
             q = await cache.get_quote(sym_u, force_refresh=False)
             if q.get("unavailable"):
                 continue
-            pct = float(q.get("change_percent") or 0.0)
+            move, reason, source = _session_move_checked(q)
+            if move is None:
+                if reason == "undated":
+                    undated_by_source[source] = undated_by_source.get(source, 0) + 1
+                elif reason == "older_session":
+                    older_session += 1
+                continue
+            pct, session_date, session_live = move
             if abs(pct) < min_pulse_pct:
                 continue
             direction = "UP" if pct > 0 else "DOWN"
@@ -1446,23 +1547,30 @@ async def get_prediction_alerts(
                 severity = "medium"
             else:
                 severity = "low"
-            conf = min(0.92, 0.52 + min(abs(pct) / 8.0, 0.38))
             alerts.append(
                 PredictionAlertResponse(
                     symbol=sym_u,
                     timeframe="1d",
                     direction=direction,
-                    expected_return=round(pct, 2),
-                    confidence=round(conf, 2),
+                    kind="session_move",
+                    change_percent=round(pct, 2),
+                    session_date=session_date,
+                    session_live=session_live,
                     severity=severity,
-                    message=f"{sym_u} session {pct:+.2f}% (live quote)",
+                    message=_session_move_message(sym_u, pct, session_date, session_live),
                     name=name_map.get(sym_u),
                 )
             )
         except Exception:
             continue
 
+    _log_undated_skips(undated_by_source, older_session)
     alerts.sort(
-        key=lambda a: (a.severity == "high", a.confidence, abs(a.expected_return)), reverse=True
+        key=lambda a: (
+            a.severity == "high",
+            a.confidence or 0.0,
+            abs(a.expected_return if a.expected_return is not None else (a.change_percent or 0.0)),
+        ),
+        reverse=True,
     )
     return alerts[:20]
