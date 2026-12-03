@@ -19,6 +19,8 @@ class FreeDataConfig:
     # Paths
     raw_ohlcv_stooq: str = str(BASE_DIR / "data/raw/ohlcv/stooq")
     raw_ohlcv_yfinance: str = str(BASE_DIR / "data/raw/ohlcv/yfinance")
+    # Alpaca raw (unadjusted) bars: raw vendor responses, one JSON per request (git-ignored).
+    raw_ohlcv_alpaca: str = str(BASE_DIR / "data/raw/ohlcv/alpaca")
     raw_sec_submissions: str = str(BASE_DIR / "data/raw/sec/submissions")
     raw_sec_companyfacts: str = str(BASE_DIR / "data/raw/sec/companyfacts")
     raw_sec_filings: str = str(BASE_DIR / "data/raw/sec/filings")
@@ -34,6 +36,8 @@ class FreeDataConfig:
     ohlcv_stooq_timeout: float = 5.0       # connect+read timeout per Stooq request
     ohlcv_yfinance_timeout: float = 60.0   # per yfinance.download call
     ohlcv_symbol_timeout: float = 90.0     # total hard limit per symbol (all providers)
+    # Alpaca raw bars feed for the raw price store: "sip" (consolidated tape) or "iex".
+    alpaca_raw_feed: str = "sip"
 
     # Security master (data/security_master)
     # A fetch is evidence a security is active only if its last bar is at most
