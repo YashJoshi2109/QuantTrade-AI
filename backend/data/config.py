@@ -35,6 +35,11 @@ class FreeDataConfig:
     ohlcv_yfinance_timeout: float = 60.0   # per yfinance.download call
     ohlcv_symbol_timeout: float = 90.0     # total hard limit per symbol (all providers)
 
+    # Security master (data/security_master)
+    # A fetch is evidence a security is active only if its last bar is at most
+    # this many calendar days before the day the fetch was made.
+    status_active_max_stale_days: int = 7
+
     # SEC
     sec_user_agent: str = "QuantTradeAI research@example.com"
     sec_forms: list = field(default_factory=lambda: ["10-K", "10-Q", "8-K"])
