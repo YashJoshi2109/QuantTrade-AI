@@ -82,7 +82,7 @@ export default function PredictionAlertCenter({ className }: { className?: strin
         // The header's backdrop-filter makes it the containing block for `fixed`, so
         // inset-x-4 is measured from the header: it lines up with the screen gutters
         // only because the home app bar is full-bleed (MobileAppBar bleed, the default).
-        <div className="fixed inset-x-4 z-50 mt-2 rounded-xl border border-line-default bg-chrome shadow-theme-lg md:absolute md:inset-x-auto md:right-0 md:top-full md:w-80">
+        <div className="qt-popover-glass fixed inset-x-4 z-50 mt-2 rounded-xl md:absolute md:inset-x-auto md:right-0 md:top-full md:w-80">
           <div className="flex items-center justify-between border-b border-line-subtle px-3 py-2">
             <span className="text-xs font-semibold text-fg-primary">{heading}</span>
             <span className="text-[11px] text-fg-muted">Updates every 90s</span>

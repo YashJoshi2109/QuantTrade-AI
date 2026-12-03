@@ -322,7 +322,7 @@ export default function MobileResearch() {
                   <MoreHorizontal className="h-4 w-4" />
                 </button>
                 {menuOpen && (
-                  <div role="menu" className="rs-card absolute right-0 top-11 z-40 w-48 overflow-hidden py-1 shadow-theme-lg">
+                  <div role="menu" className="qt-popover-glass absolute right-0 top-11 z-40 w-48 overflow-hidden py-1 rounded-2xl">
                     <button
                       role="menuitem"
                       type="button"

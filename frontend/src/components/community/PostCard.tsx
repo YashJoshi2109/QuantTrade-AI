@@ -451,7 +451,7 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
               <span className="hidden sm:inline">{shareConfirm ? 'Copied!' : 'Share'}</span>
             </button>
             {showShareMenu && (
-              <div className="absolute left-0 bottom-[calc(100%+6px)] z-30 w-64 bg-surface-overlay border border-line-subtle rounded-2xl shadow-theme-lg overflow-hidden">
+              <div className="qt-popover-glass absolute left-0 bottom-[calc(100%+6px)] z-30 w-64 rounded-2xl overflow-hidden">
                 {/* URL bar */}
                 <div className="px-3 pt-3 pb-2">
                   <p className="text-[10px] font-semibold text-fg-muted uppercase tracking-wider mb-1.5">Share</p>

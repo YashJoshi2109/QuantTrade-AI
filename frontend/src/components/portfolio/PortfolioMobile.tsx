@@ -108,7 +108,7 @@ export default function PortfolioMobile() {
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
                   {menuOpen && (
-                    <div className="absolute right-0 z-30 mt-1 w-52 overflow-hidden rounded-xl border border-line-default bg-white text-sm shadow-xl dark:bg-slate-900" role="menu">
+                    <div className="qt-popover-glass absolute right-0 z-30 mt-1 w-52 overflow-hidden rounded-xl text-sm" role="menu">
                       {[
                         ...(!s.simulated ? [{ icon: Upload, label: 'Import trades CSV', fn: () => c.setImportOpen(true) }] : []),
                         { icon: Download, label: 'Export holdings CSV', fn: () => c.exportCsv('holdings') },
