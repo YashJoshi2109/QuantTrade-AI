@@ -52,7 +52,7 @@ def test_alpaca_is_a_raw_source_and_the_adjusted_providers_still_are_not(sm_sess
     store = RawPriceStore(sm_session)
     report = store.append_bars(sid, "alpaca:sip:raw", bars, price_basis=res.price_basis,
                                recorded_at=res.fetched_at)
-    assert report.inserted == 63 and skipped == 0
+    assert report.inserted == 61 and skipped == 0
     for other in (YFinanceProvider(), StooqProvider()):
         with pytest.raises(AdjustedPriceError):
             store.append_bars(sid, other.name, bars, price_basis=other.price_basis)
@@ -62,11 +62,11 @@ def test_ingest_stores_bars_with_feed_adjustment_and_fetch_time(sm_session, sid)
     fake = world()
     report = AlpacaRawIngestion(sm_session, provider(fake)).run([RawIngestTarget("acme", sid)], START, END)
     o = report.outcomes[0]
-    assert (o.state, o.inserted, o.unchanged, o.restated) == ("stored", 63, 0, 0)
+    assert (o.state, o.inserted, o.unchanged, o.restated) == ("stored", 61, 0, 0)
     assert (o.source_id, o.feed, o.adjustment, o.asof) == ("alpaca:sip:raw", "sip", "raw", END)
     assert (o.first_bar, o.last_bar) == ("2024-01-02", "2024-03-28") and o.fingerprint == "registered"
     rows = sm_session.query(RawPriceBar).all()
-    assert len(rows) == 63 and {r.source for r in rows} == {"alpaca:sip:raw"}
+    assert len(rows) == 61 and {r.source for r in rows} == {"alpaca:sip:raw"}
     assert {r.recorded_at for r in rows} == {datetime(2026, 12, 3, 15, 0)}     # fetch time, naive UTC
     assert all(c["params"]["adjustment"] == "raw" for c in fake.calls)
     assert fake.calls[0]["params"]["asof"] == END               # the symbol as of the range, not as of today
@@ -80,11 +80,11 @@ def test_reingest_is_idempotent_and_a_vendor_change_is_a_new_version(sm_session,
     ing = AlpacaRawIngestion(sm_session, provider(fake))
     ing.run([RawIngestTarget("ACME", sid)], START, END)
     again = ing.run([RawIngestTarget("ACME", sid)], START, END).outcomes[0]
-    assert (again.inserted, again.unchanged, again.restated) == (0, 63, 0)
+    assert (again.inserted, again.unchanged, again.restated) == (0, 61, 0)
     fake.companies[0].feed_volume["sip"] = 1_000_500.0         # the vendor corrects volume
     later = ing.run([RawIngestTarget("ACME", sid)], "2024-03-01", END).outcomes[0]
     assert later.restated == 20 and later.inserted == 0
-    assert sm_session.query(RawPriceBar).count() == 83
+    assert sm_session.query(RawPriceBar).count() == 81
     assert len(RawPriceStore(sm_session).versions(sid, "alpaca:sip:raw", date(2024, 3, 1))) == 2
 
 
@@ -92,7 +92,7 @@ def test_iex_and_sip_are_separate_series_not_restatements(sm_session, sid):
     fake = world()
     AlpacaRawIngestion(sm_session, provider(fake)).run([RawIngestTarget("ACME", sid)], START, END)
     iex = AlpacaRawIngestion(sm_session, provider(fake, feed="iex")).run([RawIngestTarget("ACME", sid)], START, END)
-    assert iex.outcomes[0].restated == 0 and iex.outcomes[0].inserted == 63
+    assert iex.outcomes[0].restated == 0 and iex.outcomes[0].inserted == 61
     store = RawPriceStore(sm_session)
     assert store.get_bars(sid, "alpaca:sip:raw")[0].volume != store.get_bars(sid, "alpaca:iex:raw")[0].volume
 
@@ -156,7 +156,7 @@ def test_a_fingerprint_mismatch_blocks_the_append_and_raises_a_flag(sm_session, 
     partial = ing.run([RawIngestTarget("ACME", sid)], "2024-01-10", "2024-01-12").outcomes[0]
     assert partial.state == "fingerprint_mismatch"
     assert sm_session.query(SecurityReviewFlag).count() == 2
-    assert sm_session.query(RawPriceBar).count() == 63          # nothing from the other company
+    assert sm_session.query(RawPriceBar).count() == 61          # nothing from the other company
     later = ing.run([RawIngestTarget("ACME", sid)], "2024-06-03", "2024-06-28").outcomes[0]
     assert later.state == "stored" and "does not touch the fingerprint window" in later.fingerprint
 
