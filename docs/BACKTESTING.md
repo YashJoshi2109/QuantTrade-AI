@@ -188,3 +188,29 @@ cells, about 40 s of engine time. Synchronous runs get a 20 s time budget. Backg
 - **Selection bias / overfitting.** Trying many strategies or parameters and keeping the best one overstates its edge. Use the robustness tab: compare out-of-sample with in-sample, the probability of backtest overfitting, and the deflated Sharpe ratio.
 - **Execution.** Daily bars cannot show intraday liquidity, queue position, halts, borrow availability or market impact. The cost model is a flat bps assumption.
 - **Data.** Free vendor data has errors. Adjusted prices are rewritten after the fact, so historical *levels* are not what traders saw on the day; only returns are comparable.
+
+## Research backtest (`backend/ml/research_backtest`)
+
+Offline methodology for model research and promotion gates. It is a separate
+engine from the product one above, on purpose:
+
+- The product engine simulates one rule-based strategy in shares, with stops, and fills at the next bar's **open**. The research backtest simulates a cross-sectional **target-weight** portfolio and its base case fills at the next session's **close**.
+- An unfilled product order waits for the symbol's next bar. A research order with no tradable bar on its execution session is **not filled at all**.
+- The product engine has no notion of a security that stops trading. The research backtest needs evidence-ranked terminal returns.
+- The product engine runs in the web process. Research code must not be imported there (`tests/ml/test_research_backtest_terminal.py` enforces both directions). Changing the shared engine would also change the user-facing backtest API.
+
+Config: `backend/configs/research_backtest_v1.yaml` (versioned, hashed into every result, **provisional**).
+
+| Rule | Definition |
+| --- | --- |
+| Timing | Signal = target weights at the close of session t. Fill on the next trading session t+1 of the calendar: at its close (`next_close`, base) or its open (`next_open`, comparison, same signals). Returns accrue from the fill price onward. |
+| Costs | `cost = bps_per_side / 10,000 x traded notional` on every fill, buy and sell. Base 10 bps per side; sensitivity 5, 25, 50. Holding costs nothing. Buys are scaled to available cash, so the book never borrows. |
+| No fill | No bar, a zero-volume bar, or (for `next_open`) no open price on the execution session: the order expires. No stale price, no later fill. |
+| Terminal return | (1) verified delisting return, (2) final trading price, (3) shareholder recovery value, (4) unavailable. The evidence source is recorded with each. |
+| Estimates | Unavailable outcome = result flagged `estimated`. Confirmed failures (bankrupt, or delisted with a confirmed failure) are run at -30 %, -50 %, -75 % and -100 %; the headline is -100 %. Everything else is held at its last mark and reported separately, never assumed failed. |
+
+The status classification (active, missing data, delisted, acquired, bankrupt,
+unresolved) is consumed through `HistoryStatusProvider`; this package does not
+derive it. `BacktestReport.gate_payload()` is the compact input for a
+cost-adjusted-performance gate. Every result reports the count and NAV weight
+of positions that rest on estimated terminal returns.
