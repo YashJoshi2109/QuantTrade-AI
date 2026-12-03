@@ -542,13 +542,19 @@ export async function refreshChatMessage(
 // Phase 3: Risk & Watchlist
 export interface RiskMetrics {
   symbol: string
-  risk_score: number
+  /** null (with risk_level 'unavailable') when any component could not be measured. */
+  risk_score: number | null
   risk_level: string
+  unavailable_components?: { component: string; reason: string }[]
   factors: {
-    volatility: number
-    max_drawdown: number
-    beta: number
+    volatility: number | null
+    max_drawdown: number | null
+    beta: number | null
+    beta_unavailable_reason?: string | null
     rsi: number | null
+    /** Window the volatility (returns) and drawdown (bars) were measured over. */
+    volatility_window_returns?: number
+    max_drawdown_window_bars?: number
   }
 }
 

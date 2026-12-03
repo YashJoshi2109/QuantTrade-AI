@@ -96,11 +96,15 @@ export interface RiskData {
   level?: string
   factors?: Record<string, number>
   enhanced?: {
-    sharpe_ratio: number
-    annualized_volatility: number
-    var_95: number
-    beta: number
-    max_drawdown_pct: number
+    sharpe_ratio: number | null
+    sharpe_unavailable_reason?: string | null
+    sharpe_window_days?: number | null
+    sharpe_risk_free_rate?: number | null
+    annualized_volatility: number | null
+    var_95: number | null
+    beta: number | null
+    beta_unavailable_reason?: string | null
+    max_drawdown_pct: number | null
   }
 }
 

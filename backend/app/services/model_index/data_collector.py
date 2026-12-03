@@ -232,23 +232,6 @@ class DataCollector:
         return [(prices[i] - prices[i - 1]) / prices[i - 1]
                 for i in range(1, len(prices)) if prices[i - 1] > 0]
 
-    def _compute_beta(self, stock_prices: List[float], market_prices: List[float]) -> Optional[float]:
-        """Compute beta against market (SPY)."""
-        if len(stock_prices) < 30 or len(market_prices) < 30:
-            return None
-        min_len = min(len(stock_prices), len(market_prices))
-        stock_ret = self._compute_returns(stock_prices[-min_len:])
-        market_ret = self._compute_returns(market_prices[-min_len:])
-        if len(stock_ret) < 20 or len(market_ret) < 20:
-            return None
-        min_ret = min(len(stock_ret), len(market_ret))
-        s = np.array(stock_ret[-min_ret:])
-        m = np.array(market_ret[-min_ret:])
-        cov = np.cov(s, m)
-        if cov[1][1] == 0:
-            return None
-        return float(cov[0][1] / cov[1][1])
-
     def _compute_data_completeness(self, data: Dict) -> float:
         """Calculate what percentage of core fields are populated."""
         filled = sum(1 for f in CORE_FIELDS if data.get(f) is not None)
@@ -423,22 +406,24 @@ class DataCollector:
 
             risk = self._get_risk(symbol_id)
             if risk:
+                # None when any risk component is unavailable; the factor
+                # engine leaves a missing risk score out of its average.
                 data["risk_score_raw"] = _sf(risk.get("risk_score"))
-                data["risk_level"] = risk.get("risk_level")
+                level = risk.get("risk_level")
+                data["risk_level"] = level if data["risk_score_raw"] is not None else None
                 factors = risk.get("factors", {})
                 data["volatility"] = _sf(factors.get("volatility"))
                 data["max_drawdown"] = _sf(factors.get("max_drawdown"))
                 # Prefer computed beta over fundamentals beta
                 computed_beta = _sf(factors.get("beta"))
-                if computed_beta and computed_beta != 1.0:
+                if computed_beta is not None:
                     data["beta"] = computed_beta
 
-            # Real beta + downside deviation from price history vs SPY
+            # Beta comes from RiskScorer above (date-aligned against SPY); this
+            # collector holds undated price lists, so it must not recompute it.
+            # Downside deviation from price history
             if market_prices:
                 stock_prices = self._get_price_history(symbol_id, 252)
-                real_beta = self._compute_beta(stock_prices, market_prices)
-                if real_beta is not None:
-                    data["beta"] = real_beta
                 neg_returns = [r for r in self._compute_returns(stock_prices) if r < 0]
                 if neg_returns:
                     data["downside_deviation"] = float(np.std(neg_returns) * np.sqrt(252) * 100)
