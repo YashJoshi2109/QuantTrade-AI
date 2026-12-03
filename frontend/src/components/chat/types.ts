@@ -154,6 +154,9 @@ export interface StockAnalysisData {
       beta: number | null
       beta_unavailable_reason?: string | null
       rsi: number | null
+      /** Window the volatility (returns) and drawdown (bars) were measured over. */
+      volatility_window_returns?: number
+      max_drawdown_window_bars?: number
     }
     breakdown?: {
       volatility_contribution: number | null

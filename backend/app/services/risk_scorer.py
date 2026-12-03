@@ -4,11 +4,21 @@ Risk scoring service for Phase 3
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from app.models.price import PriceBar
 from app.models.symbol import Symbol
 from sqlalchemy.orm import Session
 from app.services.indicators import IndicatorService
+
+
+# Latest price bar older than this (calendar days) makes every price-derived
+# component unavailable (delisted, halted or stalled ingestion).
+MAX_BAR_AGE_DAYS = 10
+NO_DATES_REASON = "price history has no dates"
+
+
+def _now() -> datetime:  # patched in tests
+    return datetime.now(timezone.utc)
 
 
 class RiskScorer:
@@ -32,6 +42,11 @@ class RiskScorer:
     # Two bars are consecutive sessions when at most this many calendar days
     # apart (covers weekends and long weekends); larger gaps are excluded.
     MAX_SESSION_GAP_DAYS = 5
+
+    @staticmethod
+    def has_dates(df: pd.DataFrame) -> bool:
+        """True when the frame is indexed by timestamps (a RangeIndex reads as epoch)."""
+        return isinstance(df.index, pd.DatetimeIndex)
 
     @staticmethod
     def session_returns(df: pd.DataFrame) -> Tuple[pd.Series, int]:
@@ -58,7 +73,7 @@ class RiskScorer:
         symbol_id: int,
         period_days: int = 30
     ) -> Tuple[Optional[float], Optional[str]]:
-        """Annualized volatility (percent) over the latest `period_days` daily returns.
+        """Annualized volatility (percent) over the latest `period_days` (default 30) daily returns.
 
         Returns (None, reason) when fewer than `period_days` consecutive-session
         returns are available.
@@ -66,6 +81,8 @@ class RiskScorer:
         df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days + 50)
         if df.empty:
             return None, "no price history"
+        if not RiskScorer.has_dates(df):
+            return None, NO_DATES_REASON
         returns, _ = RiskScorer.session_returns(df)
         if len(returns) < period_days:
             return None, f"insufficient price history (need {period_days} consecutive daily returns)"
@@ -90,7 +107,7 @@ class RiskScorer:
         symbol_id: int,
         period_days: int = 252
     ) -> Tuple[Optional[float], Optional[str]]:
-        """Maximum drawdown in percent from the close series, or (None, reason)."""
+        """Maximum drawdown in percent over the latest `period_days` (default 252) bars, or (None, reason)."""
         df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days)
         if df.empty:
             return None, "no price history"
@@ -120,7 +137,14 @@ class RiskScorer:
         """Daily returns plus the date of the bar each return starts from."""
         out = pd.DataFrame({"ret": close.pct_change()})
         out["prev"] = pd.Series(close.index, index=close.index).shift(1)
-        return out.dropna()
+        out = out.dropna()
+        gap_days = (pd.Series(out.index, index=out.index) - out["prev"]).dt.days
+        return out[gap_days <= RiskScorer.MAX_SESSION_GAP_DAYS]
+
+    @staticmethod
+    def _beta_in_range(beta: float) -> bool:
+        """Plausible beta range, inclusive at both ends."""
+        return -3.0 <= beta <= 5.0
 
     @staticmethod
     def calculate_beta_with_reason(
@@ -132,8 +156,9 @@ class RiskScorer:
         """Beta vs the benchmark as (beta, None), or (None, reason) if it cannot be measured.
 
         Returns are paired by date. A return is used only when both series
-        have a bar on that date and on the same previous date, so no return
-        spans a gap in only one of the series.
+        have a bar on that date and on the same previous date, and the two
+        bars are at most MAX_SESSION_GAP_DAYS calendar days apart, so no return
+        spans a gap (in one series or in both).
         """
         try:
             stock_df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days)
@@ -148,6 +173,8 @@ class RiskScorer:
             if market_df.empty or len(market_df) < 30:
                 return None, f"insufficient price history for benchmark {market_symbol} (need at least 30 bars)"
 
+            if not (RiskScorer.has_dates(stock_df) and RiskScorer.has_dates(market_df)):
+                return None, NO_DATES_REASON
             s = RiskScorer._returns_with_prev(RiskScorer._daily_close(stock_df))
             m = RiskScorer._returns_with_prev(RiskScorer._daily_close(market_df))
             joined = s.join(m, how="inner", lsuffix="_s", rsuffix="_m")
@@ -165,8 +192,8 @@ class RiskScorer:
             beta = float(np.cov(sr, mr, ddof=1)[0][1] / var_market)
             if not np.isfinite(beta):
                 return None, "beta could not be computed from the price history"
-            if not (-3.0 <= beta <= 5.0):
-                return None, f"beta outside plausible range (-3 to 5): {round(beta, 2)}"
+            if not RiskScorer._beta_in_range(beta):
+                return None, f"beta outside plausible range (-3 to 5): {beta:.4f}"
             return round(beta, 3), None
         except Exception:
             return None, "beta calculation failed"
@@ -182,6 +209,22 @@ class RiskScorer:
         return RiskScorer.calculate_beta_with_reason(db, symbol_id, market_symbol, period_days)[0]
 
     @staticmethod
+    def _stale_reason(db: Session, symbol_id: int) -> Optional[str]:
+        """Reason string when the latest valid price bar is older than MAX_BAR_AGE_DAYS."""
+        df = IndicatorService.get_price_dataframe(db, symbol_id, limit=5)
+        if df.empty or not RiskScorer.has_dates(df):
+            return None  # the individual components report their own reason
+        close = RiskScorer._daily_close(df)
+        if close.empty:
+            return None
+        now = pd.Timestamp(_now())
+        now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+        age = (now.normalize() - close.index[-1]).days
+        if age > MAX_BAR_AGE_DAYS:
+            return f"latest price bar is {age} days old"
+        return None
+
+    @staticmethod
     def calculate_risk_score(
         db: Session,
         symbol_id: int
@@ -193,20 +236,28 @@ class RiskScorer:
         "unavailable" and unavailable_components lists what is missing and
         why; the components that were measured are still returned.
         """
-        volatility, vol_reason = RiskScorer.calculate_volatility_with_reason(db, symbol_id)
-        max_drawdown, dd_reason = RiskScorer.calculate_max_drawdown_with_reason(db, symbol_id)
-        beta, beta_reason = RiskScorer.calculate_beta_with_reason(db, symbol_id)
-
-        # RSI for momentum; a missing or null value is unavailable, not neutral
-        indicators = IndicatorService.get_all_indicators(db, symbol_id)
-        rsi = indicators.get("rsi")
+        stale_reason = RiskScorer._stale_reason(db, symbol_id)
+        if stale_reason:
+            volatility = max_drawdown = beta = rsi = None
+            vol_reason = dd_reason = beta_reason = rsi_reason = stale_reason
+            rsi_value = None
+        else:
+            volatility, vol_reason = RiskScorer.calculate_volatility_with_reason(db, symbol_id)
+            max_drawdown, dd_reason = RiskScorer.calculate_max_drawdown_with_reason(db, symbol_id)
+            beta, beta_reason = RiskScorer.calculate_beta_with_reason(db, symbol_id)
+            rsi_reason = None
+            # RSI for momentum; a missing or null value is unavailable, not neutral
+            rsi_value = IndicatorService.get_all_indicators(db, symbol_id).get("rsi")
+            rsi = rsi_value
+        indicators = {"rsi": rsi_value}
         try:
             rsi = float(rsi) if rsi is not None else None
         except (TypeError, ValueError):
             rsi = None
         if rsi is not None and not np.isfinite(rsi):
             rsi = None
-        rsi_reason = None if rsi is not None else "RSI not available"
+        if rsi is None and rsi_reason is None:
+            rsi_reason = "RSI not available"
 
         # Simple risk score (0-100, higher = riskier)
         # Weighted combination of factors
@@ -250,6 +301,8 @@ class RiskScorer:
                 "beta": _r(beta),
                 "beta_unavailable_reason": beta_reason if beta is None else None,
                 "rsi": _r(rsi),
+                "volatility_window_returns": 30,
+                "max_drawdown_window_bars": 252,
             },
             "breakdown": {
                 "volatility_contribution": _r(volatility_score),

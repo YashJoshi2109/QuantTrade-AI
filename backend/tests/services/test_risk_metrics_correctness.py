@@ -99,7 +99,20 @@ def test_beta_no_overlap_is_none(monkeypatch):
     assert beta is None and reason
 
 
-def _patch_components(monkeypatch, vol=(10.0, None), dd=(10.0, None), beta=(1.5, None), rsi=50):
+NOW = pd.Timestamp("2024-06-03", tz="UTC")
+
+
+def _fresh_frame(age_days=0, n=40):
+    end = NOW - pd.Timedelta(days=age_days)
+    return _frame(pd.bdate_range(end=end.tz_localize(None), periods=n), np.linspace(100, 110, n))
+
+
+def _patch_components(monkeypatch, vol=(10.0, None), dd=(10.0, None), beta=(1.5, None), rsi=50, age_days=0):
+    monkeypatch.setattr(rs, "_now", lambda: NOW.to_pydatetime())
+    fresh = _fresh_frame(age_days)
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe", staticmethod(lambda db, sid, limit=500: fresh.tail(limit))
+    )
     monkeypatch.setattr(RiskScorer, "calculate_volatility_with_reason", staticmethod(lambda *a, **k: vol))
     monkeypatch.setattr(RiskScorer, "calculate_max_drawdown_with_reason", staticmethod(lambda *a, **k: dd))
     monkeypatch.setattr(RiskScorer, "calculate_beta_with_reason", staticmethod(lambda *a, **k: beta))
@@ -301,6 +314,38 @@ def _patch_one(monkeypatch, df):
     )
 
 
+def test_pinned_score_with_first_bar_as_running_peak(monkeypatch):
+    """Falling series: the first bar is the peak, so the drawdown fix changes the score."""
+    n = 252
+    dates = pd.bdate_range("2023-01-02", periods=n)
+    mret = np.random.default_rng(5).normal(0, 0.01, n)
+    market = _frame(dates, 100 * np.cumprod(1 + mret))
+    sret = 0.5 * mret + 0.002
+    sret[0], sret[1] = 0.0, -0.10  # first bar (100) is the peak; a 10% drop follows at once
+    stock = _frame(dates, 100 * np.cumprod(1 + sret))
+    monkeypatch.setattr(rs, "_now", lambda: (dates[-1] + pd.Timedelta(days=1)).to_pydatetime())
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe",
+        staticmethod(lambda db, sid, limit=500: (stock if sid == 1 else market).tail(limit)),
+    )
+    monkeypatch.setattr(rs.IndicatorService, "get_all_indicators", staticmethod(lambda db, sid: {"rsi": 40}))
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=2)
+    out = RiskScorer.calculate_risk_score(db, 1)
+    px = stock["close"].values
+    expected_dd = abs(((px - np.maximum.accumulate(px)) / np.maximum.accumulate(px)).min()) * 100
+    assert out["factors"]["max_drawdown"] == pytest.approx(expected_dd, abs=0.01)
+    # old method (first bar excluded from the running max) gives a smaller drawdown
+    r = np.diff(px) / px[:-1]
+    cum = np.cumprod(1 + r)
+    old_dd = abs(((cum - np.maximum.accumulate(cum)) / np.maximum.accumulate(cum)).min()) * 100
+    assert expected_dd - old_dd > 1.0
+    assert out["risk_score"] == pytest.approx(PINNED_FALLING, abs=0.02)
+
+
+PINNED_FALLING = 37.45
+
+
 def test_max_drawdown_uses_first_bar_and_hand_values(monkeypatch):
     dates = pd.bdate_range("2024-01-01", periods=3)
     _patch_one(monkeypatch, _frame(dates, [100.0, 90.0, 80.0]))
@@ -348,7 +393,7 @@ def _factor_score(**d):
     return FactorEngine._score_risk(d)
 
 
-def test_factor_engine_leaves_missing_risk_inputs_out_of_average():
+def test_characterisation_factor_engine_leaves_missing_risk_inputs_out_of_average():
     # only vol: 90 - 10*1.2 = 78
     assert _factor_score(volatility=10.0) == 78.0
     # None entries are skipped, not read as zero
@@ -359,7 +404,7 @@ def test_factor_engine_leaves_missing_risk_inputs_out_of_average():
     assert _factor_score(volatility=None, max_drawdown=None, beta=None, risk_score_raw=None) == 50.0
 
 
-def test_data_collector_risk_block_unavailable(monkeypatch):
+def test_characterisation_data_collector_risk_block_unavailable(monkeypatch):
     from app.services.model_index import data_collector as dc
     c = dc.DataCollector(MagicMock())
     monkeypatch.setattr(c, "_get_indicators", lambda sid: {"rsi": 55.0})
@@ -391,6 +436,7 @@ def test_pinned_risk_score_for_well_behaved_inputs(monkeypatch, k):
     def fake(db, sid, limit=500):
         return (stock if sid == 1 else market).tail(limit)
 
+    monkeypatch.setattr(rs, "_now", lambda: (dates[-1] + pd.Timedelta(days=1)).to_pydatetime())
     monkeypatch.setattr(rs.IndicatorService, "get_price_dataframe", staticmethod(fake))
     monkeypatch.setattr(rs.IndicatorService, "get_all_indicators", staticmethod(lambda db, sid: {"rsi": 62}))
     db = MagicMock()
@@ -400,6 +446,123 @@ def test_pinned_risk_score_for_well_behaved_inputs(monkeypatch, k):
     assert out["risk_score"] == pytest.approx(PINNED[k], abs=0.02)
 
 
-# Same series scored by origin/main: 29.46, 44.17, 58.92, 78.28. Differences come from the
-# drawdown fix (first bar now counted), the 30-return volatility window, and ddof=1 beta.
+# Same series scored by origin/main: 29.46, 44.17, 58.92, 78.28. On this series the drawdown
+# is identical to main; the shift is the 30-return volatility window plus ddof=1 beta.
 PINNED = {0.5: 30.95, 1.0: 48.0, 1.3: 62.84, 2.0: 78.2}
+
+
+# ---- final round -----------------------------------------------------------
+
+def _beta_frames(n, k, gap=None, gap_df="both", seed=21):
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2023-01-02", periods=n)
+    mret = rng.normal(0.0004, 0.01, n)
+    market = _frame(dates, 100 * np.cumprod(1 + mret))
+    stock = _frame(dates, 50 * np.cumprod(1 + k * mret))
+    if gap is not None:
+        stock = stock.drop(stock.index[gap[0]:gap[1]])
+        market = market.drop(market.index[gap[0]:gap[1]])
+    return stock, market
+
+
+def test_beta_excludes_return_across_a_gap_shared_by_both_series(monkeypatch):
+    stock, market = _beta_frames(252, 1.4, gap=(100, 120))
+    db = _patch_prices(monkeypatch, stock, market)
+    assert RiskScorer.calculate_beta(db, 1) == pytest.approx(1.4, abs=1e-6)
+    # the 21-day return across the shared gap is the only distortion; prove it matters
+    s = RiskScorer._returns_with_prev(RiskScorer._daily_close(stock))
+    assert len(s) == 252 - 20 - 1 - 1  # 231 returns, the one across the gap excluded
+
+
+def _two_bar_frame(gap_days, n=40):
+    """n consecutive business days, then one bar `gap_days` calendar days after the last."""
+    dates = list(pd.bdate_range("2024-01-01", periods=n))
+    dates.append(dates[-1] + pd.Timedelta(days=gap_days))
+    return _frame(dates, np.linspace(100, 120, n + 1)), n
+
+
+def test_session_gap_boundary_5_days_kept_6_days_excluded():
+    df5, n = _two_bar_frame(5)
+    r5, ex5 = RiskScorer.session_returns(df5)
+    assert ex5 == 0 and len(r5) == n
+    df6, n = _two_bar_frame(6)
+    r6, ex6 = RiskScorer.session_returns(df6)
+    assert ex6 == 1 and len(r6) == n - 1
+
+
+def test_beta_gap_boundary_5_days_kept_6_days_excluded(monkeypatch):
+    rng = np.random.default_rng(2)
+    n = 60
+
+    def build(gap_days):
+        dates = list(pd.bdate_range("2024-01-01", periods=n))
+        dates.append(dates[-1] + pd.Timedelta(days=gap_days))
+        mret = rng.normal(0, 0.01, n + 1)
+        market = 100 * np.cumprod(1 + mret)
+        stock = 50 * np.cumprod(1 + 1.2 * mret)
+        return _frame(dates, stock), _frame(dates, market)
+
+    for gap_days, kept_last in ((5, True), (6, False)):
+        stock, market = build(gap_days)
+        s = RiskScorer._returns_with_prev(RiskScorer._daily_close(stock))
+        assert (s.index[-1] == stock.index[-1].normalize()) is kept_last
+
+
+def test_beta_range_boundaries_are_inclusive():
+    assert RiskScorer._beta_in_range(5.0) and RiskScorer._beta_in_range(-3.0)
+    assert not RiskScorer._beta_in_range(5.0000001) and not RiskScorer._beta_in_range(-3.0000001)
+
+
+def test_beta_out_of_range_message_is_not_self_contradictory(monkeypatch):
+    dates, market, mret = _series(120)
+    stock = 50 * np.cumprod(1 + 6.0 * mret)
+    db = _patch_prices(monkeypatch, _frame(dates, stock), _frame(dates, market))
+    _, reason = RiskScorer.calculate_beta_with_reason(db, 1)
+    import re
+    shown = float(re.search(r": (-?[0-9.]+)$", reason).group(1))
+    assert not (-3.0 <= shown <= 5.0) and len(reason.split(": ")[1].split(".")[1]) == 4
+
+
+def test_volatility_requests_period_plus_50_bars(monkeypatch):
+    seen = []
+    df = _frame(pd.bdate_range("2024-01-01", periods=120), 100 + np.sin(np.arange(120)))
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe",
+        staticmethod(lambda db, sid, limit=500: seen.append(limit) or df.tail(limit)),
+    )
+    RiskScorer.calculate_volatility(MagicMock(), 1)
+    assert seen == [80]
+
+
+def test_non_datetime_index_is_unavailable(monkeypatch):
+    df = pd.DataFrame({"close": np.linspace(100, 120, 300)})  # RangeIndex
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe", staticmethod(lambda db, sid, limit=500: df)
+    )
+    v, vr = RiskScorer.calculate_volatility_with_reason(MagicMock(), 1)
+    assert v is None and vr == "price history has no dates"
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=2)
+    b, br = RiskScorer.calculate_beta_with_reason(db, 1)
+    assert b is None and br == "price history has no dates"
+    sh = ca.compute_sharpe(df)
+    assert sh["value"] is None and sh["reason"] == "price history has no dates"
+
+
+def test_stale_price_history_makes_every_component_unavailable(monkeypatch):
+    _patch_components(monkeypatch, age_days=3)  # weekend-sized gap: measured
+    assert RiskScorer.calculate_risk_score(MagicMock(), 1)["risk_score"] is not None
+    _patch_components(monkeypatch, age_days=10)  # boundary: still measured
+    assert RiskScorer.calculate_risk_score(MagicMock(), 1)["risk_score"] is not None
+    _patch_components(monkeypatch, age_days=11)
+    out = RiskScorer.calculate_risk_score(MagicMock(), 1)
+    assert out["risk_score"] is None and out["risk_level"] == "unavailable"
+    assert {c["component"] for c in out["unavailable_components"]} == {
+        "volatility", "max_drawdown", "beta", "rsi"}
+    assert all("latest price bar is 11 days old" in c["reason"] for c in out["unavailable_components"])
+
+
+def test_risk_response_states_windows(monkeypatch):
+    _patch_components(monkeypatch)
+    f = RiskScorer.calculate_risk_score(MagicMock(), 1)["factors"]
+    assert f["volatility_window_returns"] == 30 and f["max_drawdown_window_bars"] == 252

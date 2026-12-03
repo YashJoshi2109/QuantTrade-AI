@@ -240,10 +240,15 @@ def compute_sharpe(price_df: pd.DataFrame, risk_free_rate: float = RISK_FREE_RAT
     returns across larger gaps are excluded and counted in excluded_returns.
     Needs at least SHARPE_MIN_RETURNS kept returns, otherwise value is None.
     """
+    out: Dict[str, Any] = {"value": None, "window_days": 0, "excluded_returns": 0,
+                           "risk_free_rate": risk_free_rate, "reason": None}
+    if not RiskScorer.has_dates(price_df):
+        out["reason"] = "price history has no dates"
+        return out
     returns, excluded = RiskScorer.session_returns(price_df)
     n = int(len(returns))
-    out: Dict[str, Any] = {"value": None, "window_days": n, "excluded_returns": excluded,
-                           "risk_free_rate": risk_free_rate, "reason": None}
+    out["window_days"] = n
+    out["excluded_returns"] = excluded
     if n < SHARPE_MIN_RETURNS:
         out["reason"] = (f"need at least {SHARPE_MIN_RETURNS} daily returns, "
                          f"only {n} available")
