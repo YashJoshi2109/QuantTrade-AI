@@ -281,7 +281,7 @@ export default function OptionChainPanel({ symbol }: OptionChainPanelProps) {
                 )}
               </button>
               {dropdownOpen && expData?.expirations && (
-                <div className="absolute right-0 top-full mt-1 z-50 bg-surface-overlay border border-line-default rounded-lg shadow-theme-lg max-h-48 overflow-y-auto min-w-[140px]">
+                <div className="qt-popover-glass absolute right-0 top-full mt-1 z-50 rounded-lg max-h-48 overflow-y-auto min-w-[140px]">
                   {expData.expirations.map((exp) => (
                     <button
                       key={exp}

@@ -374,7 +374,7 @@ function SymbolPicker({
             )}
           </form>
           {open && q.trim() && results.length > 0 && (
-            <ul className="absolute left-0 right-0 z-30 mt-1 overflow-hidden rounded-lg border border-line-default bg-surface-overlay shadow-xl" role="listbox" style={{ background: 'var(--surface-overlay, var(--surface-base))' }}>
+            <ul className="qt-popover-glass absolute left-0 right-0 z-30 mt-1 overflow-hidden rounded-lg" role="listbox">
               {results.map((r) => (
                 <li key={r.symbol}>
                   <button

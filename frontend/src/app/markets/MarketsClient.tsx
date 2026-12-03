@@ -176,7 +176,7 @@ export function CurrencySelector({ value, onChange }: { value: string; onChange:
             initial={{ opacity: 0, y: -4 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
-            className="absolute right-0 top-full mt-1 z-50 w-44 rounded-xl border border-line-default bg-surface-overlay shadow-theme-lg overflow-hidden"
+            className="qt-popover-glass absolute right-0 top-full mt-1 z-50 w-44 rounded-xl overflow-hidden"
           >
             <div className="max-h-64 overflow-y-auto py-1">
               {DISPLAY_CURRENCIES.map((c) => (
