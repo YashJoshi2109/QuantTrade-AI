@@ -28,9 +28,9 @@ def test_auth_failure_hint_does_not_blame_sender():
 
 @pytest.fixture(autouse=True)
 def _reset_cache():
-    es._key_check_cache.update(at=0.0, result=None, details={})
+    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
     yield
-    es._key_check_cache.update(at=0.0, result=None, details={})
+    es._key_check_cache.update(at=0.0, result=None, details={}, verdicts={})
 
 
 def _keys(monkeypatch, brevo, resend):

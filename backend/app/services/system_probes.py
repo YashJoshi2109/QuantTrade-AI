@@ -237,21 +237,31 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
 
 async def probe_email(ctx: ProbeContext) -> ProbeResult:
     from app.config import settings
-    from app.services.email_service import email_provider_details, email_provider_status
+    from app.services.email_service import KEY_OK, KEY_REJECTED, KEY_UNREACHABLE, email_provider_snapshot
     configured = [n for n, k in (("Brevo", settings.BREVO_API_KEY), ("Resend", settings.RESEND_API_KEY))
                   if k and k.strip()]
     if not configured:
         return ProbeResult(NOT_CONFIGURED, "No email provider key (BREVO_API_KEY / RESEND_API_KEY)")
-    state = await asyncio.to_thread(email_provider_status)
-    sends = []
-    for pid in ("brevo", "resend"):
-        m = ctx.meter.get(pid) or {}
-        if m.get("last_ok_at"):
-            sends.append(f"{pid} last OK {fmt_age(ctx.now() - m['last_ok_at'])} ago")
-    names = " + ".join(configured)
+    state, verdicts, details = await asyncio.to_thread(email_provider_snapshot)
     if state == "ok":
-        return ProbeResult(OK, f"{names} key accepted (checked every 15 min)" + (" · " + " · ".join(sends) if sends else ""))
-    details = await asyncio.to_thread(email_provider_details)
+        # 'ok' only means one key was accepted. Report each provider, so a
+        # rejected fallback key is not hidden behind a working primary.
+        accepted = [n for n in ("brevo", "resend") if verdicts.get(n) == KEY_OK]
+        rejected = [n for n in ("brevo", "resend") if verdicts.get(n) == KEY_REJECTED]
+        unreachable = [n for n in ("brevo", "resend") if verdicts.get(n) == KEY_UNREACHABLE]
+        sends = []
+        for pid in accepted:
+            m = ctx.meter.get(pid) or {}
+            if m.get("last_ok_at"):
+                sends.append(f"{pid} last OK {fmt_age(ctx.now() - m['last_ok_at'])} ago")
+        parts = [" + ".join(n.capitalize() for n in accepted) + " key accepted (checked every 15 min)"]
+        parts += [f"{n.capitalize()} key rejected ({details.get(n) or 'no detail'})" for n in rejected]
+        parts += [f"{n.capitalize()} could not be reached to check its key" for n in unreachable]
+        if rejected:
+            parts.append("no second provider if " + " + ".join(n.capitalize() for n in accepted) + " fails")
+        return ProbeResult(DEGRADED if rejected else OK, " · ".join(parts + sends),
+                           meta={"providers": details} if (rejected or unreachable) else {})
+    names = " + ".join(configured)
     why = " · ".join(f"{n.capitalize()} {d}" for n, d in sorted(details.items()) if d)
     meta = {"providers": details}
     if state == "unreachable":

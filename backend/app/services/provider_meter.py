@@ -301,6 +301,11 @@ _PLAN_MARKERS = {
 }
 
 
+# For these a 4xx is a refused call (a rejected key answers HTTP 400 at Resend,
+# a refused send answers 400/422), never "reachable, unknown symbol".
+_STRICT_4XX = frozenset({"brevo", "resend"})
+
+
 def _soft_error(provider: str, body: Optional[bytes]) -> Optional[str]:
     markers = _SOFT_LIMIT_MARKERS.get(provider)
     if not markers or not body or len(body) > 4096:
@@ -329,6 +334,8 @@ def classify(provider: str, status: Optional[int], body: Optional[bytes] = None)
         if plan and body and len(body) <= 4096 and any(m in body for m in plan):
             return False, f"endpoint not on plan (HTTP {status})", False
         return False, f"key rejected (HTTP {status})", False
+    if 400 <= status < 500 and provider in _STRICT_4XX:
+        return False, f"request refused (HTTP {status})", False
     if status >= 500:
         return False, f"server error (HTTP {status})", False
     soft = _soft_error(provider, body)
