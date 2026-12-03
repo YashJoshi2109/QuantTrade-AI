@@ -369,8 +369,17 @@ export interface PredictionAlert {
   symbol: string
   timeframe: string
   direction: string
-  expected_return: number
-  confidence: number
+  /** 'model' = forecast from a promoted model; 'session_move' = a move that already happened today. */
+  kind?: 'model' | 'session_move'
+  /** Forecast fields: only present for kind 'model'. */
+  expected_return?: number | null
+  confidence?: number | null
+  /** Realised session move in percent: only present for kind 'session_move'. */
+  change_percent?: number | null
+  /** US-market trading day (YYYY-MM-DD) of a session move. */
+  session_date?: string | null
+  /** True only while that session is in progress. */
+  session_live?: boolean | null
   severity: 'high' | 'medium' | 'low'
   message: string
   name?: string | null
