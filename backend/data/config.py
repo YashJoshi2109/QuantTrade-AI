@@ -42,6 +42,22 @@ class FreeDataConfig:
     sec_max_retries: int = 5
     sec_request_timeout: float = 30.0   # per-request read timeout
 
+    # Historical security lists and identifier mapping (data/ingestion/security_lists.py).
+    # The OpenFIGI key is read from the OPENFIGI_API_KEY environment variable, never from here.
+    raw_sec_13f_lists: str = str(BASE_DIR / "data/raw/sec/13f_lists")
+    raw_sec_ftd: str = str(BASE_DIR / "data/raw/sec/fails_to_deliver")
+    raw_sec_form_index: str = str(BASE_DIR / "data/raw/sec/form_index")
+    raw_openfigi: str = str(BASE_DIR / "data/raw/openfigi")
+    security_lists_dir: str = str(BASE_DIR / "data/processed/security_lists")
+    sec_13f_publication_lag_days: int = 7     # added to the list's printed run date
+    sec_13f_fallback_lag_days: int = 30       # added to quarter end when no run date is readable
+    sec_ftd_publication_lag_days: int = 5
+    openfigi_exch_code: str = "US"            # "" = no exchange filter (hundreds of FIGIs per CUSIP)
+    openfigi_max_retries: int = 5
+    openfigi_timeout: float = 30.0
+    openfigi_cache_ttl_days: float = 0.0      # 0 = cached answers never expire
+    identifier_map_classes: list = field(default_factory=lambda: ["equity", "adr", "fund", "other"])
+
     # GDELT
     gdelt_lookback_days: int = 365 * 3
     gdelt_max_articles_per_symbol: int = 10000

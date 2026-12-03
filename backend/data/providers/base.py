@@ -93,3 +93,38 @@ class NewsProvider(ABC):
         date = article_date (publication date), used as available_at.
         No future dates allowed.
         """
+
+
+class SecurityListProvider(ABC):
+    """Fetch a published list of securities that existed in one period.
+
+    Every row carries ``available_at``: the date the *list* became publicly
+    knowable, never the period end it describes.
+    """
+
+    name: str = "base_security_list"
+
+    @abstractmethod
+    def list_periods(self) -> List[str]:
+        """Return the period keys this source publishes, oldest first."""
+
+    @abstractmethod
+    def fetch_list(self, period: str) -> pd.DataFrame:
+        """Return df with at least: cusip, issuer_name, description, status,
+        period, available_at, source."""
+
+
+class IdentifierMappingProvider(ABC):
+    """Map security identifiers (CUSIP, ticker) to other public identifiers.
+
+    A mapping is knowledge as of the moment it was fetched (``fetched_at``).  It
+    resolves identity; it is not evidence about any earlier date.
+    """
+
+    name: str = "base_identifier_mapping"
+
+    @abstractmethod
+    def map_cusips(self, cusips: List[str]) -> pd.DataFrame:
+        """Return exactly one row per distinct input CUSIP with at least: cusip,
+        mapping_status, mapping_reason, figi, fetched_at.  An ambiguous or failed
+        mapping keeps its row with a status and no chosen identifier."""
