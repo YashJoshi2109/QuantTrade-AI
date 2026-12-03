@@ -93,6 +93,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import zlib
@@ -1310,8 +1311,11 @@ def _redis_client():
 # Redis TTL is capped (the long-lived copy for ``persistent`` callers is the Postgres
 # row, which a Redis miss reads through and re-warms), and a daily byte budget plus a
 # per-value limit give a hard ceiling whatever the traffic.
-_Z_MARK = "~z1~"                      # compressed value = marker + base64(zlib); anything else is legacy plain text
-_Z_MIN_CHARS = 512                    # below this compression is not worth the CPU
+_Z_MARK = "~z1~"                      # compressed value = marker + base64(zlib)
+_P_MARK = "~p1~"                      # escaped plain value = marker + value (value itself looked like a marker)
+_MARKER_LIKE = re.compile(r"^~[a-z]\d~")
+_Z_MIN_BYTES = 512                    # below this compression is not worth the CPU
+_SMALL_BYTES = 2048                   # encoded values under this are state (breaker, fail records): never refused, never charged
 
 
 def _cache_redis_ttl_cap() -> int:
@@ -1319,7 +1323,7 @@ def _cache_redis_ttl_cap() -> int:
 
 
 def _cache_redis_max_value() -> int:
-    return max(1024, _env_int("AI_CACHE_REDIS_MAX_VALUE_BYTES", 131072))
+    return max(_SMALL_BYTES, _env_int("AI_CACHE_REDIS_MAX_VALUE_BYTES", 131072))
 
 
 def _cache_redis_daily_budget() -> int:
@@ -1328,23 +1332,39 @@ def _cache_redis_daily_budget() -> int:
 
 _cache_stats: Dict[str, int] = {"oversize_refused": 0, "budget_refused": 0, "redis_errors": 0,
                                 "writes": 0, "bytes_written": 0, "db_rewarm": 0}
+_warn_at: Dict[str, float] = {}
 
 
 def cache_stats() -> Dict[str, int]:
     return dict(_cache_stats)
 
 
+def _warn_limited(kind: str, msg: str, *args: Any) -> None:
+    """At most one warning per kind per 10 minutes per process."""
+    now = time.time()
+    if now - _warn_at.get(kind, 0.0) >= 600:
+        _warn_at[kind] = now
+        logger.warning(msg, *args)
+
+
 def cache_encode(value: str) -> str:
-    """Compress for Redis when it pays off; otherwise return the value unchanged."""
-    if len(value) < _Z_MIN_CHARS:
+    """Encode for Redis: compress when it pays off, escape values that look like a marker, else unchanged."""
+    if _MARKER_LIKE.match(value):
+        return _P_MARK + value
+    raw = value.encode("utf-8")
+    if len(raw) < _Z_MIN_BYTES:
         return value
-    z = _Z_MARK + base64.b64encode(zlib.compress(value.encode("utf-8"), 6)).decode("ascii")
-    return z if len(z) < len(value) else value
+    z = _Z_MARK + base64.b64encode(zlib.compress(raw, 6)).decode("ascii")
+    return z if len(z) < len(raw) else value
 
 
 def cache_decode(raw: Optional[str]) -> Optional[str]:
-    """Inverse of cache_encode; legacy (uncompressed) values pass through. A corrupt compressed value reads as a miss."""
-    if raw is None or not raw.startswith(_Z_MARK):
+    """Inverse of cache_encode; legacy plain values pass through. A corrupt compressed value reads as a miss."""
+    if raw is None:
+        return None
+    if raw.startswith(_P_MARK):
+        return raw[len(_P_MARK):]
+    if not raw.startswith(_Z_MARK):
         return raw
     try:
         return zlib.decompress(base64.b64decode(raw[len(_Z_MARK):])).decode("utf-8")
@@ -1352,27 +1372,56 @@ def cache_decode(raw: Optional[str]) -> Optional[str]:
         return None
 
 
-def _cache_redis_put(cli, key: str, value: str, ttl: int) -> None:
-    """Best-effort bounded write of the Redis hot copy."""
+# Check budget, write and charge in one atomic round trip. A refused write also removes any older value under the
+# key, so a stale copy can never be served ahead of Postgres or a recompute. Returns {1|0, bytes used today}.
+_LUA_CACHE_PUT = """
+local used = tonumber(redis.call('GET', KEYS[1]) or '0')
+local size = tonumber(ARGV[1])
+if used + size > tonumber(ARGV[2]) then
+  redis.call('UNLINK', KEYS[2])
+  return {0, used}
+end
+redis.call('SETEX', KEYS[2], tonumber(ARGV[3]), ARGV[4])
+redis.call('INCRBY', KEYS[1], size)
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))
+return {1, used + size}
+"""
+
+
+def _cache_redis_put(cli, key: str, value: str, ttl: int) -> bool:
+    """Best-effort bounded write of the Redis hot copy. True when the value was written."""
     ttl = min(int(ttl), _cache_redis_ttl_cap())
     if ttl <= 0:
-        return
+        return False
+    rkey = _k("cache", key)
     enc = cache_encode(value)
-    size = len(enc)
+    size = len(enc.encode("utf-8"))
+    if size < _SMALL_BYTES:
+        cli.setex(rkey, ttl, enc)
+        _cache_stats["writes"] += 1
+        return True
     if size > _cache_redis_max_value():
         _cache_stats["oversize_refused"] += 1
-        logger.warning("ai_guard cache: refusing %d-byte value for Redis (limit %d)", size, _cache_redis_max_value())
-        return
+        cli.unlink(rkey)
+        _warn_limited("oversize", "ai_guard cache: refusing %d-byte value for Redis (limit %d); %d refused so far",
+                      size, _cache_redis_max_value(), _cache_stats["oversize_refused"])
+        return False
     budget = _cache_redis_daily_budget()
-    if budget:
-        used = int(cli.incrby(_k("cachebytes", _day()), size))
-        cli.expire(_k("cachebytes", _day()), _DAY_TTL)
-        if used > budget:
-            _cache_stats["budget_refused"] += 1
-            return
-    cli.setex(_k("cache", key), ttl, enc)
+    if budget <= 0:
+        cli.setex(rkey, ttl, enc)
+        _cache_stats["writes"] += 1
+        _cache_stats["bytes_written"] += size
+        return True
+    ok, used = cli.eval(_LUA_CACHE_PUT, 2, _k("cachebytes", _day()), rkey, size, budget, ttl, enc, _DAY_TTL)
+    if int(ok) != 1:
+        _cache_stats["budget_refused"] += 1
+        _warn_limited("budget", "ai_guard cache: daily Redis budget spent (%d of %d bytes used); refusing %d-byte writes "
+                      "until the day rolls over (%d refused so far)", int(used), budget, size,
+                      _cache_stats["budget_refused"])
+        return False
     _cache_stats["writes"] += 1
     _cache_stats["bytes_written"] += size
+    return True
 
 
 def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
@@ -1408,8 +1457,7 @@ def cache_get(key: str, *, persistent: bool = False) -> Optional[str]:
                         _mem_put(key, row.value, 3600)
                         remaining = int((exp - _now()).total_seconds()) if exp is not None else _cache_redis_ttl_cap()
                         try:                        # read-through: re-warm the capped hot copy
-                            if cli is not None and remaining > 0:
-                                _cache_redis_put(cli, key, row.value, remaining)
+                            if cli is not None and remaining > 0 and _cache_redis_put(cli, key, row.value, remaining):
                                 _cache_stats["db_rewarm"] += 1
                         except Exception:  # noqa: BLE001
                             _cache_stats["redis_errors"] += 1

@@ -26,6 +26,8 @@ from app.services.system_status import (DEGRADED, DOWN, NOT_CONFIGURED, OK, Prob
 
 logger = logging.getLogger(__name__)
 
+_REDIS_LAST: Dict[str, int] = {}     # previous probe's evicted_keys (this process)
+
 
 def _env_float(name: str, default: float) -> float:
     try:
@@ -243,6 +245,8 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
         stats = await r.info("stats")
         used, cap = int(mem.get("used_memory", 0)), int(mem.get("maxmemory", 0))
         evicted = int(stats.get("evicted_keys", 0))
+        prev = _REDIS_LAST.get("evicted")
+        _REDIS_LAST["evicted"] = evicted
         meta.update({"used_memory": used, "maxmemory": cap, "evicted_keys": evicted})
         if cap > 0:
             pct = round(100.0 * used / cap, 1)
@@ -250,11 +254,24 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
             detail += f" · memory {used / 1048576:.0f}/{cap / 1048576:.0f} MB ({pct:.0f}%) · evicted_keys {evicted}"
             if pct >= _env_float("REDIS_MEMORY_WARN_PCT", 85.0):
                 status = DEGRADED
-                detail += " · memory near maxmemory, keys are being evicted"
+                detail += " · memory near maxmemory"
+                if prev is not None and evicted > prev:
+                    detail += f", {evicted - prev} keys evicted since the last probe"
         else:
             detail += f" · memory {used / 1048576:.0f} MB (no maxmemory) · evicted_keys {evicted}"
     except Exception as e:  # noqa: BLE001
         logger.debug("redis INFO unavailable: %s", e)
+    try:        # ai result cache: today's Redis bytes (one GET) + this process's refusal counters
+        from app.services import ai_guard
+        raw = await r.get(ai_guard._k("cachebytes", ai_guard._day()))
+        today = int(raw or 0)
+        cs = ai_guard.cache_stats()
+        budget = ai_guard._cache_redis_daily_budget()
+        meta["ai_cache_bytes_today"] = today
+        detail += (f" · ai cache today: {today / 1048576:.1f}/{budget / 1048576:.0f} MB, refused "
+                   f"{cs['oversize_refused']} oversize / {cs['budget_refused']} budget")
+    except Exception as e:  # noqa: BLE001
+        logger.debug("ai cache gauge unavailable: %s", e)
     return ProbeResult(status, detail, latency_ms=ms, meta=meta)
 
 
