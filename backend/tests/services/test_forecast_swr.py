@@ -580,7 +580,7 @@ async def test_copilot_forecast_reads_last_good_and_starts_no_job(env):
 
 # ── no thread ever waits for a fit slot ───────────────────────────────────
 
-async def test_burst_of_distinct_tickers_never_occupies_more_than_the_fit_slots(env):
+async def test_burst_of_distinct_tickers_never_occupies_more_than_the_fit_slots(env, pool_probe):
     store, calls, gate, mp = env
     state = {"now": 0, "max": 0, "threads": set()}
     lock = threading.Lock()
@@ -604,12 +604,10 @@ async def test_burst_of_distinct_tickers_never_occupies_more_than_the_fit_slots(
         except Exception as e:  # pending / busy: fine
             return type(e).__name__
 
-    loop = asyncio.get_running_loop()
     results = await asyncio.gather(*[one(t) for t in tickers])
-    ex = loop._default_executor
-    # fits (<= 2) plus the bounded symbols-table lookups (<= 4); nothing else can occupy the pool
-    assert ex is None or len(ex._threads) <= api._FIT_SLOT_COUNT + api._LOOKUP_SLOTS
     await asyncio.gather(*[j.task for j in api.active_jobs()], return_exceptions=True)
+    # fits (<= 2) plus the bounded symbols-table lookups (<= 4); nothing else can occupy the pool
+    assert pool_probe.peak <= api._FIT_SLOT_COUNT + api._LOOKUP_SLOTS
     assert state["max"] <= api._FIT_SLOT_COUNT
     assert len(api.active_jobs()) == 0
     assert results.count("ForecastBusy") >= 26, "the surplus unpopular tickers were refused, not queued in threads"

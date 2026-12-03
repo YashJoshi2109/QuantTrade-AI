@@ -14,7 +14,7 @@ def _clean():
     yg.reset()
 
 
-async def test_concurrency_is_bounded_and_waiters_use_no_thread(monkeypatch):
+async def test_concurrency_is_bounded_and_waiters_use_no_thread(monkeypatch, pool_probe):
     monkeypatch.setattr(yg, "YF_MAX_CONCURRENT", 3)
     yg._sems.clear()
     running = {"now": 0, "max": 0}
@@ -30,8 +30,8 @@ async def test_concurrency_is_bounded_and_waiters_use_no_thread(monkeypatch):
         return 1
     res = await asyncio.gather(*[yg.run_yf(fn, timeout=5) for _ in range(12)])
     assert res == [1] * 12 and running["max"] <= 3
-    ex = asyncio.get_running_loop()._default_executor
-    assert len(ex._threads) <= 3
+    # a waiter holds no pool thread: the pool never had more than 3 jobs at once (see conftest.pool_probe)
+    assert pool_probe.peak <= 3
 
 
 async def test_timeout_keeps_the_slot_until_the_thread_ends(monkeypatch):
