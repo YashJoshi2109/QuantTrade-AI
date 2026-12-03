@@ -358,7 +358,7 @@ def test_map_tickers_flags_a_ticker_answered_by_two_securities(tmp_path):
     df = p.map_tickers(["abc", "XYZ"]).set_index("id_value")
     assert s.requests[0]["jobs"][0] == {"idType": "TICKER", "idValue": "ABC", "exchCode": "US",
                                         "includeUnlistedEquities": True}
-    assert df.loc["ABC", "mapping_status"] == of.STATUS_AMBIGUOUS and df.loc["ABC", "figi"] is None
+    assert df.loc["ABC", "mapping_status"] == of.STATUS_AMBIGUOUS and pd.isna(df.loc["ABC", "figi"])
     assert df.loc["XYZ", "mapping_status"] == of.STATUS_MAPPED
     assert df["cusip"].isna().all() and set(df["id_type"]) == {"TICKER"}
 

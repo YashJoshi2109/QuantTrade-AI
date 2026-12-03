@@ -59,6 +59,11 @@ def _ts(v: Any) -> Optional[pd.Timestamp]:
     return None if v is None or pd.isna(v) else pd.Timestamp(v)
 
 
+def _v(v: Any) -> Any:
+    """A cell value with pandas' missing markers (NaN, NaT, NA) turned into None."""
+    return None if not isinstance(v, (str, list, dict)) and pd.isna(v) else v
+
+
 def _s(v: Any) -> str:
     return "" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
 
@@ -89,12 +94,12 @@ def mapping_records_from_openfigi(mappings: pd.DataFrame) -> List[IdentifierMapp
         out.append(IdentifierMappingRecord(
             id_type=id_type, id_value=r["id_value"], source="openfigi", knowable_at=_ts(r["fetched_at"]),
             pit_safe=False, validation_status=r["mapping_status"], validation_reason=_s(r["mapping_reason"]),
-            attributes={"figi": r["figi"], "composite_figi": r["composite_figi"],
-                        "share_class_figi": r["share_class_figi"], "latest_ticker": r["openfigi_ticker"],
-                        "name": r["openfigi_name"], "exch_code": r["openfigi_exch_code"],
-                        "security_type": r["openfigi_security_type"],
-                        "security_type2": r["openfigi_security_type2"],
-                        "market_sector": r["openfigi_market_sector"], "n_candidates": int(r["n_candidates"]),
+            attributes={"figi": _v(r["figi"]), "composite_figi": _v(r["composite_figi"]),
+                        "share_class_figi": _v(r["share_class_figi"]), "latest_ticker": _v(r["openfigi_ticker"]),
+                        "name": _v(r["openfigi_name"]), "exch_code": _v(r["openfigi_exch_code"]),
+                        "security_type": _v(r["openfigi_security_type"]),
+                        "security_type2": _v(r["openfigi_security_type2"]),
+                        "market_sector": _v(r["openfigi_market_sector"]), "n_candidates": int(r["n_candidates"]),
                         "candidates": r["candidates"]},
             flags=_s(r.get("mapping_flags"))))
     return out

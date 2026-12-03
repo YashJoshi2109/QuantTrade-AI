@@ -394,7 +394,7 @@ def test_mapping_records_from_lists_and_openfigi(obs):
     assert (f.source, f.pit_safe, f.validation_status) == ("openfigi", False, "mapped")
     assert f.knowable_at == pd.Timestamp("2026-12-02 12:00") and f.valid_from is None and f.valid_to is None
     assert f.attributes["figi"] == "BBG000000001" and f.attributes["latest_ticker"] == "ALPH"
-    assert figi[fk.BETA].validation_status == "unmapped"
+    assert figi[fk.BETA].validation_status == "unmapped" and figi[fk.BETA].attributes["figi"] is None
     assert figi[fk.BAD].validation_status == "invalid_identifier" and figi[fk.BAD].knowable_at is None
     assert set(f.to_dict()) == {"id_type", "id_value", "source", "knowable_at", "pit_safe", "validation_status",
                                 "validation_reason", "valid_from", "valid_to", "attributes", "flags"}
