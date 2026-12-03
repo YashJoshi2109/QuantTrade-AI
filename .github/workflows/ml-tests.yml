@@ -90,10 +90,20 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python -m ml.governance verify-config
 
-      # The auto-promote Lambda must not carry thresholds of its own (it defers to the backend).
-      - name: Run auto-promote Lambda tests
+      # Monitoring thresholds (backend/configs/monitoring_thresholds.yaml): every key present, nothing
+      # defaulted in code. Local file only.
+      - name: Verify monitoring config
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python -m ml.monitoring verify-config
+
+      # All three Lambdas, as one directory (the run that used to fail: each test file imported a
+      # module called "handler"). The auto-promote Lambda must not carry thresholds of its own and
+      # must not write the edge key itself (the backend does both).
+      - name: Run Lambda tests (aggregator, runner launcher, auto-promote)
         working-directory: ./infra/lambdas
-        run: python -m pytest tests/test_auto_promote.py -q -p no:cacheprovider
+        run: python -m pytest tests -q -p no:cacheprovider
 
       - name: Run backend ML tests
         working-directory: ./backend
@@ -105,6 +115,28 @@ jobs:
           else
             echo "No backend ML tests found (backend/tests/ml). Skipping."
           fi
+
+  # The edge worker reads the governed pointer mirror from KV and trusts the origin's served
+  # version. Unit tests only: a KV stub and a stubbed fetch, no Cloudflare access, no deploy.
+  ml-inference-worker-tests:
+    name: ML inference worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        working-directory: ./workers/ml-inference
+        run: npm install --no-audit --no-fund
+
+      - name: Run worker tests
+        working-directory: ./workers/ml-inference
+        run: npx vitest run
 
   rag-ml-unit-tests:
     name: RAG & prediction tests

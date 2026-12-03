@@ -1,0 +1,97 @@
+name: ML Monitoring
+
+# Monitoring job for the governed live model (backend/ml/monitoring): data
+# freshness and coverage, input and prediction drift, realized IC / directional
+# accuracy against the promotion gates' minimums, latency and errors. Each run
+# stores one immutable report and an audit entry in the governance database.
+#
+# MANUAL ONLY. There is no schedule on purpose:
+#   * it writes to the governance database, so it needs a database URL the
+#     runner can reach (secret ML_GOVERNANCE_DATABASE_URL). Whether a GitHub
+#     runner can reach the production database is the owner's decision; the
+#     same command also runs on the host (see docs/ML_MODEL_GOVERNANCE.md);
+#   * no model is live yet, so a scheduled run would only record
+#     "no_live_model" every day.
+#
+# What a schedule would cost: one run is about 5 runner minutes (dependency
+# install with the pip cache, then under a minute of work). Weekdays after the
+# US close is about 22 runs = 110 minutes a month on ubuntu-latest, which is
+# not billed for a public repository. To enable it later, add:
+#   schedule:
+#     - cron: '45 22 * * 1-5'
+#
+# Secrets used: ML_GOVERNANCE_DATABASE_URL (required), AWS_ACCESS_KEY_ID and
+# AWS_SECRET_ACCESS_KEY (only with a shadow model id: read-only pull of the
+# shadow scorer history from S3). No Cloudflare secret: this job never writes
+# the edge key and never moves the production pointer. A breach opens a change
+# proposal that a person must approve; this workflow cannot approve or execute
+# one (the CLI refuses those commands inside CI). The report is not uploaded as
+# a workflow artifact: this repository is public and so are its artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'registry model name'
+        required: true
+        default: 'lstm_h7'
+      shadow_model_dir:
+        description: 'optional: directory name under pit-store/shadow/ holding the shadow scorer history for this model'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-monitoring
+  cancel-in-progress: false
+
+env:
+  ML_S3_BUCKET: 'quanttrade-ml-artifacts-208638972407'
+  AWS_REGION: 'us-east-2'
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        working-directory: ./backend
+        run: pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+      - name: Verify configs
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python -m ml.governance verify-config
+          python -m ml.monitoring verify-config
+      - name: Run the monitoring job
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          DATABASE_URL: ${{ secrets.ML_GOVERNANCE_DATABASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          MODEL: ${{ github.event.inputs.model }}
+          SHADOW_DIR: ${{ github.event.inputs.shadow_model_dir }}
+        run: |
+          test -n "$DATABASE_URL" || { echo "secret ML_GOVERNANCE_DATABASE_URL is not set: nothing was run"; exit 1; }
+          ARGS=""
+          if [ -n "$SHADOW_DIR" ]; then
+            python -c "from ml.pit_store import PitStore; PitStore('pit_store').pull('shadow')"
+            ARGS="--shadow-history pit_store/shadow/$SHADOW_DIR"
+          fi
+          # exit 0 = ok / warn, 3 = breach (a proposal was opened), 4 = no governed live version
+          set +e
+          python -m ml.monitoring run --model "$MODEL" --trigger workflow $ARGS
+          CODE=$?
+          set -e
+          if [ "$CODE" = "4" ]; then echo "::notice::no governed live version for $MODEL"; exit 0; fi
+          exit $CODE
