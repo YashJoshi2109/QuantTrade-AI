@@ -130,3 +130,6 @@ backend/storage/
 
 # Generated ML run output (rag/train.py)
 rag/ml_runs/
+# Offline pipeline raw vendor responses and experiment results (never commit vendor data).
+# "data/raw/" above only matches at the repository root.
+backend/data/raw/
