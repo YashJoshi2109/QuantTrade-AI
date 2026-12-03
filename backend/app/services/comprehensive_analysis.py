@@ -230,19 +230,19 @@ RISK_FREE_RATE = 0.043
 SHARPE_MIN_RETURNS = 200
 
 
-def compute_sharpe(closes: pd.Series, risk_free_rate: float = RISK_FREE_RATE) -> Dict[str, Any]:
+def compute_sharpe(price_df: pd.DataFrame, risk_free_rate: float = RISK_FREE_RATE) -> Dict[str, Any]:
     """Annualized Sharpe ratio from one window of daily simple returns.
 
     Sharpe = mean(daily return - rf/252) / std(daily return, ddof=1) * sqrt(252),
-    with numerator and denominator taken over the same returns. Needs at least
-    SHARPE_MIN_RETURNS returns; otherwise value is None with a reason.
+    with numerator and denominator taken over the same returns. price_df is the
+    dated price frame (index = bar timestamp, column "close"). Only returns
+    between consecutive sessions are used (see RiskScorer.session_returns);
+    returns across larger gaps are excluded and counted in excluded_returns.
+    Needs at least SHARPE_MIN_RETURNS kept returns, otherwise value is None.
     """
-    close = pd.to_numeric(pd.Series(closes), errors="coerce").astype(float)
-    close = close[np.isfinite(close) & (close > 0)]
-    returns = close.pct_change().dropna()
-    returns = returns[np.isfinite(returns)]
+    returns, excluded = RiskScorer.session_returns(price_df)
     n = int(len(returns))
-    out: Dict[str, Any] = {"value": None, "window_days": n,
+    out: Dict[str, Any] = {"value": None, "window_days": n, "excluded_returns": excluded,
                            "risk_free_rate": risk_free_rate, "reason": None}
     if n < SHARPE_MIN_RETURNS:
         out["reason"] = (f"need at least {SHARPE_MIN_RETURNS} daily returns, "
@@ -288,6 +288,7 @@ def _compute_enhanced_risk(risk_data: Dict, indicators: Dict, sharpe: Optional[D
         "sharpe_ratio": sharpe.get("value"),
         "sharpe_unavailable_reason": sharpe.get("reason") if sharpe.get("value") is None else None,
         "sharpe_window_days": sharpe.get("window_days"),
+        "sharpe_excluded_returns": sharpe.get("excluded_returns"),
         "sharpe_risk_free_rate": sharpe.get("risk_free_rate"),
         "annualized_volatility": round(volatility * 100, 2) if volatility is not None else None,
         "var_95": var_95,
@@ -506,7 +507,7 @@ async def build_comprehensive_analysis(
             try:
                 price_df = IndicatorService.get_price_dataframe(db, db_sym.id, limit=252)
                 if not price_df.empty:
-                    sharpe = compute_sharpe(price_df["close"])
+                    sharpe = compute_sharpe(price_df)
             except Exception as e:
                 logger.warning(f"Sharpe computation failed for {symbol}: {e}")
             if risk_data:

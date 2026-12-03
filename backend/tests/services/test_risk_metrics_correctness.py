@@ -168,7 +168,7 @@ def test_volatility_and_drawdown_none_when_data_missing(monkeypatch):
 
 @pytest.mark.parametrize("bad", [0.0, -5.0, float("inf"), float("nan")])
 @pytest.mark.parametrize("where", ["stock", "market"])
-def test_beta_ignores_bad_prices(monkeypatch, bad, where):
+def test_beta_bad_price_bar_is_dropped_not_paired(monkeypatch, bad, where):
     dates, market, mret = _series(150)
     stock = 50 * np.cumprod(1 + 1.7 * mret)
     stock_px, market_px = stock.copy(), market.copy()
@@ -201,39 +201,69 @@ def test_portfolio_route_is_501_and_does_not_run_symbol_handler():
     db.query.assert_not_called()  # the symbol handler would have queried Symbol
 
 
-def _closes(n, daily):
-    """n+1 closes whose simple returns are `daily` (cycled)."""
+def _sharpe_df(n, daily, start="2023-01-02"):
+    """Frame of n+1 consecutive business-day bars whose simple returns cycle through `daily`."""
     r = np.resize(np.asarray(daily, float), n)
-    return pd.Series(100 * np.cumprod(np.insert(1 + r, 0, 1.0)))
+    close = 100 * np.cumprod(np.insert(1 + r, 0, 1.0))
+    return _frame(pd.bdate_range(start, periods=n + 1), close), r
 
 
 def test_sharpe_hand_computed():
-    # returns alternate +1% / -0.5%, 252 of them
-    c = _closes(252, [0.01, -0.005])
-    out = ca.compute_sharpe(c)
-    r = np.resize([0.01, -0.005], 252)
+    df, r = _sharpe_df(252, [0.01, -0.005])
+    out = ca.compute_sharpe(df)
     expected = ((r - ca.RISK_FREE_RATE / 252).mean() / r.std(ddof=1)) * np.sqrt(252)
     assert out["value"] == pytest.approx(expected, abs=0.005)  # value is rounded to 2 dp
     assert out["value"] == 4.92  # (0.0025 - 0.043/252) / (0.0075*sqrt(252/251)) * sqrt(252)
-    assert out["window_days"] == 252
-    assert out["risk_free_rate"] == ca.RISK_FREE_RATE
-    assert out["reason"] is None
+    assert out["window_days"] == 252 and out["excluded_returns"] == 0
+    assert out["risk_free_rate"] == ca.RISK_FREE_RATE and out["reason"] is None
 
 
 def test_sharpe_none_for_short_history():
-    out = ca.compute_sharpe(_closes(150, [0.01, -0.005]))
+    df, _ = _sharpe_df(150, [0.01, -0.005])
+    out = ca.compute_sharpe(df)
     assert out["value"] is None and "200" in out["reason"]
     assert out["window_days"] == 150
 
 
 def test_sharpe_none_for_zero_variance_and_bad_closes():
-    out = ca.compute_sharpe(_closes(250, [0.0]))
+    df, _ = _sharpe_df(250, [0.0])
+    out = ca.compute_sharpe(df)
     assert out["value"] is None and out["reason"]
-    c = _closes(250, [0.01, -0.005])
-    c.iloc[100] = np.nan
-    c.iloc[101] = -3.0
-    out = ca.compute_sharpe(c)  # 2 bad bars dropped, still >= 200 returns
+    df, _ = _sharpe_df(250, [0.01, -0.005])
+    df.iloc[100, 0] = np.nan
+    df.iloc[101, 0] = -3.0
+    out = ca.compute_sharpe(df)  # 2 bad bars dropped, the 3-day gap is within the 5-day rule
     assert out["value"] is not None and np.isfinite(out["value"])
+
+
+def test_sharpe_excludes_returns_across_a_20_bar_gap():
+    df, r = _sharpe_df(260, [0.01, -0.005, 0.002])
+    gapped = df.drop(df.index[100:120])  # 20 consecutive sessions missing
+    out = ca.compute_sharpe(gapped)
+    assert out["excluded_returns"] == 1
+    assert out["window_days"] == 260 - 20 - 1  # 239 kept; the 21-day return is excluded
+    # the same value as computing over the kept returns only
+    keep = np.ones(260, bool)
+    keep[99:120] = False  # returns 100..120 involve a missing bar (index 99 spans the gap)
+    kept = np.delete(r, np.arange(99, 120))
+    expected = ((kept - ca.RISK_FREE_RATE / 252).mean() / kept.std(ddof=1)) * np.sqrt(252)
+    assert out["value"] == pytest.approx(expected, abs=0.005)
+
+
+def test_sharpe_weekend_and_long_weekend_gaps_are_kept():
+    # business days already skip weekends; also remove a Friday (3-day + 2 = 4-day gap)
+    df, _ = _sharpe_df(230, [0.01, -0.005])
+    holiday = df.index[df.index.dayofweek == 4][10]
+    out = ca.compute_sharpe(df.drop(holiday))
+    assert out["excluded_returns"] == 0
+    assert out["window_days"] == 230 - 1  # one return fewer, none excluded
+
+
+def test_sharpe_gap_pushes_count_under_minimum():
+    df, _ = _sharpe_df(205, [0.01, -0.005])
+    out = ca.compute_sharpe(df.drop(df.index[50:60]))  # 10 sessions gone -> 14-day gap
+    assert out["excluded_returns"] == 1
+    assert out["window_days"] == 205 - 10 - 1 and out["value"] is None and "200" in out["reason"]
 
 
 def test_enhanced_risk_carries_sharpe_and_unavailable_fields():
@@ -248,3 +278,128 @@ def test_enhanced_risk_carries_sharpe_and_unavailable_fields():
     enh = ca._compute_enhanced_risk(none_vol, {}, sh)["enhanced"]
     assert enh["annualized_volatility"] is None and enh["var_95"] is None
     assert enh["max_drawdown_pct"] is None
+
+
+def test_beta_outside_plausible_range_is_unavailable_not_clamped(monkeypatch):
+    dates, market, mret = _series(120)
+    for true_beta in (6.0, -4.0):
+        stock = 50 * np.cumprod(1 + true_beta * mret)
+        db = _patch_prices(monkeypatch, _frame(dates, stock), _frame(dates, market))
+        beta, reason = RiskScorer.calculate_beta_with_reason(db, 1)
+        assert beta is None and "outside plausible range" in reason and str(true_beta) in reason
+    # boundaries are measured values, returned as is
+    for true_beta in (4.99, -2.99, 4.9):
+        stock = 50 * np.cumprod(1 + true_beta * mret)
+        db = _patch_prices(monkeypatch, _frame(dates, stock), _frame(dates, market))
+        assert RiskScorer.calculate_beta_with_reason(db, 1)[0] == pytest.approx(true_beta, abs=1e-3)
+
+
+def _patch_one(monkeypatch, df):
+    monkeypatch.setattr(
+        rs.IndicatorService, "get_price_dataframe",
+        staticmethod(lambda db, sid, limit=500: df.tail(limit)),
+    )
+
+
+def test_max_drawdown_uses_first_bar_and_hand_values(monkeypatch):
+    dates = pd.bdate_range("2024-01-01", periods=3)
+    _patch_one(monkeypatch, _frame(dates, [100.0, 90.0, 80.0]))
+    assert RiskScorer.calculate_max_drawdown(MagicMock(), 1) == pytest.approx(20.0)  # was 11.1
+    _patch_one(monkeypatch, _frame(dates, [100.0, 110.0, 120.0]))
+    assert RiskScorer.calculate_max_drawdown(MagicMock(), 1) == 0.0
+    dates = pd.bdate_range("2024-01-01", periods=5)
+    _patch_one(monkeypatch, _frame(dates, [100.0, 120.0, 60.0, 90.0, 80.0]))
+    assert RiskScorer.calculate_max_drawdown(MagicMock(), 1) == pytest.approx(50.0)
+
+
+def test_volatility_uses_only_latest_period_returns(monkeypatch):
+    rng = np.random.default_rng(3)
+    early = rng.normal(0, 0.03, 50)   # volatile earlier part
+    late = rng.normal(0, 0.005, 30)   # calm last 30 returns
+    r = np.concatenate([early, late])
+    close = 100 * np.cumprod(np.insert(1 + r, 0, 1.0))
+    df = _frame(pd.bdate_range("2024-01-01", periods=81), close)
+    _patch_one(monkeypatch, df)
+    vol = RiskScorer.calculate_volatility(MagicMock(), 1)
+    assert vol == pytest.approx(late.std(ddof=1) * np.sqrt(252) * 100, rel=1e-6)
+    assert vol < r.std(ddof=1) * np.sqrt(252) * 100 * 0.5  # not the 80-bar figure
+
+
+def test_volatility_none_when_gap_leaves_fewer_than_30_returns(monkeypatch):
+    dates = pd.bdate_range("2024-01-01", periods=40)
+    close = 100 + np.arange(40) * 0.1 + np.sin(np.arange(40))
+    df = _frame(dates, close)
+    df = df.drop(df.index[20:30])  # 30 bars -> 29 returns, one across a 14-day gap is excluded
+    _patch_one(monkeypatch, df)
+    v, reason = RiskScorer.calculate_volatility_with_reason(MagicMock(), 1)
+    assert v is None and "30" in reason
+
+
+def test_confidence_counts_risk_only_when_score_measured():
+    from app.services.confidence_engine import _score_data_completeness as comp
+    measured = {"risk": {"risk_score": 40.0, "risk_level": "Medium"}}
+    unavailable = {"risk": {"risk_score": None, "risk_level": "unavailable", "enhanced": {"beta": None}}}
+    assert comp(measured) == pytest.approx(100 / 8)
+    assert comp(unavailable) == 0.0
+
+
+def _factor_score(**d):
+    from app.services.model_index.factor_engine import FactorEngine
+    return FactorEngine._score_risk(d)
+
+
+def test_factor_engine_leaves_missing_risk_inputs_out_of_average():
+    # only vol: 90 - 10*1.2 = 78
+    assert _factor_score(volatility=10.0) == 78.0
+    # None entries are skipped, not read as zero
+    assert _factor_score(volatility=10.0, max_drawdown=None, beta=None, risk_score_raw=None) == 78.0
+    # vol 78 + risk_score_raw 40 -> 100 - 40 = 60 -> mean 69
+    assert _factor_score(volatility=10.0, risk_score_raw=40.0) == 69.0
+    # existing behavior when nothing is available: neutral 50.0 (unchanged by this PR)
+    assert _factor_score(volatility=None, max_drawdown=None, beta=None, risk_score_raw=None) == 50.0
+
+
+def test_data_collector_risk_block_unavailable(monkeypatch):
+    from app.services.model_index import data_collector as dc
+    c = dc.DataCollector(MagicMock())
+    monkeypatch.setattr(c, "_get_indicators", lambda sid: {"rsi": 55.0})
+    monkeypatch.setattr(c, "_get_price_history", lambda sid, days=252: [100.0, 101.0])
+    monkeypatch.setattr(c, "_get_risk", lambda sid: {
+        "risk_score": None, "risk_level": "unavailable",
+        "factors": {"volatility": None, "max_drawdown": 12.0, "beta": None},
+        "unavailable_components": [{"component": "volatility", "reason": "x"}],
+    })
+    sym = SimpleNamespace(id=1, name="X", sector=None, industry=None)
+    data = c._assemble_stock("XYZ", sym, None, None, None, 100, None)
+    assert data["risk_score_raw"] is None and data["risk_level"] is None
+    assert data["volatility"] is None and data.get("beta") is None
+    assert data["max_drawdown"] == 12.0
+    # a missing score is not in the factor average
+    from app.services.model_index.factor_engine import FactorEngine
+    assert FactorEngine._score_risk(data) == FactorEngine._score_risk({"max_drawdown": 12.0})
+
+
+@pytest.mark.parametrize("k", [0.5, 1.0, 1.3, 2.0])
+def test_pinned_risk_score_for_well_behaved_inputs(monkeypatch, k):
+    rng = np.random.default_rng(11)
+    dates = pd.bdate_range("2023-01-02", periods=252)
+    mret = rng.normal(0.0004, 0.01, 252)
+    market = _frame(dates, 100 * np.cumprod(1 + mret))
+    noise = rng.normal(0, 0.002, 252)
+    stock = _frame(dates, 50 * np.cumprod(1 + k * mret + noise))
+
+    def fake(db, sid, limit=500):
+        return (stock if sid == 1 else market).tail(limit)
+
+    monkeypatch.setattr(rs.IndicatorService, "get_price_dataframe", staticmethod(fake))
+    monkeypatch.setattr(rs.IndicatorService, "get_all_indicators", staticmethod(lambda db, sid: {"rsi": 62}))
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=2)
+    out = RiskScorer.calculate_risk_score(db, 1)
+    assert out["unavailable_components"] == []
+    assert out["risk_score"] == pytest.approx(PINNED[k], abs=0.02)
+
+
+# Same series scored by origin/main: 29.46, 44.17, 58.92, 78.28. Differences come from the
+# drawdown fix (first bar now counted), the 30-return volatility window, and ddof=1 beta.
+PINNED = {0.5: 30.95, 1.0: 48.0, 1.3: 62.84, 2.0: 78.2}

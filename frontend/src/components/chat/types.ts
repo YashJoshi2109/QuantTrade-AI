@@ -81,6 +81,8 @@ export interface EnhancedRiskFactors {
   /** Window (daily returns) and annual risk-free rate the Sharpe ratio was computed with. */
   sharpe_window_days?: number | null
   sharpe_risk_free_rate?: number | null
+  /** Returns across gaps larger than 5 calendar days that were left out of the Sharpe window. */
+  sharpe_excluded_returns?: number | null
   annualized_volatility: number | null
   var_95: number | null
   /** null when no benchmark overlap is available; never a placeholder 1.0. */

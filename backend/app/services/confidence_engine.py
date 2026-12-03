@@ -17,7 +17,8 @@ def _score_data_completeness(data: Dict[str, Any]) -> float:
         "quote" in data and data["quote"],
         "indicators" in data and data["indicators"],
         "fundamentals" in data and data["fundamentals"],
-        "risk" in data and data["risk"],
+        # An all-unavailable risk block (risk_score None) is not a data source.
+        "risk" in data and bool(data["risk"]) and data["risk"].get("risk_score") is not None,
         "technical_signal" in data and data["technical_signal"],
         "regime" in data and data["regime"],
         "sentiment" in data and data["sentiment"],

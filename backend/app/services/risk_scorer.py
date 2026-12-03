@@ -21,21 +21,56 @@ class RiskScorer:
         return close[np.isfinite(close) & (close > 0)]
 
     @staticmethod
+    def _daily_close(df: pd.DataFrame) -> pd.Series:
+        """Close series indexed by UTC calendar date (one bar per date)."""
+        close = RiskScorer._clean_close(df).copy()
+        idx = pd.to_datetime(close.index, utc=True).normalize()
+        close.index = idx
+        close = close[~close.index.duplicated(keep="last")].sort_index()
+        return close.dropna()
+
+    # Two bars are consecutive sessions when at most this many calendar days
+    # apart (covers weekends and long weekends); larger gaps are excluded.
+    MAX_SESSION_GAP_DAYS = 5
+
+    @staticmethod
+    def session_returns(df: pd.DataFrame) -> Tuple[pd.Series, int]:
+        """Daily simple returns between consecutive sessions, and the number excluded.
+
+        Bad bars (non-finite or non-positive close) are dropped first. A return
+        is formed between two remaining bars only when they are at most
+        MAX_SESSION_GAP_DAYS calendar days apart; longer gaps are excluded
+        rather than counted as one "daily" return.
+        """
+        close = RiskScorer._daily_close(df)
+        if len(close) < 2:
+            return pd.Series(dtype=float), 0
+        gap_days = pd.Series(close.index, index=close.index).diff().dt.days
+        ret = close.pct_change()
+        valid = ret.notna() & (gap_days <= RiskScorer.MAX_SESSION_GAP_DAYS)
+        kept = ret[valid]
+        kept = kept[np.isfinite(kept)]
+        return kept, int(len(close) - 1 - len(kept))
+
+    @staticmethod
     def calculate_volatility_with_reason(
         db: Session,
         symbol_id: int,
         period_days: int = 30
     ) -> Tuple[Optional[float], Optional[str]]:
-        """Annualized volatility in percent, or (None, reason) when it cannot be measured."""
+        """Annualized volatility (percent) over the latest `period_days` daily returns.
+
+        Returns (None, reason) when fewer than `period_days` consecutive-session
+        returns are available.
+        """
         df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days + 50)
         if df.empty:
             return None, "no price history"
-        close = RiskScorer._clean_close(df)
-        if len(close) < period_days:
-            return None, f"insufficient price history (need at least {period_days} valid bars)"
+        returns, _ = RiskScorer.session_returns(df)
+        if len(returns) < period_days:
+            return None, f"insufficient price history (need {period_days} consecutive daily returns)"
 
-        returns = close.pct_change().dropna()
-        volatility = returns.std() * np.sqrt(252)  # Annualized
+        volatility = returns.iloc[-period_days:].std() * np.sqrt(252)  # Annualized
         if not np.isfinite(volatility):
             return None, "volatility could not be computed from the price history"
         return float(volatility * 100), None
@@ -46,7 +81,7 @@ class RiskScorer:
         symbol_id: int,
         period_days: int = 30
     ) -> Optional[float]:
-        """Rolling volatility in percent; None when it cannot be measured."""
+        """Volatility (percent) over the latest `period_days` daily returns; None when unmeasurable."""
         return RiskScorer.calculate_volatility_with_reason(db, symbol_id, period_days)[0]
 
     @staticmethod
@@ -55,7 +90,7 @@ class RiskScorer:
         symbol_id: int,
         period_days: int = 252
     ) -> Tuple[Optional[float], Optional[str]]:
-        """Maximum drawdown in percent, or (None, reason) when it cannot be measured."""
+        """Maximum drawdown in percent from the close series, or (None, reason)."""
         df = IndicatorService.get_price_dataframe(db, symbol_id, limit=period_days)
         if df.empty:
             return None, "no price history"
@@ -63,9 +98,8 @@ class RiskScorer:
         if len(prices) < 2:
             return None, "insufficient price history (need at least 2 valid bars)"
 
-        cumulative = (1 + prices.pct_change()).cumprod()
-        running_max = cumulative.expanding().max()
-        drawdown = (cumulative - running_max) / running_max
+        running_max = prices.cummax()  # includes the first bar
+        drawdown = (prices - running_max) / running_max
 
         max_dd = abs(drawdown.min())
         if not np.isfinite(max_dd):
@@ -80,15 +114,6 @@ class RiskScorer:
     ) -> Optional[float]:
         """Maximum drawdown in percent; None when it cannot be measured."""
         return RiskScorer.calculate_max_drawdown_with_reason(db, symbol_id, period_days)[0]
-
-    @staticmethod
-    def _daily_close(df: pd.DataFrame) -> pd.Series:
-        """Close series indexed by UTC calendar date (one bar per date)."""
-        close = RiskScorer._clean_close(df).copy()
-        idx = pd.to_datetime(close.index, utc=True).normalize()
-        close.index = idx
-        close = close[~close.index.duplicated(keep="last")].sort_index()
-        return close.dropna()
 
     @staticmethod
     def _returns_with_prev(close: pd.Series) -> pd.DataFrame:
@@ -140,8 +165,9 @@ class RiskScorer:
             beta = float(np.cov(sr, mr, ddof=1)[0][1] / var_market)
             if not np.isfinite(beta):
                 return None, "beta could not be computed from the price history"
-            # Clamp to reasonable range
-            return round(max(-3.0, min(5.0, beta)), 3), None
+            if not (-3.0 <= beta <= 5.0):
+                return None, f"beta outside plausible range (-3 to 5): {round(beta, 2)}"
+            return round(beta, 3), None
         except Exception:
             return None, "beta calculation failed"
 
