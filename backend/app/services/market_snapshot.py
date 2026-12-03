@@ -332,7 +332,7 @@ def build_snapshot(
     snapshot says so (``previous_session``), rather than ranking a handful of fresh quotes."""
     from app.services import market_calendar as mc
 
-    now = now or datetime.now(timezone.utc)
+    now = now or qf._now()       # the module's clock hook (patched in tests), not the wall clock
     fetched_at = fetched_at or {}
     today = latest_session_date(now)
     cur = _build(universe, quotes, fetched_at, now, refreshing, today, None)
