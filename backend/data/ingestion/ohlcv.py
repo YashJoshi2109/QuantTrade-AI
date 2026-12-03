@@ -14,6 +14,8 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from data.config import FreeDataConfig
+from data.providers.base import OHLCVProvider
+from data.providers.outcome import FetchResult, FetchStatus, combine_results
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +34,7 @@ class OHLCVIngestion:
     def __init__(self, config: FreeDataConfig) -> None:
         self.config = config
         self.providers = self._build_providers()
+        self.last_fetch_outcomes: Dict[str, FetchResult] = {}
 
     # ------------------------------------------------------------------
     # Provider construction
@@ -55,8 +58,33 @@ class OHLCVIngestion:
     # Fetch
     # ------------------------------------------------------------------
 
-    def fetch_symbol(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
-        """Try providers in order; return first non-empty result.
+    @staticmethod
+    def _provider_result(provider, symbol: str, start_date: str, end_date: str) -> FetchResult:
+        """One provider, one explicit outcome. Never raises."""
+        name = str(getattr(provider, "name", type(provider).__name__))
+        basis = getattr(provider, "price_basis", "unknown")
+        basis = basis if isinstance(basis, str) else "unknown"
+        try:
+            if isinstance(provider, OHLCVProvider):
+                return provider.fetch_daily_bars_result(symbol, start_date, end_date)
+            # Duck-typed provider with only fetch_daily_bars: it cannot say why
+            # a frame is empty, so empty is unresolved, not "does not exist".
+            df = provider.fetch_daily_bars(symbol, start_date, end_date)
+        except Exception as e:
+            return FetchResult(FetchStatus.ERROR, name, symbol, price_basis=basis,
+                               detail=f"{type(e).__name__}: {e}")
+        if df is None or df.empty:
+            return FetchResult(FetchStatus.EMPTY_200, name, symbol, price_basis=basis,
+                               detail="provider returned no rows and did not report why")
+        return FetchResult(FetchStatus.DATA, name, symbol, bars=df, price_basis=basis)
+
+    def fetch_symbol_result(self, symbol: str, start_date: str, end_date: str) -> FetchResult:
+        """Try providers in order; return the first with data, else why there is none.
+
+        The outcome is explicit (data / empty_200 / not_found / rate_limited /
+        error). A symbol is ``not_found`` only when every provider said so;
+        an empty answer, a throttle, an error or a timeout leaves it
+        unresolved and retryable. It is never treated as non-existent.
 
         Enforces ``config.ohlcv_symbol_timeout`` total seconds per symbol so
         a single hung provider (e.g. pandas_datareader, slow DNS) can't stall
@@ -64,17 +92,19 @@ class OHLCVIngestion:
         """
         timeout = getattr(self.config, "ohlcv_symbol_timeout", 90.0)
 
-        def _try_providers() -> pd.DataFrame:
+        def _try_providers() -> FetchResult:
+            attempts: list[FetchResult] = []
             for provider in self.providers:
-                try:
-                    df = provider.fetch_daily_bars(symbol, start_date, end_date)
-                    if df is not None and not df.empty:
-                        log.info("ohlcv %s: fetched %d bars via %s", symbol, len(df), provider.name)
-                        return df
-                except Exception as e:
-                    log.warning("ohlcv %s: provider %s failed — %s", symbol, provider.name, e)
-            log.error("ohlcv %s: all providers failed", symbol)
-            return pd.DataFrame()
+                res = self._provider_result(provider, symbol, start_date, end_date)
+                attempts.append(res)
+                if res.has_data:
+                    log.info("ohlcv %s: fetched %d bars via %s", symbol, len(res.bars), res.provider)
+                    break
+                log.warning("ohlcv %s: provider %s — %s (%s)", symbol, res.provider, res.status.value, res.detail)
+            final = combine_results(symbol, attempts)
+            if not final.has_data:
+                log.error("ohlcv %s: no bars from any provider — %s", symbol, final.status.value)
+            return final
 
         with ThreadPoolExecutor(max_workers=1) as ex:
             fut = ex.submit(_try_providers)
@@ -82,10 +112,19 @@ class OHLCVIngestion:
                 return fut.result(timeout=timeout)
             except FuturesTimeoutError:
                 log.error("ohlcv %s: symbol timeout (%.0fs) exceeded — skipping", symbol, timeout)
-                return pd.DataFrame()
+                return FetchResult(FetchStatus.ERROR, "timeout", symbol,
+                                   detail=f"symbol timeout ({timeout:.0f}s) exceeded")
             except Exception as e:
                 log.error("ohlcv %s: unexpected error — %s", symbol, e)
-                return pd.DataFrame()
+                return FetchResult(FetchStatus.ERROR, "ingestion", symbol, detail=f"{type(e).__name__}: {e}")
+
+    def fetch_symbol(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
+        """Bars for one symbol, or an empty frame.
+
+        An empty frame says nothing about whether the symbol exists; use
+        ``fetch_symbol_result`` for the reason.
+        """
+        return self.fetch_symbol_result(symbol, start_date, end_date).bars
 
     def fetch_batch(
         self,
@@ -93,17 +132,40 @@ class OHLCVIngestion:
         start_date: str,
         end_date: str,
     ) -> pd.DataFrame:
-        """Fetch all symbols, log failures, concatenate into single DataFrame."""
+        """Fetch all symbols, log failures, concatenate into single DataFrame.
+
+        The outcome of every requested symbol, including those with no bars,
+        is kept in ``self.last_fetch_outcomes``.
+        """
         frames: list[pd.DataFrame] = []
+        outcomes: Dict[str, FetchResult] = {}
         for sym in symbols:
-            df = self.fetch_symbol(sym, start_date, end_date)
-            if df.empty:
-                log.warning("ohlcv batch: no data for %s", sym)
+            res = self.fetch_symbol_result(sym, start_date, end_date)
+            outcomes[sym] = res
+            if not res.has_data:
+                log.warning("ohlcv batch: no data for %s (%s)", sym, res.status.value)
             else:
-                frames.append(df)
+                frames.append(res.bars)
+        self.last_fetch_outcomes = outcomes
         if not frames:
             return pd.DataFrame(columns=_OHLCV_COLS)
         return pd.concat(frames, ignore_index=True)
+
+    @staticmethod
+    def summarise_outcomes(outcomes: Dict[str, FetchResult]) -> dict:
+        """Report section: every requested symbol accounted for, by outcome."""
+        counts = {s.value: 0 for s in FetchStatus}
+        for res in outcomes.values():
+            counts[res.status.value] += 1
+        return {
+            "fetch_outcomes": {sym: res.summary() for sym, res in outcomes.items()},
+            "fetch_outcome_counts": counts,
+            # Empty-200, throttled and failed fetches: no information, retry later.
+            "unresolved_symbols": sorted(s for s, r in outcomes.items() if r.unresolved),
+            # Every provider explicitly reported the symbol unknown. Still only
+            # a statement about these vendors, not about the security.
+            "not_found_symbols": sorted(s for s, r in outcomes.items() if r.confirmed_absent_at_vendor),
+        }
 
     # ------------------------------------------------------------------
     # Quality checks
@@ -233,6 +295,7 @@ class OHLCVIngestion:
         report = self.run_quality_checks(df)
         report["fetched_symbols"] = int(df["symbol"].nunique()) if not df.empty else 0
         report["total_rows"] = len(df)
+        report.update(self.summarise_outcomes(self.last_fetch_outcomes))
 
         self.save_parquet(df)
 

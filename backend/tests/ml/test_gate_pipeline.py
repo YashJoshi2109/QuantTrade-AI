@@ -145,8 +145,32 @@ def test_record_is_not_ready_unless_every_rerun_passes():
     assert rec["verdict"] == "NOT_READY" and rec["robust"] is False and rec["deployed"] is False
     rob_ok = {**rob_bad, "min_gates": 8, "runs_passing": 9, "all_pass": True}
     rec = g.registry_record(m, rob_ok, None, [m], meta)
-    assert rec["verdict"] == "READY" and rec["robust"] is True
+    # The research scorecard holds on every re-run, but that no longer makes a model READY:
+    # READY needs a passing 11-gate promotion report (ml.governance), and this summary proves
+    # none of walk-forward, leakage, universe, DA, cost sensitivity or the naive benchmark.
+    assert rec["robust"] is True and rec["verdict"] == "NOT_READY"
+    pg = rec["promotion_gate"]
+    assert pg["framework"] == "ml.governance" and pg["gates_total"] == 11 and pg["verdict"] == "FAIL"
+    assert pg["gates"]["G04_directional_accuracy"] == "not_evaluated"
+    assert pg["gates"]["G03_survivorship_bias_control"] == "not_evaluated"
     assert rec["deployed"] is False   # passing research never deploys by itself
+
+
+def test_record_is_ready_only_with_a_passing_11_gate_report():
+    from ml.governance import evaluate
+    from governance_fakes import passing_inputs
+    m = _fake_summary({})
+    meta = {"generated_at": "2026-11-27T00:00:00", "source": "panel", "n_symbols": 1, "date_min": "a",
+            "date_max": "b", "ohlcv_sha256_16": "x", "n_variants_tested": 5}
+    rob_ok = {"n_runs": 9, "min_gates": 8, "max_gates": 9, "median_gates": 8, "runs_passing": 9, "all_pass": True}
+    rob_bad = {**rob_ok, "min_gates": 7, "runs_passing": 8, "all_pass": False}
+    passing = evaluate(passing_inputs())
+    assert passing["verdict"] == "PASS"
+    assert g.registry_record(m, rob_ok, None, [m], meta, passing)["verdict"] == "READY"
+    # a passing gate report does not rescue a run whose research re-runs fail
+    assert g.registry_record(m, rob_bad, None, [m], meta, passing)["verdict"] == "NOT_READY"
+    failing = evaluate({**passing_inputs(), "universe": {"point_in_time": True, "n_securities": 100, "n_delisted": 0}})
+    assert g.registry_record(m, rob_ok, None, [m], meta, failing)["verdict"] == "NOT_READY"
 
 
 def test_ic_gate_is_mandatory_for_robust():

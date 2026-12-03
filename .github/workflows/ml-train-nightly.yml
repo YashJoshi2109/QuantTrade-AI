@@ -10,6 +10,9 @@ on:
   # is the LightGBM gate pipeline (scripts/run_ml_gate.sh), run manually.
   # Run this by hand (Actions -> ML Train Nightly -> Run workflow) if needed;
   # restore the cron lines only once a model is promoted.
+  # MANUAL TRIGGER ONLY, on purpose: a run spends runner hours, writes to the S3
+  # artifacts bucket and calls the production API. Promotion is not decided here:
+  # the backend evaluates the 11-gate framework (backend/ml/governance).
   #   schedule:
   #     - cron: '0 3 * * 1-5'   # Weekdays 03:00 UTC — train tier_2 (~230 stocks)
   #     - cron: '0 3 * * 0'      # Sunday 03:00 UTC — full retrain via 5 parallel shard jobs
@@ -289,33 +292,48 @@ jobs:
           except Exception as e:
               print(f"finalize error (non-fatal): {e}")
 
-          # POST promote — trigger auto-promotion when thresholds met
-          # (GHA bypasses the SFN aggregator so we handle this inline)
+          # Ask the backend to register the model. This workflow decides nothing: the
+          # backend evaluates the 11-gate promotion framework (backend/ml/governance,
+          # thresholds in backend/configs/promotion_gates.yaml) on the evidence sent here
+          # and answers whether the version became production. A training summary proves
+          # only DA and IC, so today the answer is "staging".
           if status == "completed" and artifacts:
               das = [a["directional_accuracy"] for a in artifacts if a.get("directional_accuracy") is not None]
               ics = [a["information_coefficient"] for a in artifacts if a.get("information_coefficient") is not None]
               if das and ics:
                   avg_da = sum(das) / len(das)
                   avg_ic = sum(ics) / len(ics)
-                  da_thresh = float(os.environ.get("PROMOTE_DA_THRESHOLD", "0.51"))
-                  ic_thresh = float(os.environ.get("PROMOTE_IC_THRESHOLD", "-0.05"))
-                  promo_status = "production" if (avg_da >= da_thresh and avg_ic >= ic_thresh) else "staging"
+                  gate_inputs = {}
+                  try:
+                      sys.path.insert(0, ".")
+                      from ml.governance import adapters
+                      gate_inputs = adapters.from_train_summary(summary)
+                  except Exception as e:
+                      print(f"could not build gate evidence (non-fatal, nothing will be promoted): {e}")
                   from datetime import datetime, timezone
                   version = f"v{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}"
+                  promoted = False
                   try:
                       resp = requests.post(
                           f"{api}/api/v1/internal/ml/runs/{run_id}/promote",
                           json={"model_version": version, "avg_da": avg_da, "avg_ic": avg_ic,
-                                "promotion_status": promo_status},
+                                "promotion_status": "production", "gate_inputs": gate_inputs,
+                                "code_commit": os.environ.get("GITHUB_SHA") or None},
                           headers=headers, timeout=30,
                       )
-                      print(f"promote: HTTP {resp.status_code}  status={promo_status}  DA={avg_da:.3f}  IC={avg_ic:.3f}")
+                      decision = resp.json() if resp.status_code == 200 else {}
+                      promoted = decision.get("promoted") is True
+                      print(f"promote: HTTP {resp.status_code}  promoted={promoted}  DA={avg_da:.3f}  IC={avg_ic:.3f}  "
+                            f"reason={decision.get('reason')}")
+                      gate = decision.get("gate") or {}
+                      if gate:
+                          print(f"11-gate report: {gate.get('verdict')} ({gate.get('gates_passed')}/{gate.get('gates_total')} pass); "
+                                f"blocking: {', '.join(gate.get('blocking_gates') or []) or 'none'}")
                   except Exception as e:
-                      print(f"promote error (non-fatal): {e}")
+                      print(f"promote error (non-fatal, nothing promoted): {e}")
 
-                  # Write to Cloudflare KV so the CF Worker /predict endpoint gets the live model version
-                  # Batch path uses auto-promote Lambda for this; GHA path must do it inline.
-                  if promo_status == "production":
+                  # Cloudflare KV serving pointer: only after the backend confirmed the promotion.
+                  if promoted:
                       cf_account  = os.environ.get("CF_ACCOUNT_ID", "")
                       cf_ns       = os.environ.get("CF_KV_NAMESPACE_ID", "")
                       cf_token    = os.environ.get("CF_API_TOKEN", "")
@@ -346,7 +364,8 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
-          # Produce model_card.json — exits 1 if any horizon fails hard floor
+          # Produce model_card.json with the 11-gate promotion report for this run.
+          # Exits 1 unless all 11 gates pass (a training summary alone cannot pass them).
           # Non-zero exit marks the step failed but does NOT block artifact uploads
           python -m ml.model_evaluator \
             --summary ml/train_summary.json \
@@ -450,17 +469,16 @@ jobs:
           echo "Smoke test FAILED after $MAX_RETRIES attempts"
           exit 1
 
-      # Eval gate: warns if model quality below floor but does NOT fail CI.
-      # Promotion is already blocked by Lambda auto-promote thresholds.
+      # Promotion gate: warns when the 11-gate report does not pass; does NOT fail CI.
+      # Promotion itself is decided by the backend (ml.governance), never by this workflow.
       # CI passing = training pipeline ran correctly, not that model is production-ready.
       - name: Eval gate (informational)
         if: always()
         continue-on-error: true
         run: |
           if [ "$EVAL_FAILED" = "true" ]; then
-            echo "::warning::Model eval gate: one or more horizons below DA/IC/Sharpe floor."
-            echo "Model registered as STAGING only — Lambda will not promote to production."
-            echo "Review model_card artifact for per-horizon metrics."
+            echo "::warning::11-gate promotion report did not pass (see the model_card artifact: promotion_gate)."
+            echo "Model registered as STAGING only; the backend does not promote it."
             exit 1
           fi
-          echo "Eval gate OK — model meets production floors."
+          echo "11-gate promotion report passed."

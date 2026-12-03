@@ -527,13 +527,17 @@ def check_gate(
         4: backtest["sharpe"] > spy_sharpe,
         5: backtest["max_drawdown"] >= spy_dd,
         6: backtest["max_symbol_frequency"] <= 0.40,
-        7: True,   # max_symbol_return_contrib — not computed here
-        8: True,   # max_sector_contrib — not computed here
+        7: None,   # max_symbol_return_contrib: not computed here = not evaluated (never a pass)
+        8: None,   # max_sector_contrib: not computed here = not evaluated (never a pass)
         9: correction_ic > -0.05,
         10: (regime_positive / n_regimes) >= 0.60,
     }
     score = sum(1 for v in gates.values() if v)
-    production_candidate = score >= 8 and mean_ic > promo_min_ic
+    # Research diagnostic only. This experiment cannot make a model a production
+    # candidate: promotion is decided by ml.governance (11 gates), and two of the
+    # ten conditions are not even computed here.
+    research_candidate = score >= 8 and mean_ic > promo_min_ic
+    production_candidate = False
 
     return {
         "variant": variant_name,
@@ -542,6 +546,8 @@ def check_gate(
         "gate_score": score,
         "gates": {str(k): v for k, v in gates.items()},
         "production_candidate": production_candidate,
+        "research_candidate": research_candidate,
+        "gates_not_evaluated": [str(k) for k, v in gates.items() if v is None],
         "correction_ic": round(correction_ic, 4) if correction_ic != -999.0 else None,
         "beats_p7_correction_ic": correction_ic > P7_CORRECTION_IC_THRESHOLD,
     }
@@ -827,7 +833,7 @@ def _save_report(results: FreeDataExperimentResults, out_dir: Path) -> None:
         row_vals = []
         for vr in results.variant_results:
             val = vr.gate["gates"].get(gid, False)
-            row_vals.append("✓" if val else "✗")
+            row_vals.append("not evaluated" if val is None else ("✓" if val else "✗"))
         lines.append(f"| {gid} | {glabel} | " + " | ".join(row_vals) + " |")
     score_row = [f"**{vr.gate['gate_score']}/10**" for vr in results.variant_results]
     lines.append("| — | **Score** | " + " | ".join(score_row) + " |")

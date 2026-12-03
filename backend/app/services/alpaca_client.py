@@ -22,6 +22,7 @@ from typing import Optional, Dict, Any
 import pandas as pd
 
 from app.config import settings
+from app.services.alpaca_rest import ALPACA_DATA_URL, data_get_response, iter_pages
 
 logger = logging.getLogger(__name__)
 
@@ -71,27 +72,23 @@ def _get_trading_client():
         return None
 
 
-ALPACA_DATA_URL = "https://data.alpaca.markets"
-
-
 def _data_get(path: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """GET on Alpaca's market-data REST API (no SDK needed). None on failure."""
+    """GET on Alpaca's market-data REST API (no SDK needed). None on failure.
+
+    The request, auth headers and paging live in ``alpaca_rest`` (shared with
+    the offline data pipeline); this keeps the web contract: body or None."""
     if not settings.ALPACA_API_KEY or not settings.ALPACA_SECRET_KEY:
         return None
-    try:
-        import httpx
-
-        r = httpx.get(ALPACA_DATA_URL + path, params=params, timeout=8.0, headers={
-            "APCA-API-KEY-ID": settings.ALPACA_API_KEY,
-            "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
-        })
-        if r.status_code != 200:
-            logger.debug("Alpaca %s -> HTTP %s", path, r.status_code)
-            return None
-        return r.json()
-    except Exception as e:
-        logger.debug(f"Alpaca {path} failed: {e}")
+    res = data_get_response(path, params, api_key=settings.ALPACA_API_KEY,
+                            secret_key=settings.ALPACA_SECRET_KEY, timeout=8.0,
+                            base_url=ALPACA_DATA_URL)
+    if res.status is None or (res.status == 200 and res.body is None):
+        logger.debug("Alpaca %s failed: %s", path, res.error)
         return None
+    if res.status != 200:
+        logger.debug("Alpaca %s -> HTTP %s", path, res.status)
+        return None
+    return res.body
 
 
 def _latest_iex_trade(symbol: str) -> Optional[Dict[str, Any]]:
@@ -304,21 +301,19 @@ class AlpacaClient:
         end = min(end, now - timedelta(minutes=16))
         if end <= start:
             return pd.DataFrame()
-        rows, token = [], None
-        for _ in range(20):  # 20 pages x 10k bars is far beyond 10 years of dailies
-            params = {
-                "timeframe": "1Day", "feed": "sip", "adjustment": adjustment, "limit": 10000,
-                "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            if token:
-                params["page_token"] = token
-            body = _data_get(f"/v2/stocks/{symbol.upper()}/bars", params)
+        params = {
+            "timeframe": "1Day", "feed": "sip", "adjustment": adjustment, "limit": 10000,
+            "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        path = f"/v2/stocks/{symbol.upper()}/bars"
+        rows = []
+        # 20 pages x 10k bars is far beyond 10 years of dailies. A failed page
+        # (None) carries no token, which ends the paging.
+        for body in iter_pages(lambda p: _data_get(path, p), params, max_pages=20,
+                               token_of=lambda b: (b or {}).get("next_page_token")):
             if not body:
                 break
             rows.extend(body.get("bars") or [])
-            token = body.get("next_page_token")
-            if not token:
-                break
         if not rows:
             return pd.DataFrame()
         recs = []

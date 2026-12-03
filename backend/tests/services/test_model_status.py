@@ -15,6 +15,17 @@ def _clear_cache():
     ms.ml_model_status.cache_clear()
 
 
+_GATE_IDS = [
+    "G01_walk_forward_validation", "G02_leakage_prevention", "G03_survivorship_bias_control",
+    "G04_directional_accuracy", "G05_information_coefficient", "G06_ic_consistency",
+    "G07_cost_adjusted_performance", "G08_benchmark_comparison", "G09_concentration_limits",
+    "G10_regime_robustness", "G11_robustness_reruns",
+]
+# Summary of a passing report from the 11-gate framework (ml.governance.gates.summary).
+_PASSING_GATE = {"framework": "ml.governance", "verdict": "PASS", "gates_total": 11, "gates_passed": 11,
+                 "gates": {g: "pass" for g in _GATE_IDS}}
+
+
 def _write(tmp_path, monkeypatch, payload):
     p = tmp_path / "status.json"
     p.write_text(payload if isinstance(payload, str) else json.dumps(payload))
@@ -40,18 +51,45 @@ def test_missing_or_corrupt_status_defaults_to_not_ready(tmp_path, monkeypatch):
     assert ms.ml_model_promoted() is False
 
 
-def test_ready_requires_enough_gates(tmp_path, monkeypatch):
-    _write(tmp_path, monkeypatch, {"verdict": "READY", "gates_passed": 7, "gates_required": 8})
+def test_gate_ids_match_the_framework():
+    from ml.governance.config import GATE_INPUTS
+    assert list(GATE_INPUTS) == _GATE_IDS and ms.N_PROMOTION_GATES == len(_GATE_IDS)
+
+
+def test_ready_requires_a_passing_11_gate_report(tmp_path, monkeypatch):
+    # The old rule (verdict READY + 8 of 10) is not enough any more.
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "gates_passed": 8, "gates_required": 8})
     assert ms.ml_model_promoted() is False
     ms.ml_model_status.cache_clear()
-    _write(tmp_path, monkeypatch, {"verdict": "READY", "gates_passed": 8, "gates_required": 8})
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "gates_passed": 11, "gates_required": 11})
+    assert ms.ml_model_promoted() is False            # says 11/11 but carries no report
+    ms.ml_model_status.cache_clear()
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "promotion_gate": _PASSING_GATE})
     assert ms.ml_model_promoted() is True
+    ms.ml_model_status.cache_clear()
+    _write(tmp_path, monkeypatch, {"verdict": "NOT_READY", "promotion_gate": _PASSING_GATE})
+    assert ms.ml_model_promoted() is False
+
+
+@pytest.mark.parametrize("status", ["fail", "not_evaluated"])
+def test_one_gate_short_is_not_promoted(tmp_path, monkeypatch, status):
+    gates = {**_PASSING_GATE["gates"], "G03_survivorship_bias_control": status}
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "promotion_gate": {**_PASSING_GATE, "gates": gates}})
+    assert ms.ml_model_promoted() is False
+    ms.ml_model_status.cache_clear()
+    ten = {k: v for k, v in _PASSING_GATE["gates"].items() if k != "G11_robustness_reruns"}
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "promotion_gate": {**_PASSING_GATE, "gates": ten}})
+    assert ms.ml_model_promoted() is False
+    ms.ml_model_status.cache_clear()
+    _write(tmp_path, monkeypatch, {"verdict": "READY",
+                                   "promotion_gate": {**_PASSING_GATE, "framework": "something-else"}})
+    assert ms.ml_model_promoted() is False
 
 
 def test_summary_note_mentions_gate_count(tmp_path, monkeypatch):
     _write(tmp_path, monkeypatch, {"verdict": "NOT_READY", "gates_passed": 6})
     note = ms.ml_status_summary()["note"]
-    assert "6 of 10" in note and "not used" in note
+    assert "6 of 11" in note and "not used" in note
 
 
 @pytest.mark.parametrize("cov,status", [
@@ -127,7 +165,7 @@ def test_committed_benchmark_test_says_lstm_has_no_edge():
 
 
 def test_benchmark_loss_blocks_promotion_even_with_gates(tmp_path, monkeypatch):
-    ok = {"verdict": "READY", "gates_passed": 9, "gates_required": 8}
+    ok = {"verdict": "READY", "promotion_gate": _PASSING_GATE}
     _write(tmp_path, monkeypatch, {**ok, "benchmark_test": {"edge_any": False, "finding": "no edge"}})
     assert ms.ml_model_promoted() is False
     ms.ml_model_status.cache_clear()
@@ -141,7 +179,8 @@ def test_benchmark_loss_blocks_promotion_even_with_gates(tmp_path, monkeypatch):
 # ── serving decision: only a gate-robust, deployed model is a signal ─────────
 
 _RC = {"verdict": "READY", "robust": True, "deployed": True, "gates_passed": 9, "gates_total": 10,
-       "gates_required": 8, "robustness": {"min_gates": 8}, "model_family": "ranker", "variant": "v2"}
+       "gates_required": 8, "robustness": {"min_gates": 8}, "model_family": "ranker", "variant": "v2",
+       "promotion_gate": _PASSING_GATE}
 
 
 def test_committed_snapshot_serves_the_statistical_baseline():
@@ -158,6 +197,8 @@ def test_committed_snapshot_serves_the_statistical_baseline():
     {"robustness": {"min_gates": 7}},          # weakest re-run below 8/10
     {"verdict": "NOT_READY"},
     {"gates_passed": 7},
+    {"promotion_gate": None},                  # research scorecard only, no 11-gate report
+    {"promotion_gate": {**_PASSING_GATE, "verdict": "FAIL"}},
 ])
 def test_ranker_not_servable_unless_robust_and_deployed(tmp_path, monkeypatch, patch):
     _write(tmp_path, monkeypatch, {"verdict": "NOT_READY", "research_candidate": {**_RC, **patch}})

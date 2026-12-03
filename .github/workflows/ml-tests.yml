@@ -80,6 +80,21 @@ jobs:
           pip install -r requirements.txt
           pip install pytest
 
+      # The 11-gate promotion framework (backend/ml/governance). Fails when
+      # backend/configs/promotion_gates.yaml was changed without a matching record in
+      # promotion_gates.approvals.json, or when a production minimum (DA >= 0.54, IC >= 0.05) moved.
+      # Local files only: no cloud access.
+      - name: Verify promotion gate config (change control)
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python -m ml.governance verify-config
+
+      # The auto-promote Lambda must not carry thresholds of its own (it defers to the backend).
+      - name: Run auto-promote Lambda tests
+        working-directory: ./infra/lambdas
+        run: python -m pytest tests/test_auto_promote.py -q -p no:cacheprovider
+
       - name: Run backend ML tests
         working-directory: ./backend
         env:

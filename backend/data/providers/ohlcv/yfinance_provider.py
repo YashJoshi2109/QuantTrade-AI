@@ -9,6 +9,7 @@ from typing import Optional
 import pandas as pd
 
 from data.providers.base import OHLCVProvider
+from data.providers.outcome import FetchResult, FetchStatus
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +28,8 @@ class YFinanceProvider(OHLCVProvider):
     """
 
     name = "yfinance"
+    # yf.download(auto_adjust=True): split- and dividend-adjusted, not raw.
+    price_basis = "adjusted"
 
     def __init__(self, raw_dir: Optional[str] = None) -> None:
         self.raw_dir = Path(raw_dir) if raw_dir else None
@@ -41,25 +44,46 @@ class YFinanceProvider(OHLCVProvider):
         start_date: str,
         end_date: str,
     ) -> pd.DataFrame:
-        """Return normalised OHLCV DataFrame; serves from cache when available."""
+        """Return normalised OHLCV DataFrame; serves from cache when available.
+
+        An empty frame does not mean the symbol does not exist; call
+        ``fetch_daily_bars_result`` for the reason.
+        """
+        return self.fetch_daily_bars_result(symbol, start_date, end_date).bars
+
+    def fetch_daily_bars_result(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+    ) -> FetchResult:
+        """Fetch with an explicit outcome.
+
+        yfinance reports an unknown symbol, a delisted symbol, a throttled
+        client and several network faults the same way: an empty frame. So an
+        empty frame is EMPTY_200 (unresolved, retryable) and this provider
+        never returns NOT_FOUND.
+        """
         # Cache-read: skip network if cached parquet covers the requested range
         if self.raw_dir is not None:
             cached = self._load_cache(symbol, start_date, end_date)
             if cached is not None:
                 log.debug("yfinance %s: served from cache (%d rows)", symbol, len(cached))
-                return cached
+                return self._result(FetchStatus.DATA, symbol, bars=cached, detail="served from cache")
 
-        df = self._download_with_retry(symbol, start_date, end_date)
-        if df is None or df.empty:
-            log.warning("yfinance %s: no data returned", symbol)
-            return pd.DataFrame()
+        res = self._download(symbol, start_date, end_date)
+        if not res.has_data:
+            log.warning("yfinance %s: %s (%s)", symbol, res.status.value, res.detail)
+            return res
 
-        df = self._normalise(df, symbol)
+        df = self._normalise(res.bars, symbol)
+        if df.empty:
+            return self._result(FetchStatus.ERROR, symbol, detail="response had no date column")
 
         if self.raw_dir is not None:
             self._cache(df, symbol)
 
-        return df.reset_index(drop=True)
+        return self._result(FetchStatus.DATA, symbol, bars=df.reset_index(drop=True))
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -94,13 +118,32 @@ class YFinanceProvider(OHLCVProvider):
         start_date: str,
         end_date: str,
     ) -> Optional[pd.DataFrame]:
+        """Legacy shape: the frame, or None. It cannot say why; use ``_download``."""
+        res = self._download(symbol, start_date, end_date)
+        return res.bars if res.has_data else None
+
+    def _result(self, status: FetchStatus, symbol: str, **kw) -> FetchResult:
+        return FetchResult(status, self.name, symbol, price_basis=self.price_basis, **kw)
+
+    @staticmethod
+    def _is_rate_limit(exc: Exception) -> bool:
+        text = f"{type(exc).__name__} {exc}".lower()
+        return "ratelimit" in text or "too many requests" in text or "429" in text
+
+    def _download(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+    ) -> FetchResult:
         """Call yfinance.download with up to 3 attempts and exponential backoff."""
         try:
             import yfinance as yf  # type: ignore
         except ImportError:
             log.error("yfinance not installed; pip install yfinance")
-            return None
+            return self._result(FetchStatus.ERROR, symbol, detail="yfinance not installed")
 
+        last = self._result(FetchStatus.ERROR, symbol, detail="no attempt made")
         for attempt in range(3):
             try:
                 df = yf.download(
@@ -112,13 +155,17 @@ class YFinanceProvider(OHLCVProvider):
                 )
                 if df is not None and not df.empty:
                     log.debug("yfinance %s: downloaded on attempt %d", symbol, attempt + 1)
-                    return df
+                    return self._result(FetchStatus.DATA, symbol, bars=df)
                 log.warning("yfinance %s: empty response on attempt %d", symbol, attempt + 1)
+                last = self._result(FetchStatus.EMPTY_200, symbol,
+                                    detail="empty frame; yfinance does not say why")
             except Exception as e:
                 log.warning("yfinance %s attempt %d: %s", symbol, attempt + 1, e)
+                status = FetchStatus.RATE_LIMITED if self._is_rate_limit(e) else FetchStatus.ERROR
+                last = self._result(status, symbol, detail=f"{type(e).__name__}: {e}")
             # Exponential backoff: 2s, 4s, 8s — avoids hammering API on rate-limit
             time.sleep(2 ** (attempt + 1))
-        return None
+        return last
 
     @staticmethod
     def _normalise(df: pd.DataFrame, symbol: str) -> pd.DataFrame:

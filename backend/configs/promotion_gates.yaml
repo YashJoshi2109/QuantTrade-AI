@@ -1,0 +1,153 @@
+# Model promotion gates: the single source of truth.
+#
+# Every promotion decision in this repo is made by backend/ml/governance from
+# this file. A model is promotable only when all 11 gates below PASS. A gate
+# whose input is missing is NOT_EVALUATED, which is never a pass.
+#
+# Changing anything in this file (a threshold, a rule parameter, the gate list)
+# changes its content hash. The loader refuses to run until the new hash has an
+# record in promotion_gates.approvals.json, added in the same reviewed pull
+# request. A record is either "proposed" (gates can be evaluated, nothing can
+# be promoted) or "approved" (written by the reviewer who approves it):
+#
+#     cd backend && python -m ml.governance approve-config \
+#         --approved-by <reviewer> --reference <PR url> --summary "<what and why>"
+#
+# The two production minimums (G04 directional accuracy >= 0.54, G05
+# information coefficient >= 0.05) are additionally pinned in
+# ml/governance/config.py: an approval record alone cannot move them.
+#
+# See docs/ML_MODEL_GOVERNANCE.md.
+
+schema_version: 1
+framework: ml.governance
+framework_version: "1.0.0"
+pass_policy: all_gates_required
+
+gates:
+  - id: G01_walk_forward_validation
+    title: Walk-forward validation
+    rule: >-
+      Metrics come from out-of-sample walk-forward folds: at least min_folds
+      folds, every fold's training window ends before its test window starts,
+      and purge + embargo days >= the label horizon times
+      min_gap_horizon_multiple.
+    input: walk_forward
+    thresholds:
+      min_folds: 3
+      min_gap_horizon_multiple: 1.0
+
+  - id: G02_leakage_prevention
+    title: Leakage prevention (feature and label timing, no look-ahead)
+    rule: >-
+      The timing audit checked at least one feature and found zero features
+      available after the decision time and zero labels starting at or before
+      the decision time, and the placebo IC (predictions shuffled within each
+      date) is below max_abs_placebo_ic in absolute value.
+    input: leakage
+    thresholds:
+      max_feature_timing_violations: 0
+      max_label_timing_violations: 0
+      max_abs_placebo_ic: 0.02
+
+  - id: G03_survivorship_bias_control
+    title: Survivorship-bias control
+    rule: >-
+      The evaluated universe is point-in-time and provably contains delisted
+      securities (at least min_delisted_securities). A universe that cannot
+      prove this does not pass.
+    input: universe
+    thresholds:
+      require_point_in_time: true
+      min_delisted_securities: 1
+
+  - id: G04_directional_accuracy
+    title: Directional accuracy (production minimum)
+    rule: >-
+      Mean out-of-sample directional accuracy across the evaluated horizons
+      >= min_directional_accuracy.
+    input: metrics
+    thresholds:
+      min_directional_accuracy: 0.54
+
+  - id: G05_information_coefficient
+    title: Information coefficient (production minimum)
+    rule: >-
+      Mean out-of-sample information coefficient (Spearman rank correlation of
+      prediction and realised forward return) >= min_information_coefficient.
+    input: metrics
+    thresholds:
+      min_information_coefficient: 0.05
+
+  - id: G06_ic_consistency
+    title: IC consistency
+    rule: >-
+      Fraction of out-of-sample periods with a positive IC > min_ic_hit_rate.
+    input: metrics
+    thresholds:
+      min_ic_hit_rate: 0.55
+
+  - id: G07_cost_adjusted_performance
+    title: Cost-adjusted performance
+    rule: >-
+      Orders fill at required_execution (the close of the session after the
+      signal), never at the signal bar's own close. Net of the backtest cost
+      model at a base cost of at least min_base_cost_bps_per_side per side,
+      cumulative return > min_net_cumulative_return and Sharpe >
+      min_net_sharpe. The cost sensitivity scenarios (bps per side) must all
+      be reported.
+    input: cost
+    thresholds:
+      required_execution: next_close
+      min_base_cost_bps_per_side: 10
+      min_net_cumulative_return: 0.0
+      min_net_sharpe: 0.0
+      required_sensitivity_bps: [5, 25, 50]
+
+  - id: G08_benchmark_comparison
+    title: Benchmark comparisons
+    rule: >-
+      Net of costs the strategy beats the market benchmark on cumulative
+      return and Sharpe, its maximum drawdown is no deeper than the
+      benchmark's, and it shows a statistically supported edge over the naive
+      (random-walk) benchmark.
+    input: benchmark
+    thresholds:
+      require_beats_cumulative_return: true
+      require_beats_sharpe: true
+      require_drawdown_not_deeper: true
+      require_naive_benchmark_edge: true
+
+  - id: G09_concentration_limits
+    title: Concentration limits
+    rule: >-
+      No single symbol is held in more than max_symbol_frequency of
+      rebalances, no single symbol contributes more than
+      max_symbol_return_contribution of the return, and no single sector more
+      than max_sector_return_contribution.
+    input: concentration
+    thresholds:
+      max_symbol_frequency: 0.40
+      max_symbol_return_contribution: 0.20
+      max_sector_return_contribution: 0.35
+
+  - id: G10_regime_robustness
+    title: Regime robustness
+    rule: >-
+      IC in the correction regime > min_correction_ic and the fraction of
+      market regimes with a positive IC >= min_regime_positive_fraction.
+    input: regimes
+    thresholds:
+      min_correction_ic: -0.05
+      min_regime_positive_fraction: 0.60
+
+  - id: G11_robustness_reruns
+    title: Seed and fold robustness
+    rule: >-
+      At least min_runs seed / fold-offset re-runs were planned and all of
+      them ran; every re-run meets the G05 information-coefficient minimum and
+      has a net Sharpe > min_run_net_sharpe.
+    input: robustness
+    thresholds:
+      min_runs: 9
+      min_run_net_sharpe: 0.0

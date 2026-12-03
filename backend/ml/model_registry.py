@@ -1,8 +1,8 @@
 """
 Model Registry — version, promote, and manage production models.
 
-Tracks model versions with metadata, supports promotion stages:
-  staging → production → archived
+Tracks locally trained model versions with metadata (staging / archived).
+It does not decide what is production: that is ml.governance (11-gate framework).
 
 Storage: ml/registry/
   - registry.json (index of all models)
@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 REGISTRY_DIR = Path(__file__).parent / "registry"
 REGISTRY_DIR.mkdir(exist_ok=True)
 REGISTRY_FILE = REGISTRY_DIR / "registry.json"
+
+
+class PromotionNotAllowed(RuntimeError):
+    """Raised when something asks this file registry to change production."""
 
 
 @dataclass
@@ -123,29 +127,24 @@ class ModelRegistry:
         return mv
 
     def promote(self, name: str, version: int, stage: str = "production") -> Optional[ModelVersion]:
-        """Promote a model version to a stage (staging -> production -> archived)."""
+        """Move a version to ``staging`` or ``archived``.
+
+        This file registry cannot make a model production: promotion goes
+        through ``ml.governance.registry.promote``, which requires a passing
+        11-gate report (docs/ML_MODEL_GOVERNANCE.md)."""
+        if stage == "production":
+            raise PromotionNotAllowed(
+                "the file registry cannot promote to production; use ml.governance.registry.promote "
+                "(requires a passing 11-gate report)")
         if name not in self._registry["models"]:
             logger.error(f"Model {name} not found")
             return None
-
-        versions = self._registry["models"][name]
-
-        # If promoting to production, archive current production
-        if stage == "production":
-            for v in versions:
-                if v["stage"] == "production":
-                    v["stage"] = "archived"
-                    logger.info(f"Archived: {name} v{v['version']}")
-
-        # Promote target version
-        for v in versions:
+        for v in self._registry["models"][name]:
             if v["version"] == version:
                 v["stage"] = stage
-                v["promoted_at"] = datetime.now(timezone.utc).isoformat()
                 self._save_registry()
-                logger.info(f"Promoted: {name} v{version} -> {stage}")
+                logger.info(f"Stage changed: {name} v{version} -> {stage}")
                 return ModelVersion(**v)
-
         logger.error(f"Version {version} not found for {name}")
         return None
 
@@ -208,27 +207,9 @@ class ModelRegistry:
         )
 
     def rollback(self, name: str) -> Optional[ModelVersion]:
-        """Rollback to previous production version."""
-        if name not in self._registry["models"]:
-            return None
-        versions = self._registry["models"][name]
-        # Find current production and last archived
-        current_prod = None
-        last_archived = None
-        for v in reversed(versions):
-            if v["stage"] == "production" and current_prod is None:
-                current_prod = v
-            elif v["stage"] == "archived" and last_archived is None:
-                last_archived = v
-
-        if current_prod and last_archived:
-            current_prod["stage"] = "archived"
-            last_archived["stage"] = "production"
-            last_archived["promoted_at"] = datetime.now(timezone.utc).isoformat()
-            self._save_registry()
-            logger.info(f"Rolled back {name}: v{current_prod['version']} -> archived, v{last_archived['version']} -> production")
-            return ModelVersion(**last_archived)
-        return None
+        """Removed: rollback is ``ml.governance.registry.rollback`` (atomic, audited)."""
+        raise PromotionNotAllowed(
+            "the file registry cannot roll back production; use ml.governance.registry.rollback")
 
 
 # Module-level singleton

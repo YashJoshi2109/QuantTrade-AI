@@ -1,0 +1,40 @@
+# Research backtest methodology - versioned config.
+#
+# Loaded by ml.research_backtest.config.load_config(). Every result carries
+# this config, its version and its hash. Bump config_version on any change.
+#
+# PROVISIONAL: the cost levels and the headline failure-loss scenario are the
+# owner-approved provisional base case, not measured values.
+config_version: "research-backtest/1.0.0"
+status: provisional
+
+execution:
+  # Signal at the close of session t; fill at the CLOSE of the next trading
+  # session (t+1). This is the base methodology.
+  base_mode: next_close
+  # Reported side by side with the base mode, same signals.
+  comparison_modes:
+    - next_open
+
+costs:
+  provisional: true
+  # Charged on traded notional, per side (entry and exit).
+  base_bps_per_side: 10.0
+  sensitivity_bps_per_side: [5.0, 25.0, 50.0]
+
+terminal:
+  # Applied ONLY to confirmed failures whose terminal outcome is unavailable.
+  # Never a single assumed loss: at least two levels are required.
+  estimated_failure_loss_scenarios: [-0.30, -0.50, -0.75, -1.00]
+  # Scenario shown as the headline when estimated failures exist. The most
+  # conservative level; the other levels are always reported next to it.
+  headline_failure_loss: -1.00
+
+portfolio:
+  # Sell every tradable position at the final close and charge the exit side,
+  # so a run that ends invested does not under-report costs.
+  liquidate_at_end: true
+
+metrics:
+  periods_per_year: 252
+  risk_free_rate: 0.0
