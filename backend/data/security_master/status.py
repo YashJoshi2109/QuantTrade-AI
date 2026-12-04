@@ -244,6 +244,11 @@ class StatusStore:
             .all()
         )
 
+    def _reference_bar(self, security_id: str, price_source: str, as_of: date):
+        """The last raw bar on or before ``as_of`` (a snapshot-pinned store overrides this read)."""
+        bars = RawPriceStore(self.session).get_bars(security_id, price_source, end=as_of)
+        return bars[-1] if bars else None
+
     def history(self, security_id: str, as_of: date) -> List[StatusEvidence]:
         return [StatusEvidence(
             status=HistoryStatus(r.status), evidence_source=r.evidence_source, evidence_date=r.evidence_date,
@@ -257,9 +262,9 @@ class StatusStore:
                          price_source: Optional[str]) -> TerminalReturn:
         ref_close = ref_date = None
         if price_source:
-            bars = RawPriceStore(self.session).get_bars(security_id, price_source, end=as_of)
-            if bars:
-                ref_close, ref_date = bars[-1].close, bars[-1].bar_date
+            ref = self._reference_bar(security_id, price_source, as_of)
+            if ref is not None:
+                ref_close, ref_date = ref.close, ref.bar_date
         misses: List[str] = []
         for basis in TERMINAL_BASIS_PRIORITY[:-1]:
             cands = [r for r in rows if r.terminal_basis == basis.value]

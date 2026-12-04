@@ -14,6 +14,8 @@ by the interpreter and not by a stand-in:
                                 security on one total-return basis
 * ``point_in_time_signals``     signals built from prices adjusted only with the
                                 corporate actions known on each signal date
+* ``exchange_calendar``         the backtest's session-list calendar filled from the
+                                pipeline's one authoritative ``trading_calendar``
 
 Offline research code. ``ml.research_backtest`` is pure Python and imports
 nothing from here; the web app imports neither (tests enforce both).
@@ -39,6 +41,7 @@ from data.security_master.adapters import (BacktestEvidenceRow, BacktestHistoryA
 from data.security_master.identifiers import IdentifierMapping
 from data.security_master.raw_prices import RawPriceStore
 from data.security_master.returns import total_return_frame
+from data.security_master.trading_calendar import TradingCalendar as ExchangeCalendar
 from ml.research_backtest import terminal as bt
 from ml.research_backtest.data import Bar, PointInTimeView, Strategy, TradingCalendar
 
@@ -169,6 +172,19 @@ def point_in_time_signals(
     return out
 
 
+def exchange_calendar(start: date, end: date, *, calendar: Optional[ExchangeCalendar] = None) -> TradingCalendar:
+    """The research backtest's calendar for [start, end], taken from the pipeline's
+    authoritative trading calendar (``data.security_master.trading_calendar``).
+
+    The backtest calendar holds no rule of its own: it is an explicit session
+    list. This adapter is the one place that fills it from the exchange
+    calendar, so a backtest and the data pipeline cannot disagree about which
+    days are sessions. The backtest's behaviour is unchanged: it still receives
+    an ``ml.research_backtest.data.TradingCalendar`` and is bounded by its list
+    (``next_session`` past ``end`` is None)."""
+    return TradingCalendar((calendar or ExchangeCalendar()).sessions(start, end))
+
+
 def history_status_name_map() -> Dict[str, str]:
     """Security-master status value -> backtest status value, for every status.
     The two packages name one class differently (acquired_merged / acquired)."""
@@ -179,4 +195,4 @@ def history_status_name_map() -> Dict[str, str]:
 
 
 __all__ = ["BarBasisError", "TotalReturnBarSource", "backtest_history_adapter", "discovery_mappings",
-           "history_status_name_map", "point_in_time_signals"]
+           "exchange_calendar", "history_status_name_map", "point_in_time_signals"]
