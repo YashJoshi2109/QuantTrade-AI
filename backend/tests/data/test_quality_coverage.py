@@ -149,7 +149,7 @@ def test_halted_and_off_calendar_bars(pit_session, sid):
 # Events: typed, with evidence, closed or superseded without rewriting history
 # ---------------------------------------------------------------------------
 
-def test_every_event_type_can_be_opened_and_only_two_are_informational(pit_session, sid):
+def test_every_event_type_can_be_opened_and_three_are_informational(pit_session, sid):
     q = QualityStore(pit_session)
     blocking = {}
     for i, kind in enumerate(QualityEventType):
@@ -158,9 +158,11 @@ def test_every_event_type_can_be_opened_and_only_two_are_informational(pit_sessi
                                       evidence={"n": i})
         assert created and event.evidence == {"n": i}
         blocking[kind.value] = event.blocking
-    assert {k for k, v in blocking.items() if not v} == {"halted_no_volume", "restated_bar"}
+    assert {k for k, v in blocking.items() if not v} == {"halted_no_volume", "restated_bar",
+                                                         "unconfirmed_small_action"}
     assert set(blocking) == {"missing_session", "fetch_unresolved", "quarantined_rename", "fingerprint_mismatch",
-                             "unresolved_action_interval", "halted_no_volume", "restated_bar", "off_calendar_bar"}
+                             "unresolved_action_interval", "halted_no_volume", "restated_bar", "off_calendar_bar",
+                             "unconfirmed_small_action"}
     with pytest.raises(ValueError, match="needs a reason"):
         q.open_event(sid, SRC, QualityEventType.MISSING_SESSION, START, END, known_at=INGESTED, reason=" ")
     with pytest.raises(ValueError, match="not ordered"):

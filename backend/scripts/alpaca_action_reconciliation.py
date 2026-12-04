@@ -13,8 +13,9 @@ What it does
     security ID; nothing here resolves or creates a real one.
   * History has no announcement date at the vendor, so reported actions are
     mapped with known_at = the effective date (the documented upper bound).
-  * Prints one line per symbol and writes the full result (verified facts,
-    unresolved intervals with evidence) as JSON under data/raw/ (git-ignored:
+  * Prints one line per symbol (verified, reported-unconfirmable, unresolved)
+    and writes the full result (verified facts, reported-unconfirmable small
+    actions with their error bound, unresolved intervals with evidence) as JSON under data/raw/ (git-ignored:
     the evidence contains vendor prices and must not be committed).
 
 Credentials: ALPACA_API_KEY / ALPACA_SECRET_KEY as resolved by the app's own
@@ -109,8 +110,9 @@ def main(argv=None) -> int:
             persisted = reconciler.persist(result, known_on=today)
             s = result.summary()
             print(f"{sym}: {s['intervals_examined']} intervals, reported {len(reported)}, verified "
-                  f"{s['verified']}, unresolved {s['unresolved'] or 'none'}, exclusions opened "
-                  f"{len(persisted.events_opened)}")
+                  f"{s['verified']}, reported-unconfirmable {s['reported_unconfirmable']} (summed error bound "
+                  f"{s['unconfirmed_error_bound']:.2e}), unresolved {s['unresolved'] or 'none'}, blocking "
+                  f"exclusions opened {len(persisted.events_opened)}")
             out_rows.append({
                 "symbol": sym, "summary": s, "mapping_skipped": mapped.skipped,
                 "verified": [{"action_key": f.record.action_key, "type": f.record.action_type.value,
@@ -118,6 +120,12 @@ def main(argv=None) -> int:
                               "cash_amount": f.record.cash_amount, "step_date": f.step_date,
                               "observed_factor": f.observed_factor, "expected_factor": f.expected_factor,
                               "method": f.method} for f in result.verified],
+                "reported_unconfirmable": [
+                    {"action_key": f.record.action_key, "type": f.record.action_type.value,
+                     "effective_date": f.record.effective_date, "cash_amount": f.record.cash_amount,
+                     "step_date": f.step_date, "observed_factor": f.observed_factor, "tolerance": f.tolerance,
+                     "reported_effect": f.reported_effect, "return_error_bound": f.return_error_bound,
+                     "policy_version": f.policy_version} for f in result.unconfirmed],
                 "unresolved": [{"kind": u.kind.value, "start": u.start, "end": u.end, "reason": u.reason,
                                 "evidence": u.evidence} for u in result.unresolved],
                 "not_checked": [{"action_key": a.action_key, "why": why} for a, why in result.not_checked],

@@ -14,6 +14,8 @@ quality            coverage intervals and typed data-quality events (append-only
 action_reconcile   reported corporate actions against the actions the prices imply
 snapshot           immutable snapshot manifests (high-water marks + hashes) and pinned reads
 market_data        point-in-time service: predictive view (features) and realized return (labels)
+pit_policy         versioned thresholds (confirmable multiple, unconfirmed error bound limit)
+data_health        freshness / coverage / quality in the shape the monitoring job reads
 
 Tables: app/models/security_master.py, created by scripts/create_security_master_tables.py.
         app/models/pit_data.py, created by scripts/create_pit_data_tables.py.

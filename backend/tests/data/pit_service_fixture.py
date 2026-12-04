@@ -33,15 +33,25 @@ DIVIDEND_ROW = {"id": "fixture-dividend", "symbol": SYMBOL, "ex_date": DIVIDEND_
                 "rate": DIVIDEND_CASH, "currency": "USD"}
 
 
+SMALL_DIVIDEND = 0.0001                   # on a price near 50.60: a twentieth of the rounding tolerance
+
+
 def fake_world(*, report_split: bool = True, report_dividend: bool = True,
-               dividend_rate: float = DIVIDEND_CASH) -> FakeAlpaca:
+               dividend_rate: float = None, paid: float = DIVIDEND_CASH) -> FakeAlpaca:
+    """``paid`` is the dividend inside the vendor's adjusted prices; ``dividend_rate`` is what its
+    corporate-actions endpoint reports (default: the same)."""
     fake = FakeAlpaca([Company([(SYMBOL, None, None)], FIRST_DAY, date(2026, 12, 2), base=100.0,
-                               splits=[(SPLIT_EX, 2.0)], dividends=[(DIVIDEND_EX, DIVIDEND_CASH)])])
+                               splits=[(SPLIT_EX, 2.0)], dividends=[(DIVIDEND_EX, paid)])])
     if report_split:
         fake.actions["forward_splits"] = [dict(SPLIT_ROW)]
     if report_dividend:
-        fake.actions["cash_dividends"] = [dict(DIVIDEND_ROW, rate=dividend_rate)]
+        fake.actions["cash_dividends"] = [dict(DIVIDEND_ROW, rate=paid if dividend_rate is None else dividend_rate)]
     return fake
+
+
+def small_dividend_world() -> FakeAlpaca:
+    """The NVDA shape: a split, and a dividend far too small for the published prices to confirm."""
+    return fake_world(paid=SMALL_DIVIDEND)
 
 
 @dataclass

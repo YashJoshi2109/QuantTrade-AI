@@ -218,6 +218,14 @@ class SnapshotStore:
             raise SnapshotIntegrityError(f"snapshot {manifest.snapshot_id[:12]}: " + "; ".join(problems))
 
 
+@dataclass(frozen=True)
+class PinnedAction:
+    record: CorporateActionRecord
+    status: Optional[str]                    # verified | reported_unconfirmable | revoked | None
+    return_error_bound: Optional[float]      # set for reported_unconfirmable when recorded
+    policy_version: Optional[str]
+
+
 class _PinnedStatusStore(StatusStore):
     def __init__(self, session: Session, pinned: "PinnedData") -> None:
         super().__init__(session)
@@ -304,20 +312,39 @@ class PinnedData:
                           ) -> List[Tuple[CorporateActionRecord, bool]]:
         """(action, verified) for every action effective in (after, through], as
         finally known by the snapshot's knowledge date, whenever it became known.
-        ``verified`` is True when the pinned attestation of that exact version is 'verified'."""
+        ``verified`` is True when the pinned attestation of that exact version is 'verified'
+        (and only then: 'reported_unconfirmable' is not verified)."""
+        return [(a.record, a.status == "verified")
+                for a in self.effective_actions_with_status(security_id, after, through)]
+
+    def effective_actions_with_status(self, security_id: str, after: date, through: date
+                                      ) -> List["PinnedAction"]:
+        """Like ``effective_actions`` with the pinned verification status of each
+        action's exact version (``verified``, ``reported_unconfirmable``,
+        ``revoked`` or None) and, for an unconfirmable one, the recorded bound on
+        the return error it can introduce."""
         self._member(security_id)
         hw = self.high_water[ActionVerification.__tablename__]
-        status: Dict[Tuple[str, int], str] = {}
+        latest: Dict[Tuple[str, int], ActionVerification] = {}
         for v in (self.session.query(ActionVerification)
                   .filter(ActionVerification.id <= hw, ActionVerification.security_id == security_id,
                           ActionVerification.verified_on <= self.knowledge_date)
                   .order_by(ActionVerification.id).all()):
-            status[(v.action_key, v.action_version)] = v.status
+            latest[(v.action_key, v.action_version)] = v
         out = []
         for r in self._latest_actions(security_id, self.knowledge_date):
-            if after < r.effective_date <= through:
-                out.append((_to_record(r), status.get((r.action_key, r.version)) == "verified"))
-        return sorted(out, key=lambda x: (x[0].effective_date, x[0].action_key))
+            if not (after < r.effective_date <= through):
+                continue
+            v = latest.get((r.action_key, r.version))
+            bound, policy = None, None
+            if v is not None and v.status == "reported_unconfirmable":
+                try:
+                    evidence = json.loads(v.evidence)
+                    bound, policy = float(evidence["return_error_bound"]), evidence.get("policy_version")
+                except (KeyError, TypeError, ValueError):
+                    bound = None                 # no usable bound: the consumer must refuse
+            out.append(PinnedAction(_to_record(r), v.status if v is not None else None, bound, policy))
+        return sorted(out, key=lambda a: (a.record.effective_date, a.record.action_key))
 
     def status_as_of(self, security_id: str, as_of: Optional[date] = None) -> SecurityHistoryStatus:
         self._member(security_id)
@@ -349,5 +376,5 @@ class PinnedData:
         return sorted(out, key=lambda m: (m["id_type"], m["value"], m["valid_from"] or date.min))
 
 
-__all__ = ["MANIFEST_SCHEMA", "PinnedData", "SnapshotIntegrityError", "SnapshotManifest", "SnapshotStore",
+__all__ = ["MANIFEST_SCHEMA", "PinnedAction", "PinnedData", "SnapshotIntegrityError", "SnapshotManifest", "SnapshotStore",
            "StoreMark", "UniverseDefinition"]

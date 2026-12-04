@@ -5,6 +5,7 @@ persisted exclusion with evidence. The adjusted series is evidence and never a s
 from __future__ import annotations
 
 import ast
+import json
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 
 import pit_service_fixture as fx
 from alpaca_fake import FakeAlpaca, make_http, now_fn
-from app.models.pit_data import ActionVerification
+from app.models.pit_data import ActionVerification, DataQualityEvent
 from app.models.security_master import CorporateAction, RawPriceBar
 from data.providers.ohlcv import alpaca_adjusted_evidence as evidence_module
 from data.providers.ohlcv.alpaca import AlpacaRawProvider, NonRawRequestError
@@ -21,6 +22,7 @@ from data.providers.ohlcv.alpaca_adjusted_evidence import AdjustedCloseEvidence,
 from data.security_master.action_reconcile import (ActionReconciler, UnresolvedKind, compare_actions,
                                                    rounding_unit, step_tolerance)
 from data.security_master.corporate_actions import ActionType, CorporateActionRecord, CorporateActionStore
+from data.security_master.pit_policy import DEFAULT_POLICY, PitPolicy
 from data.security_master.quality import CoverageKind, CoverageStatus, QualityEventType, QualityStore
 from data.security_master.raw_prices import AdjustedPriceError, RawPriceStore
 from data.security_master.trading_calendar import TradingCalendar
@@ -146,11 +148,122 @@ def test_the_right_action_on_the_wrong_date_is_a_date_mismatch_over_both_dates()
     assert kinds(far) == [UnresolvedKind.IMPLIED_NOT_REPORTED, UnresolvedKind.REPORTED_NOT_IMPLIED]
 
 
-def test_a_dividend_too_small_for_the_prices_to_confirm_is_never_verified():
+def test_a_dividend_too_small_to_confirm_and_contradicted_by_nothing_is_unconfirmable_not_blocking():
     raw, adj = series(cash=0.0004, price=2.0, decimals=2)           # 0.02 % of a 2.00 stock, prices in cents
     result = compare(raw, adj, [dividend(0.0004)])
-    assert result.verified == [] and kinds(result) == [UnresolvedKind.BELOW_RESOLUTION]
+    assert result.verified == [] and result.unresolved == []        # never verified, and not an exclusion
+    (fact,) = result.unconfirmed
     assert result.rounding_units == {"adjusted": 0.01, "raw": 0.01}
+    assert (fact.record.action_key, fact.interval_start, fact.step_date) == ("div-1", PREV, EX)
+    assert fact.tolerance == pytest.approx(0.01 * 4 / 2.0)
+    assert fact.return_error_bound == pytest.approx(2.0 * fact.tolerance)       # the confirmable threshold
+    assert fact.reported_effect == pytest.approx(0.0004 / 2.0) and fact.reported_effect <= fact.return_error_bound
+    assert fact.policy_version == DEFAULT_POLICY.version == result.policy_version
+    assert result.summary()["reported_unconfirmable"] == 1
+    assert result.summary()["unconfirmed_error_bound"] == pytest.approx(fact.return_error_bound)
+
+
+def test_the_confirmable_threshold_is_the_policy_value_and_sits_at_twice_the_tolerance():
+    raw, adj = series()                                             # no step at all
+    tol = step_tolerance(80.0, 80.0, 80.0, 80.0, 1e-4, 1e-4)
+    just_under, just_over = 80.0 * 2.0 * tol * 0.99, 80.0 * 2.0 * tol * 1.01
+    assert [f.record.cash_amount for f in compare(raw, adj, [dividend(just_under)]).unconfirmed] == [just_under]
+    over = compare(raw, adj, [dividend(just_over)])                 # confirmable, and the prices show nothing
+    assert over.unconfirmed == [] and kinds(over) == [UnresolvedKind.REPORTED_NOT_IMPLIED]
+    # A stricter policy moves the line, and its version travels with the result.
+    strict = PitPolicy(version="test-policy", confirmable_tolerance_multiple=1.0)
+    moved = compare_actions(SID, SRC, D0, D1, raw, evidence(adj), [dividend(just_under)], policy=strict)
+    assert moved.unconfirmed == [] and kinds(moved) == [UnresolvedKind.REPORTED_NOT_IMPLIED]
+    assert moved.policy_version == "test-policy"
+    with pytest.raises(ValueError):
+        PitPolicy(confirmable_tolerance_multiple=0.5)
+    assert (DEFAULT_POLICY.confirmable_tolerance_multiple, DEFAULT_POLICY.cash_relative_tolerance,
+            DEFAULT_POLICY.max_unconfirmed_error_bound_per_period) == (2.0, 0.02, 0.002)
+
+
+def test_a_small_dividend_stays_blocking_when_the_prices_contradict_it():
+    # The prices step by a 0.40 dividend; the vendor reports 0.0004. Small, but contradicted.
+    raw, adj = series(cash=0.40)
+    result = compare(raw, adj, [dividend(0.0004)])
+    assert result.unconfirmed == [] and result.verified == [] and kinds(result) == [UnresolvedKind.AMOUNT_MISMATCH]
+    assert result.unresolved[0].evidence["implied"]["implied_cash_per_share"] == pytest.approx(0.40, abs=0.005)
+    # Two sources that report different small amounts: nothing can decide between them.
+    flat, flat_adj = series()
+    a, b = dividend(0.0004, key="a", source="vendor-a"), dividend(0.0002, key="b", source="vendor-b")
+    conflict = compare(flat, flat_adj, [a, b])
+    assert conflict.unconfirmed == [] and kinds(conflict) == [UnresolvedKind.SOURCE_CONFLICT]
+    # Two that agree: one fact, the other named.
+    agree = compare(flat, flat_adj, [a, replace(b, cash_amount=0.0004)])
+    assert [(f.record.action_key, f.corroborated_by) for f in agree.unconfirmed] == [("a", ("vendor-b",))]
+    # A small dividend next to another source's large one is judged as a whole: reported, not implied.
+    mixed = compare(flat, flat_adj, [a, replace(b, cash_amount=0.40)])
+    assert mixed.unconfirmed == [] and kinds(mixed) == [UnresolvedKind.REPORTED_NOT_IMPLIED]
+    # A split is never "small": a reported split with no step is unresolved.
+    assert kinds(compare(flat, flat_adj, [split(1.00001)])) == [UnresolvedKind.REPORTED_NOT_IMPLIED]
+
+
+def test_the_nvda_shaped_case_writes_the_small_dividend_as_unconfirmable_with_its_bound(pit_session):
+    """Split verified; a dividend far below the rounding of the prices is in the ledger,
+    marked reported-unconfirmable, with an informational event and no blocking exclusion."""
+    world = fx.build_world(pit_session, fake=fx.small_dividend_world())
+    sid, result = world.security_id, world.result
+    assert [f.record.action_type for f in result.verified] == [ActionType.SPLIT] and result.unresolved == []
+    (fact,) = result.unconfirmed
+    assert (fact.record.cash_amount, fact.step_date) == (fx.SMALL_DIVIDEND, fx.DIVIDEND_EX)
+    assert 0 < fact.reported_effect < fact.tolerance < fact.return_error_bound < 1e-4
+
+    rows = {r.action_key: r for r in pit_session.query(CorporateAction).all()}
+    assert set(rows) == {"alpaca:fixture-split", "alpaca:fixture-dividend"}
+    statuses = {a.action_key: a for a in pit_session.query(ActionVerification).all()}
+    assert {k: a.status for k, a in statuses.items()} == {
+        "alpaca:fixture-split": "verified", "alpaca:fixture-dividend": "reported_unconfirmable"}
+    evidence_json = json.loads(statuses["alpaca:fixture-dividend"].evidence)
+    assert evidence_json["return_error_bound"] == pytest.approx(fact.return_error_bound)
+    assert evidence_json["policy_version"] == DEFAULT_POLICY.version
+    assert (world.persisted.attestations, world.persisted.unconfirmed, world.persisted.events_opened) == (1, 1, [])
+
+    q = QualityStore(pit_session)
+    (event,) = q.events(sid)
+    assert (event.event_type, event.blocking, event.start, event.end) == (
+        QualityEventType.UNCONFIRMED_SMALL_ACTION, False, fx.DIVIDEND_EX, fx.DIVIDEND_EX)
+    assert event.evidence["return_error_bound"] == pytest.approx(fact.return_error_bound)
+    answer = q.query(sid, fx.SOURCE, fx.FIRST_DAY, fx.LAST_DAY, as_of=fx.KNOWN_ON,
+                     kinds=(CoverageKind.RAW_BARS, CoverageKind.ACTION_RECONCILIATION))
+    assert answer.covered and [e.id for e in answer.informational_events] == [event.id]
+
+    # Idempotent, and a later run that can no longer stand behind it revokes the status.
+    rec = ActionReconciler(pit_session)
+    again = rec.persist(rec.reconcile(sid, fx.SOURCE, fx.FIRST_DAY, fx.LAST_DAY, reported=world.reported,
+                                      adjusted=world.adjusted), known_on=fx.KNOWN_ON)
+    assert (again.unconfirmed, again.attestations, again.informational_events_opened) == (0, 0, [])
+    holed = replace(world.adjusted, closes={d: c for d, c in world.adjusted.closes.items() if d != fx.DIVIDEND_EX})
+    later = rec.persist(rec.reconcile(sid, fx.SOURCE, fx.FIRST_DAY, fx.LAST_DAY, reported=world.reported,
+                                      adjusted=holed), known_on=date(2024, 7, 20))
+    assert later.revoked == 1 and len(later.events_opened) == 1 and later.events_closed == [event.id]
+
+
+def test_an_earlier_blocking_event_for_a_small_dividend_is_closed_by_a_run_under_the_new_rule(pit_session):
+    world = fx.build_world(pit_session, fake=fx.small_dividend_world(), reconcile=False)
+    sid = world.security_id
+    q = QualityStore(pit_session)
+    opened_on = date(2024, 6, 20)
+    old, _ = q.open_event(sid, fx.SOURCE, QualityEventType.UNRESOLVED_ACTION_INTERVAL, fx.DIVIDEND_EX,
+                          fx.DIVIDEND_EX, known_at=opened_on, reason="below_resolution: recorded under the first rule",
+                          evidence={"items": [{"kind": "below_resolution"}]})
+    rec = ActionReconciler(pit_session)
+    persisted = rec.persist(rec.reconcile(sid, fx.SOURCE, fx.FIRST_DAY, fx.LAST_DAY, reported=world.reported,
+                                          adjusted=world.adjusted), known_on=fx.KNOWN_ON)
+    assert persisted.events_closed == [old.id] and persisted.events_opened == []
+    both = (CoverageKind.RAW_BARS, CoverageKind.ACTION_RECONCILIATION)
+    assert q.query(sid, fx.SOURCE, fx.FIRST_DAY, fx.LAST_DAY, as_of=fx.KNOWN_ON, kinds=both).covered
+    # History is not rewritten: the event row is unchanged and reads as open before the run.
+    (row,) = [e for e in q.events(sid) if e.id == old.id]
+    assert (row.known_at, row.reason, row.resolved_on) == (
+        opened_on, "below_resolution: recorded under the first rule", fx.KNOWN_ON)
+    before = q.events(sid, as_of=date(2024, 6, 30), open_only=True)
+    assert [e.id for e in before] == [old.id] and before[0].blocking
+    assert pit_session.query(DataQualityEvent).filter_by(id=old.id).one().reason.startswith("below_resolution")
+    assert UnresolvedKind.BELOW_RESOLUTION.value == "below_resolution"       # the old name still reads
 
 
 def test_two_sources_that_agree_give_one_fact_and_two_that_disagree_give_none():

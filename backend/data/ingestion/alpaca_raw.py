@@ -24,6 +24,12 @@ Rules it keeps:
   not on the day of the run, unless the caller says otherwise.
 * Each stored bar carries ``source = alpaca:<feed>:raw`` and the fetch time as
   ``recorded_at``, so feed, adjustment and retrieval time are part of the row.
+* When the point-in-time tables exist (``scripts/create_pit_data_tables.py``),
+  every outcome is recorded by the ingest itself through
+  ``QualityStore.record_ingest_outcome``: a stored range becomes coverage
+  intervals derived from the bars now in the store, anything else a blocking
+  quality event over the requested range. Without those tables the ingest
+  behaves exactly as before and records nothing of the kind.
 * If the security already has a fingerprint for this source and the fetched
   range covers its window, the bars are checked against it first. A mismatch
   raises the review flag (in the fingerprint store) and nothing is appended.
@@ -32,9 +38,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence
+from zoneinfo import ZoneInfo
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
 from app.models.security_master import SecurityReviewFlag
@@ -82,6 +90,7 @@ class SymbolIngestOutcome:
     fingerprint: str = ""
     from_cache: bool = False
     retryable: bool = False
+    coverage_recorded: bool = False       # the outcome was written to the coverage / quality tables
 
 
 @dataclass
@@ -121,6 +130,34 @@ class AlpacaRawIngestion:
         self.registry = SecurityRegistry(session)
         self.store = RawPriceStore(session)
         self.fingerprints = FingerprintStore(session)
+        self._quality = None              # resolved on first use; False when the pit tables do not exist
+
+    def _quality_store(self):
+        """The coverage / quality store, or None when its tables were never created."""
+        if self._quality is None:
+            from app.models.pit_data import PIT_DATA_TABLES
+
+            have = set(sa_inspect(self.session.connection()).get_table_names())
+            if all(m.__tablename__ in have for m in PIT_DATA_TABLES):
+                from data.security_master.quality import QualityStore
+
+                self._quality = QualityStore(self.session)
+            else:
+                self._quality = False
+        return self._quality or None
+
+    def _record_quality(self, outcome: SymbolIngestOutcome, start: date, end: date) -> None:
+        quality = self._quality_store()
+        if quality is None or not outcome.security_id:
+            return
+        now = getattr(self.provider, "_now", lambda: datetime.now(timezone.utc))()
+        observed_on = now.astimezone(ZoneInfo("America/New_York")).date()
+        # The provider only returns completed sessions: today's is never requested.
+        end = min(end, observed_on - timedelta(days=1))
+        if end < start:
+            return
+        quality.record_ingest_outcome(outcome, start, end, observed_on=observed_on)
+        outcome.coverage_recorded = True
 
     def run(self, targets: Sequence[RawIngestTarget], start_date: str, end_date: str) -> RawIngestReport:
         start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
@@ -138,6 +175,7 @@ class AlpacaRawIngestion:
         report = RawIngestReport(start_date, end_date, self.provider.source_id)
         for target in targets:
             outcome = self._one(target, start, end)
+            self._record_quality(outcome, start, end)
             log.info("alpaca raw ingest %s: %s %s", outcome.symbol, outcome.state, outcome.detail)
             report.outcomes.append(outcome)
         return report

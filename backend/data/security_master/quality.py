@@ -34,8 +34,11 @@ end] fully covered and free of open blocking events as of D? The answer is a
 Blocking by default: missing_session, fetch_unresolved, quarantined_rename,
 fingerprint_mismatch, unresolved_action_interval, off_calendar_bar.
 Informational by default: halted_no_volume (the bar is a valid mark; whether
-it can fill an order is the backtest's rule, ``Bar.tradable``) and
-restated_bar (both versions are stored; a snapshot pins which one is read).
+it can fill an order is the backtest's rule, ``Bar.tradable``), restated_bar
+(both versions are stored; a snapshot pins which one is read) and
+unconfirmed_small_action (a reported corporate action too small for the prices
+to confirm and contradicted by nothing; the realized-return view applies it
+and reports the error bound, see ``action_reconcile`` and ``pit_policy``).
 """
 from __future__ import annotations
 
@@ -64,9 +67,11 @@ class QualityEventType(str, Enum):
     HALTED_NO_VOLUME = "halted_no_volume"
     RESTATED_BAR = "restated_bar"
     OFF_CALENDAR_BAR = "off_calendar_bar"
+    UNCONFIRMED_SMALL_ACTION = "unconfirmed_small_action"
 
 
-INFORMATIONAL_TYPES = frozenset({QualityEventType.HALTED_NO_VOLUME, QualityEventType.RESTATED_BAR})
+INFORMATIONAL_TYPES = frozenset({QualityEventType.HALTED_NO_VOLUME, QualityEventType.RESTATED_BAR,
+                                 QualityEventType.UNCONFIRMED_SMALL_ACTION})
 
 
 class CoverageKind(str, Enum):

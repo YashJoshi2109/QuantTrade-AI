@@ -36,7 +36,9 @@ cannot be seen. Consequences, all on the safe side:
 
 * ``|g - 1| <= tol``  no step
 * a reported cash dividend with ``D/raw_close(p) <= 2 * tol`` is below what the
-  prices can confirm: it is unresolved (``below_resolution``), never verified
+  prices can confirm. It is never verified. When nothing contradicts it, it is
+  **reported and not price-confirmable** (see below); the factor 2 is
+  ``PitPolicy.confirmable_tolerance_multiple``
 * a reported split or stock dividend must match within ``tol`` alone (ratios
   are exact); a group with cash gets ``tol + 2% of the dividend's own effect``
   to absorb a vendor's rounding of the amount. A dividend misreported by more
@@ -51,10 +53,31 @@ Outcomes per interval (p, t]
 * ``amount_mismatch``        a step and reported actions that do not reproduce it
 * ``date_mismatch``          a step that a reported action within three sessions reproduces
 * ``source_conflict``        two sources report the interval and only one reproduces the step
-* ``below_resolution``       a reported dividend too small for the prices to confirm
+* **reported_unconfirmable**  every source reporting the interval reports only a cash dividend
+                             below the confirmable threshold, the sources agree on the amount,
+                             and the prices do not contradict it (no step, or a step the report
+                             reproduces). Not a blocking outcome: see "Small dividends"
 * ``spin_off_value_unknown`` a reported spin-off: the value received is not in the record
 * ``evidence_incomplete``    a bar is missing from one of the two series, or a price is not positive
 * ``evidence_unavailable``   the adjusted series could not be fetched or has fewer than two common bars
+
+Small dividends
+---------------
+Measured 2026-12-04 (sip, 2024): NVDA's dividends are 0.01 on a price near
+120.00, well under the rounding of the prices, so no price series can confirm
+them. Excluding every such ex-date for ever would remove the security from
+every label window although nothing is wrong. So a small dividend that nothing
+contradicts is written to the ledger with the verification status
+``reported_unconfirmable`` (never ``verified``), together with the bound on the
+return error it can introduce: ``confirmable_tolerance_multiple * tol`` of its
+interval (both the reported and the true effect lie below that). It opens an
+informational ``unconfirmed_small_action`` quality event, not a blocking one.
+It stays blocking when the prices do contradict it: a step in the interval
+that the report does not reproduce is an ``amount_mismatch``, sources that
+report different small amounts are a ``source_conflict``, and a small dividend
+next to another source's larger action is judged like any other interval.
+``UnresolvedKind.BELOW_RESOLUTION`` is kept for events recorded before this
+rule and is no longer produced.
 
 When two sources agree, the first source's records (the order of ``reported``)
 are the fact; the others are named as corroboration, so one dividend is never
@@ -67,6 +90,10 @@ What ``persist`` writes
   ``known_at`` the caller gave it) plus an ``ActionVerification`` attestation
   for exactly that version. Nothing else is written to the action store:
   an implied-but-unreported step does not become an invented action.
+* each reported-unconfirmable record -> ``CorporateActionStore`` plus an
+  attestation with status ``reported_unconfirmable`` whose evidence holds
+  ``return_error_bound`` and the policy version, and an informational
+  ``unconfirmed_small_action`` event over its interval
 * the compared range -> an ``action_reconciliation`` coverage interval
 * each unresolved interval -> a blocking ``unresolved_action_interval`` quality
   event over (p, t] (stored as [p + 1 day, t]) with the evidence. A later run
@@ -100,13 +127,17 @@ from sqlalchemy.orm import Session
 from app.models.pit_data import ActionVerification
 from data.providers.ohlcv.alpaca_adjusted_evidence import AdjustedCloseEvidence
 from data.security_master.corporate_actions import ActionType, CorporateActionRecord, CorporateActionStore
+from data.security_master.pit_policy import DEFAULT_POLICY, PitPolicy
 from data.security_master.quality import CoverageKind, QualityEventType, QualityStore
 from data.security_master.raw_prices import RawPriceStore
 from data.security_master.trading_calendar import TradingCalendar
 
 VERIFICATION_METHOD = "price-implied-factor"
 PRICE_AFFECTING = (ActionType.SPLIT, ActionType.STOCK_DIVIDEND, ActionType.CASH_DIVIDEND, ActionType.SPIN_OFF)
-CASH_RELATIVE_TOLERANCE = 0.02      # of the dividend's own effect on the factor
+CASH_RELATIVE_TOLERANCE = DEFAULT_POLICY.cash_relative_tolerance     # of the dividend's own effect on the factor
+STATUS_VERIFIED = "verified"
+STATUS_UNCONFIRMABLE = "reported_unconfirmable"
+STATUS_REVOKED = "revoked"
 DATE_WINDOW_INTERVALS = 3           # a reported date this many bars from the step is a date mismatch
 SPLIT_LIKE_MIN_STEP = 0.04          # an unreported step smaller than 4% is labelled dividend-like
 MIN_ROUNDING_UNIT = 1e-6
@@ -137,6 +168,21 @@ class VerifiedFact:
 
 
 @dataclass(frozen=True)
+class UnconfirmedFact:
+    """A reported action too small for the prices to confirm, contradicted by nothing."""
+    record: CorporateActionRecord
+    interval_start: date                 # p
+    step_date: date                      # t
+    observed_factor: float
+    tolerance: float
+    reported_effect: float               # what the report implies for the factor, D / raw_close(p)
+    return_error_bound: float            # the most the return of (p, t] can be wrong by applying it
+    corroborated_by: Tuple[str, ...]
+    policy_version: str
+    evidence: Dict[str, Any]
+
+
+@dataclass(frozen=True)
 class UnresolvedItem:
     kind: UnresolvedKind
     start: date                          # first calendar day of the excluded interval (p + 1 day)
@@ -157,6 +203,8 @@ class ReconciliationResult:
     not_checked: List[Tuple[CorporateActionRecord, str]] = field(default_factory=list)
     intervals_examined: int = 0
     rounding_units: Dict[str, float] = field(default_factory=dict)
+    unconfirmed: List[UnconfirmedFact] = field(default_factory=list)
+    policy_version: str = DEFAULT_POLICY.version
 
     def summary(self) -> Dict[str, Any]:
         kinds: Dict[str, int] = {}
@@ -166,8 +214,10 @@ class ReconciliationResult:
                 "requested": [d.isoformat() for d in self.requested],
                 "evaluated": [d.isoformat() for d in self.evaluated] if self.evaluated else None,
                 "intervals_examined": self.intervals_examined, "verified": len(self.verified),
+                "reported_unconfirmable": len(self.unconfirmed),
+                "unconfirmed_error_bound": sum(u.return_error_bound for u in self.unconfirmed),
                 "unresolved": kinds, "not_checked": len(self.not_checked),
-                "rounding_units": self.rounding_units}
+                "rounding_units": self.rounding_units, "policy_version": self.policy_version}
 
 
 @dataclass
@@ -177,8 +227,10 @@ class PersistReport:
     attestations: int = 0
     revoked: int = 0
     coverage_recorded: bool = False
-    events_opened: List[int] = field(default_factory=list)
+    events_opened: List[int] = field(default_factory=list)       # blocking exclusions
     events_closed: List[int] = field(default_factory=list)
+    unconfirmed: int = 0                 # reported-unconfirmable attestations written
+    informational_events_opened: List[int] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -229,14 +281,15 @@ def _expected(actions: Sequence[CorporateActionRecord], raw_p: float, raw_t: flo
     return out, f, cash
 
 
-def _match(g: float, actions: Sequence[CorporateActionRecord], raw_p: float, raw_t: float, tol: float
+def _match(g: float, actions: Sequence[CorporateActionRecord], raw_p: float, raw_t: float, tol: float,
+           cash_relative_tolerance: float = CASH_RELATIVE_TOLERANCE
            ) -> Tuple[Optional[str], Optional[float], Dict[str, Any]]:
     """(matching method, expected g, detail). method is None when the actions do not reproduce g."""
     expected, f, cash = _expected(actions, raw_p, raw_t)
     if expected is None:
         return None, None, {"spin_off": True}
     cash_effect = (cash / raw_p) if raw_p > 0 else 0.0
-    allowed = tol + CASH_RELATIVE_TOLERANCE * cash_effect
+    allowed = tol + cash_relative_tolerance * cash_effect
     best = min(expected.items(), key=lambda kv: abs(kv[1] - g))
     detail = {"expected_factor": {k: v for k, v in expected.items()}, "share_factor": f, "cash": cash,
               "allowed_difference": allowed, "difference": abs(best[1] - g)}
@@ -258,9 +311,10 @@ def _classify(g: float, raw_p: float) -> Dict[str, Any]:
 
 def compare_actions(security_id: str, source: str, start: date, end: date,
                     raw_closes: Dict[date, float], adjusted: AdjustedCloseEvidence,
-                    reported: Sequence[CorporateActionRecord]) -> ReconciliationResult:
+                    reported: Sequence[CorporateActionRecord], *,
+                    policy: PitPolicy = DEFAULT_POLICY) -> ReconciliationResult:
     """Pure function: no database, no network. See the module docstring for the rules."""
-    result = ReconciliationResult(security_id, source, (start, end))
+    result = ReconciliationResult(security_id, source, (start, end), policy_version=policy.version)
     for a in reported:
         if a.cancelled:
             result.not_checked.append((a, "withdrawn by its source"))
@@ -340,17 +394,33 @@ def compare_actions(security_id: str, source: str, start: date, end: date,
             steps.append({"p": p, "t": t, "g": g, "tol": tol, "ev": ev, "idx": idx})
             continue
 
-        matches = {s: _match(g, acts, raw[p], raw[t], tol) for s, acts in groups.items()}
-        small = [s for s, acts in groups.items()
-                 if all(a.action_type is ActionType.CASH_DIVIDEND for a in acts)
-                 and sum(a.cash_amount for a in acts) / raw[p] <= 2.0 * tol]
+        matches = {s: _match(g, acts, raw[p], raw[t], tol, policy.cash_relative_tolerance)
+                   for s, acts in groups.items()}
+        threshold = policy.confirmable_tolerance_multiple * tol
+        cash_by_source = {s: sum(a.cash_amount for a in acts) for s, acts in groups.items()
+                          if all(a.action_type is ActionType.CASH_DIVIDEND for a in acts)}
+        small = [s for s, cash in cash_by_source.items() if cash / raw[p] <= threshold]
         ev["by_source"] = {s: m[2] for s, m in matches.items()}
-        if small:
-            result.unresolved.append(UnresolvedItem(
-                UnresolvedKind.BELOW_RESOLUTION, lo, hi,
-                f"the dividend reported by {', '.join(small)} moves the factor by no more than twice the "
-                f"rounding tolerance ({tol:.2e}); the prices cannot confirm or refute it", ev, tuple(here)))
-            continue
+        if small and len(small) == len(groups):
+            # Every source reports only a dividend the prices cannot confirm.
+            ev["confirmable_threshold"] = threshold
+            amounts = [cash_by_source[s] for s in small]
+            if max(amounts) - min(amounts) > policy.cash_relative_tolerance * max(amounts):
+                result.unresolved.append(UnresolvedItem(
+                    UnresolvedKind.SOURCE_CONFLICT, lo, hi,
+                    "the sources report different amounts for a dividend too small for the prices to decide "
+                    f"between them ({', '.join(f'{s}: {cash_by_source[s]:g}' for s in small)})", ev, tuple(here)))
+                continue
+            contradicted = stepped and not any(matches[s][0] is not None for s in small)
+            if not contradicted:
+                primary = small[0]
+                for a in groups[primary]:
+                    result.unconfirmed.append(UnconfirmedFact(
+                        a, p, t, g, tol, a.cash_amount / raw[p], threshold, tuple(small[1:]), policy.version,
+                        {**ev, "price_source": source, "evidence_feed": adjusted.feed,
+                         "evidence_asof": adjusted.asof}))
+                continue
+            # A step the small dividend does not explain: judged below like any other interval.
         if not stepped:
             pending.append({"p": p, "t": t, "idx": idx, "ev": ev, "actions": here, "groups": groups})
             continue
@@ -427,9 +497,11 @@ def latest_attestations(session: Session, security_id: str, *, max_id: Optional[
 
 
 class ActionReconciler:
-    def __init__(self, session: Session, *, calendar: Optional[TradingCalendar] = None) -> None:
+    def __init__(self, session: Session, *, calendar: Optional[TradingCalendar] = None,
+                 policy: PitPolicy = DEFAULT_POLICY) -> None:
         self.session = session
         self.calendar = calendar or TradingCalendar()
+        self.policy = policy
         self.quality = QualityStore(session, calendar=self.calendar)
         self.actions = CorporateActionStore(session)
 
@@ -439,7 +511,7 @@ class ActionReconciler:
         """Compare. Reads raw closes from the raw price store; writes nothing."""
         bars = RawPriceStore(self.session).get_bars(security_id, source, start=start, end=end)
         return compare_actions(security_id, source, start, end, {b.bar_date: b.close for b in bars}, adjusted,
-                               reported)
+                               reported, policy=self.policy)
 
     def persist(self, result: ReconciliationResult, *, known_on: date) -> PersistReport:
         """Write what the comparison established (see the module docstring). ``known_on`` is the
@@ -456,27 +528,47 @@ class ActionReconciler:
             else:
                 report.actions_unchanged += 1
             current = attested.get((fact.record.action_key, version))
-            if current is None or current.status != "verified":
+            if current is None or current.status != STATUS_VERIFIED:
                 self.session.add(ActionVerification(
                     security_id=sid, action_key=fact.record.action_key, action_version=version,
-                    status="verified", verified_on=known_on, method=VERIFICATION_METHOD,
+                    status=STATUS_VERIFIED, verified_on=known_on, method=VERIFICATION_METHOD,
                     evidence=json.dumps({**fact.evidence, "expected_factor": fact.expected_factor,
                                          "matched_method": fact.method,
                                          "corroborated_by": list(fact.corroborated_by)},
                                         sort_keys=True, default=str)))
                 report.attestations += 1
 
+        # Reported, uncontradicted and too small to confirm: in the ledger, never as verified.
+        for fact in result.unconfirmed:
+            before = len(self.actions.versions(sid, fact.record.action_key))
+            version = self.actions.record(sid, fact.record)
+            if len(self.actions.versions(sid, fact.record.action_key)) > before:
+                report.actions_recorded += 1
+            else:
+                report.actions_unchanged += 1
+            current = attested.get((fact.record.action_key, version))
+            if current is None or current.status != STATUS_UNCONFIRMABLE:
+                self.session.add(ActionVerification(
+                    security_id=sid, action_key=fact.record.action_key, action_version=version,
+                    status=STATUS_UNCONFIRMABLE, verified_on=known_on, method=VERIFICATION_METHOD,
+                    evidence=json.dumps({**fact.evidence, "return_error_bound": fact.return_error_bound,
+                                         "reported_effect": fact.reported_effect,
+                                         "policy_version": fact.policy_version,
+                                         "corroborated_by": list(fact.corroborated_by)},
+                                        sort_keys=True, default=str)))
+                report.unconfirmed += 1
+
         # A fact verified earlier that this run could not confirm loses its attestation.
         for item in result.unresolved:
             for a in item.actions:
                 for (key, version), row in attested.items():
-                    if key == a.action_key and row.status == "verified":
+                    if key == a.action_key and row.status in (STATUS_VERIFIED, STATUS_UNCONFIRMABLE):
                         self.session.add(ActionVerification(
-                            security_id=sid, action_key=key, action_version=version, status="revoked",
+                            security_id=sid, action_key=key, action_version=version, status=STATUS_REVOKED,
                             verified_on=known_on, method=VERIFICATION_METHOD,
                             evidence=json.dumps({"kind": item.kind.value, "reason": item.reason},
                                                 sort_keys=True)))
-                        attested[(key, version)] = ActionVerification(status="revoked")
+                        attested[(key, version)] = ActionVerification(status=STATUS_REVOKED)
                         report.revoked += 1
         self.session.flush()
 
@@ -498,21 +590,45 @@ class ActionReconciler:
             if created:
                 report.events_opened.append(ev.id)
 
+        small: Dict[Tuple[date, date], List[UnconfirmedFact]] = {}
+        for fact in result.unconfirmed:
+            small.setdefault((fact.interval_start + timedelta(days=1), fact.step_date), []).append(fact)
+        for (lo, hi), facts in sorted(small.items()):
+            ev, created = self.quality.open_event(
+                sid, source, QualityEventType.UNCONFIRMED_SMALL_ACTION, lo, hi, known_at=known_on,
+                reason=f"{len(facts)} reported action(s) too small for the prices to confirm; applied with a "
+                       f"return error bound of {facts[0].return_error_bound:.2e}",
+                evidence={"return_error_bound": facts[0].return_error_bound,
+                          "tolerance": facts[0].tolerance, "policy_version": facts[0].policy_version,
+                          "observed_factor": facts[0].observed_factor,
+                          "actions": [_describe(f.record) for f in facts]})
+            if created:
+                report.informational_events_opened.append(ev.id)
+
         if result.evaluated is not None:
             first, last = result.evaluated
-            for e in self.quality.events(sid, source=source, start=first, end=last, open_only=True,
-                                         event_type=QualityEventType.UNRESOLVED_ACTION_INTERVAL):
-                wanted = self.calendar.sessions(e.start, e.end)
-                inside = bool(wanted) and first <= wanted[0] and wanted[-1] <= last
-                still = any(u.start <= e.end and e.start <= u.end for u in result.unresolved)
-                if e.source == source and inside and not still and e.known_at <= known_on:
-                    self.quality.resolve(e.id, resolved_on=known_on, actor="action_reconcile",
-                                         reason="a later reconciliation of the interval found nothing unresolved",
-                                         evidence=result.summary())
-                    report.events_closed.append(e.id)
+            spans = {
+                QualityEventType.UNRESOLVED_ACTION_INTERVAL: ("unresolved", [(u.start, u.end)
+                                                                             for u in result.unresolved]),
+                QualityEventType.UNCONFIRMED_SMALL_ACTION: ("unconfirmed", list(small)),
+            }
+            for kind, (word, current_spans) in spans.items():
+                for e in self.quality.events(sid, source=source, start=first, end=last, open_only=True,
+                                             event_type=kind):
+                    wanted = self.calendar.sessions(e.start, e.end)
+                    inside = bool(wanted) and first <= wanted[0] and wanted[-1] <= last
+                    still = any(lo <= e.end and e.start <= hi for lo, hi in current_spans)
+                    if e.source == source and inside and not still and e.known_at <= known_on:
+                        self.quality.resolve(
+                            e.id, resolved_on=known_on, actor="action_reconcile",
+                            reason=f"a later reconciliation of the interval no longer finds it {word} "
+                                   f"(policy {result.policy_version})",
+                            evidence=result.summary())
+                        report.events_closed.append(e.id)
         return report
 
 
-__all__ = ["ActionReconciler", "PersistReport", "ReconciliationResult", "UnresolvedItem", "UnresolvedKind",
+__all__ = ["ActionReconciler", "PersistReport", "ReconciliationResult", "STATUS_REVOKED",
+           "STATUS_UNCONFIRMABLE", "STATUS_VERIFIED", "UnconfirmedFact", "UnresolvedItem", "UnresolvedKind",
            "VERIFICATION_METHOD", "VerifiedFact", "compare_actions", "latest_attestations", "rounding_unit",
            "step_tolerance"]

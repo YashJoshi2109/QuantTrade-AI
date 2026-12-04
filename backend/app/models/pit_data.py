@@ -119,15 +119,21 @@ class DataQualityResolution(Base):
 
 
 class ActionVerification(Base):
-    """One version of a corporate action was verified (or the attestation was
-    revoked). The latest row for (security, action_key, action_version) decides."""
+    """The verification status of one version of a corporate action. The latest
+    row for (security, action_key, action_version) decides:
+
+    * ``verified``                the prices reproduce the reported action
+    * ``reported_unconfirmable``  reported, nothing contradicts it, and its price effect is
+                                  too small for the prices to confirm; never called verified.
+                                  ``evidence`` holds ``return_error_bound`` and the policy version
+    * ``revoked``                 an earlier attestation no longer holds"""
     __tablename__ = "pit_action_verifications"
 
     id = Column(Integer, primary_key=True)
     security_id = Column(String(16), ForeignKey("security_master.security_id"), nullable=False)
     action_key = Column(String(120), nullable=False)
     action_version = Column(Integer, nullable=False)
-    status = Column(String(12), nullable=False)               # verified | revoked
+    status = Column(String(24), nullable=False)               # verified | reported_unconfirmable | revoked
     verified_on = Column(Date, nullable=False)
     method = Column(String(80), nullable=False)
     evidence = Column(Text, nullable=False)                   # JSON

@@ -36,11 +36,25 @@ code per problem) instead of returning a number when
 * ``open_quality_exclusion``     an open blocking quality event overlaps the period, which
                                  includes every unresolved action interval
 * ``unverified_action``          a split, dividend or spin-off effective in the period has no
-                                 verification attestation
+                                 verification attestation (neither verified nor reported-unconfirmable)
+* ``unconfirmed_action_bound_exceeded``   the summed return-error bound of the
+                                 reported-unconfirmable actions of the period is above
+                                 ``PitPolicy.max_unconfirmed_error_bound_per_period``
 * ``missing_bar``                the start or end session has no pinned bar
 * ``undefined_return``           a spin-off without a recorded value, or a non-positive close
 * ``ended_before_period`` / ``terminal_return_unavailable``   the security's history ended and
                                  the return cannot be stated (never assumed 0 or -100%)
+
+Small actions the prices cannot confirm
+--------------------------------------
+A reported dividend too small for the prices to confirm and contradicted by
+nothing (verification status ``reported_unconfirmable``, see
+``action_reconcile``) does not make the view refuse. It is applied, and the
+result says so: ``rests_on_unconfirmed_actions`` is True,
+``unconfirmed_actions`` lists them and ``unconfirmed_error_bound`` is the sum
+of their recorded bounds, the most the stated return can be off by because of
+them. Above the policy's per-period limit the view refuses. The predictive
+view treats such an action like any other, by its known-at date.
 
 The period convention is the one of ``returns.py``: the return runs from the
 close of the last session on or before ``start`` (the base) to the close of the
@@ -80,6 +94,7 @@ from sqlalchemy.orm import Session
 
 from data.security_master.action_reconcile import PRICE_AFFECTING
 from data.security_master.corporate_actions import CorporateActionRecord
+from data.security_master.pit_policy import DEFAULT_POLICY, PitPolicy
 from data.security_master.quality import CoverageAnswer, CoverageKind, QualityEventType
 from data.security_master.raw_prices import RawBar
 from data.security_master.returns import compute_total_returns
@@ -193,6 +208,14 @@ class RealizedReturn:
     terminal_basis: TerminalReturnBasis
     snapshot_id: str
     price_source: str
+    # Applied actions that were reported but are too small for the prices to confirm.
+    unconfirmed_actions: Tuple[CorporateActionRecord, ...] = ()
+    unconfirmed_error_bound: float = 0.0     # the most ``value`` can be off by because of them
+    policy_version: str = DEFAULT_POLICY.version
+
+    @property
+    def rests_on_unconfirmed_actions(self) -> bool:
+        return bool(self.unconfirmed_actions)
 
 
 def require_predictive(obj: Any) -> PredictiveView:
@@ -273,8 +296,9 @@ _BAR_PROBLEMS = (QualityEventType.MISSING_SESSION, QualityEventType.FETCH_UNRESO
 class PointInTimeMarketData:
     def __init__(self, session: Session, manifest: SnapshotManifest, *,
                  calendar: Optional[TradingCalendar] = None, cache: Optional[DerivedFrameCache] = None,
-                 verify: bool = True) -> None:
+                 verify: bool = True, policy: PitPolicy = DEFAULT_POLICY) -> None:
         self.calendar = calendar or TradingCalendar()
+        self.policy = policy
         self.pinned = PinnedData(session, manifest, calendar=self.calendar, verify=verify)
         self.manifest = manifest
         self.snapshot_id = manifest.snapshot_id
@@ -380,12 +404,27 @@ class PointInTimeMarketData:
                              f"{len(missing)} session/kind pair(s) without coverage ({', '.join(kinds)}); first "
                              f"{min(d for _, d in missing)}. Unknown is not covered."))
 
-        effective = self.pinned.effective_actions(security_id, base, last)
-        for action, verified in effective:
-            if action.action_type in PRICE_AFFECTING and not verified:
+        effective = [a for a in self.pinned.effective_actions_with_status(security_id, base, last)
+                     if a.record.action_type in PRICE_AFFECTING]
+        applied_verified = [a.record for a in effective if a.status == "verified"]
+        unconfirmed = [a for a in effective if a.status == "reported_unconfirmable"]
+        for a in effective:
+            if a.status not in ("verified", "reported_unconfirmable"):
                 problems.append(("unverified_action",
-                                 f"{action.action_type.value} {action.action_key} effective "
-                                 f"{action.effective_date} has no verification"))
+                                 f"{a.record.action_type.value} {a.record.action_key} effective "
+                                 f"{a.record.effective_date} has no verification"))
+        limit = self.policy.max_unconfirmed_error_bound_per_period
+        if any(a.return_error_bound is None for a in unconfirmed):
+            problems.append(("unconfirmed_action_bound_exceeded",
+                             "an unconfirmable action of the period has no recorded error bound"))
+            bound = math.inf
+        else:
+            bound = float(sum(a.return_error_bound for a in unconfirmed))
+            if bound > limit:
+                problems.append(("unconfirmed_action_bound_exceeded",
+                                 f"{len(unconfirmed)} reported action(s) the prices cannot confirm carry a summed "
+                                 f"return error bound of {bound:.2e}, above the limit {limit:.2e} "
+                                 f"(policy {self.policy.version})"))
         bars = self.pinned.raw_bars(security_id, start=base, end=last)
         dates = {b.bar_date for b in bars}
         for d in (base, last):
@@ -394,7 +433,8 @@ class PointInTimeMarketData:
         if problems:
             raise refuse(*problems)
 
-        applied = tuple(a for a, verified in effective if verified and a.action_type in PRICE_AFFECTING)
+        applied = tuple(sorted(applied_verified + [a.record for a in unconfirmed],
+                               key=lambda r: (r.effective_date, r.action_key)))
         frame = compute_total_returns(bars, applied)
         value = float(frame["tri"].iloc[-1] / frame["tri"].iloc[0] - 1.0)
         if not math.isfinite(value):
@@ -405,7 +445,9 @@ class PointInTimeMarketData:
             value = (1.0 + value) * (1.0 + status.terminal.value) - 1.0
             basis = status.terminal.basis
         return RealizedReturn(security_id, start, end, value, base, last, applied, terminal, basis,
-                              self.snapshot_id, source)
+                              self.snapshot_id, source,
+                              unconfirmed_actions=tuple(a.record for a in unconfirmed),
+                              unconfirmed_error_bound=bound, policy_version=self.policy.version)
 
 
 __all__ = ["ADJUSTED_COLUMNS", "DerivedFrameCache", "LookaheadError", "PointInTimeMarketData", "PredictiveView",
