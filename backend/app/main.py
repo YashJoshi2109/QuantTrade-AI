@@ -923,6 +923,7 @@ app.include_router(messages_api.router, prefix="/api/v1", tags=["messages"])
 
 # MLOps — model registry, experiments, monitoring, pipeline control
 app.include_router(mlops.router, prefix="/api/v1", tags=["mlops"])
+app.include_router(mlops.governance_router, prefix="/api/v1", tags=["mlops"])
 
 # Research — SEC EDGAR financials, company overview, filings, AI insights
 app.include_router(research_api.router)

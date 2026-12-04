@@ -83,3 +83,27 @@ def approved_config(tmp_path: Path, *, mutate=None, approve: bool = True):
     gconfig.approve(approved_by="test-reviewer", reference="test://review/1", summary="test approval",
                     path=cfg_path, approvals_path=appr_path)
     return gconfig.load_config(cfg_path, appr_path), cfg_path, appr_path
+
+
+class FakeKV:
+    """In-memory stand-in for the edge key-value store (``ml.governance.edge.EdgeKV``).
+    ``fail_puts`` = how many of the next writes raise; ``fail_gets`` likewise."""
+
+    def __init__(self, store=None, *, fail_puts: int = 0, fail_gets: int = 0):
+        self.store = dict(store or {})
+        self.fail_puts, self.fail_gets = fail_puts, fail_gets
+        self.puts: list = []
+
+    def get(self, key):
+        if self.fail_gets > 0:
+            self.fail_gets -= 1
+            raise ConnectionError("fake edge store unreachable")
+        v = self.store.get(key)
+        return copy.deepcopy(v) if v is not None else None
+
+    def put(self, key, value):
+        self.puts.append(key)
+        if self.fail_puts > 0:
+            self.fail_puts -= 1
+            raise ConnectionError("fake edge store unreachable")
+        self.store[key] = copy.deepcopy(value)

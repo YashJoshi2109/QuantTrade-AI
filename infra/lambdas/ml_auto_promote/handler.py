@@ -4,7 +4,14 @@ Reads a run's artifact metrics and asks the backend to register the model.
 This function decides nothing. The backend evaluates the 11-gate promotion
 framework (backend/ml/governance, thresholds in
 backend/configs/promotion_gates.yaml) and answers whether the version became
-production. The Cloudflare KV pointer is written only when it did.
+production.
+
+This function does not write the Cloudflare KV key the edge worker reads. The
+backend writes it as part of the same governed operation that moves the
+registry's production pointer (backend/ml/governance/edge.py) and returns the
+outcome as ``edge_sync``; this function logs and returns that outcome. One
+writer means the key cannot disagree with the pointer because two callers
+raced or one of them failed halfway.
 
 The PROMOTE_DA_THRESHOLD / PROMOTE_IC_THRESHOLD environment variables are no
 longer read: thresholds live in one place, the gate config.
@@ -20,25 +27,6 @@ logger.setLevel(logging.INFO)
 
 API_BASE = os.environ.get("FASTAPI_INTERNAL_URL", "https://www.quanttrade.us")
 CALLBACK_SECRET = os.environ.get("ML_CALLBACK_SECRET", "")
-CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "3d56c23139466e58267b4bfe956956e5")
-CF_KV_NAMESPACE_ID = os.environ.get("CF_KV_NAMESPACE_ID", "")
-CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
-HORIZONS = [1, 7]
-
-
-def _kv_put(key: str, value: dict) -> None:
-    if not CF_KV_NAMESPACE_ID or not CF_API_TOKEN:
-        logger.warning("CF KV not configured — skipping KV write")
-        return
-    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/storage/kv/namespaces/{CF_KV_NAMESPACE_ID}/values/{key}"
-    resp = requests.put(
-        url,
-        data=json.dumps(value),
-        headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
-        timeout=10,
-    )
-    resp.raise_for_status()
-    logger.info("KV write OK: %s", key)
 
 
 def handler(event, context):
@@ -94,18 +82,11 @@ def handler(event, context):
     reason = decision.get("reason") if isinstance(decision, dict) else None
     logger.info("Registered version %s: promoted=%s (%s)", version, promoted, reason)
 
-    if promoted:
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for h in HORIZONS:
-            try:
-                _kv_put(f"model:lstm_h{h}:production", {
-                    "version": version,
-                    "avg_da": round(avg_da, 4),
-                    "avg_ic": round(avg_ic, 4),
-                    "promoted_at": now_iso,
-                })
-            except Exception as e:
-                logger.error("KV write failed h=%d: %s", h, e)
+    edge_sync = decision.get("edge_sync") if isinstance(decision, dict) else None
+    if promoted and not (isinstance(edge_sync, dict) and edge_sync.get("status") == "ok"):
+        # The pointer moved but the backend did not confirm the edge key. Not fixed here:
+        # `python -m ml.governance edge-reconcile --repair` (or the admin API) rewrites it.
+        logger.error("Promoted %s but the edge key was not confirmed: %s", version, json.dumps(edge_sync))
 
     return {"promoted": promoted, "staged": not promoted, "version": version, "avg_da": avg_da, "avg_ic": avg_ic,
-            "reason": reason}
+            "reason": reason, "edge_sync": edge_sync}

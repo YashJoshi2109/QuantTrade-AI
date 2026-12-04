@@ -8,13 +8,29 @@
     python -m ml.governance promote  --version-id <id> --actor <who> --reason "<why>"
     python -m ml.governance rollback --model <name> --actor <who> --reason "<why>"
     python -m ml.governance audit [--model <name>]
+    python -m ml.governance edge-reconcile [--model <name>] [--repair --actor <who>]
+    python -m ml.governance lineage (--version-id <id> | --model <name>)
+    python -m ml.governance proposal list [--model <name>] [--status <s>]
+    python -m ml.governance proposal show    <proposal id>
+    python -m ml.governance proposal approve <proposal id> --by <person> --reason "<why>"
+    python -m ml.governance proposal reject  <proposal id> --by <person> --reason "<why>"
+    python -m ml.governance proposal execute <proposal id> --by <person> --reason "<why>" [--reference <ref>]
 
 ``verify-config``, ``evaluate`` and ``approve-config`` read and write local
-files only. ``promote``, ``rollback`` and ``audit`` use the database in
-DATABASE_URL.
+files only. Everything else uses the database in DATABASE_URL. ``promote``,
+``rollback``, ``proposal execute`` and ``edge-reconcile`` also talk to the
+edge key (Cloudflare KV) when CF_ACCOUNT_ID, CF_KV_NAMESPACE_ID and
+CF_API_TOKEN are set; without them the edge write is recorded as
+``not_configured``.
+
+``proposal approve / reject / execute`` are human acts. They are refused
+when run by automation: inside CI (the CI or GITHUB_ACTIONS environment
+variable is set) or with ``--by`` naming an automation identity.
 
 Exit codes: 0 ok; 1 configuration error; 2 gate verdict FAIL (with
---require-pass) or a refused promotion / rollback.
+--require-pass) or a refused promotion / rollback / proposal move; 3 the
+operation succeeded but the edge key was not written (run edge-reconcile), or
+edge-reconcile found drift it did not repair.
 """
 from __future__ import annotations
 
@@ -22,6 +38,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+import os
 from typing import Optional, Sequence
 
 from ml.governance import adapters, config as gconfig, gates
@@ -47,6 +64,50 @@ def _print_report(report: dict) -> None:
               ", ".join(report["estimated_sections"] + report["estimated_fields"]) or "flagged by the source")
     elif report["estimated_data"] is None:
         print("  NOTE: the evidence does not state whether estimated data was used")
+
+
+def _edge_exit(outcome: dict) -> int:
+    if outcome["status"] == "ok":
+        print(f"edge key {outcome['key']} written")
+        return 0
+    print(f"WARNING: the pointer moved but the edge key {outcome['key']} was NOT written "
+          f"({outcome['status']}: {outcome['error']}). Run `python -m ml.governance edge-reconcile --repair`.",
+          file=sys.stderr)
+    return 3
+
+
+def cli_actor(name: str, env=None):
+    """The identity behind a CLI decision. Inside CI it is automation, whatever --by says."""
+    from ml.governance import proposals
+    env = os.environ if env is None else env
+    if env.get("CI") or env.get("GITHUB_ACTIONS"):
+        return proposals.automated(f"workflow:{name}")
+    return proposals.human(name)
+
+
+def _proposal(db, a, cfg) -> int:
+    from ml.governance import edge, proposals
+    if a.pcmd == "list":
+        rows = proposals.list_proposals(db, model_name=a.model, status_in=(a.status,) if a.status else None)
+        for d in rows:
+            print(f"{d['proposal_id']}  {d['status']:<17} {d['kind']:<18} {d['model_name']}  {d['summary']}")
+        print(f"{len(rows)} proposal(s)")
+        return 0
+    if a.pcmd == "show":
+        print(json.dumps(proposals.describe(db, a.proposal_id), indent=2, default=str))
+        return 0
+    actor = cli_actor(a.by)
+    if a.pcmd == "approve":
+        proposals.approve(db, a.proposal_id, actor=actor, reason=a.reason)
+    elif a.pcmd == "reject":
+        proposals.reject(db, a.proposal_id, actor=actor, reason=a.reason)
+    else:
+        out = proposals.execute(db, a.proposal_id, actor=actor, reason=a.reason, reference=a.reference,
+                                gate_config=cfg, kv=edge.default_kv())
+        print(f"executed {a.proposal_id}: {json.dumps(out['result'])}")
+        return _edge_exit(out["edge"]) if out["edge"] else 0
+    print(f"{a.proposal_id}: {proposals.status(db, a.proposal_id)}")
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -84,6 +145,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     au = sub.add_parser("audit", help="print the audit log (newest first) and verify its hash chain")
     au.add_argument("--model")
     au.add_argument("--limit", type=int, default=50)
+
+    er = sub.add_parser("edge-reconcile", help="compare the production pointer with the edge key")
+    er.add_argument("--model", action="append", help="model name (repeatable); default: every pointer")
+    er.add_argument("--repair", action="store_true", help="rewrite a drifted key from the pointer")
+    er.add_argument("--actor", default="cli")
+
+    ln = sub.add_parser("lineage", help="what produced a version and what has monitored it")
+    which = ln.add_mutually_exclusive_group(required=True)
+    which.add_argument("--version-id")
+    which.add_argument("--model", help="the live version of this model")
+
+    pp = sub.add_parser("proposal", help="change / retraining proposals")
+    psub = pp.add_subparsers(dest="pcmd", required=True)
+    pl = psub.add_parser("list")
+    pl.add_argument("--model")
+    pl.add_argument("--status")
+    psub.add_parser("show").add_argument("proposal_id")
+    for name in ("approve", "reject", "execute"):
+        x = psub.add_parser(name)
+        x.add_argument("proposal_id")
+        x.add_argument("--by", required=True, help="the person making this decision")
+        x.add_argument("--reason", required=True)
+        if name == "execute":
+            x.add_argument("--reference", help="run id / pull request of the work carried out")
 
     a = ap.parse_args(argv)
 
@@ -125,16 +210,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _print_report(report)
         return 2 if a.require_pass and report["verdict"] != gates.VERDICT_PASS else 0
 
-    from ml.governance import registry
+    from ml.governance import edge, registry
     db = _session()
     try:
         if a.cmd == "promote":
-            rec = registry.promote(db, version_id=a.version_id, actor=a.actor, trigger="cli", reason=a.reason,
-                                   gate_config=cfg)
+            rec, out = edge.governed_promote(db, version_id=a.version_id, actor=a.actor, trigger="cli",
+                                             reason=a.reason, gate_config=cfg, kv=edge.default_kv())
             print(f"promoted {rec.model_name} -> {rec.version_id}")
+            return _edge_exit(out)
         elif a.cmd == "rollback":
-            rec = registry.rollback(db, model_name=a.model, actor=a.actor, trigger="cli", reason=a.reason)
+            rec, out = edge.governed_rollback(db, model_name=a.model, actor=a.actor, trigger="cli",
+                                              reason=a.reason, kv=edge.default_kv())
             print(f"rolled back {rec.model_name} -> {rec.version_id}")
+            return _edge_exit(out)
+        elif a.cmd == "edge-reconcile":
+            rows = edge.reconcile(db, edge.default_kv(), a.model, repair=a.repair, actor=a.actor, trigger="cli")
+            for r in rows:
+                state = "in sync" if r["in_sync"] else ("REPAIRED" if r["repaired"] else "DRIFT")
+                print(f"{state}: {r['key']} registry={r['registry']['version']} "
+                      f"edge={(r['edge'] or {}).get('version')}"
+                      + ("" if r["in_sync"] else " (" + "; ".join(r["differences"]) + ")"))
+            return 3 if any(not r["in_sync"] and not r["repaired"] for r in rows) else 0
+        elif a.cmd == "lineage":
+            from ml.governance import lineage
+            print(json.dumps(lineage.lineage(db, version_id=a.version_id, model_name=a.model), indent=2,
+                             default=str))
+        elif a.cmd == "proposal":
+            return _proposal(db, a, cfg)
         else:
             ok, problem = registry.verify_chain(db)
             for e in registry.audit_entries(db, model_name=a.model, limit=a.limit):

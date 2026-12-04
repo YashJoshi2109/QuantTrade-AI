@@ -25,6 +25,7 @@ import MobileMLOps from '@/components/layout/MobileMLOps'
 import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
 import BottomNav from '@/components/layout/BottomNav'
 import MLStatusPanels from '@/components/mlops/MLStatusPanels'
+import GovernancePanels from '@/components/mlops/GovernancePanels'
 import { useAuth } from '@/contexts/AuthContext'
 import SignInPrompt from '@/components/ui/SignInPrompt'
 
@@ -755,6 +756,9 @@ function OverviewTab() {
     <div className="space-y-6">
       {/* What prod has: ML gate, benchmarks vs ARIMA(0,1,0), registry, data freshness */}
       <MLStatusPanels />
+
+      {/* Governed live version, monitoring report, change proposals (admin) */}
+      <GovernancePanels />
 
       {/* Health Banner */}
       <motion.div
