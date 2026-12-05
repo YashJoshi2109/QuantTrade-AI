@@ -14,6 +14,16 @@ name: ML Gate (weekly)
 #   full (manual only): a full panel id from the S3 registry, 5 seeds x 3 fold
 #        offsets; hours on a 4-core runner.
 #
+# Data foundation (zone 07): the pipeline above is LEGACY, NOT POINT-IN-TIME
+# (ticker-keyed current listings, same-close label, 15 bps entry-side costs). Its
+# record is always NOT_READY ("legacy, not point-in-time") and its same-close /
+# cost evidence is no longer a gate input. `python -m ml.ci_gate` runs the
+# canonical point-in-time evaluation (ml.research_eval) instead when it is given a
+# research dataset (--research-db / --manifest-hash, or ML_RESEARCH_DB_URL and
+# ML_RESEARCH_MANIFEST_HASH). None is configured here yet (no real data is
+# loaded), so this workflow runs and reports the legacy path. Each run writes
+# ci_gate_out/data_foundation.json and the step summary says which path ran.
+#
 # Every run is recorded in ml_experiments (via POST /api/v1/internal/ml/experiments)
 # and as JSON under s3://$ML_S3_BUCKET/experiments/. Recording never changes what
 # is served: /api/v1/predictions stays not_ready until a model passes the gate.
@@ -116,6 +126,16 @@ jobs:
           python -m ml.gate_pipeline --source pit --pit-panel "pit_store/panels/$PANEL_ID" \
             --robustness pit5x3 --force-robustness --train-every 5 --n-jobs 4 \
             --n-trials-cumulative 40 --out gate_full_out --track
+
+      - name: Report data foundation
+        if: always()
+        working-directory: ./backend
+        run: |
+          if [ -f ci_gate_out/data_foundation.json ]; then
+            { echo '### Data foundation'; echo '```json'; cat ci_gate_out/data_foundation.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '### Data foundation: legacy, not point-in-time (full mode, ml.gate_pipeline)' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload report
         if: always()
