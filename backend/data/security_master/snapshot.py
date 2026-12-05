@@ -50,6 +50,7 @@ from app.models.pit_data import (ActionVerification, CoverageInterval, CoverageR
                                  DataQualityResolution, SnapshotRecord)
 from app.models.security_master import (CorporateAction, RawPriceBar, Security, SecurityIdentifierMapping,
                                         SecurityStatusEvidence)
+from data.research_db.guard import require_research_bind
 from data.security_master.corporate_actions import CorporateActionRecord, _to_record
 from data.security_master.quality import QualityStore
 from data.security_master.raw_prices import RawBar
@@ -161,6 +162,7 @@ def _mark(session: Session, model, max_id: int, ids: Sequence[str], price_source
 
 class SnapshotStore:
     def __init__(self, session: Session, *, calendar: Optional[TradingCalendar] = None) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
         self.calendar = calendar or TradingCalendar()
 

@@ -71,6 +71,7 @@ from sqlalchemy.orm import Session
 
 from app.models.security_master import Security, SecurityPriceFingerprint, SecurityReviewFlag
 from data.security_master.raw_prices import RawBar
+from data.research_db.guard import require_research_bind
 
 FINGERPRINT_ALGO = "qt-fp-v1"
 FINGERPRINT_BARS = 20
@@ -205,6 +206,7 @@ def check_series(stored: PriceFingerprint, bars: Sequence[RawBar], source: str) 
 
 class FingerprintStore:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def get(self, security_id: str, source: str) -> Optional[PriceFingerprint]:

@@ -256,14 +256,19 @@ class SecurityListIngestion:
         return validate_mappings(pd.read_parquet(self._mappings_path), obs[["cusip", "issuer_name"]])
 
     def map_identifiers(self, as_of: Optional[Any] = None, classes: Optional[Iterable[str]] = None,
-                        limit: Optional[int] = None, refresh: bool = False) -> Dict[str, Any]:
+                        limit: Optional[int] = None, refresh: bool = False,
+                        cusips: Optional[Iterable[str]] = None) -> Dict[str, Any]:
         """Map the mappable CUSIPs of every list public at ``as_of`` (default: all
         stored lists).  CUSIPs already answered are skipped unless ``refresh``;
-        ``limit`` caps how many are sent in this run."""
+        ``limit`` caps how many are sent in this run.  ``cusips`` restricts the run to
+        those CUSIPs (a backfill unit); one that is not a mappable listed CUSIP is ignored."""
         obs = self.load_13f_lists()
         hist = ever_listed_as_of(obs, as_of) if as_of is not None else cusip_history(obs)
         classes = list(classes if classes is not None else self.config.identifier_map_classes)
         want = hist[hist["is_mappable"] & hist["security_class"].isin(classes)]["cusip"].tolist()
+        if cusips is not None:
+            only = set(cusips)
+            want = [c for c in want if c in only]
         old = pd.read_parquet(self._mappings_path) if self._mappings_path.exists() else pd.DataFrame(
             columns=figi.MAPPING_COLUMNS)
         if not refresh:

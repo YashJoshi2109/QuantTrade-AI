@@ -164,10 +164,12 @@ class FakeAlpaca:
         if params.get("adjustment") not in ("raw", "split", "dividend", "all"):
             return FakeResponse(400, {"message": "invalid adjustment"})
         symbol = params["symbols"]
-        if symbol in self.empty_symbols:
-            return FakeResponse(200, {"bars": {}, "next_page_token": None})
         start = datetime.fromisoformat(params["start"].replace("Z", "+00:00")).date()
         end = datetime.fromisoformat(params["end"].replace("Z", "+00:00")).date()
+        if "," in symbol:
+            return self._bars_many(params, symbol.split(","), start, end)
+        if symbol in self.empty_symbols:
+            return FakeResponse(200, {"bars": {}, "next_page_token": None})
         rows = [b for d, b in self._series(symbol, params.get("asof"), params.get("feed", "sip"),
                                            params["adjustment"]) if start <= d <= end]
         offset = int(params.get("page_token") or 0)
@@ -175,6 +177,25 @@ class FakeAlpaca:
         page = rows[offset:offset + size]
         token = str(offset + size) if offset + size < len(rows) else None
         return FakeResponse(200, {"bars": {symbol: page} if page else {}, "next_page_token": token})
+
+    def _bars_many(self, params: dict, symbols: List[str], start: date, end: date) -> FakeResponse:
+        """Several symbols in one request. Assumption (Alpaca documents the
+        parameter, not the order): bars are grouped by symbol in sorted order,
+        ``limit`` counts bars across all symbols, and ``next_page_token``
+        continues the same list."""
+        rows: List[Tuple[str, dict]] = []
+        for sym in sorted(symbols):
+            if sym in self.empty_symbols:
+                continue
+            rows += [(sym, b) for d, b in self._series(sym, params.get("asof"), params.get("feed", "sip"),
+                                                       params["adjustment"]) if start <= d <= end]
+        offset = int(params.get("page_token") or 0)
+        size = min(int(params.get("limit", 1000)), self.page_size)
+        page: Dict[str, list] = {}
+        for sym, b in rows[offset:offset + size]:
+            page.setdefault(sym, []).append(b)
+        token = str(offset + size) if offset + size < len(rows) else None
+        return FakeResponse(200, {"bars": page, "next_page_token": token})
 
     def _actions(self, params: dict) -> dict:
         syms = set(str(params.get("symbols", "")).split(","))
