@@ -16,6 +16,7 @@ never used as an identifier by the registry, only to group one delivery.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
@@ -27,11 +28,14 @@ class IdentifierType(str, Enum):
     CUSIP = "cusip"
     CIK = "cik"
     TICKER = "ticker"
+    VENDOR_ASSET = "vendor_asset"   # "<vendor>:<the vendor's own asset id>", e.g. alpaca:<uuid>
 
 
 # Security-level identifiers. Only these can cause an ID to be created.
 # A CIK identifies an issuer (several share classes share one), and a ticker is
-# reused and renamed, so neither can create an ID by itself.
+# reused and renamed, so neither can create an ID by itself. A vendor asset id is
+# one vendor's private key: it corroborates a security that already exists, it
+# cannot create one, and it says nothing about any date before it was observed.
 STRONG_IDENTIFIER_TYPES = frozenset({IdentifierType.FIGI, IdentifierType.CUSIP})
 
 
@@ -39,9 +43,13 @@ class ValidationStatus(str, Enum):
     VALIDATED = "validated"
     UNVALIDATED = "unvalidated"
     REJECTED = "rejected"
+    # Not observed on these dates: inferred between or beside dated observations
+    # (data.security_master.ticker_intervals). Never treated as validated.
+    INFERRED = "inferred"
 
 
 _CUSIP_SPECIAL = {"*": 36, "@": 37, "#": 38}
+_VENDOR_ASSET_RE = re.compile(r"^([a-z][a-z0-9_]{1,15}):([A-Za-z0-9][A-Za-z0-9._-]{0,47})$")
 
 
 def cusip_check_digit(base8: str) -> int:
@@ -64,6 +72,11 @@ def cusip_check_digit(base8: str) -> int:
 
 def normalise_identifier(id_type: IdentifierType, value: str) -> str:
     """Canonical form of an identifier; raises ``ValueError`` when malformed."""
+    if id_type is IdentifierType.VENDOR_ASSET:
+        m = _VENDOR_ASSET_RE.match((value or "").strip().lower())
+        if not m:
+            raise ValueError(f"vendor asset id must be '<vendor>:<id>' (lower-case vendor, id without spaces): {value!r}")
+        return f"{m.group(1)}:{m.group(2)}"
     v = (value or "").strip().upper()
     if not v:
         raise ValueError(f"empty {id_type.value} value")
@@ -116,6 +129,13 @@ class IdentifierMapping:
         if exch and self.id_type is not IdentifierType.TICKER:
             raise ValueError("exchange applies to ticker mappings only")
         object.__setattr__(self, "exchange", exch or None)
+        # An inferred interval is a ticker-only notion (ticker_intervals). A FIGI,
+        # CUSIP, CIK or vendor id is either observed or it is not.
+        if self.validation_status is ValidationStatus.INFERRED and self.id_type is not IdentifierType.TICKER:
+            raise ValueError("only a ticker mapping can be inferred")
+        # A vendor asset id says nothing about any date before it was observed.
+        if self.id_type is IdentifierType.VENDOR_ASSET and (self.valid_from is None or self.valid_from < self.known_at):
+            raise ValueError("a vendor asset id mapping must start on or after the date it was observed (known_at)")
 
     @property
     def mapping_key(self) -> str:
