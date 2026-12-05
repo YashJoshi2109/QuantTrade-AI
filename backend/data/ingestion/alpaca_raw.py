@@ -146,7 +146,10 @@ class AlpacaRawIngestion:
                 self._quality = False
         return self._quality or None
 
-    def _record_quality(self, outcome: SymbolIngestOutcome, start: date, end: date) -> None:
+    def record_quality(self, outcome: SymbolIngestOutcome, start: date, end: date) -> None:
+        """Record ``outcome`` in the coverage / quality tables, when they exist.
+        ``run`` calls it for every outcome; a caller of ``store_fetch`` calls it
+        itself (the bulk backfill does, once per unit)."""
         quality = self._quality_store()
         if quality is None or not outcome.security_id:
             return
@@ -175,7 +178,7 @@ class AlpacaRawIngestion:
         report = RawIngestReport(start_date, end_date, self.provider.source_id)
         for target in targets:
             outcome = self._one(target, start, end)
-            self._record_quality(outcome, start, end)
+            self.record_quality(outcome, start, end)
             log.info("alpaca raw ingest %s: %s %s", outcome.symbol, outcome.state, outcome.detail)
             report.outcomes.append(outcome)
         return report
@@ -214,6 +217,17 @@ class AlpacaRawIngestion:
         # been reused by another company.
         asof = target.asof if target.asof is not None else end.isoformat()
         fetch: AlpacaRawFetch = self.provider.fetch_raw(sym, start.isoformat(), end.isoformat(), asof=asof)
+        return self.store_fetch(sym, security_id, fetch)
+
+    def store_fetch(self, sym: str, security_id: str, fetch: AlpacaRawFetch, *, bulk: bool = False,
+                    insert_rows: int = 1000) -> SymbolIngestOutcome:
+        """Turn one fetch into an outcome, storing its bars only when it is DATA
+        and does not contradict the stored fingerprint. The caller has already
+        resolved the security and checked the rename block, and records the
+        outcome with ``record_quality``.
+
+        ``bulk=True`` writes through ``RawPriceStore.append_bars_bulk`` (one
+        SELECT per delivery instead of one per bar; same stored rows)."""
         res = fetch.result
         base = dict(source_id=fetch.source_id, feed=fetch.feed, adjustment=fetch.adjustment, asof=fetch.asof,
                     from_cache=fetch.from_cache)
@@ -226,8 +240,12 @@ class AlpacaRawIngestion:
         if fp_note.startswith("mismatch"):
             return SymbolIngestOutcome(sym, security_id, "fingerprint_mismatch", fp_note,
                                        rows_skipped_null=skipped, fingerprint=fp_note, **base)
-        appended = self.store.append_bars(security_id, fetch.source_id, bars, price_basis=res.price_basis,
-                                          recorded_at=res.fetched_at)
+        if bulk:
+            appended = self.store.append_bars_bulk(security_id, fetch.source_id, bars, price_basis=res.price_basis,
+                                                   recorded_at=res.fetched_at, insert_rows=insert_rows)
+        else:
+            appended = self.store.append_bars(security_id, fetch.source_id, bars, price_basis=res.price_basis,
+                                              recorded_at=res.fetched_at)
         return SymbolIngestOutcome(
             sym, security_id, "stored", res.detail, inserted=appended.inserted, unchanged=appended.unchanged,
             restated=appended.restated, rows_skipped_null=skipped,

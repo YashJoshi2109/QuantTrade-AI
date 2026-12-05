@@ -23,9 +23,11 @@ from datetime import date, datetime, timezone
 from typing import Iterable, List, Optional, Tuple
 
 import pandas as pd
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.security_master import RawPriceBar, Security, utcnow_naive
+from data.research_db.guard import require_research_bind
 
 PRICE_BASIS_RAW = "raw"
 
@@ -82,6 +84,7 @@ def bars_from_frame(df: pd.DataFrame) -> Tuple[List[RawBar], int]:
 
 class RawPriceStore:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def append_bars(
@@ -132,6 +135,81 @@ class RawPriceStore:
                 recorded_at=recorded,
             ))
         self.session.flush()
+        return report
+
+    def append_bars_bulk(
+        self,
+        security_id: str,
+        source: str,
+        bars: Iterable[RawBar],
+        *,
+        price_basis: str,
+        recorded_at: Optional[datetime] = None,
+        insert_rows: int = 1000,
+    ) -> AppendReport:
+        """``append_bars`` for a bulk backfill: the same rules, set-based.
+
+        ``append_bars`` is the reference implementation and sends one SELECT per
+        bar. This sends ONE SELECT for the delivery's date range (every stored
+        version of every bar in it), decides insert / unchanged / restatement
+        in memory with the same comparisons, and writes the new rows with
+        multi-row INSERTs of at most ``insert_rows`` rows. Stored rows are
+        identical to what ``append_bars`` would have stored
+        (``tests/data/test_raw_prices_bulk.py`` proves it on randomised
+        deliveries, restatements and duplicates included).
+
+        One deliberate difference: every bar is validated before the first row
+        is written, so a delivery that is rejected (a restatement recorded
+        before the version it restates) writes nothing, where ``append_bars``
+        raises with earlier bars of the delivery still pending in the session.
+        """
+        if price_basis != PRICE_BASIS_RAW:
+            raise AdjustedPriceError(
+                f"raw price store accepts only price_basis='raw'; got {price_basis!r} from {source}"
+            )
+        if self.session.get(Security, security_id) is None:
+            raise KeyError(f"unknown security_id {security_id!r}")
+        recorded = to_utc_naive(recorded_at)
+        report = AppendReport()
+        bars = list(bars)
+        seen: set = set()
+        for b in bars:
+            if b.bar_date in seen:
+                raise ValueError(f"duplicate bar date {b.bar_date} in one delivery for {security_id}/{source}")
+            seen.add(b.bar_date)
+        if not bars:
+            return report
+        self.session.flush()        # rows added through the ORM in this transaction must be visible below
+        t = RawPriceBar.__table__
+        latest: dict = {}           # bar_date -> (version, values, recorded_at) of the highest version
+        stmt = (select(t.c.bar_date, t.c.version, t.c.open, t.c.high, t.c.low, t.c.close, t.c.volume, t.c.recorded_at)
+                .where(t.c.security_id == security_id, t.c.source == source,
+                       t.c.bar_date >= min(seen), t.c.bar_date <= max(seen)))
+        for d, version, o, h, l, c, v, rec in self.session.execute(stmt):
+            if d in seen and (d not in latest or version > latest[d][0]):
+                latest[d] = (version, (o, h, l, c, v), rec)
+        rows = []
+        for bar in bars:
+            prev = latest.get(bar.bar_date)
+            if prev is not None:
+                if prev[1] == bar.values():
+                    report.unchanged += 1
+                    continue
+                if recorded < prev[2]:
+                    raise ValueError(
+                        f"restatement of {security_id}/{source}/{bar.bar_date} recorded_at {recorded} "
+                        f"is before version {prev[0]} ({prev[2]})"
+                    )
+                report.restated += 1
+            else:
+                report.inserted += 1
+            rows.append({"security_id": security_id, "source": source, "bar_date": bar.bar_date,
+                         "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close,
+                         "volume": bar.volume, "version": (prev[0] + 1) if prev is not None else 1,
+                         "recorded_at": recorded})
+        step = max(1, int(insert_rows))
+        for i in range(0, len(rows), step):
+            self.session.execute(t.insert(), rows[i:i + step])
         return report
 
     def _rows(self, security_id: str, source: str, start: Optional[date], end: Optional[date],

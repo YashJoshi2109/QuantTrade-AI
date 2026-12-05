@@ -27,6 +27,7 @@ from app.models.security_master import (Security, SecurityIdAllocation, Security
 from data.security_master.identifiers import (STRONG_IDENTIFIER_TYPES, IdentifierMapping,
                                               IdentifierMappingSource, IdentifierType, ValidationStatus,
                                               normalise_identifier)
+from data.research_db.guard import require_research_bind
 
 SECURITY_ID_PREFIX = "QS"
 
@@ -84,6 +85,7 @@ def _row_to_mapping(row: SecurityIdentifierMapping) -> IdentifierMapping:
 
 class SecurityRegistry:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     # ------------------------------------------------------------------ IDs

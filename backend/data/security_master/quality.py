@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session
 
 from app.models.pit_data import CoverageInterval, CoverageRetraction, DataQualityEvent, DataQualityResolution
 from app.models.security_master import Security
+from data.research_db.guard import require_research_bind
 from data.security_master.raw_prices import RawPriceStore
 from data.security_master.trading_calendar import CALENDAR_EPOCH, TradingCalendar
 
@@ -189,6 +190,7 @@ class QualityStore:
 
     def __init__(self, session: Session, *, calendar: Optional[TradingCalendar] = None,
                  high_water: Optional[Mapping[str, int]] = None) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
         self.calendar = calendar or TradingCalendar()
         self.high_water = dict(high_water) if high_water is not None else None

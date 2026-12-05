@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.models.security_master import CorporateAction, Security
+from data.research_db.guard import require_research_bind
 
 
 class ActionType(str, Enum):
@@ -97,6 +98,7 @@ def _to_record(r: CorporateAction) -> CorporateActionRecord:
 
 class CorporateActionStore:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def record(self, security_id: str, action: CorporateActionRecord) -> int:
