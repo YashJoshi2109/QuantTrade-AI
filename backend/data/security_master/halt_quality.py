@@ -44,6 +44,8 @@ from typing import Any, Collection, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from data.research_db.guard import require_research_bind
+
 from app.models.security_master import SecurityStatusEvidence
 from data.security_master.identifiers import IdentifierType, ValidationStatus
 from data.security_master.quality import ANY_SOURCE, QualityEventType, QualityStore, Resolution
@@ -79,6 +81,7 @@ class HaltApplyReport:
 def apply_halts(session: Session, halts: Iterable[Any], *, quality: Optional[QualityStore] = None,
                 blocking_kinds: Collection[str] = ()) -> HaltApplyReport:
     """``exchange_halts.HaltEvidence`` rows -> ``trading_halt`` quality events. Idempotent."""
+    require_research_bind(session)       # never the production database
     registry, q, report = SecurityRegistry(session), quality or QualityStore(session), HaltApplyReport()
     groups: Dict[Tuple[str, date, date], List[Tuple[Any, date]]] = {}
     for h in halts:
@@ -131,6 +134,7 @@ class ListingApplyReport:
 
 def record_listing_evidence(session: Session, rows: Iterable[Any]) -> ListingApplyReport:
     """``exchange_halts.ListingSnapshotRow`` rows -> ``active`` status evidence on the snapshot date."""
+    require_research_bind(session)       # never the production database
     registry, store, report = SecurityRegistry(session), StatusStore(session), ListingApplyReport()
     for r in rows:
         if r.test_issue:

@@ -9,6 +9,12 @@ is created. Idempotent (checkfirst).
 Rollback: python scripts/create_ml_dataset_tables.py --drop
           (drops only this table; nothing else references it).
 
+These are RESEARCH tables. The script connects with RESEARCH_DATABASE_URL
+(data.research_db) and refuses the production database: by URL (same host,
+port and database name as DATABASE_URL) and by content (the users, watchlists
+or symbols table is present). To create every research table set at once, in
+dependency order: python -m data.research_db create
+
 Run: cd backend && python scripts/create_ml_dataset_tables.py [--drop]
 """
 import os
@@ -16,27 +22,18 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.db.database import engine  # noqa: E402
 from ml.pit_dataset.models import ML_DATASET_TABLES  # noqa: E402
+from data.research_db.schema import create_tables, drop_tables, script_main  # noqa: E402
 
 
 def migrate(bind=None):
-    bind = bind or engine
-    for model in ML_DATASET_TABLES:
-        model.__table__.create(bind=bind, checkfirst=True)
-        for ix in model.__table__.indexes:
-            ix.create(bind=bind, checkfirst=True)
-        print(f"✅ {model.__tablename__} ready")
+    """Create the tables in the research database (never the production one)."""
+    create_tables(ML_DATASET_TABLES, bind)
 
 
 def rollback(bind=None):
-    bind = bind or engine
-    for model in reversed(ML_DATASET_TABLES):
-        model.__table__.drop(bind=bind, checkfirst=True)
-        print(f"✅ {model.__tablename__} dropped")
+    drop_tables(ML_DATASET_TABLES, bind)
 
 
 if __name__ == "__main__":
-    if engine is None:
-        raise SystemExit("DATABASE_URL is not set; nothing to do")
-    rollback() if "--drop" in sys.argv[1:] else migrate()
+    script_main(ML_DATASET_TABLES, sys.argv[1:])

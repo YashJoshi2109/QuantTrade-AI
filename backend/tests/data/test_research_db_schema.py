@@ -14,6 +14,7 @@ from data.research_db.registry import TABLE_SETS, TableSet, TableSetError, resea
 from data.research_db.schema import create_research_schema, format_status, schema_status
 
 BACKEND = Path(__file__).resolve().parents[2]
+ORDER = ["security_master", "security_lifecycle", "pit_data", "pit_evidence", "dataset_manifests", "backfill"]
 
 
 @pytest.fixture
@@ -29,10 +30,11 @@ def _all_models():
 
 def test_the_registered_sets_are_in_dependency_order_and_include_the_pit_tables():
     order = [rs.name for rs in resolve()]
-    assert order == ["security_master", "security_lifecycle", "pit_data", "backfill"]
+    assert order == ORDER
     names = research_table_names()
     assert {"security_master", "security_raw_price_bars", "security_corporate_actions",
             "security_alias_transitions", "pit_coverage_intervals", "pit_snapshots",
+            "pit_cik_security_links", "pit_terminal_evidence", "ml_dataset_manifests",
             "research_backfill_units", "research_backfill_attempts", "research_backfill_control"} <= set(names)
     assert len(names) == len(set(names))
 
@@ -42,7 +44,7 @@ def test_create_makes_every_table_and_index_and_a_second_run_changes_nothing(eng
     first = create_research_schema(engine, production="", out=lines.append)
     have = set(inspect(engine).get_table_names())
     assert set(research_table_names()) == have
-    assert first.order == ["security_master", "security_lifecycle", "pit_data", "backfill"]
+    assert first.order == ORDER
     for m in _all_models():
         got = {ix["name"] for ix in inspect(engine).get_indexes(m.__tablename__)}
         assert {ix.name for ix in m.__table__.indexes} <= got, m.__tablename__
@@ -106,10 +108,10 @@ def test_the_registry_refuses_unknown_dependencies_cycles_and_duplicate_tables()
 
 
 def test_a_later_set_joins_with_one_line_and_an_optional_set_not_yet_merged_is_skipped(engine):
-    later = TABLE_SETS + (TableSet("dataset_manifests", "ml.not_merged_yet.models:TABLES",
+    later = TABLE_SETS + (TableSet("later_set", "ml.not_merged_yet.models:TABLES",
                                    depends_on=("security_master",), optional=True),)
     report = create_research_schema(engine, production="", table_sets=later, out=lambda _l: None)
-    assert report.skipped_sets == {"dataset_manifests": "module ml.not_merged_yet.models is not in this checkout"}
+    assert report.skipped_sets == {"later_set": "module ml.not_merged_yet.models is not in this checkout"}
     with pytest.raises(TableSetError, match="cannot import"):
         resolve(TABLE_SETS + (TableSet("x", "ml.not_merged_yet.models:TABLES"),))
 
@@ -143,7 +145,8 @@ def test_research_models_are_not_registered_with_the_app_and_use_their_own_base(
     from data.backfill.models import BACKFILL_TABLES, ResearchBase
 
     init = (BACKEND / "app" / "models" / "__init__.py").read_text(encoding="utf-8")
-    for word in ("security_master", "security_lifecycle", "pit_data", "backfill", "research"):
+    for word in ("security_master", "security_lifecycle", "pit_data", "pit_evidence", "pit_dataset",
+                 "ml_dataset_manifests", "backfill", "research"):
         assert word not in init, word
     assert ResearchBase is not Base
     assert not any(m.__tablename__ in Base.metadata.tables for m in BACKFILL_TABLES)
@@ -155,7 +158,8 @@ def test_importing_the_app_models_loads_no_research_module():
     assert out.returncode == 0, out.stderr
     loaded = set(out.stdout.split())
     for mod in ("data.research_db", "data.research_db.session", "data.backfill", "data.backfill.models",
-                "app.models.security_master", "app.models.pit_data", "app.models.security_lifecycle"):
+                "app.models.security_master", "app.models.pit_data", "app.models.security_lifecycle",
+                "app.models.pit_evidence", "ml.pit_dataset.models"):
         assert mod not in loaded, mod
 
 
@@ -164,3 +168,27 @@ def test_the_research_package_imports_nothing_until_a_submodule_is_asked_for():
     out = subprocess.run([sys.executable, "-c", code], cwd=BACKEND, capture_output=True, text=True, timeout=120)
     loaded = set(out.stdout.split())
     assert "sqlalchemy" not in loaded and "app.config" not in loaded and "pandas" not in loaded
+
+
+def test_the_evidence_and_dataset_manifest_sets_are_created_after_what_they_depend_on():
+    order = [rs.name for rs in resolve()]
+    assert order.index("pit_evidence") > order.index("security_master")
+    assert order.index("dataset_manifests") > order.index("pit_data")
+    by_set = {rs.name: set(rs.table_names) for rs in resolve()}
+    assert by_set["pit_evidence"] == {"pit_cik_security_links", "pit_terminal_evidence"}
+    assert by_set["dataset_manifests"] == {"ml_dataset_manifests"}
+
+
+def test_the_research_session_reads_and_writes_the_evidence_and_manifest_tables(tmp_path):
+    from app.models.pit_evidence import CikSecurityLink
+    from data.research_db.session import ResearchSessionFactory
+    from ml.pit_dataset.models import DatasetManifestRecord
+
+    eng = create_engine(f"sqlite:///{tmp_path}/r.db")
+    create_research_schema(eng, production="", out=lambda _l: None)
+    s = ResearchSessionFactory(eng)()
+    assert s.query(CikSecurityLink).count() == 0 and s.query(DatasetManifestRecord).count() == 0
+    st = {t["table"]: t for t in schema_status(eng, production="")["tables"]}
+    assert st["pit_terminal_evidence"]["exists"] and st["ml_dataset_manifests"]["rows"] == 0
+    s.close()
+    eng.dispose()

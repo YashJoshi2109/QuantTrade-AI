@@ -28,6 +28,8 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from data.research_db.guard import require_research_bind
+
 from app.models.security_master import SecurityReviewFlag
 from data.security_master.identifiers import (IdentifierMapping, IdentifierType, ValidationStatus,
                                               normalise_identifier)
@@ -61,6 +63,7 @@ def _flag(session: Session, security_id: Optional[str], kind: str, detail: str, 
 def attach_asset_observation(session: Session, obs: Any) -> AssetAttachResult:
     """Attach one found asset record (``alpaca_assets.AssetObservation``) to the security
     its symbol resolves to on the observation date. See the module docstring."""
+    require_research_bind(session)       # never the production database
     if not getattr(obs, "found", False) or not obs.asset_id:
         return AssetAttachResult(NOT_ATTACHED, None, f"asset lookup outcome is {obs.outcome}: nothing to attach")
     registry = SecurityRegistry(session)

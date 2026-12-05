@@ -200,9 +200,17 @@ def _stores():
     from data.security_master.registry import SecurityRegistry
     from data.security_master.snapshot import SnapshotStore
     from data.security_master.status import StatusStore
+    from data.security_master.cik_link import CikLinkStore
+    from data.security_master.terminal_evidence import TerminalEvidenceStore
+    from data.security_master.halt_quality import apply_halts, record_listing_evidence
+    from data.security_master.ticker_intervals import apply_ticker_intervals
+    from data.security_master.vendor_asset import attach_asset_observation
+    from ml.pit_dataset.manifest import DatasetManifestStore
 
     return [RawPriceStore, SecurityRegistry, CorporateActionStore, FingerprintStore, StatusStore, QualityStore,
-            SnapshotStore, lambda s: PlanStore(s, "default")]
+            SnapshotStore, lambda s: PlanStore(s, "default"), CikLinkStore, TerminalEvidenceStore,
+            DatasetManifestStore, lambda s: apply_halts(s, []), lambda s: record_listing_evidence(s, []),
+            lambda s: apply_ticker_intervals(s, None), lambda s: attach_asset_observation(s, None)]
 
 
 @pytest.mark.parametrize("make", _stores())
@@ -216,7 +224,12 @@ def test_every_research_store_refuses_a_session_on_the_production_database(make,
     s.close()
     other = create_engine(f"sqlite:///{tmp_path}/research.db")
     s = sessionmaker(bind=other)()
-    make(s)                                                   # a different database: accepted
+    try:
+        make(s)                                               # a different database: the guard lets it pass
+    except CrossDatabaseError:
+        raise
+    except Exception:  # noqa: BLE001 - a write function given a placeholder argument fails after the guard
+        pass
     s.close()
     eng.dispose()
     other.dispose()
@@ -231,7 +244,8 @@ def test_production_url_reads_only_the_given_mapping():
 # Every research create script refuses the production database
 # ---------------------------------------------------------------------------
 
-SCRIPTS = ["create_security_master_tables", "create_security_lifecycle_tables", "create_pit_data_tables"]
+SCRIPTS = ["create_security_master_tables", "create_security_lifecycle_tables", "create_pit_data_tables",
+           "create_pit_evidence_tables", "create_ml_dataset_tables"]
 
 
 def _script(name):
