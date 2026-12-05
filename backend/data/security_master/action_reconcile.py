@@ -484,6 +484,19 @@ def compare_actions(security_id: str, source: str, start: date, end: date,
 # Store-backed reconciler
 # ---------------------------------------------------------------------------
 
+def fetch_adjusted_evidence(http: Any, symbol: str, start: date, end: date, *, feed: str = "sip",
+                            asof: Optional[str] = None) -> AdjustedCloseEvidence:
+    """Adjusted closes for one reconciliation, through the separate evidence path.
+
+    The one door for callers outside this module (the bulk backfill), so the
+    evidence path stays imported by the reconciler and its script only. The
+    closes are evidence for ``ActionReconciler.reconcile`` and are never stored."""
+    from data.providers.ohlcv.alpaca_adjusted_evidence import AlpacaAdjustedEvidence
+
+    return AlpacaAdjustedEvidence(http, feed=feed).fetch_adjusted_closes_for_reconciliation(
+        symbol, start, end, asof=asof)
+
+
 def latest_attestations(session: Session, security_id: str, *, max_id: Optional[int] = None
                         ) -> Dict[Tuple[str, int], ActionVerification]:
     """Latest attestation row per (action_key, action_version)."""

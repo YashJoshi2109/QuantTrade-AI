@@ -41,6 +41,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import pandas as pd
 from sqlalchemy.orm import Session
 
+from data.research_db.guard import require_research_bind
+
 MANIFEST_SCHEMA = "ml-dataset-manifest/1"
 _BACKEND = Path(__file__).resolve().parents[2]
 # Source files whose content decides what a dataset contains.
@@ -196,6 +198,7 @@ class DatasetManifestStore:
     """Append-only store of manifests, keyed by ``manifest_hash``."""
 
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def save(self, manifest: DatasetManifest) -> bool:

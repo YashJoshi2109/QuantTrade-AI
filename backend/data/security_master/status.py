@@ -55,6 +55,7 @@ from app.models.security_master import Security, SecurityIdentifierMapping, Secu
 from data.providers.outcome import FetchResult, FetchStatus
 from data.security_master.identifiers import IdentifierType, ValidationStatus
 from data.security_master.raw_prices import RawPriceStore
+from data.research_db.guard import require_research_bind
 
 
 class HistoryStatus(str, Enum):
@@ -219,6 +220,7 @@ _NOT_APPLICABLE = TerminalReturn(TerminalReturnBasis.NOT_APPLICABLE)
 
 class StatusStore:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def record(self, security_id: str, evidence: StatusEvidence) -> None:

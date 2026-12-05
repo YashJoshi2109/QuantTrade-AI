@@ -75,6 +75,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from data.research_db.guard import require_research_bind
+
 from app.models.pit_evidence import CikSecurityLink
 from app.models.security_master import Security
 from data.providers.identifiers.security_class import (UNKNOWN, SecurityClass, classes_named, classify_class,
@@ -141,6 +143,7 @@ def _to_link(r: CikSecurityLink) -> CikLink:
 
 class CikLinkStore:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def record(self, link: CikLink) -> bool:

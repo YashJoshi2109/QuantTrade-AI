@@ -55,6 +55,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sqlalchemy.orm import Session
 
+from data.research_db.guard import require_research_bind
+
 from app.models.security_master import SecurityIdentifierMapping, SecurityReviewFlag
 from data.security_master.identifiers import IdentifierMapping, IdentifierType, ValidationStatus
 from data.security_master.registry import SecurityRegistry
@@ -286,6 +288,7 @@ def apply_ticker_intervals(session: Session, build: IntervalBuild) -> IntervalAp
       a knowledge date before the change.
     * each conflict -> one review flag (not repeated)
     """
+    require_research_bind(session)       # never the production database
     registry, report = SecurityRegistry(session), IntervalApplyReport()
     securities = sorted({i.security_id for i in build.intervals})
     before = _latest_inferred(session, securities)

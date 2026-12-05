@@ -251,6 +251,123 @@ class AlpacaRawProvider(OHLCVProvider):
             out.cache_path = str(cache_path)
         return out
 
+    def fetch_raw_many(self, symbols: List[str], start_date: str, end_date: str, *,
+                       asof: Optional[str] = None) -> Dict[str, AlpacaRawFetch]:
+        """Raw daily bars for several symbols in ONE paged request (bulk backfill).
+
+        The bars endpoint takes a comma-separated ``symbols`` list; ``limit``
+        (10,000) then counts bars across all symbols and ``next_page_token``
+        continues the same list, so many short histories cost far fewer calls
+        than one request each. ``asof`` is one value per request: every symbol
+        here is interpreted on the same date.
+
+        The same rules as ``fetch_raw``: ``adjustment=raw`` through
+        ``_request_pages`` (the only place a request is sent), completed
+        sessions only, and a truncated answer is never stored. Outcomes stay
+        distinguishable per symbol:
+
+        * a symbol with bars                       -> DATA
+        * a symbol absent from a complete 200      -> EMPTY_200 (unresolved, retryable)
+        * a symbol whose own rows cannot be parsed -> ERROR for that symbol only
+        * a symbol that is not a valid request symbol -> ERROR, never sent
+        * a failed or unfinished request           -> the same NOT_FOUND / RATE_LIMITED /
+          ERROR for every symbol sent (a request-level failure says nothing per symbol)
+        * a 200 carrying bars for a symbol that was not asked for -> ERROR for
+          every symbol: the vendor answered under another name and this code
+          does not guess which request it belongs to
+
+        Nothing is read from or written to the raw response cache.
+        """
+        asof_label = asof if asof is not None else "vendor-default"
+        wanted = [str(s or "").strip().upper() for s in symbols]
+        if len(set(wanted)) != len(wanted):
+            raise ValueError("a symbol is listed twice in one request")
+
+        def fail(sym: str, detail: str, status: FetchStatus = FetchStatus.ERROR, http_status=None,
+                 **meta) -> AlpacaRawFetch:
+            res = FetchResult(status, self.name, sym, price_basis=self.price_basis, detail=detail,
+                              http_status=http_status)
+            return AlpacaRawFetch(res, self.source_id, self.feed, RAW_ADJUSTMENT, asof_label, **meta)
+
+        out: Dict[str, AlpacaRawFetch] = {}
+        valid = []
+        for sym in wanted:
+            if _SYMBOL_RE.match(sym):
+                valid.append(sym)
+            else:
+                out[sym] = fail(sym, f"symbol {sym!r} is not a valid request symbol; nothing was requested")
+        problem = ""
+        start = end = None
+        if asof is not None and not _ASOF_RE.match(asof):
+            problem = f"asof must be '-' or YYYY-MM-DD, got {asof!r}; nothing was requested"
+        else:
+            try:
+                start, end = date.fromisoformat(str(start_date)[:10]), date.fromisoformat(str(end_date)[:10])
+                end = min(end, self._now().astimezone(ET).date() - timedelta(days=1))
+                if end < start:
+                    problem = f"range {start_date}..{end_date} holds no completed session; nothing was requested"
+            except ValueError as e:
+                problem = f"bad date range: {e}; nothing was requested"
+        if problem or not valid:
+            for sym in valid:
+                out[sym] = fail(sym, problem)
+            return out
+
+        params = self._bar_params(",".join(valid), start, end, asof)
+        paged = self._request_pages(params)
+        meta = dict(request=params, pages=len(paged.pages), http_requests=paged.requests,
+                    pagination_complete=paged.complete)
+        last = paged.last
+        if not last.ok or not paged.complete:
+            code = last.status
+            if not last.ok and code == 404:
+                status, what = FetchStatus.NOT_FOUND, f"HTTP 404: {last.error or 'not found'}"
+            elif not last.ok and code == 429:
+                status = FetchStatus.RATE_LIMITED
+                what = f"HTTP 429 after bounded waits: {last.error or 'too many requests'}"
+            elif not last.ok:
+                status = FetchStatus.ERROR
+                what = f"HTTP {code}: {last.error}" if code else (last.error or "no response")
+            else:
+                status, code = FetchStatus.ERROR, 200
+                what = f"paging did not finish within {self.max_pages} pages"
+            if paged.pages:
+                what += f" (after {len(paged.pages)} good page(s); partial series discarded)"
+            what += f" [request for {len(valid)} symbols]"
+            for sym in valid:
+                out[sym] = fail(sym, what, status, http_status=code, **meta)
+            return out
+
+        frames: Dict[str, Any] = {}
+        # ``_frame`` reports foreign symbols only when the requested one is empty, so look directly.
+        unexpected = {str(k) for body in paged.pages if isinstance(body.get("bars"), dict)
+                      for k, items in body["bars"].items() if items and str(k).upper() not in valid}
+        for sym in valid:
+            try:
+                frames[sym], _ = self._frame(paged.pages, sym, start, end)
+            except ValueError as e:
+                frames[sym] = e
+        if unexpected:
+            for sym in valid:
+                out[sym] = fail(sym, f"response carries bars for {sorted(unexpected)}, which were not requested; "
+                                     "refusing to guess", http_status=200, **meta)
+            return out
+        fetched_at = self._now().astimezone(timezone.utc)
+        for sym in valid:
+            frame = frames[sym]
+            if isinstance(frame, ValueError):
+                out[sym] = fail(sym, f"malformed response: {frame}", http_status=200, **meta)
+            elif frame.empty:
+                out[sym] = fail(sym, "HTTP 200 with no bars for the symbol; Alpaca does not say why "
+                                     "(unknown, delisted, no trades in range and wrong feed all look the same)",
+                                FetchStatus.EMPTY_200, http_status=200, **meta)
+            else:
+                res = FetchResult(FetchStatus.DATA, self.name, sym, bars=frame, http_status=200,
+                                  price_basis=self.price_basis, fetched_at=fetched_at,
+                                  detail=f"feed={self.feed} adjustment={RAW_ADJUSTMENT} asof={asof_label}")
+                out[sym] = AlpacaRawFetch(res, self.source_id, self.feed, RAW_ADJUSTMENT, asof_label, **meta)
+        return out
+
     # ------------------------------------------------------------------
     # Request
     # ------------------------------------------------------------------

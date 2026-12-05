@@ -87,6 +87,8 @@ from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from data.research_db.guard import require_research_bind
+
 from app.models.pit_evidence import TerminalEvidenceRow
 from app.models.security_master import Security, SecurityStatusEvidence
 from data.providers.identifiers.sec_form25 import parse_cash_terms
@@ -180,6 +182,7 @@ def _to_evidence(r: TerminalEvidenceRow) -> TerminalEvidence:
 
 class TerminalEvidenceStore:
     def __init__(self, session: Session) -> None:
+        require_research_bind(session)       # never the production database
         self.session = session
 
     def record(self, ev: TerminalEvidence) -> bool:
