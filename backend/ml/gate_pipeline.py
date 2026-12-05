@@ -45,9 +45,13 @@ What the run does, in order
    API only treats a model as a signal when it is gate-robust *and* deployed.
 6. Evaluates the 11-gate promotion framework (``ml.governance``, thresholds in
    ``configs/promotion_gates.yaml``) on the best variant and writes
-   ``promotion_gate_report.json``. The record's ``verdict`` is READY only when
-   that report passes all 11 gates. The 10-condition scorecard above is a
-   research diagnostic; it no longer decides anything by itself.
+   ``promotion_gate_report.json``. Since zone 07 the evidence that rests on the
+   same-close label or the 15 bps entry-side costs is no longer a gate input
+   (``LEGACY_RETIRED_SECTIONS``; it is written to ``legacy_evidence.json`` for
+   comparison) and the record's ``verdict`` is always NOT_READY with
+   ``verdict_reason`` "legacy, not point-in-time". The canonical, point-in-time
+   evaluation is ``ml.research_eval``. The 10-condition scorecard above is a
+   research diagnostic kept for comparison; it decides nothing.
 
 IC is always scored against the raw forward h-day log return, whatever target
 the model was trained on.
@@ -703,6 +707,9 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
          "reported_stats": reported}), indent=2))
     (out / "registry_record.json").write_text(json.dumps(p9._jsonable(record), indent=2))
     (out / "promotion_gate_report.json").write_text(json.dumps(gate_report, indent=2))
+    (out / "legacy_evidence.json").write_text(json.dumps(
+        {"note": "comparison only, not a gate input: " + LEGACY_VERDICT_REASON,
+         "evidence": legacy_evidence(best, rob, meta)}, indent=2))
     return {"meta": meta, "summaries": summaries, "best": best, "before": before,
             "robustness": rob, "record": record, "reported_stats": reported, "promotion_gate": gate_report}
 
@@ -762,16 +769,38 @@ def backtest_cost_bps() -> float:
     return float(inspect.signature(p9.backtest).parameters["cost_bps"].default)
 
 
-def promotion_gate(best: dict, rob: dict, meta: dict, extra_evidence: Optional[dict] = None) -> dict:
-    """The 11-gate promotion report (``ml.governance``) for one variant.
+LEGACY_VERDICT_REASON = ("legacy, not point-in-time: this pipeline cannot produce READY. The canonical path is "
+                         "ml.research_eval on an authorized ml.pit_dataset dataset.")
+# Sections of the legacy evidence that rest on the same-close label (a fill at the signal bar's
+# own close) or on the 15 bps entry-side turnover cost: retired as gate inputs.
+LEGACY_RETIRED_SECTIONS = ("leakage", "metrics", "cost", "benchmark", "concentration", "regimes", "robustness")
 
-    This pipeline cannot supply every gate input (see
-    ``ml.governance.adapters.from_gate_pipeline``): those gates come back
-    ``not_evaluated`` and the verdict is FAIL until the evidence is supplied
-    through ``extra_evidence``."""
+
+def legacy_evidence(best: dict, rob: dict, meta: dict) -> dict:
+    """The evidence this pipeline's numbers would give the 11 gates (``from_gate_pipeline``).
+    Kept for comparison with the canonical path only: it is written next to the run as
+    ``legacy_evidence.json`` and is NOT a gate input any more."""
+    from ml.governance import adapters
+    return adapters.from_gate_pipeline(p9._jsonable(best), p9._jsonable(rob), p9._jsonable(meta),
+                                       cost_bps_per_side=backtest_cost_bps())
+
+
+def promotion_gate(best: dict, rob: dict, meta: dict, extra_evidence: Optional[dict] = None) -> dict:
+    """The 11-gate promotion report (``ml.governance``) for one legacy variant.
+
+    Behaviour since zone 07: the sections derived from the same-close label or the
+    15 bps entry-side costs (``LEGACY_RETIRED_SECTIONS``) are NOT given to the gates;
+    only the fold structure is. Those gates are ``not_evaluated`` and the report says
+    why in ``data_flags.notes``. ``extra_evidence`` is still merged (a caller with
+    canonical evidence), but the record built from this pipeline is never READY
+    (``registry_record``)."""
     from ml.governance import adapters, evaluate
-    bundle = adapters.from_gate_pipeline(p9._jsonable(best), p9._jsonable(rob), p9._jsonable(meta),
-                                         cost_bps_per_side=backtest_cost_bps())
+    legacy = legacy_evidence(best, rob, meta)
+    bundle = {k: v for k, v in legacy.items() if k not in LEGACY_RETIRED_SECTIONS}
+    bundle = adapters.merge(bundle, {"data_flags": {"notes": [
+        LEGACY_VERDICT_REASON,
+        "retired as gate inputs: " + ", ".join(LEGACY_RETIRED_SECTIONS)
+        + " (same-close label, 15 bps entry-side turnover costs, survivor universe)"]}})
     return evaluate(adapters.merge(bundle, extra_evidence or {}))
 
 
@@ -780,13 +809,18 @@ def registry_record(best: dict, rob: dict, before: Optional[dict], summaries: li
     """Machine-readable result the API reads (``research_candidate`` block).
 
     ``robust`` is the research result (8/10 on every re-run, IC mandatory).
-    ``verdict`` is READY only when the 11-gate promotion report also passes."""
+    ``verdict`` is always NOT_READY: this is the legacy, not point-in-time pipeline
+    (``verdict_reason``). Before zone 07 it was READY when the research rule and the
+    11-gate report both passed."""
     from ml.governance import summary as gate_summary
     req = p9.GATE_THRESHOLDS["promote_threshold"]
     robust = bool(rob["all_pass"]) and best["gate"]["n_passed"] >= req and mandatory_ok(best)
     gate_report = gate_report or promotion_gate(best, rob, meta)
-    promotable = robust and gate_report["verdict"] == "PASS"
+    promotable = False      # legacy data foundation: never READY, whatever the reports say
     return {
+        "data_foundation": "legacy_not_point_in_time",
+        "verdict_reason": LEGACY_VERDICT_REASON,
+        "would_have_been_ready_before_zone07": bool(robust and gate_report["verdict"] == "PASS"),
         "phase": meta.get("phase", PHASE),
         "evaluated_at": meta["generated_at"][:10],
         "model_family": "h20_lightgbm_cross_sectional_ranker",
@@ -883,7 +917,7 @@ def render_report(summaries, best, before, rob, meta, record) -> str:
     L += [
           f"**Verdict: {record['verdict']}** — robust = {record['robust']} (all re-runs ≥ 8/10 and IC gate passing), "
           f"deployed = {record['deployed']}. The served model is unchanged; only a robust and deployed "
-          "model may be shown as a signal.", ""]
+          "model may be shown as a signal.", "", f"{record.get('verdict_reason', '')}", ""]
     return "\n".join(L)
 
 

@@ -156,7 +156,9 @@ def test_record_is_not_ready_unless_every_rerun_passes():
     assert rec["deployed"] is False   # passing research never deploys by itself
 
 
-def test_record_is_ready_only_with_a_passing_11_gate_report():
+def test_the_legacy_record_is_never_ready_even_with_a_passing_11_gate_report():
+    """Zone 07: this pipeline is legacy, not point-in-time. Before, a robust run with a passing
+    11-gate report was READY; now the record is NOT_READY whatever the reports say."""
     from ml.governance import evaluate
     from governance_fakes import passing_inputs
     m = _fake_summary({})
@@ -166,11 +168,28 @@ def test_record_is_ready_only_with_a_passing_11_gate_report():
     rob_bad = {**rob_ok, "min_gates": 7, "runs_passing": 8, "all_pass": False}
     passing = evaluate(passing_inputs())
     assert passing["verdict"] == "PASS"
-    assert g.registry_record(m, rob_ok, None, [m], meta, passing)["verdict"] == "READY"
-    # a passing gate report does not rescue a run whose research re-runs fail
-    assert g.registry_record(m, rob_bad, None, [m], meta, passing)["verdict"] == "NOT_READY"
+    rec = g.registry_record(m, rob_ok, None, [m], meta, passing)
+    assert rec["verdict"] == "NOT_READY" and rec["data_foundation"] == "legacy_not_point_in_time"
+    assert "legacy, not point-in-time" in rec["verdict_reason"]
+    assert rec["would_have_been_ready_before_zone07"] is True
+    assert g.registry_record(m, rob_bad, None, [m], meta, passing)["would_have_been_ready_before_zone07"] is False
     failing = evaluate({**passing_inputs(), "universe": {"point_in_time": True, "n_securities": 100, "n_delisted": 0}})
     assert g.registry_record(m, rob_ok, None, [m], meta, failing)["verdict"] == "NOT_READY"
+
+
+def test_the_same_close_label_and_15_bps_costs_no_longer_feed_the_gates():
+    m = _fake_summary({})
+    m["folds"] = [{"train_end": "2020-01-01", "test_start": "2020-02-01", "test_end": "2020-03-01"}] * 3
+    meta = {"walk_forward": {"horizon": 20, "purged": True, "embargo": 5}}
+    rob = {"n_planned": 9, "runs": [{"mean_ic": 0.1, "sharpe": 1.0}] * 9}
+    legacy = g.legacy_evidence(m, rob, meta)
+    assert legacy["cost"]["execution"] == "signal_close"          # still available for comparison
+    report = g.promotion_gate(m, rob, meta)
+    assert set(report["inputs"]) & set(g.LEGACY_RETIRED_SECTIONS) == set()
+    status = {x["id"]: x["status"] for x in report["gates"]}
+    assert status["G01_walk_forward_validation"] == "pass"        # the fold structure is not label-derived
+    assert all(v == "not_evaluated" for k, v in status.items() if k != "G01_walk_forward_validation")
+    assert any("legacy, not point-in-time" in n for n in report["inputs"]["data_flags"]["notes"])
 
 
 def test_ic_gate_is_mandatory_for_robust():

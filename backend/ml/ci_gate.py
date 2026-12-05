@@ -13,15 +13,26 @@ Invariants checked (exit 1 if violated):
 * the panel's sha256 matches the pinned one (the "fixed" panel really is fixed);
 * the verdict is NOT_READY unless the robustness rule holds (never READY by accident);
 * the run carries an 11-gate promotion report (ml.governance) and the verdict is
-  READY only if that report passes all 11 gates.
+  READY only if that report passes all 11 gates;
+* (zone 07) a legacy run states ``data_foundation: legacy_not_point_in_time``
+  and is never READY.
+
+Canonical path (zone 07): with ``--research-db URL --manifest-hash H`` (or the
+environment variables ML_RESEARCH_DB_URL and ML_RESEARCH_MANIFEST_HASH) the run
+evaluates that point-in-time research dataset with ``ml.research_eval`` instead
+(11-gate report, evaluation record in --out). Without both, it runs the legacy
+pipeline above and says "legacy, not point-in-time". Either way it writes
+``<out>/data_foundation.json``.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -73,6 +84,8 @@ def check(res: dict, pinned_sha: str | None, panel_dir: Path) -> list[str]:
         if abs(s.get("placebo_ic") or 0.0) >= PLACEBO_MAX:
             errs.append(f"{s['variant']}: placebo IC {s['placebo_ic']:+.4f} (>= {PLACEBO_MAX}): IC is leaking")
     rec = res["record"]
+    if rec["verdict"] == "READY" or rec.get("data_foundation") != "legacy_not_point_in_time":
+        errs.append("a legacy (not point-in-time) run produced READY or did not state its data foundation")
     if rec["verdict"] == "READY" and not (rec["robust"] and res["robustness"]["all_pass"]):
         errs.append("verdict READY without a passing robustness rule")
     pg = rec.get("promotion_gate") or {}
@@ -87,8 +100,63 @@ def check(res: dict, pinned_sha: str | None, panel_dir: Path) -> list[str]:
     return errs
 
 
+LEGACY_BANNER = "LEGACY, NOT POINT-IN-TIME: this run cannot produce READY (" + gp.LEGACY_VERDICT_REASON + ")"
+
+
+def research_dataset_source(research_db: Optional[str], manifest_hash: Optional[str]) -> Optional[tuple]:
+    """(database url, manifest hash) of a canonical research dataset when BOTH are given
+    (flags, or ML_RESEARCH_DB_URL / ML_RESEARCH_MANIFEST_HASH), else None (legacy run)."""
+    db = research_db or os.environ.get("ML_RESEARCH_DB_URL") or None
+    mh = manifest_hash or os.environ.get("ML_RESEARCH_MANIFEST_HASH") or None
+    return (db, mh) if db and mh else None
+
+
+def check_canonical(report: dict) -> list[str]:
+    """Invariants of a canonical run: an 11-gate report whose verdict is PASS only when all pass."""
+    errs = []
+    gs = report.get("gates") or []
+    if report.get("gates_total") != 11 or len(gs) != 11:
+        errs.append("the canonical run did not produce an 11-gate report")
+    if report.get("verdict") == "PASS" and any(g.get("status") != "pass" for g in gs):
+        errs.append("verdict PASS with a gate that did not pass")
+    return errs
+
+
+def run_canonical(db_url: str, manifest_hash: str, out: str) -> int:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from ml.research_eval.pipeline import evaluate_stored_dataset, write_evaluation_record
+
+    engine = create_engine(db_url)
+    session = sessionmaker(bind=engine)()
+    try:
+        result = evaluate_stored_dataset(session, manifest_hash, progress=print)
+    finally:
+        session.close()
+        engine.dispose()
+    write_evaluation_record(result, out)
+    rep = result.report
+    write_data_foundation(out, {"mode": "canonical_point_in_time", "dataset_manifest_hash": manifest_hash,
+                                "verdict": rep["verdict"], "gates": result.summary()["gates"]})
+    print(f"CI gate (canonical, point-in-time): 11-gate report {rep['verdict']} ({rep['gates_passed']} pass, "
+          f"{rep['gates_failed']} fail, {rep['gates_not_evaluated']} not evaluated)")
+    errs = check_canonical(rep)
+    for e in errs:
+        print("INVARIANT FAILED:", e)
+    return 1 if errs else 0
+
+
+def write_data_foundation(out: str, body: dict) -> None:
+    p = Path(out)
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "data_foundation.json").write_text(json.dumps(body, indent=2))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Gate pipeline CI on a fixed panel")
+    ap.add_argument("--research-db", help="database holding a canonical research dataset (ml.research_eval)")
+    ap.add_argument("--manifest-hash", help="ml_dataset_manifests hash of that dataset")
     ap.add_argument("--panel-id")
     ap.add_argument("--sha256")
     ap.add_argument("--root", default=str(Path(tempfile.gettempdir()) / "qt-ci-pit-store"))
@@ -98,6 +166,10 @@ def main(argv=None) -> int:
     ap.add_argument("--n-estimators", type=int, default=None)
     ap.add_argument("--track", action="store_true")
     a = ap.parse_args(argv)
+    canonical = research_dataset_source(a.research_db, a.manifest_hash)
+    if canonical:
+        return run_canonical(canonical[0], canonical[1], a.out)
+    print(LEGACY_BANNER)
     pinned = a.sha256
     if a.synthetic or not a.panel_id:
         pdir, pinned = synthetic_panel(Path(a.root)), None
@@ -114,6 +186,8 @@ def main(argv=None) -> int:
                           variants=gp.pit_variants(), cfg=cfg, robustness_plan=gp.ROBUSTNESS_PLANS[a.robustness],
                           force_robustness=True, progress=print)
     errs = check(res, pinned, pdir)
+    write_data_foundation(a.out, {"mode": "legacy_not_point_in_time", "note": LEGACY_BANNER,
+                                  "verdict": res["record"]["verdict"]})
     if a.track and source == "ci_small":
         from ml import experiments
         print("tracked", experiments.record_gate_run(res, out_dir=a.out, source=source,
