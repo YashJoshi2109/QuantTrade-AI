@@ -12,6 +12,11 @@ The panel parquet must have columns:
 
 Point-in-time correctness is enforced upstream in the PIT join.
 This module trusts the panel is already PIT-clean.
+
+LEGACY DATA FOUNDATION: that trust covers the filing joins only. The panel is
+ticker-keyed, its universe is a list of currently listed symbols (survivorship
+bias), its prices are adjusted yfinance / Stooq series and ``target_h20`` is the
+same-close log return. The point-in-time dataset is ``ml.pit_dataset``.
 """
 from __future__ import annotations
 

@@ -10,8 +10,13 @@ Rules
 * ``resolve`` answers (identifier, as-of date) with an explicit outcome:
   ``resolved`` (exactly one security), ``ambiguous`` (more than one; all
   candidates returned, none picked) or ``unknown``. It always states why.
-* Only a validated FIGI or CUSIP can create an ID. A ticker, a CIK, an
-  unvalidated row or a price fingerprint cannot. There is no merge operation.
+* Only a validated FIGI or CUSIP can create an ID. A ticker, a CIK, a vendor
+  asset id, an unvalidated or inferred row or a price fingerprint cannot. There
+  is no merge operation.
+* A mapping row whose validation status is ``inferred`` was not observed on its
+  dates. ``resolve`` never returns it as ``resolved``: by default the answer is
+  ``unknown`` (reason code ``only_inferred``), and with ``include_inferred`` it
+  is the separate outcome ``inferred``.
 """
 from __future__ import annotations
 
@@ -43,12 +48,13 @@ class ResolutionOutcome(str, Enum):
     RESOLVED = "resolved"
     AMBIGUOUS = "ambiguous"
     UNKNOWN = "unknown"
+    INFERRED = "inferred"       # one security, but the mapping is inferred on that date, not observed
 
 
 @dataclass(frozen=True)
 class Resolution:
     outcome: ResolutionOutcome
-    security_id: Optional[str]          # set only when outcome is RESOLVED
+    security_id: Optional[str]          # set only when outcome is RESOLVED or INFERRED
     candidates: Tuple[str, ...]         # every security the identifier could mean
     reason_code: str
     reason: str
@@ -56,6 +62,10 @@ class Resolution:
     @property
     def resolved(self) -> bool:
         return self.outcome is ResolutionOutcome.RESOLVED
+
+    @property
+    def inferred(self) -> bool:
+        return self.outcome is ResolutionOutcome.INFERRED
 
 
 @dataclass
@@ -197,12 +207,19 @@ class SecurityRegistry:
         exchange: Optional[str] = None,
         knowledge_date: Optional[date] = None,
         include_unvalidated: bool = False,
+        include_inferred: bool = False,
     ) -> Resolution:
         """(identifier, as-of date) -> security ID, with an explicit outcome.
 
         ``knowledge_date`` restricts the answer to mappings known on or before
         that date (point-in-time resolution). Unvalidated mappings are ignored
-        unless ``include_unvalidated``; rejected ones always are."""
+        unless ``include_unvalidated``; rejected ones always are.
+
+        A validated mapping on ``as_of`` always decides. When only inferred
+        mappings cover the date the outcome is ``unknown`` (``only_inferred``,
+        candidates listed) unless ``include_inferred``; then one inferred
+        security gives the outcome ``inferred`` and several give ``ambiguous``.
+        ``resolved`` is never returned for a date that was not observed."""
         id_type = IdentifierType(id_type)
         try:
             norm = normalise_identifier(id_type, value)
@@ -230,8 +247,21 @@ class SecurityRegistry:
                               "not_valid_on_date",
                               f"{label} is mapped, but no mapping is valid on {as_of.isoformat()}")
 
+        inferred = [r for r in on_date if r.validation_status == ValidationStatus.INFERRED.value]
+        on_date = [r for r in on_date if r.validation_status != ValidationStatus.INFERRED.value]
         usable = on_date if include_unvalidated else [
             r for r in on_date if r.validation_status == ValidationStatus.VALIDATED.value]
+        if not usable and inferred:
+            cands = tuple(sorted({r.security_id for r in inferred}))
+            spans = "; ".join(f"{r.security_id} {r.valid_from}..{r.valid_to} ({r.source})" for r in inferred)
+            if not include_inferred:
+                return Resolution(ResolutionOutcome.UNKNOWN, None, cands, "only_inferred",
+                                  f"{label} was not observed on {as_of.isoformat()}; inferred only: {spans}")
+            if len(cands) > 1:
+                return Resolution(ResolutionOutcome.AMBIGUOUS, None, cands, "multiple_inferred",
+                                  f"{label} is inferred for {len(cands)} securities on {as_of.isoformat()}: {spans}")
+            return Resolution(ResolutionOutcome.INFERRED, cands[0], cands, "inferred_mapping",
+                              f"{label} was not observed on {as_of.isoformat()}; inferred: {spans}")
         if not usable:
             return Resolution(ResolutionOutcome.UNKNOWN, None, tuple(sorted({r.security_id for r in on_date})),
                               "only_unvalidated",
@@ -260,8 +290,8 @@ class SecurityRegistry:
         rows = self.session.query(SecurityIdentifierMapping).filter_by(id_type=m.id_type.value, value=m.value).all()
         hits = set()
         for r in self._effective(rows, None):
-            if r.validation_status == ValidationStatus.REJECTED.value:
-                continue
+            if r.validation_status in (ValidationStatus.REJECTED.value, ValidationStatus.INFERRED.value):
+                continue                 # an inferred interval is not an observation: it raises no overlap
             if m.id_type is IdentifierType.TICKER and (r.exchange or "") != (m.exchange or ""):
                 continue
             if m.overlaps(r.valid_from, r.valid_to):

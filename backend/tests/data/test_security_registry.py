@@ -73,7 +73,8 @@ def test_mapping_rejects_bad_rows():
 
 
 def test_there_is_no_fingerprint_identifier_type():
-    assert {t.value for t in IdentifierType} == {"figi", "cusip", "cik", "ticker"}
+    # vendor_asset is a corroborating reference id (vendor_asset.py); it cannot create an ID either
+    assert {t.value for t in IdentifierType} == {"figi", "cusip", "cik", "ticker", "vendor_asset"}
     assert not [n for n in dir(SecurityRegistry) if "fingerprint" in n.lower()]
 
 
@@ -313,7 +314,8 @@ def test_ingest_creates_once_and_is_idempotent(sm_session):
                         m("figi-group", IdentifierType.TICKER, "AAPL", valid_from=date(1980, 12, 12),
                           exchange="XNAS")])
     assert third.attached == [("figi-group", sid)] and third.created == []
-    assert {x.id_type for x in reg.mappings_for(sid)} == set(IdentifierType)
+    assert {x.id_type for x in reg.mappings_for(sid)} == {IdentifierType.FIGI, IdentifierType.CUSIP,
+                                                          IdentifierType.CIK, IdentifierType.TICKER}
 
 
 def test_group_matching_two_existing_ids_is_flagged_and_never_merged(sm_session):

@@ -28,6 +28,11 @@ What is new versus earlier phases
 IC is always measured against the *raw* forward h-day log return — the same
 quantity earlier phases used — so target engineering cannot flatter the score.
 
+LEGACY DATA FOUNDATION, NOT POINT-IN-TIME: ticker-keyed panel of currently
+listed symbols on adjusted prices; ``target_h20`` and the benchmark's forward
+return are same-close log returns (a fill at the signal bar's own close). The
+point-in-time dataset is ``ml.pit_dataset``; this module does not read it yet.
+
 Run:
     python -m ml.phase9_ic --panel <panel.parquet> --spy <SPY.parquet> \
         --sectors <sector_metadata.json> --out <artifact dir>

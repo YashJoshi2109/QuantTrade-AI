@@ -1,6 +1,13 @@
 """ML gate pipeline v2 (Phase 10): data -> features -> purged walk-forward ->
 10-point gate -> robustness -> registry record, in one command.
 
+LEGACY DATA FOUNDATION, NOT POINT-IN-TIME: this pipeline is keyed by ticker, runs
+on a fixed list of currently listed symbols (survivorship bias) and on adjusted
+prices, and its target (``compute_features``: ``lc.shift(-horizon) - lc``) is the
+same-close log return, a fill at the signal bar's own close. It is unchanged.
+The point-in-time dataset (security IDs, pinned snapshot, next-session-close
+labels) is ``ml.pit_dataset``; this module does not read it yet.
+
     cd backend
     python -m ml.gate_pipeline --source panel  \
         --panel  <panel_tier2.parquet> --ohlcv <ohlcv_raw.parquet> \
@@ -468,6 +475,14 @@ def summarize_v2(run: p9.VariantRun, spec: V2Spec, spy: pd.Series, sector_map: d
     return m
 
 
+# Stated in every run's meta and report: this pipeline is not on the point-in-time dataset.
+LEGACY_DATA_FOUNDATION = {
+    "point_in_time": False,
+    "note": ("LEGACY, NOT POINT-IN-TIME: ticker-keyed, currently listed symbols (survivorship bias), adjusted "
+             "prices, same-close target. The point-in-time dataset is ml.pit_dataset."),
+}
+
+
 def placebo_ic(preds: pd.DataFrame, seed: int = 0) -> float:
     """Mean daily IC after shuffling predictions within each date (should be ~0)."""
     rng = np.random.default_rng(seed)
@@ -671,7 +686,8 @@ def run_pipeline(*, source: str, sectors_path: str, spy_path: str, out_dir: str,
     meta = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "phase": PIT_PHASE if source == "pit" else PHASE, **prov,
             "walk_forward": {**asdict(cfg), "horizon": HORIZON, "purged": True},
             "portfolio_rule": portfolio_rule, "top_k": top_k, "thresholds": p9.GATE_THRESHOLDS,
-            "n_variants_tested": len(variants), "runtime_s": None}
+            "n_variants_tested": len(variants), "runtime_s": None,
+            "data_foundation": LEGACY_DATA_FOUNDATION}
     gate_report = promotion_gate(best, rob, meta)
     record = registry_record(best, rob, before, summaries, meta, gate_report)
     record["reported_stats"] = {v: {"ic_p_holm": r["ic_p_holm"],
@@ -824,6 +840,7 @@ def _fmt(v, unit):
 def render_report(summaries, best, before, rob, meta, record) -> str:
     pct = p9._pct
     L = [f"# ML gate report ({meta.get('phase', PHASE)})", "",
+         f"Data foundation: {LEGACY_DATA_FOUNDATION['note']}", "",
          f"Generated {meta['generated_at']} · source `{meta['source']}` · {meta['n_symbols']} symbols · "
          f"{meta['date_min']} → {meta['date_max']} · {meta['n_rows']} rows · OHLCV sha256 {meta['ohlcv_sha256_16']}",
          "",

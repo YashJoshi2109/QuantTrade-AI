@@ -30,7 +30,10 @@ what it will state at all. It raises ``RealizedReturnRefused`` (with a reason
 code per problem) instead of returning a number when
 
 * ``beyond_knowledge_date``      the period ends after the snapshot's knowledge date
-* ``no_holding_period``          ``start``/``end`` do not span two different sessions
+* ``no_holding_period``          ``start``/``end`` do not span two different sessions (a
+                                 security whose last bar is the base session and whose
+                                 ending inside the period is evidenced is not refused: its
+                                 return is the terminal return alone)
 * ``not_covered``                a session of the period has no raw-bar coverage, or its
                                  actions were never reconciled (unknown is not covered)
 * ``open_quality_exclusion``     an open blocking quality event overlaps the period, which
@@ -384,21 +387,26 @@ class PointInTimeMarketData:
                 if not held or held[0] != base:
                     raise refuse(("missing_bar", f"no pinned raw bar on the base session {base}"))
                 last = held[-1]
-        if base >= last:
+        # A terminal-only period: the base session is the security's last bar and its
+        # ending is evidenced, so the whole return is the terminal return (measured
+        # from that same last raw close). Without a terminal status a second bar is needed.
+        if base >= last and not terminal:
             raise refuse(("no_holding_period", f"no bar after the base session {base} before the security ended"))
 
         problems: List[Tuple[str, str]] = []
         after_base = base + timedelta(days=1)
-        period = self.pinned.quality.query(
-            security_id, source, after_base, last, as_of=known,
-            kinds=(CoverageKind.RAW_BARS, CoverageKind.ACTION_RECONCILIATION))
+        period_events, period_uncovered = [], []
+        if after_base <= last:
+            period = self.pinned.quality.query(
+                security_id, source, after_base, last, as_of=known,
+                kinds=(CoverageKind.RAW_BARS, CoverageKind.ACTION_RECONCILIATION))
+            period_events, period_uncovered = list(period.blocking_events), list(period.uncovered_sessions)
         base_day = self.pinned.quality.query(security_id, source, base, base, as_of=known)
-        for e in list(period.blocking_events) + [e for e in base_day.blocking_events
-                                                 if e.event_type in _BAR_PROBLEMS]:
+        for e in period_events + [e for e in base_day.blocking_events if e.event_type in _BAR_PROBLEMS]:
             problems.append(("open_quality_exclusion",
                              f"{e.event_type.value} {e.start}..{e.end} (event {e.id}): {e.reason}"))
-        if period.uncovered_sessions or base_day.uncovered_sessions:
-            missing = list(base_day.uncovered_sessions) + list(period.uncovered_sessions)
+        if period_uncovered or base_day.uncovered_sessions:
+            missing = list(base_day.uncovered_sessions) + period_uncovered
             kinds = sorted({k for k, _ in missing})
             problems.append(("not_covered",
                              f"{len(missing)} session/kind pair(s) without coverage ({', '.join(kinds)}); first "
