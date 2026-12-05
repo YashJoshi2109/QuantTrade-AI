@@ -730,7 +730,9 @@ def _guarded_embed(texts: list[str], query: bool) -> list[list[float]]:
     out: list = [None] * len(texts)
     missing: list[int] = []
     for i, k in enumerate(keys):
-        hit = ai_guard.cache_get(k)
+        # Document chunks are embedded once and stored in the vector index; caching their
+        # ~31 KB vectors in Redis filled the node. Only query vectors (repeated by users) are cached.
+        hit = ai_guard.cache_get(k) if query else None
         if hit is not None:
             out[i] = _json.loads(hit)
         else:
@@ -752,7 +754,8 @@ def _guarded_embed(texts: list[str], query: bool) -> list[list[float]]:
                 raise EmbeddingUnavailable(
                     f"embedder returned dim={len(v)} (zero={not any(v)}), expected {spec.dim}")
             out[i] = v
-            ai_guard.cache_set(keys[i], _json.dumps(v), 30 * 86400)
+            if query:
+                ai_guard.cache_set(keys[i], _json.dumps(v), 86400)
     return out
 
 
