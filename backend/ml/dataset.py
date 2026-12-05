@@ -1,6 +1,23 @@
 """Data loading, feature engineering, and dataset construction.
 
 compute_features() is the canonical feature function — used by BOTH training and inference.
+
+LEGACY, NOT POINT-IN-TIME. Everything in this module is keyed by ticker and
+reads split- and dividend-adjusted prices from yfinance as they look today
+(``auto_adjust=True``): the adjustment uses corporate actions that were not
+known on the dates the features are stamped with, a ticker is not a stable
+security identity, and the symbol lists it is given hold only currently listed
+names (survivorship bias). ``make_targets`` is ``log(close[t+h] / close[t])``,
+a fill at the signal bar's own close. It is kept unchanged because the LSTM
+training path and the live inference service use it. The point-in-time path is
+``ml.pit_dataset`` (security IDs, a pinned snapshot, next-session-close labels);
+nothing in this module is used by it.
+
+A failed download is an explicit outcome, not only an empty frame:
+``download_symbol_result`` returns the ``FetchResult`` of
+``data.providers.outcome``, and ``download_symbol`` (same signature and return
+value as before) records the outcome of its last call per symbol in
+``LAST_DOWNLOAD_OUTCOMES`` and logs it.
 """
 
 from __future__ import annotations
@@ -25,17 +42,74 @@ logger = logging.getLogger(__name__)
 
 # ── Data downloading ───────────────────────────────────────────────────
 
+# Outcome of the most recent download per symbol: {"status", "provider", "detail"}.
+# ``status`` uses the values of ``data.providers.outcome.FetchStatus`` ("data",
+# "empty_200", "rate_limited", "error"); this module does not import that package
+# at import time because the training container ships ``ml/`` only.
+LAST_DOWNLOAD_OUTCOMES: dict[str, dict[str, str]] = {}
+
+
+def _is_rate_limit(exc: Exception) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "ratelimit" in text or "too many requests" in text or "429" in text
+
+
+def _outcome(status: str, provider: str, detail: str = "") -> dict[str, str]:
+    return {"status": status, "provider": provider, "detail": detail}
+
+
 def download_symbol(
     symbol: str,
     period: str = "max",
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
     max_age_hours: float = 26.0,
 ) -> pd.DataFrame:
-    """Download OHLCV via yfinance with parquet caching.
+    """Download OHLCV via yfinance with parquet caching. LEGACY, not point-in-time
+    (ticker-keyed, adjusted prices as of today; see the module docstring).
 
     Re-downloads if cache is older than max_age_hours.
     Returns DataFrame with DatetimeIndex and columns: Open, High, Low, Close, Volume.
+    An empty frame means the download did not produce data; WHY is in
+    ``LAST_DOWNLOAD_OUTCOMES[symbol]`` and in the warning this function logs
+    (``download_symbol_result`` returns it as a ``FetchResult``).
     """
+    df, outcome = _download_symbol(symbol, period, cache_dir, max_age_hours)
+    LAST_DOWNLOAD_OUTCOMES[symbol] = outcome
+    if df.empty:
+        logger.warning("download_symbol(%s): no data, outcome=%s provider=%s detail=%s",
+                       symbol, outcome["status"], outcome["provider"], outcome["detail"])
+    return df
+
+
+def download_symbol_result(
+    symbol: str,
+    period: str = "max",
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    max_age_hours: float = 26.0,
+):
+    """``download_symbol`` with an explicit outcome: a ``data.providers.outcome.FetchResult``.
+
+    ``status`` is DATA (``bars`` holds the frame ``download_symbol`` returns),
+    EMPTY_200 (yfinance answered with no rows: unresolved, not proof of absence),
+    RATE_LIMITED or ERROR. ``price_basis`` is always "adjusted": these frames
+    must never enter the raw price store. Needs the ``data`` package (offline
+    pipeline and tests); the training container uses ``download_symbol``."""
+    from data.providers.outcome import FetchResult, FetchStatus
+
+    df, outcome = _download_symbol(symbol, period, cache_dir, max_age_hours)
+    LAST_DOWNLOAD_OUTCOMES[symbol] = outcome
+    status = FetchStatus(outcome["status"])
+    return FetchResult(status, outcome["provider"], symbol, bars=df if status is FetchStatus.DATA else None,
+                       detail=outcome["detail"], price_basis="adjusted")
+
+
+def _download_symbol(
+    symbol: str,
+    period: str,
+    cache_dir: Path | str,
+    max_age_hours: float,
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """(frame, outcome). The frame is empty unless the outcome status is "data"."""
     import yfinance as yf
 
     cache_dir = Path(cache_dir)
@@ -49,7 +123,7 @@ def download_symbol(
             try:
                 df = pd.read_parquet(cache_path)
                 if len(df) > 0:
-                    return df
+                    return df, _outcome("data", "yfinance:cache", f"fresh cache {cache_path.name}")
             except Exception:
                 pass  # re-download on read failure
 
@@ -66,7 +140,9 @@ def download_symbol(
                     time.sleep(2 ** attempt + random.uniform(0, 1))
                     continue
                 logger.warning(f"No data for {symbol} after {max_retries + 1} attempts")
-                return pd.DataFrame()
+                # An empty answer is not evidence that the symbol does not exist.
+                return pd.DataFrame(), _outcome(
+                    "empty_200", "yfinance", f"empty history after {max_retries + 1} attempts (period={period})")
 
             # Normalize timezone
             if hasattr(df.index, "tz") and df.index.tz is not None:
@@ -79,7 +155,7 @@ def download_symbol(
             # Cache
             df.to_parquet(cache_path)
             logger.info(f"Downloaded {symbol}: {len(df)} bars ({df.index[0].date()} to {df.index[-1].date()})")
-            return df
+            return df, _outcome("data", "yfinance")
         except Exception as e:
             if attempt < max_retries:
                 logger.warning(f"Retry {attempt + 1}/{max_retries} for {symbol}: {e}")
@@ -92,10 +168,13 @@ def download_symbol(
                     df = pd.read_parquet(cache_path)
                     if len(df) > 0:
                         logger.info(f"Using stale cache for {symbol} ({cache_path})")
-                        return df
+                        return df, _outcome("data", "yfinance:stale_cache",
+                                            f"download failed ({type(e).__name__}: {e}); stale cache used")
                 except Exception:
                     pass
-            return pd.DataFrame()
+            return pd.DataFrame(), _outcome("rate_limited" if _is_rate_limit(e) else "error", "yfinance",
+                                            f"{type(e).__name__}: {e}"[:500])
+    return pd.DataFrame(), _outcome("error", "yfinance", "no attempt completed")
 
 
 def download_bulk(
@@ -248,7 +327,9 @@ def make_targets(
     mode: str = "log_return",
     threshold_bps: int = 0,
 ) -> pd.Series:
-    """Create target variable from close prices.
+    """Create target variable from close prices. LEGACY same-close label, not point-in-time:
+    it assumes a fill at the signal bar's own close, on prices adjusted with today's knowledge.
+    The executable label (next session close to exit close) is ``ml.pit_dataset.labels``.
 
     Shifts forward by `horizon` days. Last `horizon` rows become NaN.
     Modes:
