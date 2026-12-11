@@ -11,8 +11,21 @@ from app.services import model_status as ms
 @pytest.fixture(autouse=True)
 def _clear_cache():
     ms.ml_model_status.cache_clear()
+    ms._governed_cache.clear()
     yield
     ms.ml_model_status.cache_clear()
+    ms._governed_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def governed(request, monkeypatch):
+    """Most tests here check the snapshot rules, so the governance side answers
+    "a governed version is live" unless a test asks for the real lookup
+    (``@pytest.mark.real_governance``). The governance rule has its own tests below."""
+    if request.node.get_closest_marker("real_governance"):
+        return None
+    monkeypatch.setattr(ms, "governed_pointer_live", lambda model_names=None: True)
+    return None
 
 
 _GATE_IDS = [
@@ -207,9 +220,85 @@ def test_ranker_not_servable_unless_robust_and_deployed(tmp_path, monkeypatch, p
 
 
 def test_ranker_servable_when_everything_holds(tmp_path, monkeypatch):
-    _write(tmp_path, monkeypatch, {"verdict": "NOT_READY", "research_candidate": _RC})
+    _write(tmp_path, monkeypatch, {"verdict": "NOT_READY",
+                                   "research_candidate": {**_RC, "registry_model_name": "ranker_h20"}})
     assert ms.ranker_servable() is True
     assert ms.serving_decision()["signal_model"] == "ranker (v2)"
+
+
+def test_ranker_without_a_registry_model_name_is_not_servable(tmp_path, monkeypatch):
+    """A research record cannot make the ranker a signal on its own: it must name
+    the governance registry model that holds the production pointer."""
+    _write(tmp_path, monkeypatch, {"verdict": "NOT_READY", "research_candidate": _RC})
+    assert ms.ranker_servable() is False
+    assert ms.serving_decision()["signal_model"] is None
+
+
+# ── governance is the only source of "promoted" ──────────────────────────────
+
+class _Decision:
+    def __init__(self, servable):
+        self.servable = servable
+
+
+def _fake_resolve(monkeypatch, live_names, calls=None):
+    from ml.governance import serving
+
+    def resolve(name, **kw):
+        if calls is not None:
+            calls.append(name)
+        return _Decision(name in live_names)
+    monkeypatch.setattr(serving, "resolve_with_own_session", resolve)
+
+
+@pytest.mark.real_governance
+def test_passing_snapshot_without_a_governed_pointer_is_not_promoted(tmp_path, monkeypatch):
+    """A status file that says READY with a passing 11-gate summary is not a
+    promotion: without a production pointer in ml.governance nothing is promoted."""
+    _fake_resolve(monkeypatch, live_names=set())
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "promotion_gate": _PASSING_GATE})
+    assert ms.ml_model_promoted() is False
+    assert ms.ml_status_summary()["promoted"] is False
+    assert ms.serving_decision()["signal_model"] is None
+
+
+@pytest.mark.real_governance
+def test_governed_pointer_plus_passing_snapshot_is_promoted(tmp_path, monkeypatch):
+    _fake_resolve(monkeypatch, live_names={"lstm_h7"})
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "promotion_gate": _PASSING_GATE})
+    assert ms.ml_model_promoted() is True
+
+
+@pytest.mark.real_governance
+def test_governed_pointer_alone_does_not_override_a_not_ready_snapshot(tmp_path, monkeypatch):
+    _fake_resolve(monkeypatch, live_names={"lstm_h7"})
+    _write(tmp_path, monkeypatch, {"verdict": "NOT_READY"})
+    assert ms.ml_model_promoted() is False
+
+
+@pytest.mark.real_governance
+def test_governed_lookup_fails_closed_and_is_cached(monkeypatch):
+    from ml.governance import serving
+
+    def boom(name, **kw):
+        raise RuntimeError("registry down")
+    monkeypatch.setattr(serving, "resolve_with_own_session", boom)
+    assert ms.governed_pointer_live() is False
+    calls = []
+    _fake_resolve(monkeypatch, live_names={"lstm_h1"}, calls=calls)
+    assert ms.governed_pointer_live() is False          # cached negative answer
+    ms._governed_cache.clear()
+    assert ms.governed_pointer_live() is True and calls[0] == "lstm_h1"
+
+
+@pytest.mark.real_governance
+def test_no_registry_session_means_not_promoted(tmp_path, monkeypatch):
+    """The real lookup with no database session: registry_unavailable, so not promoted."""
+    from app.db import database
+    monkeypatch.setattr(database, "SessionLocal", None)
+    _write(tmp_path, monkeypatch, {"verdict": "READY", "promotion_gate": _PASSING_GATE})
+    assert ms.governed_pointer_live() is False
+    assert ms.ml_model_promoted() is False
 
 
 def test_serving_reason_quotes_primary_and_weakest_rerun(tmp_path, monkeypatch):

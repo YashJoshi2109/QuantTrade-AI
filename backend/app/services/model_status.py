@@ -6,15 +6,20 @@ backend/configs/promotion_gates.yaml; see docs/ML_MODEL_GOVERNANCE.md).
 Until then every ML-derived number that reaches a user must say it is
 experimental, and nothing may present it as a reliable signal.
 
-``ml_promotion_status.json`` is the committed snapshot of the latest gate run
-(``python -m ml.phase9_ic ... --out <dir>`` writes ``promotion_status.json``;
-copy it here when a new run is accepted). A missing or unreadable file is
+``ml_promotion_status.json`` is a committed, human-readable snapshot of the
+latest research results (``ml.gate_pipeline --publish`` writes its
+``research_candidate`` block). It is a label source only: it can make a
+model look LESS ready, never more. "Promoted" additionally requires the
+governance registry to resolve a governed production version
+(``ml.governance.serving``: production pointer, passing 11-gate report,
+audited promotion). A missing or unreadable file, or no governed pointer, is
 treated as NOT_READY — the safe default.
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -73,12 +78,50 @@ def promotion_gate_passed(block: dict | None) -> bool:
             and all(v == "pass" for v in gates.values()))
 
 
+# Registry model names of the served LSTM horizons (lstm_prediction_service
+# loads h in (1, 7, 30); /api/v1/predictions serves a subset).
+GOVERNED_HORIZONS = (1, 7, 30)
+_GOVERNED_TTL_S = 60.0
+_governed_cache: dict = {}
+
+
+def governed_pointer_live(model_names: tuple | None = None) -> bool:
+    """True only when ml.governance resolves a governed production version for
+    at least one of ``model_names`` (default: the served LSTM horizons).
+
+    This is the single source of "something is promoted": the production
+    pointer exists, its version record and 11-gate report pass and the pointer
+    is explained by an audited promotion or rollback. Registry side only (no
+    artifact hash; the inference paths check that themselves). Any error is
+    False (fail closed). Answers are cached for 60 s to bound registry reads
+    on hot label paths."""
+    if model_names is None:
+        from ml.governance import serving
+        model_names = tuple(serving.prediction_model_name(h) for h in GOVERNED_HORIZONS)
+    key = tuple(model_names)
+    now = time.monotonic()
+    hit = _governed_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    live = False
+    try:
+        from ml.governance import serving
+        live = any(serving.resolve_with_own_session(name).servable for name in key)
+    except Exception as exc:  # noqa: BLE001  (fail closed)
+        logger.warning("governed pointer lookup failed (%s); treating as not promoted", type(exc).__name__)
+        live = False
+    _governed_cache[key] = (now + _GOVERNED_TTL_S, live)
+    return live
+
+
 def ml_model_promoted() -> bool:
-    """Promoted only with a passing 11-gate report AND, when a benchmark test
-    exists, a significant edge over the ARIMA(0,1,0) random walk."""
+    """Promoted only when the governance registry serves a governed version
+    (``governed_pointer_live``) AND the status snapshot agrees: a passing 11-gate
+    report and, when a benchmark test exists, a significant edge over the
+    ARIMA(0,1,0) random walk. The snapshot alone can never promote."""
     s = ml_model_status()
     gates_ok = s["verdict"] == "READY" and promotion_gate_passed(s)
-    return gates_ok and benchmark_edge() is not False
+    return gates_ok and benchmark_edge() is not False and governed_pointer_live()
 
 
 # What the product serves instead of an un-validated model.
@@ -94,14 +137,20 @@ def research_candidate() -> dict | None:
 def ranker_servable() -> bool:
     """The cross-sectional ranker may be shown as a signal only when it has a
     passing 11-gate report, its research scorecard holds on every robustness
-    re-run AND an inference path is deployed."""
+    re-run, an inference path is deployed AND the governance registry serves
+    it: the record must name its registry model (``registry_model_name``) and
+    that model must have a governed production pointer. No research record
+    names one today, so this is False until the ranker is promoted through
+    ml.governance."""
     rc = research_candidate()
     if not rc or not promotion_gate_passed(rc):
         return False
     req = int(rc.get("gates_required") or 8)
-    return (rc.get("verdict") == "READY" and bool(rc.get("robust")) and bool(rc.get("deployed"))
-            and int(rc.get("gates_passed") or 0) >= req
-            and int((rc.get("robustness") or {}).get("min_gates") or 0) >= req)
+    research_ok = (rc.get("verdict") == "READY" and bool(rc.get("robust")) and bool(rc.get("deployed"))
+                   and int(rc.get("gates_passed") or 0) >= req
+                   and int((rc.get("robustness") or {}).get("min_gates") or 0) >= req)
+    name = rc.get("registry_model_name")
+    return research_ok and isinstance(name, str) and bool(name) and governed_pointer_live((name,))
 
 
 def serving_decision() -> dict:

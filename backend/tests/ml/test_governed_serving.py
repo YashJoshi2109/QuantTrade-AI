@@ -196,3 +196,69 @@ def test_legacy_lstm_service_uses_only_the_governed_checkpoint(db, cfg, Session,
     assert p._get_checkpoint_path(7) == str(tmp_path / "v1.pt")
     (tmp_path / "v1.pt").write_bytes(b"tampered")
     assert p._get_checkpoint_path(7) is None and p._governance[7]["status"] == serving.ARTIFACT_HASH_MISMATCH
+
+
+# ── retired legacy promotion paths cannot make anything served or "promoted" ──
+
+_PASSING_SUMMARY = {"framework": "ml.governance", "verdict": "PASS", "gates_total": 11, "gates_passed": 11,
+                    "gates": {g: "pass" for g in (
+                        "G01_walk_forward_validation", "G02_leakage_prevention", "G03_survivorship_bias_control",
+                        "G04_directional_accuracy", "G05_information_coefficient", "G06_ic_consistency",
+                        "G07_cost_adjusted_performance", "G08_benchmark_comparison", "G09_concentration_limits",
+                        "G10_regime_robustness", "G11_robustness_reruns")}}
+
+
+@pytest.fixture
+def legacy_artifacts(tmp_path, monkeypatch, Session):
+    """Everything an old LSTM-era path could leave behind that looks like a
+    promotion: a READY status snapshot with a passing gate summary, a file
+    registry entry marked production and a phase9 research status file."""
+    import json
+    from app.db import database
+    from app.services import model_status as ms
+    from ml import model_registry as mr
+
+    status = tmp_path / "ml_promotion_status.json"
+    status.write_text(json.dumps({"verdict": "READY", "promotion_gate": _PASSING_SUMMARY}))
+    monkeypatch.setattr(ms, "STATUS_PATH", status)
+    reg_dir = tmp_path / "file_registry"
+    reg_dir.mkdir()
+    (reg_dir / "registry.json").write_text(json.dumps({"models": {MODEL: [
+        {"name": MODEL, "version": 1, "stage": "production", "checkpoint_path": "lstm_prod_h7.pt"}]}}))
+    monkeypatch.setattr(mr, "REGISTRY_DIR", reg_dir)
+    monkeypatch.setattr(mr, "REGISTRY_FILE", reg_dir / "registry.json")
+    monkeypatch.setattr(mr, "model_registry", mr.ModelRegistry())
+    (tmp_path / "research_status.json").write_text(json.dumps({"verdict": "READY", "gates_passed": 10}))
+    monkeypatch.setattr(database, "SessionLocal", Session)
+    ms.ml_model_status.cache_clear()
+    ms._governed_cache.clear()
+    yield ms
+    ms.ml_model_status.cache_clear()
+    ms._governed_cache.clear()
+
+
+def test_legacy_promotion_artifacts_serve_nothing_without_a_pointer(api, legacy_artifacts):
+    ms = legacy_artifacts
+    (api.ckpt / "lstm_prod_h7.pt").write_bytes(b"legacy checkpoint")
+    _assert_not_ready(_get(api), serving.NO_POINTER)
+    assert api.loaded == []
+    assert ms.governed_pointer_live() is False
+    assert ms.ml_model_promoted() is False                # READY snapshot alone is not a promotion
+    assert ms.ml_status_summary()["promoted"] is False
+
+
+def test_file_registry_production_entry_is_not_reported_as_production(legacy_artifacts):
+    from app.api import mlops
+    from ml import model_registry as mr
+    assert not hasattr(mr.ModelRegistry, "get_production_model")
+    assert mlops.list_models()["models"][MODEL]["production_version"] is None
+
+
+def test_governed_promotion_is_what_makes_model_status_promoted(legacy_artifacts, db, cfg):
+    ms = legacy_artifacts
+    assert ms.ml_model_promoted() is False
+    register(db, cfg, "v1")
+    registry.promote(db, version_id="v1", actor="test-reviewer", trigger="cli", gate_config=cfg)
+    ms._governed_cache.clear()
+    assert ms.governed_pointer_live() is True
+    assert ms.ml_model_promoted() is True

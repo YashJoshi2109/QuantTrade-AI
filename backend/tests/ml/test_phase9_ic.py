@@ -182,13 +182,15 @@ def test_gate_uses_unchanged_thresholds():
                       "max_sector_return_contribution": 0.35}}
     g = p9.evaluate_gate(m)
     assert not g["checks"]["mean_wf_ic_gt_threshold"]  # 0.029 is not > 0.03
-    assert g["n_passed"] == 9 and g["production_candidate"]
+    assert g["n_passed"] == 9 and g["research_candidate"]
+    assert g["production_candidate"] is False      # a research scorecard never promotes
 
 
-def test_promotion_status_shape():
+def test_research_status_shape():
     best = {"variant": "x", "mean_ic": 0.01, "ic_hit_rate": 0.5,
-            "gate": {"n_passed": 6, "production_candidate": False,
+            "gate": {"n_passed": 6, "research_candidate": False, "production_candidate": False,
                      "checks": {k: (i < 6) for i, k in enumerate(p9.GATE_LABELS)}}}
-    st = p9.promotion_status(best, [best], {"generated_at": "now"})
+    st = p9.research_status(best, [best], {"generated_at": "now"})
     assert st["verdict"] == "NOT_READY" and st["gates_passed"] == 6
+    assert st["research_only"] is True and st["research_candidate_8_of_10"] is False
     assert len(st["failed_gates"]) == 4
