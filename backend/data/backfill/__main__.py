@@ -32,8 +32,13 @@ def build_context(cfg, *, with_vendors: bool):
     from data.config import FreeDataConfig
     from data.ingestion.security_lists import SecurityListIngestion
 
-    ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(FreeDataConfig()))
+    free = FreeDataConfig()
+    ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(free))
     if with_vendors:
+        from data.providers.identifiers.sec_download import SECDownloader
+
+        # One downloader for the job: every request goes through app.services.sec_http.
+        ctx.sec_downloader = SECDownloader(free.sec_user_agent, raw_dir=free.raw_sec_filings)
         from data.backfill.limits import ThrottledGet, alpaca_limiter
         from data.providers.alpaca_http import AlpacaCredentialsMissing, AlpacaMarketDataHttp
         from data.providers.ohlcv.alpaca import AlpacaRawProvider

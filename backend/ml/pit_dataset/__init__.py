@@ -12,6 +12,7 @@ security ID:
     integrity   pass / fail / not_evaluated per rule, research and training authorization,
                 and the evidence for governance gates G02 and G03
     training    the entry point that refuses a dataset without the required authorization
+    sectors     point-in-time sector of a security (SIC as filed), capped at the snapshot's knowledge date
 
 Nothing here is imported by the web request path (``app/``), starts a job,
 touches a scheduler or reads the network; tests enforce the import boundary.
@@ -22,5 +23,5 @@ Submodules are imported explicitly (``from ml.pit_dataset.adapter import build_d
 this ``__init__`` imports none of them, so importing the package is free.
 """
 
-__all__ = ["adapter", "config", "features", "integrity", "labels", "manifest", "models", "timing", "training",
-           "universe"]
+__all__ = ["adapter", "config", "features", "integrity", "labels", "manifest", "models", "sectors", "timing",
+           "training", "universe"]

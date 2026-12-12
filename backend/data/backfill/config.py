@@ -36,13 +36,23 @@ Batch sizes
     RESEARCH_BACKFILL_OPENFIGI_CUSIPS_PER_UNIT   100
     RESEARCH_BACKFILL_REGISTRY_CUSIPS_PER_UNIT   200
     RESEARCH_BACKFILL_ACTIONS_POLICY          observed  observed | effective_date_upper_bound
+
+Point-in-time sector (SIC from EDGAR filing headers, stage sector_sic)
+    RESEARCH_BACKFILL_SECTOR_FORMS            10-K,10-K405,10-KSB,10-KT,10-Q,10-QSB,10-QT,20-F,40-F
+                                                        forms whose headers are read (amendments included)
+    RESEARCH_BACKFILL_SECTOR_LOOKBACK_DAYS    400       headers are read from this many days before the
+                                                        start date, so the sector is known on the first day
 """
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from datetime import date
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
+
+# The same default as the provider (kept literal here so the config imports nothing heavy).
+DEFAULT_SECTOR_FORMS: Tuple[str, ...] = ("10-K", "10-K405", "10-KSB", "10-KT", "10-Q", "10-QSB", "10-QT",
+                                         "20-F", "40-F")
 
 PREFIX = "RESEARCH_BACKFILL_"
 DEFAULT_START = date(2016, 1, 4)
@@ -75,6 +85,8 @@ class BackfillConfig:
     openfigi_cusips_per_unit: int = 100
     registry_cusips_per_unit: int = 200
     actions_policy: str = "observed"
+    sector_forms: Tuple[str, ...] = DEFAULT_SECTOR_FORMS
+    sector_lookback_days: int = 400
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.alpaca_safety <= 1.0:
@@ -89,6 +101,8 @@ class BackfillConfig:
             raise BackfillConfigError("actions policy must be observed or effective_date_upper_bound")
         if self.insert_rows < 1 or self.lease_seconds < 1:
             raise BackfillConfigError("insert rows and lease seconds must be positive")
+        if not self.sector_forms or self.sector_lookback_days < 0:
+            raise BackfillConfigError("sector forms must not be empty and the sector look-back cannot be negative")
 
     @property
     def alpaca_effective_calls_per_minute(self) -> int:
@@ -99,6 +113,7 @@ class BackfillConfig:
         d["start_date"] = self.start_date.isoformat()
         d["end_date"] = self.end_date.isoformat() if self.end_date else None
         d["alpaca_effective_calls_per_minute"] = self.alpaca_effective_calls_per_minute
+        d["sector_forms"] = list(self.sector_forms)
         return d
 
 
@@ -149,4 +164,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         openfigi_cusips_per_unit=num("OPENFIGI_CUSIPS_PER_UNIT", defaults.openfigi_cusips_per_unit, int),
         registry_cusips_per_unit=num("REGISTRY_CUSIPS_PER_UNIT", defaults.registry_cusips_per_unit, int),
         actions_policy=raw("ACTIONS_POLICY") or defaults.actions_policy,
+        sector_forms=tuple(f.strip().upper() for f in raw("SECTOR_FORMS").split(",") if f.strip())
+        or defaults.sector_forms,
+        sector_lookback_days=num("SECTOR_LOOKBACK_DAYS", defaults.sector_lookback_days, int),
     )
