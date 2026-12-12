@@ -16,7 +16,7 @@ import {
   Eye, CheckCircle, Loader2, TrendingUp,
   GitBranch, Package, Terminal, ArrowUpRight,
   ArrowDownRight, Hash,
-  Rocket, Target, Lock,
+  Rocket, Target,
   SlidersHorizontal, Sparkles, Search, X, ChevronUp,
   Crown, Archive, RefreshCw, Zap, Radio,
 } from 'lucide-react'
@@ -26,8 +26,7 @@ import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/compon
 import BottomNav from '@/components/layout/BottomNav'
 import MLStatusPanels from '@/components/mlops/MLStatusPanels'
 import GovernancePanels from '@/components/mlops/GovernancePanels'
-import { useAuth } from '@/contexts/AuthContext'
-import SignInPrompt from '@/components/ui/SignInPrompt'
+import { useRequireSignIn } from '@/lib/useRequireSignIn'
 
 const API = process.env.NEXT_PUBLIC_API_URL || ''
 
@@ -2458,50 +2457,31 @@ function DesktopMLOps() {
   )
 }
 
-/** Desktop auth gate. MobileMLOps carries its own loading and sign-in states. */
-function DesktopMLOpsGate() {
-  const { isAuthenticated, isLoading } = useAuth()
-
-  // Signed out, show the shared sign-in card instead of bouncing straight to
-  // /auth: the visitor can still read what the page is before signing in.
-  if (isLoading) {
-    return (
-      <AppLayout>
-        <div className="mx-auto max-w-5xl space-y-4 p-6" aria-busy="true" aria-label="Loading MLOps">
-          <Skeleton className="h-8 w-56" />
-          <div className="keep-cols grid grid-cols-4 gap-3">
-            {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-24 rounded-xl" />)}
-          </div>
-          <Skeleton className="h-64 rounded-xl" />
-        </div>
-      </AppLayout>
-    )
-  }
-
-  if (!isAuthenticated) {
-    return (
-      <AppLayout>
-        <div className="mx-auto max-w-md px-4 py-12">
-          <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} className="mb-6" />
-          <h1 className="mb-6 text-2xl font-bold text-fg-primary">MLOps</h1>
-          <SignInPrompt
-            icon={Lock}
-            title="Sign in to open MLOps"
-            description="Training runs, the model registry and drift monitoring are available to signed-in accounts."
-            returnTo="/mlops"
-          />
-        </div>
-      </AppLayout>
-    )
-  }
-
-  return <DesktopMLOps />
+/**
+ * Placeholder while the session is checked or the signed-out redirect runs.
+ * Deliberately generic: nothing from behind the gate is rendered or fetched.
+ */
+function MLOpsGatePlaceholder() {
+  return (
+    <div className="mx-auto max-w-5xl space-y-4 p-6" aria-busy="true" aria-label="Loading MLOps">
+      <Skeleton className="h-8 w-56" />
+      <div className="keep-cols grid grid-cols-2 gap-3 md:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-24 rounded-xl" />)}
+      </div>
+      <Skeleton className="h-64 rounded-xl" />
+    </div>
+  )
 }
 
 export default function MLOpsDashboard() {
+  // Signed-in only (desktop and phone): a signed-out visitor is sent to
+  // /auth?redirect=/mlops and lands back here after signing in or signing up.
+  const gate = useRequireSignIn('/mlops')
+  if (gate !== 'allowed') return <MLOpsGatePlaceholder />
+
   return (
     <>
-      <div className="hidden md:block"><DesktopMLOpsGate /></div>
+      <div className="hidden md:block"><DesktopMLOps /></div>
       {/* The bottom nav is the phone's way around the app; without it the phone view was
           a dead end with no way back to the rest of the app. */}
       <div className="md:hidden"><MobileMLOps /><BottomNav /></div>
