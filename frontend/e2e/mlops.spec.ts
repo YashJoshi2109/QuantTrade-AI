@@ -1,54 +1,39 @@
-import { test, expect, Page } from '@playwright/test'
+import { test, expect } from '@playwright/test'
+import { mockSignedIn, mockSignedOut } from './fixtures/auth'
 
-async function signIn(page: Page) {
-  await page.goto('/auth')
-  await page.getByLabel(/email/i).fill('john@example.com')
-  await page.getByLabel(/password/i).fill('password')
-  await page.getByRole('button', { name: /sign in/i }).click()
-  await page.waitForURL(/dashboard|mlops/, { timeout: 10_000 }).catch(() => {})
-}
+// MLOps is for signed-in accounts only (desktop and phone; both projects run this file).
 
 test.describe('MLOps Page', () => {
-  test('unauthenticated redirect shows sign-in gate', async ({ page }) => {
-    // Clear cookies/storage to ensure unauthenticated state
-    await page.context().clearCookies()
+  test('signed-out visitor is sent to sign-in and returns to /mlops', async ({ page }) => {
+    await mockSignedOut(page)
     await page.goto('/mlops')
-    // Should show auth gate or redirect to auth
-    await expect(
-      page.getByText(/sign in required|sign in/i).first()
-    ).toBeVisible({ timeout: 8_000 })
+    await page.waitForURL(/\/auth\?redirect=%2Fmlops/, { timeout: 10_000 })
+    expect(new URL(page.url()).searchParams.get('redirect')).toBe('/mlops')
   })
 
-  test('page structure loads for authenticated user', async ({ page }) => {
+  test('signed-out visitor never sees MLOps content before the redirect', async ({ page }) => {
+    await mockSignedOut(page)
+    const mlopsData: string[] = []
+    page.on('request', (req) => {
+      if (/\/api\/v1\/(mlops|internal\/ml)\//.test(req.url())) mlopsData.push(req.url())
+    })
     await page.goto('/mlops')
-    // Check for the MLOps-specific UI elements that don't require auth
-    await expect(page.locator('html')).toBeVisible()
-    // Page title
+    await page.waitForURL(/\/auth/, { timeout: 10_000 })
+    expect(mlopsData).toEqual([])
+    await expect(page.getByText(/MLOps Command Center|MLOps Center/i)).toHaveCount(0)
+  })
+
+  test('signed-in member stays on /mlops', async ({ page }) => {
+    await mockSignedIn(page)
+    await page.goto('/mlops')
+    await expect(page).toHaveURL(/\/mlops$/)
     const title = await page.title()
     expect(title).toMatch(/QuantTrade|MLOps/i)
   })
 
-  test('tab navigation renders all tabs', async ({ page }) => {
+  test('signed-in member sees the tab bar', async ({ page }) => {
+    await mockSignedIn(page)
     await page.goto('/mlops')
-    const tabLabels = ['Overview', 'Runs', 'Models', 'Experiments', 'Monitoring', 'Config']
-    for (const label of tabLabels) {
-      const tab = page.getByRole('button', { name: new RegExp(label, 'i') })
-      const count = await tab.count()
-      if (count > 0) {
-        await expect(tab.first()).toBeVisible()
-      }
-    }
-  })
-
-  test('mobile MLOps renders on mobile viewport', async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto('/mlops')
-    await expect(page.locator('html')).toBeVisible()
-    // Should show mobile layout (not desktop)
-    const mobileNav = page.locator('header').filter({ hasText: /overview|runs|models/i })
-    if (await mobileNav.isVisible()) {
-      await expect(mobileNav).toBeVisible()
-    }
+    await expect(page.getByRole('button', { name: /overview/i }).first()).toBeVisible({ timeout: 10_000 })
   })
 })
-
