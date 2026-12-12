@@ -19,7 +19,8 @@ from data.security_master.cik_link import CikLink, CikLinkStore, LinkConfidence
 from data.security_master.identifiers import IdentifierMapping, IdentifierType, ValidationStatus
 from data.security_master.registry import SecurityRegistry
 from data.security_master.sector import (SECTOR_MAP_VERSION, UNKNOWN_SECTOR, SectorReader, SicObservation,
-                                         SicObservationStore, date_known_at, derive_security_sic, sector_of_sic)
+                                         SicObservationStore, date_known_at, derive_security_sic,
+                                         observation_from_header, sector_of_sic)
 from evidence_fakes import make_security
 
 CIK_A, CIK_B = "9990000071", "9990000072"
@@ -101,9 +102,22 @@ def test_the_submissions_index_lists_filings_and_never_reads_the_current_sic():
     idx = parse_submissions_index(raw, CIK_A)
     picked = select_filings(idx.rows, ("10-K", "10-Q"), date(2021, 1, 1), date(2023, 12, 31))
     assert [(f.accession, f.form) for f in picked] == [("a1", "10-K"), ("a2", "10-Q/A")]
-    assert picked[0].accepted_et == et(2022, 3, 1, 16, 5)          # EDGAR's "Z" is Eastern wall time
+    assert picked[0].accepted_et == et(2022, 3, 1, 11, 5)          # the JSON's "Z" is UTC (EST is UTC-5)
     assert idx.extra_files[0]["name"].endswith("-001.json")
     assert not hasattr(idx, "sic")
+
+
+def test_the_submissions_index_acceptance_time_is_utc_and_becomes_eastern():
+    # Shaped like a real filing: the header says 20191030181236 (EDT), the JSON says 22:12:36Z.
+    raw = json.dumps({"cik": CIK_A, "filings": {"recent": {
+        "accessionNumber": ["b2", "b1"], "form": ["10-K", "10-Q"], "filingDate": ["2019-10-31", "2019-01-30"],
+        "acceptanceDateTime": ["2019-10-30T22:12:36.000Z", "2019-01-30T21:31:37.000Z"]}}})
+    rows = {r.accession: r for r in parse_submissions_index(raw, CIK_A).rows}
+    assert rows["b2"].accepted_et == et(2019, 10, 30, 18, 12, 36)     # EDT, UTC-4
+    assert rows["b1"].accepted_et == et(2019, 1, 30, 16, 31, 37)      # EST, UTC-5
+    header = parse_filing_header(tagged_header("b2", CIK_A, "3571", accepted="", filed="20191031"))
+    obs, _ = observation_from_header(header, CIK_A, index_row=rows["b2"])
+    assert obs.known_at == datetime(2019, 10, 30, 22, 12, 36)           # naive UTC, as the header would give
 
 
 @pytest.mark.parametrize("sic, sector", [
