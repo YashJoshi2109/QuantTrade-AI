@@ -34,10 +34,12 @@ Two layouts carry the same facts and both are parsed:
       		CENTRAL INDEX KEY:			0000000000
       		STANDARD INDUSTRIAL CLASSIFICATION:	SERVICES-PREPACKAGED SOFTWARE [7372]
 
-Not verified against a live download in this change (tests are offline and use
-hand-written headers in both layouts); the readable layout matches the Form 25
-headers the evidence tests already pin. ``ACCEPTANCE-DATETIME`` is US/Eastern
-wall time, as in the submissions API.
+Checked on 2026-12-11 against real downloads: 13 ``.hdr.sgml`` headers (10-K,
+10-Q, 8-K from 2016 to 2026, one with eight co-registrant filers) and two full
+submission ``.txt`` files parse with SIC, filing date and acceptance time; tests
+stay offline with hand-written headers. ``ACCEPTANCE-DATETIME`` is US/Eastern
+wall time. The submissions API's ``acceptanceDateTime`` is UTC ("Z") and is
+converted to Eastern when it fills a missing header time.
 
 A header can name several companies (co-registrants, a subject company and a
 filer). Each company block is returned; the caller picks the block of the CIK
@@ -51,8 +53,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 HEADER_SOURCE = "edgar_filing_header"
 
@@ -239,15 +242,32 @@ def _columns_to_rows(cik: str, block: Dict[str, Any]) -> List[FilingIndexRow]:
             filed = date.fromisoformat(str(d)[:10])
         except ValueError:
             continue
-        ts: Optional[datetime] = None
-        raw = re.sub(r"(\.\d+)?Z$", "", str(t or "").strip())     # EDGAR's "Z" is Eastern wall time
-        if raw:
-            try:
-                ts = datetime.fromisoformat(raw)
-            except ValueError:
-                ts = _acceptance(raw)
-        out.append(FilingIndexRow(cik, str(a), str(f), filed, ts))
+        out.append(FilingIndexRow(cik, str(a), str(f), filed, _index_acceptance_et(t)))
     return out
+
+
+_EASTERN = ZoneInfo("America/New_York")
+
+
+def _index_acceptance_et(value: Any) -> Optional[datetime]:
+    """The submissions JSON's ``acceptanceDateTime`` as naive US/Eastern wall time.
+
+    The JSON writes it in UTC with a "Z" suffix, unlike the header's Eastern
+    ``ACCEPTANCE-DATETIME``. Checked on real filings: the 10-K header of accession
+    0000320193-19-000119 says ``20191030181236`` (18:12:36 EDT) and the JSON says
+    ``2019-10-30T22:12:36.000Z``. A value without "Z" is taken as Eastern already."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    utc = raw.endswith("Z")
+    raw = re.sub(r"(\.\d+)?Z$", "", raw)
+    try:
+        ts = datetime.fromisoformat(raw)
+    except ValueError:
+        return _acceptance(raw)
+    if utc:
+        ts = ts.replace(tzinfo=timezone.utc).astimezone(_EASTERN).replace(tzinfo=None)
+    return ts
 
 
 def parse_submissions_index(raw: bytes | str | Dict[str, Any], cik: str) -> SubmissionsIndex:
