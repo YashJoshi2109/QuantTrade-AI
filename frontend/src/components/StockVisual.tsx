@@ -20,17 +20,18 @@ export default function StockVisual({ symbol, companyName, sentiment = 'neutral'
   async function generate() {
     setLoading(true)
     setError(null)
-    const url = await generateStockVisual(symbol, companyName, sentiment)
+    let failure = 'Generation failed — try again'
+    const url = await generateStockVisual(symbol, companyName, sentiment, (msg) => { failure = msg })
     setLoading(false)
     if (url) {
       setImageUrl(url)
     } else {
-      setError('Generation failed — check FAL_API_KEY or try again')
+      setError(failure)
     }
   }
 
   return (
-    <div className="rounded-2xl border border-line-subtle bg-surface-base/60 overflow-hidden">
+    <div className="rounded-2xl border border-line-subtle overflow-hidden">
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-line-subtle/50">
         <div className="flex items-center gap-2">

@@ -1,0 +1,148 @@
+{
+ "filings": [
+  {
+   "file": "AAPL_10-K_0000320193-26-000026.htm.gz",
+   "ticker": "AAPL",
+   "cik": "0000320193",
+   "company": "Apple Inc.",
+   "form": "10-K",
+   "filing_date": "2026-11-03",
+   "report_date": "2026-09-26",
+   "accession": "0000320193-26-000026",
+   "primary_doc": "aapl-20260926.htm"
+  },
+  {
+   "file": "AAPL_10-Q_0000320193-26-000020.htm.gz",
+   "ticker": "AAPL",
+   "cik": "0000320193",
+   "company": "Apple Inc.",
+   "form": "10-Q",
+   "filing_date": "2026-07-31",
+   "report_date": "2026-06-27",
+   "accession": "0000320193-26-000020",
+   "primary_doc": "aapl-20260627.htm"
+  },
+  {
+   "file": "AMZN_10-K_0001018724-26-000004.htm.gz",
+   "ticker": "AMZN",
+   "cik": "0001018724",
+   "company": "AMAZON COM INC",
+   "form": "10-K",
+   "filing_date": "2026-02-06",
+   "report_date": "2025-12-31",
+   "accession": "0001018724-26-000004",
+   "primary_doc": "amzn-20251231.htm"
+  },
+  {
+   "file": "GOOGL_10-K_0001652044-26-000018.htm.gz",
+   "ticker": "GOOGL",
+   "cik": "0001652044",
+   "company": "Alphabet Inc.",
+   "form": "10-K",
+   "filing_date": "2026-02-05",
+   "report_date": "2025-12-31",
+   "accession": "0001652044-26-000018",
+   "primary_doc": "goog-20251231.htm"
+  },
+  {
+   "file": "JNJ_10-K_0000200406-26-000016.htm.gz",
+   "ticker": "JNJ",
+   "cik": "0000200406",
+   "company": "JOHNSON & JOHNSON",
+   "form": "10-K",
+   "filing_date": "2026-02-11",
+   "report_date": "2025-12-28",
+   "accession": "0000200406-26-000016",
+   "primary_doc": "jnj-20251228.htm"
+  },
+  {
+   "file": "JPM_10-K_0001628280-26-008131.htm.gz",
+   "ticker": "JPM",
+   "cik": "0000019617",
+   "company": "JPMORGAN CHASE & CO",
+   "form": "10-K",
+   "filing_date": "2026-02-13",
+   "report_date": "2025-12-31",
+   "accession": "0001628280-26-008131",
+   "primary_doc": "jpm-20251231.htm"
+  },
+  {
+   "file": "META_10-K_0001628280-26-003942.htm.gz",
+   "ticker": "META",
+   "cik": "0001326801",
+   "company": "Meta Platforms, Inc.",
+   "form": "10-K",
+   "filing_date": "2026-01-29",
+   "report_date": "2025-12-31",
+   "accession": "0001628280-26-003942",
+   "primary_doc": "meta-20251231.htm"
+  },
+  {
+   "file": "MSFT_10-K_0001193125-26-323660.htm.gz",
+   "ticker": "MSFT",
+   "cik": "0000789019",
+   "company": "MICROSOFT CORP",
+   "form": "10-K",
+   "filing_date": "2026-07-29",
+   "report_date": "2026-06-30",
+   "accession": "0001193125-26-323660",
+   "primary_doc": "msft-20260630.htm"
+  },
+  {
+   "file": "MSFT_10-Q_0001193125-26-436133.htm.gz",
+   "ticker": "MSFT",
+   "cik": "0000789019",
+   "company": "MICROSOFT CORP",
+   "form": "10-Q",
+   "filing_date": "2026-10-28",
+   "report_date": "2026-09-30",
+   "accession": "0001193125-26-436133",
+   "primary_doc": "msft-20260930.htm"
+  },
+  {
+   "file": "NVDA_10-K_0001045810-26-000021.htm.gz",
+   "ticker": "NVDA",
+   "cik": "0001045810",
+   "company": "NVIDIA CORP",
+   "form": "10-K",
+   "filing_date": "2026-02-25",
+   "report_date": "2026-01-25",
+   "accession": "0001045810-26-000021",
+   "primary_doc": "nvda-20260125.htm"
+  },
+  {
+   "file": "NVDA_10-Q_0001045810-26-000075.htm.gz",
+   "ticker": "NVDA",
+   "cik": "0001045810",
+   "company": "NVIDIA CORP",
+   "form": "10-Q",
+   "filing_date": "2026-08-26",
+   "report_date": "2026-07-26",
+   "accession": "0001045810-26-000075",
+   "primary_doc": "nvda-20260726.htm"
+  },
+  {
+   "file": "TSLA_10-K_0001628280-26-003952.htm.gz",
+   "ticker": "TSLA",
+   "cik": "0001318605",
+   "company": "Tesla, Inc.",
+   "form": "10-K",
+   "filing_date": "2026-01-29",
+   "report_date": "2025-12-31",
+   "accession": "0001628280-26-003952",
+   "primary_doc": "tsla-20251231.htm"
+  },
+  {
+   "file": "WMT_10-K_0000104169-26-000055.htm.gz",
+   "ticker": "WMT",
+   "cik": "0000104169",
+   "company": "Walmart Inc.",
+   "form": "10-K",
+   "filing_date": "2026-03-13",
+   "report_date": "2026-01-31",
+   "accession": "0000104169-26-000055",
+   "primary_doc": "wmt-20260131.htm"
+  }
+ ],
+ "note": "recorded once via filings_rag.edgar.EdgarClient (declared EDGAR_USER_AGENT, throttled); raw primary documents, gzipped, unmodified"
+}

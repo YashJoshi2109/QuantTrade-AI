@@ -24,8 +24,8 @@ import asyncio
 import math
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, case
+from sqlalchemy.orm import Session, joinedload, object_session
+from sqlalchemy import func, case, or_
 from typing import List, Optional
 from datetime import datetime, timedelta, timezone
 from pydantic import BaseModel, Field
@@ -37,6 +37,7 @@ from app.models.community import (
     ModerationReport, AuditLog,
 )
 from app.api.auth import get_current_user, require_auth
+from app.models.community_bot import BOT_SOURCE_PLATFORM, CommunityBotPost
 from app.services.reputation_service import reputation_service
 from app.services.moderation_service import moderation_service
 from app.services.redis_cache_service import cache_service
@@ -81,6 +82,7 @@ class AuthorInfo(BaseModel):
     username: str
     full_name: Optional[str] = None
     avatar_url: Optional[str] = None
+    is_bot: bool = False
 
     class Config:
         from_attributes = True
@@ -109,6 +111,10 @@ class PostResponse(BaseModel):
     source_url: Optional[str] = None
     source_platform: Optional[str] = None
     disclaimer: str = "This is community discussion, not financial advice. Always do your own research."
+    # Community bots: is_bot posts are automated; `bot` carries the structured
+    # payload (tables, chart, sources, as-of, labels) rendered by the UI.
+    is_bot: bool = False
+    bot: Optional[dict] = None
 
     class Config:
         from_attributes = True
@@ -128,19 +134,51 @@ class PaginatedPosts(BaseModel):
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def _author_info(user: User) -> AuthorInfo:
+def _author_info(user: User, is_bot: bool = False) -> AuthorInfo:
     return AuthorInfo(
         id=user.id,
         username=user.username,
         full_name=user.full_name,
         avatar_url=user.avatar_url,
+        is_bot=is_bot,
     )
+
+
+def _is_bot_post(post: Post) -> bool:
+    return getattr(post, "source_platform", None) == BOT_SOURCE_PLATFORM
+
+
+def _bot_payload_map(db: Session, posts: List[Post]) -> dict:
+    """{post_id: payload} for the bot posts in a page (one query)."""
+    ids = [p.id for p in posts if _is_bot_post(p)]
+    if not ids:
+        return {}
+    try:
+        rows = db.query(CommunityBotPost.post_id, CommunityBotPost.payload).filter(
+            CommunityBotPost.post_id.in_(ids)).all()
+    except Exception as exc:  # table missing on an un-migrated DB: render as plain posts
+        logger.warning("community_bot_posts lookup failed: %s", exc)
+        db.rollback()
+        return {}
+    return {pid: payload for pid, payload in rows}
+
+
+def _exclude_bots(q, include_bots: bool):
+    if include_bots:
+        return q
+    return q.filter(or_(Post.source_platform.is_(None), Post.source_platform != BOT_SOURCE_PLATFORM))
 
 
 def _post_to_response(
     post: Post,
     user_vote: Optional[int] = None,
+    bot_payload: Optional[dict] = None,
 ) -> PostResponse:
+    is_bot = _is_bot_post(post)
+    if is_bot and bot_payload is None:
+        sess = object_session(post)
+        if sess is not None:
+            bot_payload = _bot_payload_map(sess, [post]).get(post.id)
     return PostResponse(
         id=post.id,
         title=post.title,
@@ -159,10 +197,13 @@ def _post_to_response(
         updated_at=post.updated_at,
         community_slug=post.community.slug if post.community else None,
         community_name=post.community.name if post.community else None,
-        author=_author_info(post.author) if post.author else None,
+        author=_author_info(post.author, is_bot=is_bot) if post.author else None,
         user_vote=user_vote,
         source_url=getattr(post, 'source_url', None),
         source_platform=getattr(post, 'source_platform', None),
+        disclaimer=(bot_payload or {}).get("disclaimer") or PostResponse.model_fields["disclaimer"].default,
+        is_bot=is_bot,
+        bot=bot_payload if is_bot else None,
     )
 
 
@@ -248,6 +289,122 @@ async def create_post(
     user: User = Depends(require_auth),
 ):
     """Create a new post. User must be a member of the community."""
+    # DB work is blocking: it runs in worker threads, not on the event loop.
+    # Fire-and-forget tasks need the loop, so they are scheduled here.
+    info = await asyncio.to_thread(_create_post_db, body, db, user)
+    _post_id = info["post_id"]
+
+    # Invalidate feed caches so new post appears immediately
+    try:
+        await cache_service.invalidate_pattern("qt:feed:*")
+    except Exception:
+        pass  # Cache invalidation is non-critical
+
+    await asyncio.to_thread(_after_post_created_db, db, user, info)
+
+    # Broadcast new post via WebSocket to community channel
+    try:
+        from app.services.ws_manager import ws_manager
+        asyncio.create_task(ws_manager.broadcast(
+            f"community:feed:{info['community_slug']}",
+            {"type": "new_post", "post_id": _post_id, "title": info["post_title"]}
+        ))
+    except Exception:
+        pass  # WebSocket broadcast is non-critical
+
+    # ── Non-blocking AI moderation (fire-and-forget) ────────────────────
+    _title = body.title
+    _body_text = body.body or ""
+    _tickers = info["tickers"]
+    _account_age = info["account_age"]
+
+    def _apply_post_moderation(result) -> None:
+        if SessionLocal is None:
+            return
+        bg_db = SessionLocal()
+        try:
+            p = bg_db.query(Post).filter(Post.id == _post_id).first()
+            if not p:
+                return
+            p.ai_mod_score = result.score
+            p.ai_risk_flags = result.flags
+            p.moderation_status = result.action
+
+            if result.action == "remove":
+                p.is_removed = True
+            if result.action in ("review", "remove"):
+                report = ModerationReport(
+                    reporter_id=None,
+                    target_id=_post_id,
+                    target_type="post",
+                    reason="ai_flagged",
+                    description=result.explanation,
+                    ai_score=result.score,
+                    ai_flags=result.flags,
+                    status="pending" if result.action == "review" else "resolved",
+                )
+                bg_db.add(report)
+                bg_db.add(AuditLog(
+                    actor_id=None,
+                    actor_type="ai",
+                    action=f"auto_{result.action}",
+                    target_type="post",
+                    target_id=_post_id,
+                    extra_data={"score": result.score, "flags": result.flags},
+                ))
+            bg_db.commit()
+        except Exception as exc:
+            logger.error("Background moderation DB error: %s", exc)
+            bg_db.rollback()
+        finally:
+            bg_db.close()
+
+    async def _moderate_post_bg():
+        try:
+            result = await moderation_service.moderate_post(
+                title=_title,
+                body=_body_text,
+                tickers=_tickers,
+                author_account_age_days=_account_age,
+            )
+            await asyncio.to_thread(_apply_post_moderation, result)
+        except Exception as exc:
+            logger.error("Background post moderation failed: %s", exc)
+
+    asyncio.create_task(_moderate_post_bg())
+
+    # ── Non-blocking sentiment scoring (fire-and-forget) ──────────────
+    def _score_sentiment_sync(post_id: int):
+        from app.services.sentiment_service import sentiment_service
+        from app.db.database import SessionLocal as _SL
+        db_s = _SL()
+        try:
+            p = db_s.query(Post).filter(Post.id == post_id).first()
+            if p and not p.sentiment:
+                result = sentiment_service.score_text(f"{p.title} {p.body or ''}")
+                p.sentiment = result.label
+                p.sentiment_confidence = result.confidence
+                db_s.commit()
+        finally:
+            db_s.close()
+
+    async def _score_sentiment(post_id: int):
+        """Background task to score post sentiment (DB + FinBERT off the event loop)."""
+        try:
+            await asyncio.to_thread(_score_sentiment_sync, post_id)
+        except Exception as e:
+            logger.error(f"Sentiment scoring failed for post {post_id}: {e}")
+
+    asyncio.create_task(_score_sentiment(_post_id))
+
+    # Reload with relationships
+    return await asyncio.to_thread(
+        lambda: _post_to_response(_get_post_or_404(db, _post_id), user_vote=None)
+    )
+
+
+def _create_post_db(body: PostCreate, db: Session, user: User) -> dict:
+    """Blocking part of create_post: validate, insert, commit. Returns plain values."""
     community = (
         db.query(Community)
         .filter(Community.slug == body.community_slug)
@@ -305,25 +462,21 @@ async def create_post(
     db.commit()
     db.refresh(post)
 
-    # Invalidate feed caches so new post appears immediately
-    try:
-        await cache_service.invalidate_pattern("qt:feed:*")
-    except Exception:
-        pass  # Cache invalidation is non-critical
+    _user_created = getattr(user, "created_at", None)
+    return {
+        "post_id": post.id,
+        "post_title": post.title,
+        "community_slug": community.slug if community else "general",
+        "community_name": community.name if community else "",
+        "tickers": tickers,
+        "account_age": (datetime.utcnow() - _user_created).days if _user_created else 365,
+    }
 
+
+def _after_post_created_db(db: Session, user: User, info: dict) -> None:
+    """Blocking follow-ups to create_post: reputation + follower notifications."""
     # Award reputation for creating a post
     reputation_service.update_reputation(user.id, "post_created", db)
-
-    # Broadcast new post via WebSocket to community channel
-    try:
-        from app.services.ws_manager import ws_manager
-        _slug = community.slug if community else "general"
-        asyncio.create_task(ws_manager.broadcast(
-            f"community:feed:{_slug}",
-            {"type": "new_post", "post_id": post.id, "title": post.title}
-        ))
-    except Exception:
-        pass  # WebSocket broadcast is non-critical
 
     # Notify followers of the author (capped at 100 to avoid spam)
     try:
@@ -339,9 +492,9 @@ async def create_post(
             follower_notifs.append(Notification(
                 user_id=f.follower_id,
                 type="follow_post",
-                title=f"{user.username} posted: {post.title[:80]}",
-                body=community.name if community else "",
-                action_url=f"/community/post/{post.id}",
+                title=f"{user.username} posted: {info['post_title'][:80]}",
+                body=info["community_name"],
+                action_url=f"/community/post/{info['post_id']}",
                 actor_id=user.id,
             ))
         if follower_notifs:
@@ -350,94 +503,9 @@ async def create_post(
     except Exception:
         pass  # Notification creation is non-critical
 
-    # ── Non-blocking AI moderation (fire-and-forget) ────────────────────
-    _post_id = post.id
-    _title = body.title
-    _body_text = body.body or ""
-    _tickers = tickers
-    _user_created = getattr(user, "created_at", None)
-    _account_age = (datetime.utcnow() - _user_created).days if _user_created else 365
-
-    async def _moderate_post_bg():
-        try:
-            result = await moderation_service.moderate_post(
-                title=_title,
-                body=_body_text,
-                tickers=_tickers,
-                author_account_age_days=_account_age,
-            )
-            if SessionLocal is None:
-                return
-            bg_db = SessionLocal()
-            try:
-                p = bg_db.query(Post).filter(Post.id == _post_id).first()
-                if not p:
-                    return
-                p.ai_mod_score = result.score
-                p.ai_risk_flags = result.flags
-                p.moderation_status = result.action
-
-                if result.action == "remove":
-                    p.is_removed = True
-                if result.action in ("review", "remove"):
-                    report = ModerationReport(
-                        reporter_id=None,
-                        target_id=_post_id,
-                        target_type="post",
-                        reason="ai_flagged",
-                        description=result.explanation,
-                        ai_score=result.score,
-                        ai_flags=result.flags,
-                        status="pending" if result.action == "review" else "resolved",
-                    )
-                    bg_db.add(report)
-                    bg_db.add(AuditLog(
-                        actor_id=None,
-                        actor_type="ai",
-                        action=f"auto_{result.action}",
-                        target_type="post",
-                        target_id=_post_id,
-                        extra_data={"score": result.score, "flags": result.flags},
-                    ))
-                bg_db.commit()
-            except Exception as exc:
-                logger.error("Background moderation DB error: %s", exc)
-                bg_db.rollback()
-            finally:
-                bg_db.close()
-        except Exception as exc:
-            logger.error("Background post moderation failed: %s", exc)
-
-    asyncio.create_task(_moderate_post_bg())
-
-    # ── Non-blocking sentiment scoring (fire-and-forget) ──────────────
-    async def _score_sentiment(post_id: int):
-        """Background task to score post sentiment."""
-        try:
-            from app.services.sentiment_service import sentiment_service
-            from app.db.database import SessionLocal as _SL
-            db_s = _SL()
-            try:
-                p = db_s.query(Post).filter(Post.id == post_id).first()
-                if p and not p.sentiment:
-                    result = sentiment_service.score_text(f"{p.title} {p.body or ''}")
-                    p.sentiment = result.label
-                    p.sentiment_confidence = result.confidence
-                    db_s.commit()
-            finally:
-                db_s.close()
-        except Exception as e:
-            logger.error(f"Sentiment scoring failed for post {post_id}: {e}")
-
-    asyncio.create_task(_score_sentiment(post.id))
-
-    # Reload with relationships
-    post = _get_post_or_404(db, post.id)
-    return _post_to_response(post, user_vote=None)
-
 
 @router.get("/posts/{post_id}", response_model=PostResponse)
-async def get_post(
+def get_post(
     post_id: int,
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user),
@@ -456,7 +524,7 @@ async def get_post(
 
 
 @router.patch("/posts/{post_id}", response_model=PostResponse)
-async def update_post(
+def update_post(
     post_id: int,
     body: PostUpdate,
     db: Session = Depends(get_db),
@@ -488,7 +556,7 @@ async def update_post(
 
 
 @router.delete("/posts/{post_id}", status_code=status.HTTP_200_OK)
-async def delete_post(
+def delete_post(
     post_id: int,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -512,11 +580,12 @@ async def delete_post(
 
 
 @router.get("/communities/{slug}/posts", response_model=PaginatedPosts)
-async def community_posts(
+def community_posts(
     slug: str,
     sort: str = Query("hot", pattern="^(hot|new|top)$"),
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    include_bots: bool = Query(True, description="false hides automated bot posts"),
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user),
 ):
@@ -530,6 +599,7 @@ async def community_posts(
         .options(joinedload(Post.author), joinedload(Post.community))
         .filter(Post.community_id == community.id, Post.is_removed == False)
     )
+    q = _exclude_bots(q, include_bots)
 
     if cursor is not None:
         q = q.filter(Post.id < cursor)
@@ -547,8 +617,9 @@ async def community_posts(
     if current_user and posts:
         votes_map = _bulk_user_votes(db, current_user.id, [p.id for p in posts])
 
+    bot_map = _bot_payload_map(db, posts)
     items = [
-        _post_to_response(p, user_vote=votes_map.get(p.id))
+        _post_to_response(p, user_vote=votes_map.get(p.id), bot_payload=bot_map.get(p.id))
         for p in posts
     ]
     next_cursor = posts[-1].id if len(posts) == limit else None
@@ -557,11 +628,12 @@ async def community_posts(
 
 
 @router.get("/feed", response_model=PaginatedPosts)
-async def user_feed(
+def user_feed(
     sort: str = Query("hot", pattern="^(hot|new|top|rising)$"),
     time: str = Query("all", pattern="^(day|week|month|year|all)$"),
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    include_bots: bool = Query(True, description="false hides automated bot posts"),
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
 ):
@@ -589,6 +661,7 @@ async def user_feed(
             Post.is_removed == False,
         )
     )
+    q = _exclude_bots(q, include_bots)
 
     if cursor is not None:
         q = q.filter(Post.id < cursor)
@@ -598,8 +671,9 @@ async def user_feed(
 
     votes_map = _bulk_user_votes(db, user.id, [p.id for p in posts]) if posts else {}
 
+    bot_map = _bot_payload_map(db, posts)
     items = [
-        _post_to_response(p, user_vote=votes_map.get(p.id))
+        _post_to_response(p, user_vote=votes_map.get(p.id), bot_payload=bot_map.get(p.id))
         for p in posts
     ]
     next_cursor = posts[-1].id if len(posts) == limit else None
@@ -613,6 +687,7 @@ async def popular_feed(
     time: str = Query("all", pattern="^(day|week|month|year|all)$"),
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    include_bots: bool = Query(True, description="false hides automated bot posts"),
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user),
 ):
@@ -622,28 +697,35 @@ async def popular_feed(
     Time filter (only for top): day, week, month, year, all.
     """
     # Cache the public (non-user-specific) feed data for 60 seconds
-    cache_key = f"qt:feed:popular:{sort}:{time}:{cursor}"
+    cache_key = f"qt:feed:popular:{sort}:{time}:{cursor}:{limit}:{'b' if include_bots else 'nb'}"
 
-    async def _compute_popular():
+    def _compute_popular():
         q = (
             db.query(Post)
             .options(joinedload(Post.author), joinedload(Post.community))
             .filter(Post.is_removed == False)
         )
+        q = _exclude_bots(q, include_bots)
         if cursor is not None:
             q = q.filter(Post.id < cursor)
         q = _apply_feed_sort(q, sort, time)
         posts = q.limit(limit).all()
-        items = [_post_to_response(p) for p in posts]
+        bot_map = _bot_payload_map(db, posts)
+        items = [_post_to_response(p, bot_payload=bot_map.get(p.id)) for p in posts]
         nc = posts[-1].id if len(posts) == limit else None
         return {"items": [i.model_dump() for i in items], "next_cursor": nc}
 
-    cached = await cache_service.get_or_fetch(cache_key, 60, _compute_popular)
+    # The DB query is blocking: run it in a worker thread on a cache miss.
+    cached = await cache_service.get_or_fetch(
+        cache_key, 60, lambda: asyncio.to_thread(_compute_popular)
+    )
 
     # Overlay per-user votes on cached items (votes are user-specific, not cached)
     items = [PostResponse(**i) for i in cached["items"]]
     if current_user and items:
-        votes_map = _bulk_user_votes(db, current_user.id, [i.id for i in items])
+        votes_map = await asyncio.to_thread(
+            _bulk_user_votes, db, current_user.id, [i.id for i in items]
+        )
         for item in items:
             item.user_vote = votes_map.get(item.id)
 
@@ -659,7 +741,7 @@ async def trending_tickers(
     """Get trending tickers by mention count in recent posts."""
     cache_key = f"qt:feed:trending:{hours}"
 
-    async def _compute_trending():
+    def _compute_trending():
         from sqlalchemy import text
         from datetime import timedelta, timezone
 
@@ -671,6 +753,7 @@ async def trending_tickers(
                 FROM posts, unnest(tickers) AS ticker
                 WHERE created_at > :cutoff
                   AND is_removed = false
+                  AND (source_platform IS NULL OR source_platform != 'qt_bot')
                   AND ticker IS NOT NULL
                   AND ticker != ''
                 GROUP BY ticker
@@ -683,7 +766,10 @@ async def trending_tickers(
         tickers = [{"symbol": row[0], "mention_count": row[1]} for row in rows]
         return {"tickers": tickers, "time_window_hours": hours}
 
-    return await cache_service.get_or_fetch(cache_key, 300, _compute_trending)
+    # The DB query is blocking: run it in a worker thread on a cache miss.
+    return await cache_service.get_or_fetch(
+        cache_key, 300, lambda: asyncio.to_thread(_compute_trending)
+    )
 
 
 @router.get("/feed/market-mood")
@@ -694,13 +780,15 @@ async def market_mood(
     """Aggregate sentiment across recent posts — market mood indicator."""
     cache_key = f"qt:feed:mood:{hours}"
 
-    async def _compute_mood():
+    def _compute_mood():
         from datetime import timedelta, timezone as tz
         cutoff = datetime.now(tz.utc) - timedelta(hours=hours)
 
         rows = (
             db.query(Post.sentiment, func.count(Post.id))
             .filter(Post.created_at > cutoff, Post.is_removed == False, Post.sentiment.isnot(None))
+            # Community mood is what people say: automated bot posts are excluded.
+            .filter(or_(Post.source_platform.is_(None), Post.source_platform != BOT_SOURCE_PLATFORM))
             .group_by(Post.sentiment)
             .all()
         )
@@ -723,14 +811,36 @@ async def market_mood(
             "bearish_pct": round(mood["bearish"] / max(total, 1) * 100, 1),
         }
 
-    return await cache_service.get_or_fetch(cache_key, 300, _compute_mood)
+    # The DB query is blocking: run it in a worker thread on a cache miss.
+    return await cache_service.get_or_fetch(
+        cache_key, 300, lambda: asyncio.to_thread(_compute_mood)
+    )
+
+
+def _tickers_contains(db: Session, ticker: str):
+    """Dialect-safe "ticker in posts.tickers" filter.
+
+    Post.tickers is a PortableARRAY (TypeDecorator with a JSON impl), so the
+    ARRAY comparator's ``.any()`` is not available on the column and raised on
+    every request. PostgreSQL stores a real ARRAY -> ``:t = ANY(tickers)``;
+    SQLite stores a JSON text list -> match the quoted element.
+    """
+    from sqlalchemy import String, bindparam, cast, text
+
+    if db.get_bind().dialect.name == "postgresql":
+        return text(":ticker_filter = ANY(posts.tickers)").bindparams(
+            bindparam("ticker_filter", ticker)
+        )
+    escaped = ticker.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return cast(Post.tickers, String).like(f'%"{escaped}"%', escape="\\")
 
 
 @router.get("/feed/ticker/{symbol}", response_model=PaginatedPosts)
-async def ticker_feed(
+def ticker_feed(
     symbol: str,
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    include_bots: bool = Query(True, description="false hides automated bot posts"),
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user),
 ):
@@ -742,9 +852,10 @@ async def ticker_feed(
         .options(joinedload(Post.author), joinedload(Post.community))
         .filter(
             Post.is_removed == False,
-            Post.tickers.any(ticker),
+            _tickers_contains(db, ticker),
         )
     )
+    q = _exclude_bots(q, include_bots)
 
     if cursor is not None:
         q = q.filter(Post.id < cursor)
@@ -755,8 +866,9 @@ async def ticker_feed(
     if current_user and posts:
         votes_map = _bulk_user_votes(db, current_user.id, [p.id for p in posts])
 
+    bot_map = _bot_payload_map(db, posts)
     items = [
-        _post_to_response(p, user_vote=votes_map.get(p.id))
+        _post_to_response(p, user_vote=votes_map.get(p.id), bot_payload=bot_map.get(p.id))
         for p in posts
     ]
     next_cursor = posts[-1].id if len(posts) == limit else None
@@ -765,7 +877,7 @@ async def ticker_feed(
 
 
 @router.post("/posts/{post_id}/vote", status_code=status.HTTP_200_OK)
-async def vote_on_post(
+def vote_on_post(
     post_id: int,
     body: VoteRequest,
     db: Session = Depends(get_db),
@@ -858,7 +970,7 @@ async def vote_on_post(
 
 
 @router.post("/posts/{post_id}/pin")
-async def toggle_pin_post(
+def toggle_pin_post(
     post_id: int,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -884,7 +996,7 @@ async def toggle_pin_post(
 
 
 @router.post("/posts/{post_id}/lock")
-async def toggle_lock_post(
+def toggle_lock_post(
     post_id: int,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -910,7 +1022,7 @@ async def toggle_lock_post(
 
 
 @router.delete("/posts/{post_id}/vote", status_code=status.HTTP_200_OK)
-async def remove_vote_on_post(
+def remove_vote_on_post(
     post_id: int,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),

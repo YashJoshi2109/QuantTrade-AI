@@ -10,45 +10,40 @@ import { useRef } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
-import BottomNav from '@/components/layout/BottomNav'
+import MobileLayout from '@/components/layout/MobileLayout'
 import { motion, useInView } from 'framer-motion'
 import {
   Globe, BarChart3, Brain, Zap, TrendingUp, Layers, Database,
   Github, Mail, ChevronRight, AlertTriangle, Shield, Target, Clock,
 } from 'lucide-react'
+import PageHeading from '@/components/seo/PageHeading'
 
 const DATA_SOURCES = [
-  { name: 'Finnhub', desc: 'Real-time quotes, company fundamentals, SEC filings, insider transactions', category: 'Market Data' },
+  { name: 'Finnhub', desc: 'Quotes, company fundamentals, insider transactions', category: 'Market Data' },
   { name: 'Alpha Vantage', desc: 'Historical OHLCV price data for backtesting', category: 'Market Data' },
-  { name: 'Polygon.io', desc: 'NYSE, NASDAQ, AMEX tick data and 12,000+ US stock symbols', category: 'Market Data' },
-  { name: 'SEC EDGAR', desc: 'Regulatory filings — 10-K / 10-Q analysis via RAG pipeline', category: 'Filings' },
-  { name: 'GDELT', desc: 'Global event corpus — news, conflict, social unrest signals', category: 'Intelligence' },
-  { name: 'ACLED', desc: 'Conflict and protest geolocation data with fatality counts', category: 'Intelligence' },
+  { name: 'SEC EDGAR', desc: 'Regulatory filings — 10-K / 10-Q analysis via retrieval over a vector index', category: 'Filings' },
+  { name: 'GDELT', desc: 'Global event corpus — news and event signals', category: 'Intelligence' },
   { name: 'FRED', desc: 'U.S. Federal Reserve macro economic time series', category: 'Macro' },
-  { name: 'NASA FIRMS', desc: 'Satellite-derived fire and thermal hotspot data', category: 'Intelligence' },
-  { name: 'USGS', desc: 'Real-time earthquake monitoring and magnitude data', category: 'Intelligence' },
-  { name: 'OpenSky', desc: 'Live aviation ADS-B transponder feeds', category: 'Transport' },
-  { name: 'AIS Stream', desc: 'Maritime vessel position tracking — dark vessel detection', category: 'Transport' },
   { name: 'EIA', desc: 'U.S. energy production, pipeline, and infrastructure statistics', category: 'Macro' },
   { name: 'Polymarket', desc: 'Prediction market probabilities on geopolitical events', category: 'Markets' },
   { name: 'Guardian API', desc: 'Regional news classified by continent for global coverage', category: 'News' },
 ]
 
 const CAPABILITIES = [
-  { icon: BarChart3, title: 'Research Workspace', body: 'Symbol pages with real-time prices, technical charts with 20+ indicators, and SEC filing-linked deep-dives powered by a RAG pipeline. The AI copilot generates dated investment theses with cited sources drawn from actual filings and earnings transcripts.', accent: 'cyan' },
-  { icon: Globe, title: 'Global Monitor', body: 'Bloomberg-grade geopolitical intelligence with 3D globe and flat-map views. Toggle 12 intelligence layers — conflicts, sanctions, cyber threats, natural disasters, trade routes, pipelines, waterways, outages, and more. Powered by ACLED, GDELT, USGS, OpenSky, and AIS Stream.', accent: 'blue' },
+  { icon: BarChart3, title: 'Research Workspace', body: 'Symbol pages with market prices, technical charts with 20+ indicators, and SEC filing-linked deep-dives powered by retrieval over SEC filings. The AI copilot generates dated research write-ups with cited sources drawn from actual filings.', accent: 'cyan' },
+  { icon: Globe, title: 'Market intelligence', body: 'Live macro and risk signals on the dashboard: Fed and Treasury indicators from FRED, a cross-asset market radar with the Fear & Greed index, commodities and volatility, Polymarket prediction markets, trade-policy headlines and internet and energy infrastructure status.', accent: 'blue' },
   { icon: TrendingUp, title: 'Strategy Backtester', body: 'Rule-based strategy evaluation against historical OHLCV data. Outputs Sharpe ratio, max drawdown, win rate, Monte Carlo simulations, and annotated trade logs. Supports custom entry/exit signals and position sizing.', accent: 'emerald' },
-  { icon: Brain, title: 'AI Copilot', body: 'Context-aware research assistant trained on filings, earnings, and geopolitical events. Generates structured investment memos with source citations. Queries are grounded in real data — not hallucinated generalities. Unlimited queries on Pro.', accent: 'violet' },
+  { icon: Brain, title: 'AI Copilot', body: 'Context-aware research assistant that answers from SEC filings and market data using Anthropic Claude models. Generates structured research memos with source citations, and checks the numbers in each answer against the data it was given. 20 AI requests a day on Free, 200 on Pro.', accent: 'violet' },
   { icon: Zap, title: 'Ideas Lab', body: 'AI-generated trading setups scored by confidence (0–100%). Filter by sentiment (bullish/bearish/neutral), timeframe, and sector. Each idea lists primary catalysts and links directly to the research workspace for deeper analysis.', accent: 'yellow' },
-  { icon: Layers, title: 'Markets Overview', body: 'Sector heatmaps across NYSE, NASDAQ, and AMEX. Top gainers and losers, major index tracking (SPX, NDX, DJI, RUT), earnings calendar, options flow, and commodity prices — all on fast auto-refresh cycles.', accent: 'rose' },
+  { icon: Layers, title: 'Markets Overview', body: 'Sector heatmaps across NYSE, NASDAQ, and AMEX. Top gainers and losers, major index tracking (SPX, NDX, DJI, RUT), and an earnings calendar. Market data may be delayed.', accent: 'rose' },
 ]
 
 const STACK = [
-  { label: 'Frontend', value: 'Next.js 15, React 18, Framer Motion, Three.js, Lightweight Charts, Tailwind CSS' },
-  { label: 'Backend',  value: 'FastAPI (Python), SQLAlchemy, Celery task queue, WebSockets' },
-  { label: 'AI/ML',   value: 'OpenAI GPT-4o, LangChain RAG pipeline, pgvector embeddings' },
-  { label: 'Data',    value: 'PostgreSQL (Neon serverless), Redis cache, 14 external live APIs' },
-  { label: 'Infra',   value: 'Vercel Edge (frontend), Railway (backend), Cloudflare CDN' },
+  { label: 'Frontend', value: 'Next.js 16, React 18, Framer Motion, Three.js, Lightweight Charts, Tailwind CSS' },
+  { label: 'Backend',  value: 'FastAPI (Python), SQLAlchemy, APScheduler background jobs, WebSockets' },
+  { label: 'AI/ML',   value: 'Anthropic Claude models, retrieval over SEC filings (Qdrant vector index), numeric citation check on answers' },
+  { label: 'Data',    value: 'PostgreSQL (Amazon RDS), Redis (Amazon ElastiCache), SEC EDGAR and several market-data providers' },
+  { label: 'Infra',   value: 'Docker containers on Amazon EC2 behind nginx, Cloudflare in front' },
 ]
 
 const CAT_COLORS: Record<string, string> = {
@@ -83,12 +78,15 @@ function FadeIn({ children, delay = 0 }: { children: React.ReactNode; delay?: nu
 export default function AboutPage() {
   return (
     <>
-      {/* ─── Mobile view ─────────────────────────────── */}
-      <MobileAbout />
+      {/* ─── Mobile view (MobileLayout: status row, footer, bottom nav) ─── */}
+      <MobileLayout className="px-0">
+        <MobileAbout />
+      </MobileLayout>
 
       {/* ─── Desktop / tablet view ───────────────────── */}
+    <div className="hidden md:block">
     <AppLayout>
-      <div className="hidden md:block min-h-screen bg-surface-base -mx-4 md:-mx-6 -my-4 md:-my-6">
+      <div className="min-h-screen bg-surface-base -mx-4 md:-mx-6 -my-4 md:-my-6">
         <div className="max-w-4xl mx-auto px-6 py-16">
 
           {/* HERO */}
@@ -107,10 +105,10 @@ export default function AboutPage() {
                 Institutional-grade intelligence at <span className="text-fg-primary font-semibold">retail price.</span>
               </p>
               <p className="text-fg-muted text-base leading-relaxed max-w-2xl mb-4">
-                QuantTrade combines real-time market data, geopolitical risk monitoring, AI research, and strategy backtesting into a single cohesive workflow. Built end-to-end by a single engineer who found the existing retail tooling insufficient for serious research.
+                QuantTrade combines market data, macro and risk signals, AI research, and strategy backtesting into a single cohesive workflow. Built end-to-end by a single engineer who found the existing retail tooling insufficient for serious research.
               </p>
               <p className="text-fg-muted text-sm leading-relaxed max-w-2xl">
-                Most retail platforms give you charts and news. QuantTrade gives you the same decision-support infrastructure a professional desk would build internally — conflict tracking on a live globe, SEC filing analysis with retrieval-augmented generation, and a strategy backtester with Monte Carlo simulation — all accessible from a browser with no Bloomberg terminal required.
+                Most retail platforms give you charts and news. QuantTrade gives you the same decision-support infrastructure a professional desk would build internally — macro and risk panels, SEC filing analysis with retrieval-augmented generation, and a strategy backtester with Monte Carlo simulation — all accessible from a browser with no Bloomberg terminal required.
               </p>
             </div>
           </motion.header>
@@ -119,10 +117,8 @@ export default function AboutPage() {
           <FadeIn>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-20">
               {[
-                { label: 'Data Sources', value: '14+', icon: Database },
-                { label: 'Assets Tracked', value: '12K+', icon: TrendingUp },
-                { label: 'AI Queries', value: '∞ Pro', icon: Brain },
-                { label: 'Markets', value: '60+', icon: Globe },
+                { label: 'Data Sources', value: String(DATA_SOURCES.length), icon: Database },
+                { label: 'AI requests / day', value: '200 Pro', icon: Brain },
               ].map(s => (
                 <div key={s.label} className="bg-surface-raised border border-line-subtle rounded-2xl p-5 backdrop-blur-sm">
                   <s.icon className="w-4 h-4 text-fg-muted mb-3" />
@@ -143,7 +139,7 @@ export default function AboutPage() {
                   <div>
                     <h2 className="text-lg font-black text-fg-primary mb-2">Close the information gap between institutional and retail traders</h2>
                     <p className="text-fg-muted text-sm leading-relaxed">
-                      A proprietary trading desk at a major fund has access to real-time conflict tracking, satellite imagery, alternative data pipelines, and AI researchers who synthesize it all before market open. A retail investor has CNBC and a brokerage app.
+                      A proprietary trading desk at a major fund has access to alternative data pipelines and AI researchers who synthesize it all before market open. A retail investor has CNBC and a brokerage app.
                     </p>
                   </div>
                 </div>
@@ -151,7 +147,7 @@ export default function AboutPage() {
                   <Shield className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
                   <div>
                     <p className="text-fg-muted text-sm leading-relaxed">
-                      QuantTrade AI is the answer to that gap. By aggregating 14 live data sources, building an AI research pipeline on top of them, and wrapping everything in a Bloomberg-inspired interface, we make institutional-grade decision support accessible to discretionary traders, systematic researchers, and independent analysts at a price point that doesn't require a fund budget.
+                      QuantTrade AI is the answer to that gap. By aggregating independent data sources, building an AI research pipeline on top of them, and wrapping everything in a Bloomberg-inspired interface, we make in-depth decision support accessible to discretionary traders, systematic researchers, and independent analysts at a price point that doesn't require a fund budget.
                     </p>
                   </div>
                 </div>
@@ -159,7 +155,7 @@ export default function AboutPage() {
                   <Clock className="w-5 h-5 text-violet-400 shrink-0 mt-0.5" />
                   <div>
                     <p className="text-fg-muted text-sm leading-relaxed">
-                      Every feature on this platform was built because it solved a real research problem: the Global Monitor exists because geopolitical risk is systematically underpriced by retail investors. The backtester exists because paper trading without historical validation is guesswork. The AI Copilot exists because reading a 100-page 10-K before an earnings call takes hours that most traders don't have.
+                      Every feature on this platform was built because it solved a real research problem: the market intelligence panels exist because macro and policy risk is easy to miss when you only watch prices. The backtester exists because paper trading without historical validation is guesswork. The AI Copilot exists because reading a 100-page 10-K before an earnings call takes hours that most traders don't have.
                     </p>
                   </div>
                 </div>
@@ -178,7 +174,7 @@ export default function AboutPage() {
                     <h2 className="text-xl font-black text-fg-primary mb-1">Yash Joshi</h2>
                     <div className="text-[11px] text-fg-muted uppercase tracking-wider mb-4">Founder · Full-Stack Engineer</div>
                     <p className="text-fg-muted text-sm leading-relaxed mb-4">
-                      Yash built QuantTrade end-to-end — from data ingestion pipelines and FastAPI microservices to Three.js globe visualizations and LLM-powered research tools. The platform spans a Python backend with Celery workers, a Next.js 15 frontend with server-side rendering, and a vector database for RAG-based SEC filing analysis.
+                      Yash built QuantTrade end-to-end — from data ingestion pipelines and a FastAPI backend to interactive charts and LLM-powered research tools. The platform spans a Python backend with scheduled background jobs, a Next.js 16 frontend with server-side rendering, and a vector index for retrieval over SEC filings.
                     </p>
                     <p className="text-fg-muted text-sm leading-relaxed mb-4">
                       The motivation was simple: after years of working with retail trading platforms, it became clear that the tooling available to independent traders was fundamentally different from what institutional desks operate. QuantTrade is the attempt to close that gap without institutional pricing.
@@ -235,7 +231,12 @@ export default function AboutPage() {
                 <div className="text-[11px] text-fg-muted font-mono">{DATA_SOURCES.length} live integrations</div>
               </div>
               <p className="text-sm text-fg-muted leading-relaxed mb-5">
-                QuantTrade aggregates data from {DATA_SOURCES.length} independent sources across market data, geopolitical intelligence, macro economics, and transport tracking. All data is attributed to its source and displayed with appropriate caveats on the relevant platform page.
+                QuantTrade aggregates data from {DATA_SOURCES.length} independent sources across market data, filings, news, and macro economics. All data is attributed to its source and displayed with appropriate caveats on the relevant platform page.
+              </p>
+              <p className="text-sm text-fg-muted leading-relaxed mb-5">
+                How each number is produced (quotes, fundamentals, valuation, backtests, forecasts) is documented in our{' '}
+                <Link href="/methodology" className="text-cyan-500 hover:underline">methodology</Link>. Terms used across the app are defined in the{' '}
+                <Link href="/glossary" className="text-cyan-500 hover:underline">glossary</Link>.
               </p>
               <div className="grid sm:grid-cols-2 gap-2">
                 {DATA_SOURCES.map((s, i) => (
@@ -281,7 +282,7 @@ export default function AboutPage() {
                     Securities trading involves substantial risk of loss. QuantTrade AI provides software tools and market information — not personalized investment, tax, or legal advice. AI outputs can be wrong, delayed, or biased. Past backtest results do not predict future performance. You are solely responsible for all investment decisions.
                   </p>
                   <p className="text-sm leading-relaxed text-fg-muted">
-                    All data displayed on this platform is sourced from third-party providers and is provided "as is" without warranty of accuracy or completeness. Market data may be delayed. Geopolitical intelligence data reflects publicly available sources and does not constitute classified or proprietary analysis. QuantTrade AI is not a registered investment adviser, broker-dealer, or financial institution.
+                    All data displayed on this platform is sourced from third-party providers and is provided "as is" without warranty of accuracy or completeness. Market data may be delayed. Event and risk data reflects publicly available sources and does not constitute classified or proprietary analysis. QuantTrade AI is not a registered investment adviser, broker-dealer, or financial institution.
                   </p>
                 </div>
               </div>
@@ -305,6 +306,7 @@ export default function AboutPage() {
         </div>
       </div>
     </AppLayout>
+    </div>
     </>
   )
 }
@@ -313,25 +315,23 @@ export default function AboutPage() {
 
 function MobileAbout() {
   const capabs = [
-    { icon: BarChart3, title: 'Research', body: 'Real-time charts, 20+ indicators, AI analysis', color: '#00D4FF' },
-    { icon: Globe,    title: 'Monitor',  body: 'Geopolitical globe · 12 intelligence layers',  color: '#00FF88' },
+    { icon: BarChart3, title: 'Research', body: 'Charts, 20+ indicators, AI analysis', color: '#00D4FF' },
+    { icon: Globe,    title: 'Intel',    body: 'Macro and risk panels on the dashboard',  color: '#00FF88' },
     { icon: TrendingUp, title: 'Backtest', body: 'Strategy engine · Sharpe · Monte Carlo',     color: '#FF9F43' },
-    { icon: Brain,    title: 'AI Copilot', body: 'RAG analysis grounded in real filings',      color: '#A78BFA' },
+    { icon: Brain,    title: 'AI Copilot', body: 'Analysis grounded in real filings',      color: '#A78BFA' },
     { icon: Zap,      title: 'Ideas Lab', body: 'AI setups scored 0–100% confidence',          color: '#FBBF24' },
     { icon: Layers,   title: 'Markets',   body: 'Sector heatmaps · gainers · indices',         color: '#F472B6' },
   ]
 
   const stats = [
-    { label: 'Data Sources', value: '14+' },
-    { label: 'Assets',       value: '12K+' },
-    { label: 'Markets',      value: '60+' },
-    { label: 'AI Queries',   value: '∞ Pro' },
+    { label: 'Data Sources', value: String(DATA_SOURCES.length) },
+    { label: 'AI requests / day', value: '200 Pro' },
   ]
 
   return (
-    <div className="md:hidden min-h-screen bg-surface-base text-fg-primary flex flex-col pb-28">
+    <div className="text-fg-primary flex flex-col">
       {/* Hero */}
-      <div className="relative overflow-hidden px-5 pt-14 pb-10">
+      <div className="relative overflow-hidden px-5 pt-4 pb-10">
         <div className="absolute inset-0 opacity-20">
           <div className="absolute top-0 left-1/2 -translate-x-1/2 w-96 h-64 bg-cyan-500 rounded-full blur-3xl" />
           <div className="absolute bottom-0 right-0 w-64 h-48 bg-blue-600 rounded-full blur-3xl" />
@@ -348,14 +348,14 @@ function MobileAbout() {
             </div>
             <div>
               <p className="text-[9px] font-bold uppercase tracking-widest text-fg-muted">QuantTrade Technologies</p>
-              <h1 className="text-xl font-black text-fg-primary">QuantTrade AI</h1>
+              <PageHeading mobile className="text-xl font-black text-fg-primary">QuantTrade AI</PageHeading>
             </div>
           </div>
           <p className="text-lg font-light text-fg-primary leading-relaxed mb-3">
             Institutional-grade intelligence at <span className="text-fg-primary font-semibold">retail price.</span>
           </p>
           <p className="text-[13px] text-fg-muted leading-relaxed">
-            Real-time data, geopolitical risk, AI research, and strategy backtesting in one tool. Built by a single engineer for serious discretionary traders.
+            Market data, macro and risk signals, AI research, and strategy backtesting in one tool. Built by a single engineer for serious discretionary traders.
           </p>
         </motion.div>
       </div>
@@ -411,11 +411,11 @@ function MobileAbout() {
         <p className="text-[9px] font-bold uppercase tracking-widest text-fg-muted mb-3">Tech Stack</p>
         <div className="bg-surface-raised border border-line-subtle rounded-2xl p-4 space-y-2.5">
           {[
-            { label: 'Frontend', value: 'Next.js 15, React 18, Framer Motion, Three.js' },
-            { label: 'Backend',  value: 'FastAPI, SQLAlchemy, Celery, WebSockets' },
-            { label: 'AI / ML',  value: 'GPT-4o, LangChain RAG, pgvector embeddings' },
-            { label: 'Data',     value: 'PostgreSQL (Neon), Redis, 14 live APIs' },
-            { label: 'Infra',    value: 'Vercel Edge, Railway, Cloudflare CDN' },
+            { label: 'Frontend', value: 'Next.js 16, React 18, Framer Motion, Three.js' },
+            { label: 'Backend',  value: 'FastAPI, SQLAlchemy, APScheduler, WebSockets' },
+            { label: 'AI / ML',  value: 'Anthropic Claude, Qdrant retrieval over SEC filings' },
+            { label: 'Data',     value: 'PostgreSQL (Amazon RDS), Redis (ElastiCache)' },
+            { label: 'Infra',    value: 'Docker on Amazon EC2, nginx, Cloudflare' },
           ].map((s) => (
             <div key={s.label} className="flex gap-2">
               <span className="text-[11px] text-fg-muted w-16 shrink-0 font-bold">{s.label}</span>
@@ -429,11 +429,15 @@ function MobileAbout() {
       <div className="px-5 mb-6">
         <div className="bg-amber-500/5 border border-amber-500/15 rounded-2xl p-4">
           <div className="flex items-center gap-2 mb-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span className="text-[11px] font-bold text-amber-300">Not investment advice</span>
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300">Not investment advice</span>
           </div>
           <p className="text-[11px] text-fg-muted leading-relaxed">
             All data is sourced from third parties and provided "as is". Market data may be delayed. QuantTrade AI is not a registered investment adviser or broker-dealer.
+          </p>
+          <p className="text-[11px] text-fg-muted leading-relaxed mt-2">
+            See the <Link href="/methodology" className="text-cyan-700 dark:text-cyan-400 underline">methodology</Link> and the{' '}
+            <Link href="/glossary" className="text-cyan-700 dark:text-cyan-400 underline">glossary</Link>.
           </p>
         </div>
       </div>
@@ -453,8 +457,6 @@ function MobileAbout() {
           Open Dashboard
         </Link>
       </div>
-
-      <BottomNav />
     </div>
   )
 }

@@ -2,29 +2,83 @@
 @tailwind components;
 @tailwind utilities;
 
-*, *::before, *::after {
-  transition-property: background-color, border-color, color, fill, stroke, box-shadow;
-  transition-duration: 200ms;
-  transition-timing-function: ease;
+/* Theme cross-fade only while the theme is switching (html.theme-switching is
+   set for ~300ms by lib/themeTransition.ts). A permanent `*` transition made
+   every live price color change lag by 200ms and cost style work on scroll. */
+html.theme-switching *, html.theme-switching *::before, html.theme-switching *::after {
+  transition-property: background-color, border-color, color, fill, stroke, box-shadow !important;
+  transition-duration: 200ms !important;
+  transition-timing-function: ease !important;
 }
 
-/* Restore snappier transitions on interactive elements */
+/* Restore snappier transitions on interactive elements. Slow in / slow out on
+   the shared curve (tokens below; 0ms under reduced motion). `scale` is listed
+   so the press squash below eases back instead of snapping. */
 button, a, input, textarea, select,
 [role="button"], [role="tab"], [role="menuitem"] {
-  transition-property: background-color, border-color, color, opacity, transform, box-shadow;
-  transition-duration: 150ms;
-  transition-timing-function: ease;
+  transition-property: background-color, border-color, color, opacity, transform, scale, box-shadow;
+  transition-duration: var(--motion-fast, 140ms);
+  transition-timing-function: var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+}
+
+/* Press feedback (squash): every enabled button gives under the pointer within
+   one frame (Doherty: feedback well under 400ms). Uses the individual `scale`
+   property, which composes with Tailwind's `transform` (translate/rotate) rather
+   than overwriting it, so absolutely-centered buttons do not jump. Opt out with
+   data-no-press (drag handles, sliders, text-like links). Press and release
+   both ease on --ease-standard. */
+:where(button, [role="button"], [role="tab"], [role="menuitem"], summary):not(:disabled):not([aria-disabled="true"]):not([data-no-press]):active {
+  scale: 0.97;
+}
+
+/* Fitts's law: on touch screens, icon-only buttons and links get an invisible
+   44x44 hit area centred on the visible icon, without changing layout. :where()
+   keeps specificity at zero so Tailwind's absolute/fixed still win (those are
+   positioned already, which is all ::before needs). Opt in for anything else
+   with .touch-target. */
+@media (pointer: coarse) {
+  :where(button:has(> svg:only-child), a:has(> svg:only-child), .touch-target) {
+    position: relative;
+  }
+  :where(button:has(> svg:only-child), a:has(> svg:only-child), .touch-target)::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    translate: -50% -50%;
+  }
 }
 
 :root {
+  /* ── Motion tokens (mirrors src/lib/motion.ts; all zero under reduced motion) ── */
+  --motion-instant: 80ms;
+  --motion-fast: 140ms;
+  --motion-base: 220ms;
+  --motion-slow: 320ms;
+  --motion-chart: 600ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
+
   /* ── Surfaces (frosted glass panels over gradient bg) ── */
   --surface-base:         rgba(255, 255, 255, 0.78);
+  /* Opaque chrome (sticky headers, sheets, bottom nav). RGB channels, used as
+     rgb(var(--surface-chrome) / <alpha>) by the Tailwind `chrome` color. */
+  --surface-chrome:       255 255 255;
+  /* Coral accent, RGB channels (Tailwind `coral`). #C2462C: 5.0:1 on white. */
+  --accent-coral:         194 70 44;
+  /* Height reserved under page content for the fixed mobile bottom nav,
+     including the home-indicator safe area. */
+  --bottom-nav-h:         calc(5.75rem + env(safe-area-inset-bottom, 0px));
   --surface-raised:       rgba(255, 255, 255, 0.92);
   --surface-overlay:      rgba(255, 255, 255, 0.97);
   --surface-glass:        rgba(255, 255, 255, 0.72);
-  --surface-glass-border: rgba(255, 255, 255, 0.90);
-  --surface-hover:        rgba(99, 102, 241, 0.07);
-  --surface-active:       rgba(99, 102, 241, 0.12);
+  /* Slate-tinted edge: a white border on white cards made panels lose their outline. */
+  --surface-glass-border: rgba(15, 23, 42, 0.08);
+  --surface-hover:        rgba(15, 23, 42, 0.04);
+  --surface-active:       rgba(2, 132, 199, 0.10);
 
   /* ── Typography ── */
   --text-primary:   #0f172a;
@@ -35,13 +89,14 @@ button, a, input, textarea, select,
   /* ── Borders — dark enough to see on white panels ── */
   --border-subtle:  rgba(0, 0, 0, 0.06);
   --border-default: rgba(0, 0, 0, 0.09);
-  --border-strong:  rgba(99, 102, 241, 0.25);
+  --border-strong:  rgba(15, 23, 42, 0.16);
 
   /* ── Shadows (coloured for vibrancy) ── */
-  --shadow-sm:    0 2px 8px rgba(99,102,241,0.08), 0 1px 2px rgba(0,0,0,0.04);
-  --shadow-md:    0 4px 20px rgba(99,102,241,0.12), 0 2px 6px rgba(0,0,0,0.06);
-  --shadow-lg:    0 12px 40px rgba(99,102,241,0.16), 0 4px 12px rgba(0,0,0,0.08);
-  --shadow-glass: 0 8px 32px rgba(99,102,241,0.12), inset 0 1px 0 rgba(255,255,255,0.95);
+  /* Neutral, layered elevation (the indigo-tinted glow read as a lavender wash). */
+  --shadow-sm:    0 1px 2px rgba(15,23,42,0.06), 0 1px 3px rgba(15,23,42,0.04);
+  --shadow-md:    0 4px 12px rgba(15,23,42,0.07), 0 2px 4px rgba(15,23,42,0.04);
+  --shadow-lg:    0 12px 32px rgba(15,23,42,0.10), 0 4px 8px rgba(15,23,42,0.05);
+  --shadow-glass: 0 1px 2px rgba(15,23,42,0.05), 0 8px 24px rgba(15,23,42,0.06), inset 0 1px 0 rgba(255,255,255,0.95);
 
   /* ── Brand ── */
   --accent:       #6366f1;
@@ -113,8 +168,8 @@ button, a, input, textarea, select,
   --glass-bg-light:     rgba(255, 255, 255, 0.68);
   --glass-bg-strong:    rgba(255, 255, 255, 0.96);
   --glass-border:       rgba(0, 0, 0, 0.07);
-  --glass-border-cyan:  rgba(99, 102, 241, 0.22);
-  --glass-border-glow:  rgba(99, 102, 241, 0.35);
+  --glass-border-cyan:  rgba(2, 132, 199, 0.22);
+  --glass-border-glow:  rgba(2, 132, 199, 0.35);
   --glass-blur:         20px;
   --glass-blur-strong:  36px;
 
@@ -150,6 +205,9 @@ button, a, input, textarea, select,
 .dark {
   /* ── Surfaces (glassmorphic) ── */
   --surface-base:         transparent;
+  --surface-chrome:       11 17 32;
+  /* #FF8A70: 7.6:1 on the dark chrome. */
+  --accent-coral:         255 138 112;
   --surface-raised:       rgba(255, 255, 255, 0.13);
   --surface-overlay:      rgba(255, 255, 255, 0.18);
   --surface-glass:        rgba(255, 255, 255, 0.16);
@@ -160,7 +218,8 @@ button, a, input, textarea, select,
   /* ── Typography ── */
   --text-primary:   #f1f5f9;
   --text-secondary: #94a3b8;
-  --text-muted:     #64748b;
+  /* >= 4.5:1 on the dark canvas and on --surface-chrome (was #64748b, 3.8:1) */
+  --text-muted:     #8b98ad;
   --text-inverted:  #0f172a;
 
   /* ── Borders ── */
@@ -242,7 +301,7 @@ button, a, input, textarea, select,
   border: 1px solid var(--glass-border);
   border-radius: 16px;
   box-shadow: var(--glass-shine),
-              0 4px 24px rgba(99,102,241,0.10),
+              0 4px 24px rgba(15,23,42,0.06),
               0 1px 0 rgba(255,255,255,0.80);
 }
 .dark .glass-panel {
@@ -378,6 +437,9 @@ button, a, input, textarea, select,
     0 0 16px rgba(0,229,160,0.16),
     0 4px 12px rgba(0,0,0,0.3) !important;
 }
+/* Active chip whose fill is drawn by a sliding <TabIndicator>. */
+.mac-btn-active.qt-glide { background: transparent !important; box-shadow: none !important; border-color: transparent !important; }
+
 .mac-btn-red.mac-btn-active {
   background: rgba(239,68,68,0.14) !important;
   border-color: rgba(239,68,68,0.4) !important;
@@ -587,13 +649,11 @@ body {
 /* ── Page background: on html so nothing can override it ── */
 html {
   min-height: 100%;
-  /* Light mode: soft indigo/violet/sky — subtle, not overwhelming */
+  /* Light mode: neutral slate canvas with one faint sky glow at the top. White
+     cards need a slightly darker, untinted page to read as raised surfaces. */
   background:
-    radial-gradient(ellipse 70% 45% at 15% -5%,  rgba(165, 180, 252, 0.22) 0%, transparent 55%),
-    radial-gradient(ellipse 55% 45% at 85% 5%,   rgba(196, 181, 253, 0.18) 0%, transparent 50%),
-    radial-gradient(ellipse 45% 55% at 50% 105%, rgba(186, 230, 253, 0.20) 0%, transparent 55%),
-    radial-gradient(ellipse 35% 35% at 0% 55%,   rgba(167, 243, 208, 0.10) 0%, transparent 50%),
-    linear-gradient(145deg, #f4f6fe 0%, #f6f4ff 40%, #f4f8fd 100%);
+    radial-gradient(ellipse 80% 40% at 50% -10%, rgba(186, 230, 253, 0.28) 0%, transparent 60%),
+    linear-gradient(180deg, #f8fafc 0%, #f2f5f9 60%, #eef2f7 100%);
 }
 html.dark {
   background:
@@ -611,36 +671,77 @@ body > div > div,
   background: transparent !important;
 }
 
+/* iOS Safari zooms in on focus when a field's font-size is below 16px. */
+@media (max-width: 767px) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='button']):not([type='submit']),
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
+}
+
 @layer utilities {
   .text-balance {
     text-wrap: balance;
   }
 }
 
-/* Research: brief green/red flash when live price ticks */
-@keyframes qt-quote-up {
-  0% {
-    color: rgb(74 222 128);
-    text-shadow: 0 0 14px rgba(74, 222, 128, 0.45);
-  }
+/* ── Live price motion (components/motion/PriceFlash.tsx, NumberRoll.tsx) ──
+   Transform/opacity only. The tint sits behind the text; the text colour never
+   animates, so it reads on light and dark surfaces. */
+.pf-root { position: relative; display: inline-block; isolation: isolate; }
+.pf-tint {
+  position: absolute;
+  inset: -0.08em -0.22em;
+  z-index: -1;
+  border-radius: 0.3em;
+  pointer-events: none;
+  opacity: 0;
+  animation: pf-flash 900ms var(--ease-standard) 1 both;
+}
+.pf-up { background: rgb(22 163 74 / 0.16); }
+.pf-down { background: rgb(220 38 38 / 0.14); }
+.dark .pf-up { background: rgb(74 222 128 / 0.18); }
+.dark .pf-down { background: rgb(248 113 113 / 0.18); }
+@keyframes pf-flash { 0% { opacity: 0; } 12% { opacity: 1; } 100% { opacity: 0; } }
 
-  100% {
-    color: rgb(255 255 255);
-    text-shadow: none;
-  }
+.nr-root { display: inline-block; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* clip-path (not overflow) so the cell keeps the text baseline. */
+.nr-cell { position: relative; display: inline-block; clip-path: inset(-0.06em -0.04em); }
+.nr-roll > .nr-in { display: inline-block; animation: nr-in-up var(--motion-slow) var(--ease-emphasized) 1 both; }
+.nr-roll.nr-down > .nr-in { animation-name: nr-in-down; }
+.nr-roll[data-old]::after {
+  content: attr(data-old);
+  position: absolute;
+  inset: 0;
+  animation: nr-out-up var(--motion-slow) var(--ease-emphasized) 1 both;
+}
+.nr-roll.nr-down[data-old]::after { animation-name: nr-out-down; }
+@keyframes nr-in-up { from { transform: translateY(100%); } to { transform: none; } }
+@keyframes nr-in-down { from { transform: translateY(-100%); } to { transform: none; } }
+@keyframes nr-out-up { from { transform: none; opacity: 1; } to { transform: translateY(-100%); opacity: 0; } }
+@keyframes nr-out-down { from { transform: none; opacity: 1; } to { transform: translateY(100%); opacity: 0; } }
+
+/* RouteTransition (lib/routeTransition.ts): page crossfade + ticker/logo morph. */
+::view-transition-old(root) { animation: qt-vt-out var(--motion-fast) var(--ease-exit) both; }
+::view-transition-new(root) { animation: qt-vt-in var(--motion-base) var(--ease-standard) both; }
+::view-transition-group(qt-ticker),
+::view-transition-group(qt-logo) { animation-duration: var(--motion-slow); animation-timing-function: var(--ease-emphasized); }
+::view-transition-old(qt-ticker), ::view-transition-new(qt-ticker) { height: 100%; object-fit: none; object-position: left center; }
+@keyframes qt-vt-out { to { opacity: 0; } }
+@keyframes qt-vt-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
 }
 
-@keyframes qt-quote-down {
-  0% {
-    color: rgb(248 113 113);
-    text-shadow: 0 0 14px rgba(248, 113, 113, 0.4);
-  }
+/* Below-the-fold sections: skip rendering work until near the viewport. Pair
+   with an inline contain-intrinsic-size: auto <estimate> per section. */
+.cv-auto { content-visibility: auto; }
 
-  100% {
-    color: rgb(255 255 255);
-    text-shadow: none;
-  }
-}
+/* ChartReveal for server-rendered charts (no JS): left-to-right wipe on first paint. */
+.qt-chart-wipe { animation: qt-chart-wipe 600ms cubic-bezier(0.16, 1, 0.3, 1) 1 both; }
+@keyframes qt-chart-wipe { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+@keyframes qt-chart-fade { from { opacity: 0; } to { opacity: 1; } }
 
 /* ===== Ticker Tape Auto-Scroll ===== */
 @keyframes tickerTape {
@@ -654,25 +755,6 @@ body > div > div,
 }
 .animate-ticker-tape:hover {
   animation-play-state: paused;
-}
-
-.quote-price-flash-up {
-  animation: qt-quote-up 0.85s ease-out 1;
-}
-
-.quote-price-flash-down {
-  animation: qt-quote-down 0.85s ease-out 1;
-}
-
-/* ===== GSAP Animation Helpers ===== */
-.gsap-hidden {
-  opacity: 0;
-  visibility: hidden;
-}
-
-.gsap-reveal {
-  opacity: 1;
-  visibility: visible;
 }
 
 /* ===== Glass Morphism ===== */
@@ -1939,6 +2021,26 @@ html.light .mac-btn:hover {
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), 0 6px 20px rgba(0,0,0,0.08);
 }
 
+/* Light active pills: the neon #00d4ff / #00e5a0 / #fca5a5 text is built for dark
+   glass and drops to ~1.8:1 on a pale fill. Same hue family, 700 shades (>= 4.5:1). */
+html.light .mac-btn-active {
+  background: rgba(2,132,199,0.10) !important;
+  border-color: rgba(2,132,199,0.40) !important;
+  color: #0369a1 !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.8), 0 1px 3px rgba(15,23,42,0.08) !important;
+}
+html.light .mac-btn-emerald.mac-btn-active {
+  background: rgba(5,150,105,0.10) !important;
+  border-color: rgba(5,150,105,0.40) !important;
+  color: #047857 !important;
+}
+html.light .mac-btn-red.mac-btn-active {
+  background: rgba(220,38,38,0.08) !important;
+  border-color: rgba(220,38,38,0.35) !important;
+  color: #b91c1c !important;
+}
+html.light .mac-btn-active.qt-glide { background: transparent !important; box-shadow: none !important; border-color: transparent !important; }
+
 /* Light mode common overrides */
 html.light .bg-\[\#0A0E1A\],
 html.light .bg-\[\#0B0E14\],
@@ -2122,4 +2224,840 @@ html.light .placeholder-slate-600::placeholder {
 }
 .bb8-toggle__checkbox:checked + .bb8-toggle__container .bb8-toggle__sun {
   opacity: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Light theme: tinted text contrast.
+   Most components were written for the dark theme and colour text with the
+   200/300/400 shades (text-emerald-400, text-cyan-300, text-slate-200 ...).
+   On the light surfaces those measure ~1.2-2.4:1 (WCAG AA needs 4.5:1), so
+   gains/losses, badges and labels were close to invisible. Map them to the
+   700 shade (red/rose: 600) in light mode only.
+   :where() keeps specificity at a single class, so hover:/focus:/md: variants
+   declared on the same element still win.
+   -------------------------------------------------------------------------- */
+:where(html.light) .text-red-200,
+:where(html.light) .text-red-200\/50,
+:where(html.light) .text-red-200\/60,
+:where(html.light) .text-red-200\/70,
+:where(html.light) .text-red-200\/75,
+:where(html.light) .text-red-200\/80,
+:where(html.light) .text-red-200\/90,
+:where(html.light) .text-red-300,
+:where(html.light) .text-red-300\/50,
+:where(html.light) .text-red-300\/60,
+:where(html.light) .text-red-300\/70,
+:where(html.light) .text-red-300\/75,
+:where(html.light) .text-red-300\/80,
+:where(html.light) .text-red-300\/90,
+:where(html.light) .text-red-400,
+:where(html.light) .text-red-400\/50,
+:where(html.light) .text-red-400\/60,
+:where(html.light) .text-red-400\/70,
+:where(html.light) .text-red-400\/75,
+:where(html.light) .text-red-400\/80,
+:where(html.light) .text-red-400\/90 {
+  color: #dc2626;
+}
+:where(html.light) .text-rose-200,
+:where(html.light) .text-rose-200\/50,
+:where(html.light) .text-rose-200\/60,
+:where(html.light) .text-rose-200\/70,
+:where(html.light) .text-rose-200\/75,
+:where(html.light) .text-rose-200\/80,
+:where(html.light) .text-rose-200\/90,
+:where(html.light) .text-rose-300,
+:where(html.light) .text-rose-300\/50,
+:where(html.light) .text-rose-300\/60,
+:where(html.light) .text-rose-300\/70,
+:where(html.light) .text-rose-300\/75,
+:where(html.light) .text-rose-300\/80,
+:where(html.light) .text-rose-300\/90,
+:where(html.light) .text-rose-400,
+:where(html.light) .text-rose-400\/50,
+:where(html.light) .text-rose-400\/60,
+:where(html.light) .text-rose-400\/70,
+:where(html.light) .text-rose-400\/75,
+:where(html.light) .text-rose-400\/80,
+:where(html.light) .text-rose-400\/90 {
+  color: #e11d48;
+}
+:where(html.light) .text-orange-200,
+:where(html.light) .text-orange-200\/50,
+:where(html.light) .text-orange-200\/60,
+:where(html.light) .text-orange-200\/70,
+:where(html.light) .text-orange-200\/75,
+:where(html.light) .text-orange-200\/80,
+:where(html.light) .text-orange-200\/90,
+:where(html.light) .text-orange-300,
+:where(html.light) .text-orange-300\/50,
+:where(html.light) .text-orange-300\/60,
+:where(html.light) .text-orange-300\/70,
+:where(html.light) .text-orange-300\/75,
+:where(html.light) .text-orange-300\/80,
+:where(html.light) .text-orange-300\/90,
+:where(html.light) .text-orange-400,
+:where(html.light) .text-orange-400\/50,
+:where(html.light) .text-orange-400\/60,
+:where(html.light) .text-orange-400\/70,
+:where(html.light) .text-orange-400\/75,
+:where(html.light) .text-orange-400\/80,
+:where(html.light) .text-orange-400\/90 {
+  color: #c2410c;
+}
+:where(html.light) .text-amber-200,
+:where(html.light) .text-amber-200\/50,
+:where(html.light) .text-amber-200\/60,
+:where(html.light) .text-amber-200\/70,
+:where(html.light) .text-amber-200\/75,
+:where(html.light) .text-amber-200\/80,
+:where(html.light) .text-amber-200\/90,
+:where(html.light) .text-amber-300,
+:where(html.light) .text-amber-300\/50,
+:where(html.light) .text-amber-300\/60,
+:where(html.light) .text-amber-300\/70,
+:where(html.light) .text-amber-300\/75,
+:where(html.light) .text-amber-300\/80,
+:where(html.light) .text-amber-300\/90,
+:where(html.light) .text-amber-400,
+:where(html.light) .text-amber-400\/50,
+:where(html.light) .text-amber-400\/60,
+:where(html.light) .text-amber-400\/70,
+:where(html.light) .text-amber-400\/75,
+:where(html.light) .text-amber-400\/80,
+:where(html.light) .text-amber-400\/90 {
+  color: #b45309;
+}
+:where(html.light) .text-yellow-200,
+:where(html.light) .text-yellow-200\/50,
+:where(html.light) .text-yellow-200\/60,
+:where(html.light) .text-yellow-200\/70,
+:where(html.light) .text-yellow-200\/75,
+:where(html.light) .text-yellow-200\/80,
+:where(html.light) .text-yellow-200\/90,
+:where(html.light) .text-yellow-300,
+:where(html.light) .text-yellow-300\/50,
+:where(html.light) .text-yellow-300\/60,
+:where(html.light) .text-yellow-300\/70,
+:where(html.light) .text-yellow-300\/75,
+:where(html.light) .text-yellow-300\/80,
+:where(html.light) .text-yellow-300\/90,
+:where(html.light) .text-yellow-400,
+:where(html.light) .text-yellow-400\/50,
+:where(html.light) .text-yellow-400\/60,
+:where(html.light) .text-yellow-400\/70,
+:where(html.light) .text-yellow-400\/75,
+:where(html.light) .text-yellow-400\/80,
+:where(html.light) .text-yellow-400\/90 {
+  color: #a16207;
+}
+:where(html.light) .text-lime-200,
+:where(html.light) .text-lime-200\/50,
+:where(html.light) .text-lime-200\/60,
+:where(html.light) .text-lime-200\/70,
+:where(html.light) .text-lime-200\/75,
+:where(html.light) .text-lime-200\/80,
+:where(html.light) .text-lime-200\/90,
+:where(html.light) .text-lime-300,
+:where(html.light) .text-lime-300\/50,
+:where(html.light) .text-lime-300\/60,
+:where(html.light) .text-lime-300\/70,
+:where(html.light) .text-lime-300\/75,
+:where(html.light) .text-lime-300\/80,
+:where(html.light) .text-lime-300\/90,
+:where(html.light) .text-lime-400,
+:where(html.light) .text-lime-400\/50,
+:where(html.light) .text-lime-400\/60,
+:where(html.light) .text-lime-400\/70,
+:where(html.light) .text-lime-400\/75,
+:where(html.light) .text-lime-400\/80,
+:where(html.light) .text-lime-400\/90 {
+  color: #4d7c0f;
+}
+:where(html.light) .text-green-200,
+:where(html.light) .text-green-200\/50,
+:where(html.light) .text-green-200\/60,
+:where(html.light) .text-green-200\/70,
+:where(html.light) .text-green-200\/75,
+:where(html.light) .text-green-200\/80,
+:where(html.light) .text-green-200\/90,
+:where(html.light) .text-green-300,
+:where(html.light) .text-green-300\/50,
+:where(html.light) .text-green-300\/60,
+:where(html.light) .text-green-300\/70,
+:where(html.light) .text-green-300\/75,
+:where(html.light) .text-green-300\/80,
+:where(html.light) .text-green-300\/90,
+:where(html.light) .text-green-400,
+:where(html.light) .text-green-400\/50,
+:where(html.light) .text-green-400\/60,
+:where(html.light) .text-green-400\/70,
+:where(html.light) .text-green-400\/75,
+:where(html.light) .text-green-400\/80,
+:where(html.light) .text-green-400\/90 {
+  color: #15803d;
+}
+:where(html.light) .text-emerald-200,
+:where(html.light) .text-emerald-200\/50,
+:where(html.light) .text-emerald-200\/60,
+:where(html.light) .text-emerald-200\/70,
+:where(html.light) .text-emerald-200\/75,
+:where(html.light) .text-emerald-200\/80,
+:where(html.light) .text-emerald-200\/90,
+:where(html.light) .text-emerald-300,
+:where(html.light) .text-emerald-300\/50,
+:where(html.light) .text-emerald-300\/60,
+:where(html.light) .text-emerald-300\/70,
+:where(html.light) .text-emerald-300\/75,
+:where(html.light) .text-emerald-300\/80,
+:where(html.light) .text-emerald-300\/90,
+:where(html.light) .text-emerald-400,
+:where(html.light) .text-emerald-400\/50,
+:where(html.light) .text-emerald-400\/60,
+:where(html.light) .text-emerald-400\/70,
+:where(html.light) .text-emerald-400\/75,
+:where(html.light) .text-emerald-400\/80,
+:where(html.light) .text-emerald-400\/90 {
+  color: #047857;
+}
+:where(html.light) .text-teal-200,
+:where(html.light) .text-teal-200\/50,
+:where(html.light) .text-teal-200\/60,
+:where(html.light) .text-teal-200\/70,
+:where(html.light) .text-teal-200\/75,
+:where(html.light) .text-teal-200\/80,
+:where(html.light) .text-teal-200\/90,
+:where(html.light) .text-teal-300,
+:where(html.light) .text-teal-300\/50,
+:where(html.light) .text-teal-300\/60,
+:where(html.light) .text-teal-300\/70,
+:where(html.light) .text-teal-300\/75,
+:where(html.light) .text-teal-300\/80,
+:where(html.light) .text-teal-300\/90,
+:where(html.light) .text-teal-400,
+:where(html.light) .text-teal-400\/50,
+:where(html.light) .text-teal-400\/60,
+:where(html.light) .text-teal-400\/70,
+:where(html.light) .text-teal-400\/75,
+:where(html.light) .text-teal-400\/80,
+:where(html.light) .text-teal-400\/90 {
+  color: #0f766e;
+}
+:where(html.light) .text-cyan-200,
+:where(html.light) .text-cyan-200\/50,
+:where(html.light) .text-cyan-200\/60,
+:where(html.light) .text-cyan-200\/70,
+:where(html.light) .text-cyan-200\/75,
+:where(html.light) .text-cyan-200\/80,
+:where(html.light) .text-cyan-200\/90,
+:where(html.light) .text-cyan-300,
+:where(html.light) .text-cyan-300\/50,
+:where(html.light) .text-cyan-300\/60,
+:where(html.light) .text-cyan-300\/70,
+:where(html.light) .text-cyan-300\/75,
+:where(html.light) .text-cyan-300\/80,
+:where(html.light) .text-cyan-300\/90,
+:where(html.light) .text-cyan-400,
+:where(html.light) .text-cyan-400\/50,
+:where(html.light) .text-cyan-400\/60,
+:where(html.light) .text-cyan-400\/70,
+:where(html.light) .text-cyan-400\/75,
+:where(html.light) .text-cyan-400\/80,
+:where(html.light) .text-cyan-400\/90 {
+  color: #0e7490;
+}
+:where(html.light) .text-sky-200,
+:where(html.light) .text-sky-200\/50,
+:where(html.light) .text-sky-200\/60,
+:where(html.light) .text-sky-200\/70,
+:where(html.light) .text-sky-200\/75,
+:where(html.light) .text-sky-200\/80,
+:where(html.light) .text-sky-200\/90,
+:where(html.light) .text-sky-300,
+:where(html.light) .text-sky-300\/50,
+:where(html.light) .text-sky-300\/60,
+:where(html.light) .text-sky-300\/70,
+:where(html.light) .text-sky-300\/75,
+:where(html.light) .text-sky-300\/80,
+:where(html.light) .text-sky-300\/90,
+:where(html.light) .text-sky-400,
+:where(html.light) .text-sky-400\/50,
+:where(html.light) .text-sky-400\/60,
+:where(html.light) .text-sky-400\/70,
+:where(html.light) .text-sky-400\/75,
+:where(html.light) .text-sky-400\/80,
+:where(html.light) .text-sky-400\/90 {
+  color: #0369a1;
+}
+:where(html.light) .text-blue-200,
+:where(html.light) .text-blue-200\/50,
+:where(html.light) .text-blue-200\/60,
+:where(html.light) .text-blue-200\/70,
+:where(html.light) .text-blue-200\/75,
+:where(html.light) .text-blue-200\/80,
+:where(html.light) .text-blue-200\/90,
+:where(html.light) .text-blue-300,
+:where(html.light) .text-blue-300\/50,
+:where(html.light) .text-blue-300\/60,
+:where(html.light) .text-blue-300\/70,
+:where(html.light) .text-blue-300\/75,
+:where(html.light) .text-blue-300\/80,
+:where(html.light) .text-blue-300\/90,
+:where(html.light) .text-blue-400,
+:where(html.light) .text-blue-400\/50,
+:where(html.light) .text-blue-400\/60,
+:where(html.light) .text-blue-400\/70,
+:where(html.light) .text-blue-400\/75,
+:where(html.light) .text-blue-400\/80,
+:where(html.light) .text-blue-400\/90 {
+  color: #1d4ed8;
+}
+:where(html.light) .text-indigo-200,
+:where(html.light) .text-indigo-200\/50,
+:where(html.light) .text-indigo-200\/60,
+:where(html.light) .text-indigo-200\/70,
+:where(html.light) .text-indigo-200\/75,
+:where(html.light) .text-indigo-200\/80,
+:where(html.light) .text-indigo-200\/90,
+:where(html.light) .text-indigo-300,
+:where(html.light) .text-indigo-300\/50,
+:where(html.light) .text-indigo-300\/60,
+:where(html.light) .text-indigo-300\/70,
+:where(html.light) .text-indigo-300\/75,
+:where(html.light) .text-indigo-300\/80,
+:where(html.light) .text-indigo-300\/90,
+:where(html.light) .text-indigo-400,
+:where(html.light) .text-indigo-400\/50,
+:where(html.light) .text-indigo-400\/60,
+:where(html.light) .text-indigo-400\/70,
+:where(html.light) .text-indigo-400\/75,
+:where(html.light) .text-indigo-400\/80,
+:where(html.light) .text-indigo-400\/90 {
+  color: #4338ca;
+}
+:where(html.light) .text-violet-200,
+:where(html.light) .text-violet-200\/50,
+:where(html.light) .text-violet-200\/60,
+:where(html.light) .text-violet-200\/70,
+:where(html.light) .text-violet-200\/75,
+:where(html.light) .text-violet-200\/80,
+:where(html.light) .text-violet-200\/90,
+:where(html.light) .text-violet-300,
+:where(html.light) .text-violet-300\/50,
+:where(html.light) .text-violet-300\/60,
+:where(html.light) .text-violet-300\/70,
+:where(html.light) .text-violet-300\/75,
+:where(html.light) .text-violet-300\/80,
+:where(html.light) .text-violet-300\/90,
+:where(html.light) .text-violet-400,
+:where(html.light) .text-violet-400\/50,
+:where(html.light) .text-violet-400\/60,
+:where(html.light) .text-violet-400\/70,
+:where(html.light) .text-violet-400\/75,
+:where(html.light) .text-violet-400\/80,
+:where(html.light) .text-violet-400\/90 {
+  color: #6d28d9;
+}
+:where(html.light) .text-purple-200,
+:where(html.light) .text-purple-200\/50,
+:where(html.light) .text-purple-200\/60,
+:where(html.light) .text-purple-200\/70,
+:where(html.light) .text-purple-200\/75,
+:where(html.light) .text-purple-200\/80,
+:where(html.light) .text-purple-200\/90,
+:where(html.light) .text-purple-300,
+:where(html.light) .text-purple-300\/50,
+:where(html.light) .text-purple-300\/60,
+:where(html.light) .text-purple-300\/70,
+:where(html.light) .text-purple-300\/75,
+:where(html.light) .text-purple-300\/80,
+:where(html.light) .text-purple-300\/90,
+:where(html.light) .text-purple-400,
+:where(html.light) .text-purple-400\/50,
+:where(html.light) .text-purple-400\/60,
+:where(html.light) .text-purple-400\/70,
+:where(html.light) .text-purple-400\/75,
+:where(html.light) .text-purple-400\/80,
+:where(html.light) .text-purple-400\/90 {
+  color: #7e22ce;
+}
+:where(html.light) .text-fuchsia-200,
+:where(html.light) .text-fuchsia-200\/50,
+:where(html.light) .text-fuchsia-200\/60,
+:where(html.light) .text-fuchsia-200\/70,
+:where(html.light) .text-fuchsia-200\/75,
+:where(html.light) .text-fuchsia-200\/80,
+:where(html.light) .text-fuchsia-200\/90,
+:where(html.light) .text-fuchsia-300,
+:where(html.light) .text-fuchsia-300\/50,
+:where(html.light) .text-fuchsia-300\/60,
+:where(html.light) .text-fuchsia-300\/70,
+:where(html.light) .text-fuchsia-300\/75,
+:where(html.light) .text-fuchsia-300\/80,
+:where(html.light) .text-fuchsia-300\/90,
+:where(html.light) .text-fuchsia-400,
+:where(html.light) .text-fuchsia-400\/50,
+:where(html.light) .text-fuchsia-400\/60,
+:where(html.light) .text-fuchsia-400\/70,
+:where(html.light) .text-fuchsia-400\/75,
+:where(html.light) .text-fuchsia-400\/80,
+:where(html.light) .text-fuchsia-400\/90 {
+  color: #a21caf;
+}
+:where(html.light) .text-pink-200,
+:where(html.light) .text-pink-200\/50,
+:where(html.light) .text-pink-200\/60,
+:where(html.light) .text-pink-200\/70,
+:where(html.light) .text-pink-200\/75,
+:where(html.light) .text-pink-200\/80,
+:where(html.light) .text-pink-200\/90,
+:where(html.light) .text-pink-300,
+:where(html.light) .text-pink-300\/50,
+:where(html.light) .text-pink-300\/60,
+:where(html.light) .text-pink-300\/70,
+:where(html.light) .text-pink-300\/75,
+:where(html.light) .text-pink-300\/80,
+:where(html.light) .text-pink-300\/90,
+:where(html.light) .text-pink-400,
+:where(html.light) .text-pink-400\/50,
+:where(html.light) .text-pink-400\/60,
+:where(html.light) .text-pink-400\/70,
+:where(html.light) .text-pink-400\/75,
+:where(html.light) .text-pink-400\/80,
+:where(html.light) .text-pink-400\/90 {
+  color: #be185d;
+}
+:where(html.light) .text-slate-200,
+:where(html.light) .text-slate-200\/50,
+:where(html.light) .text-slate-200\/60,
+:where(html.light) .text-slate-200\/70,
+:where(html.light) .text-slate-200\/75,
+:where(html.light) .text-slate-200\/80,
+:where(html.light) .text-slate-200\/90,
+:where(html.light) .text-slate-300,
+:where(html.light) .text-slate-300\/50,
+:where(html.light) .text-slate-300\/60,
+:where(html.light) .text-slate-300\/70,
+:where(html.light) .text-slate-300\/75,
+:where(html.light) .text-slate-300\/80,
+:where(html.light) .text-slate-300\/90 {
+  color: #334155;
+}
+:where(html.light) .text-gray-200,
+:where(html.light) .text-gray-200\/50,
+:where(html.light) .text-gray-200\/60,
+:where(html.light) .text-gray-200\/70,
+:where(html.light) .text-gray-200\/75,
+:where(html.light) .text-gray-200\/80,
+:where(html.light) .text-gray-200\/90,
+:where(html.light) .text-gray-300,
+:where(html.light) .text-gray-300\/50,
+:where(html.light) .text-gray-300\/60,
+:where(html.light) .text-gray-300\/70,
+:where(html.light) .text-gray-300\/75,
+:where(html.light) .text-gray-300\/80,
+:where(html.light) .text-gray-300\/90 {
+  color: #374151;
+}
+:where(html.light) .text-zinc-200,
+:where(html.light) .text-zinc-200\/50,
+:where(html.light) .text-zinc-200\/60,
+:where(html.light) .text-zinc-200\/70,
+:where(html.light) .text-zinc-200\/75,
+:where(html.light) .text-zinc-200\/80,
+:where(html.light) .text-zinc-200\/90,
+:where(html.light) .text-zinc-300,
+:where(html.light) .text-zinc-300\/50,
+:where(html.light) .text-zinc-300\/60,
+:where(html.light) .text-zinc-300\/70,
+:where(html.light) .text-zinc-300\/75,
+:where(html.light) .text-zinc-300\/80,
+:where(html.light) .text-zinc-300\/90 {
+  color: #3f3f46;
+}
+
+/* ======================================================
+   SHELL CONSISTENCY HELPERS
+   ====================================================== */
+
+/* .force-dark — a surface designed dark in both themes (auth screen, footer
+   newsletter band). The light-theme overrides above repaint text-white and
+   slate text as dark ink, which made these surfaces dark-on-dark. Re-assert
+   the dark palette inside the scope. */
+html .force-dark:not(.force-dark-band) {
+  background-color: #060b12 !important;
+}
+html .force-dark { color-scheme: dark; }
+html.light .force-dark .text-white { color: #ffffff !important; }
+html.light .force-dark .text-slate-400 { color: #94a3b8 !important; }
+html.light .force-dark .text-slate-500 { color: #64748b !important; }
+html.light .force-dark .text-slate-600 { color: #475569 !important; }
+html.light .force-dark .bg-\[\#0A0E1A\] { background-color: #0a0e1a !important; }
+html.light .force-dark .bg-\[\#0D1117\] { background-color: #0d1117 !important; }
+html.light .force-dark .bg-\[\#101928\] { background-color: #101928 !important; }
+
+/* .brand-logo — the bull mark is thin cyan line-art on transparency; on light
+   surfaces it washed out. Deepen it in light mode only. */
+html.light .brand-logo {
+  filter: brightness(0.62) saturate(1.8) contrast(1.15);
+}
+
+/* .keep-cols — opt out of the global "every grid collapses to one column on
+   phones" rule for compact stat strips designed to stay in a row. */
+@media (max-width: 1024px) {
+  .keep-cols.grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+  .keep-cols.grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }
+}
+@media (max-width: 640px) {
+  .keep-cols.grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .keep-cols.grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+  .keep-cols.grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }
+}
+
+/* text-cyan-100 is near-white; on light surfaces (pricing "on Pro" notices,
+   manage-billing button) it was unreadable. */
+:where(html.light) .text-cyan-100 {
+  color: #0e7490;
+}
+
+/* .rs-card: Research page cards. Opaque on purpose: --surface-base is
+   transparent in dark mode, so glass cards let the page backdrop bleed
+   through and the numbers lose contrast. */
+.rs-card {
+  background-color: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.dark .rs-card {
+  background-color: #0f1520;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+.rs-card-inset {
+  background-color: #f8fafc;
+}
+.dark .rs-card-inset {
+  background-color: #141b28;
+}
+
+/* ── Earnings + Dividends calendars (.cal-*) ──────────────────────────────────
+   Frosted glass with an opaque-enough tint. --surface-base is transparent in
+   dark mode (and `body > div > div` backgrounds are stripped), so these classes
+   carry their own background in both themes. All motion stops under
+   prefers-reduced-motion. */
+.cal-glass {
+  position: relative;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(248, 250, 252, 0.9));
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 18px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 28px -18px rgba(15, 23, 42, 0.18);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  backdrop-filter: blur(18px) saturate(1.4);
+}
+.dark .cal-glass {
+  background: linear-gradient(180deg, rgba(22, 30, 46, 0.9), rgba(13, 19, 31, 0.9));
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 16px 36px -20px rgba(0, 0, 0, 0.7);
+}
+.cal-solid { background-color: #ffffff; }
+.dark .cal-solid { background-color: #111827; }
+.cal-inset { background-color: rgba(241, 245, 249, 0.85); }
+.dark .cal-inset { background-color: rgba(255, 255, 255, 0.035); }
+.cal-sheet { background-color: #ffffff; }
+.dark .cal-sheet { background-color: #0f1520; }
+
+/* Thin accent line along the top edge with a slow drifting sheen. */
+.cal-accent { overflow: hidden; }
+.cal-accent::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -50%;
+  width: 200%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 25%, var(--cal-accent, #6366f1) 50%, transparent 75%);
+  opacity: 0.75;
+  animation: cal-sheen 7s ease-in-out infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+/* Soft gradient glow behind a hero card's contents. */
+.cal-glow::after {
+  content: "";
+  position: absolute;
+  inset: -40% -10% auto auto;
+  width: 55%;
+  height: 120%;
+  background: radial-gradient(closest-side, var(--cal-accent, #6366f1), transparent);
+  opacity: 0.09;
+  filter: blur(10px);
+  animation: cal-drift 14s ease-in-out infinite alternate;
+  pointer-events: none;
+}
+.dark .cal-glow::after { opacity: 0.16; }
+.cal-lift { transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease; }
+.cal-lift:hover { transform: translateY(-2px); box-shadow: 0 18px 32px -20px rgba(15, 23, 42, 0.35); }
+.dark .cal-lift:hover { box-shadow: 0 18px 36px -18px rgba(0, 0, 0, 0.8); }
+.cal-row-in { animation: cal-fade-up 0.38s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i, 0) * 16ms); }
+.cal-grow-x { transform-origin: left center; animation: cal-grow-x 0.7s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.cal-grow-y { transform-origin: center bottom; animation: cal-grow-y 0.7s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i, 0) * 35ms); }
+/* Bars grow with transform only (scaleX from the left edge), never width. */
+.cal-bar-anim { transform-origin: left center; transition: transform var(--motion-chart) var(--ease-emphasized); }
+.cal-scroll { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.cal-scroll::-webkit-scrollbar { display: none; }
+/* Transform-only sheen: the 200%-wide line slides instead of repainting background-position. */
+@keyframes cal-sheen { 0%, 100% { transform: translate3d(25%, 0, 0); } 50% { transform: translate3d(-25%, 0, 0); } }
+@keyframes cal-drift { from { transform: translate(0, 0); } to { transform: translate(-18%, 12%); } }
+@keyframes cal-fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes cal-grow-x { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes cal-grow-y { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .cal-accent::before, .cal-glow::after, .cal-row-in, .cal-grow-x, .cal-grow-y { animation: none !important; }
+  .cal-lift, .cal-bar-anim { transition: none !important; }
+  .cal-lift:hover { transform: none; }
+}
+
+/* ── Brand intro poster (components/BrandIntroPoster.tsx) ──────────────────
+   Static first frame of the Remotion intro, painted with the HTML on a first
+   visit to "/". Sizes mirror the 1920x1080 composition cover-scaled to the
+   viewport (QuantTradeIntro title: clamp(38px, 5.5vw, 72px), centred block with
+   the tagline rows below it). Hidden by default; shown only while <html> has
+   data-brand-intro. Fades itself out after 7s as a no-JS / failed-chunk guard. */
+.brand-intro-poster {
+  display: none;
+}
+html[data-brand-intro] .brand-intro-poster {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #020617;
+  animation: brand-intro-poster-out 0.4s ease 7s forwards;
+}
+.brand-intro-poster__title {
+  /* phones (portrait): composition scale = 100vh / 1080, title = 38px */
+  font-size: 3.52vh;
+  transform: translateY(-3.35vh);
+  /* @remotion/player's own font stack (the intro does not use the site font) */
+  font-family: ui-sans-serif, system-ui, -apple-system, 'system-ui', 'Segoe UI', Roboto, sans-serif;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.05;
+  white-space: nowrap;
+  background: linear-gradient(100deg, #22d3ee 0%, #4ade80 42%, #818cf8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 28px rgba(52, 211, 153, 0.35));
+}
+@media (min-width: 691px) {
+  .brand-intro-poster__title {
+    font-size: max(2.9vw, 5.15vh);
+    transform: translateY(calc(-1 * max(2.6vw, 4.6vh)));
+  }
+}
+@media (min-width: 1309px) {
+  .brand-intro-poster__title {
+    /* title = 72px, scale = max(100vw / 1920, 100vh / 1080) */
+    font-size: max(3.75vw, 6.67vh);
+    transform: translateY(calc(-1 * max(3.06vw, 5.44vh)));
+  }
+}
+@keyframes brand-intro-poster-out {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+/* .auth-surface: /auth follows the app theme (it used to be dark-only). The
+   page's colors are these variables; the desktop brand panel stays a dark
+   band via .force-dark. Muted ink is >= 4.5:1 on its panel in both themes. */
+.auth-surface {
+  --auth-bg: #060b12;
+  --auth-panel: #0d1828;
+  --auth-line: #1e293b;
+  --auth-line-strong: #334155;
+  --auth-ink: #f0f6ff;
+  --auth-ink-2: #a3b1c6;
+  --auth-ink-3: #8b98ad;
+  --auth-accent: #00d4ff;
+  --auth-ok: #00e5a0;
+  --auth-err: #ff6b78;
+  color-scheme: dark;
+}
+html.light .auth-surface {
+  --auth-bg: #f5f7fb;
+  --auth-panel: #ffffff;
+  --auth-line: #d7dde7;
+  --auth-line-strong: #a8b3c4;
+  --auth-ink: #0f172a;
+  --auth-ink-2: #334155;
+  --auth-ink-3: #556070;
+  --auth-accent: #0369a1;
+  --auth-ok: #047857;
+  --auth-err: #be123c;
+  color-scheme: light;
+}
+/* body > div wrappers are forced transparent globally; keep the auth canvas. */
+html .auth-surface { background-color: var(--auth-bg) !important; }
+
+/* ── Global reduced-motion guard ──────────────────────────────────────────────
+   Every CSS animation plays once, instantly, to its end state; no transitions.
+   This stops infinite loops everywhere (/monitor pulses, markets ticker tape,
+   status ping, skeleton shimmer, ambient gradients). framer-motion is handled
+   by components/motion/MotionProvider.tsx. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-instant: 0ms;
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+    --motion-slow: 0ms;
+    --motion-chart: 0ms;
+  }
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    transition-delay: 0ms !important;
+  }
+  /* Charts fade in instead of wiping (class beats the * guard above). */
+  .qt-chart-wipe { animation: qt-chart-fade 220ms ease-out 1 both !important; }
+  /* The tape cannot auto-scroll, so let people swipe it. */
+  .animate-ticker-tape { animation: none !important; }
+  *:has(> .animate-ticker-tape) { overflow-x: auto !important; }
+}
+
+/* PreviewBanner icon tile: amber caution stripes drifting slowly (static under reduced motion). */
+.qt-construction-stripes {
+  background: repeating-linear-gradient(135deg, rgba(245,158,11,0.55) 0 6px, rgba(245,158,11,0.12) 6px 12px);
+  background-size: 34px 34px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .qt-construction-stripes { animation: qt-stripes 2.4s linear infinite; }
+}
+@keyframes qt-stripes {
+  to { background-position: 34px 0; }
+}
+
+/* A page with its own pinned app bar (MobileAppBar / CollapsingHeader) pads the
+   top safe area and shows the status strip inside that bar, so the shell's
+   standalone status row would only add a second inset above it. */
+body:has([data-appbar]) .mobile-statusbar {
+  display: none;
+}
+
+/* Tablet (md..lg): the sidebar is always the icon rail. AppLayout also drops the
+   labels in JS, but that media query resolves after hydration; hiding them in CSS
+   avoids a first-paint flash of clipped labels at 768-1023px. */
+@media (min-width: 768px) and (max-width: 1023.98px) {
+  aside[data-sidebar] .sidebar-label { display: none !important; }
+}
+
+/* Market intelligence cards: frosted glass that stays legible in both themes.
+   Neutral tint (no colour wash); a hairline rim and an inner top highlight. */
+.qt-glass {
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(15, 23, 42, 0.05), 0 12px 32px -16px rgba(15, 23, 42, 0.18);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  backdrop-filter: blur(16px) saturate(1.4);
+}
+html.dark .qt-glass {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 12px 32px -16px rgba(0, 0, 0, 0.6);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .qt-glass { background: rgb(var(--surface-chrome)); }
+}
+
+/* Portaled overlays (StockSnapshotModal) sit at body > div > div, where the
+   transparent-wrapper rule above forces background: none !important. A class
+   selector outranks it, so these two keep the dim backdrop and opaque card. */
+.qt-modal-backdrop { background: rgba(2, 6, 23, 0.62) !important; }
+html.light .qt-modal-backdrop { background: rgba(15, 23, 42, 0.45) !important; }
+.qt-modal-surface { background: rgb(var(--surface-chrome)) !important; }
+
+/* Scrolling card bodies (dashboard intelligence): thin, theme-aware scrollbar. */
+.qt-scroll-thin { scrollbar-width: thin; scrollbar-color: rgba(100, 116, 139, 0.35) transparent; }
+.qt-scroll-thin::-webkit-scrollbar { width: 6px; }
+.qt-scroll-thin::-webkit-scrollbar-track { background: transparent; }
+.qt-scroll-thin::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.35); border-radius: 9999px; }
+.qt-scroll-thin::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.55); }
+/* Info popovers (InfoTip) are portaled to body > div, where the global
+   background reset would strip them: class + !important wins. Frosted glass,
+   legible in both themes; coral hairline on top. */
+.qt-tip-glass {
+  background: rgba(255, 255, 255, 0.86) !important;
+  border: 1px solid rgba(15, 23, 42, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 18px 40px -18px rgba(15, 23, 42, 0.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.5);
+  backdrop-filter: blur(18px) saturate(1.5);
+}
+html.dark .qt-tip-glass {
+  background: rgba(12, 18, 34, 0.82) !important;
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 18px 40px -16px rgba(0, 0, 0, 0.7);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .qt-tip-glass { background: rgb(var(--surface-chrome)) !important; }
+}
+
+/* Floating surfaces (popovers, dropdown menus, dialogs): glossy frosted glass.
+   The tint is thin enough for blurred colour from the page to show through, and
+   text keeps its contrast because the blur removes the detail behind it. The
+   light theme uses a denser tint: thin white glass over a dark area goes grey
+   and the small grey text on it becomes unreadable. The
+   first two background layers are the gloss (a diagonal sheen and a soft light
+   from the top edge); the last is the tint. No `position` is set here: this rule
+   is unlayered and would override Tailwind's `absolute` / `fixed` on the element.
+   Portaled panels must not sit at `body > div > div`: the transparent-wrapper
+   rule near the top of this file strips backgrounds there (see AnchoredPopover). */
+.qt-popover-glass {
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0) 38%),
+    radial-gradient(120% 60% at 50% 0%, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 70%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(255, 255, 255, 0.76) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.06),
+    0 0 0 1px rgba(15, 23, 42, 0.08),
+    0 28px 56px -20px rgba(15, 23, 42, 0.40),
+    0 4px 10px rgba(15, 23, 42, 0.08);
+  -webkit-backdrop-filter: blur(20px) saturate(1.9);
+  backdrop-filter: blur(20px) saturate(1.9);
+}
+html.dark .qt-popover-glass {
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0) 36%),
+    radial-gradient(120% 55% at 50% 0%, rgba(125, 165, 255, 0.14) 0%, rgba(125, 165, 255, 0) 70%),
+    linear-gradient(180deg, rgba(30, 41, 66, 0.50) 0%, rgba(11, 17, 32, 0.44) 100%);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 1px 0 0 rgba(255, 255, 255, 0.07),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    0 30px 60px -18px rgba(0, 0, 0, 0.85),
+    0 4px 12px rgba(0, 0, 0, 0.45);
+  -webkit-backdrop-filter: blur(20px) saturate(1.9) brightness(1.12);
+  backdrop-filter: blur(20px) saturate(1.9) brightness(1.12);
+}
+/* No blur available, or the user asked for less transparency: a see-through
+   panel over a chart is unreadable, so fall back to the opaque surface. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .qt-popover-glass, html.dark .qt-popover-glass { background: rgb(var(--surface-chrome)); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .qt-popover-glass, html.dark .qt-popover-glass {
+    background: rgb(var(--surface-chrome));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }

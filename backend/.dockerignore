@@ -57,8 +57,17 @@ logs/
 *.sqlite3
 dump.rdb
 
-# Scripts not needed in container
-scripts/
+# Scripts are not shipped, EXCEPT idempotent schema migrations that
+# deploy.yml runs inside the backend container after `up`. Excluding the
+# whole directory made every post-deploy migration fail with "can't open file".
+scripts/*
+!scripts/add_*.py
+!scripts/create_*.py
+!scripts/seed_community_bots.py
+# copilot SEC index rebuild (run inside the news-worker / backend container)
+!scripts/reindex_copilot_filings.py
+# copilot model comparison (free-user model decision); run by hand inside the backend container
+!scripts/eval_copilot_models.py
 
 # Git
 .git/

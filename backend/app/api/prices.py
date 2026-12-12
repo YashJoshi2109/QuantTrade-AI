@@ -2,6 +2,7 @@
 Price data API endpoints
 """
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from app.services.sync_rate_limit import sync_rate_limit
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime
@@ -9,10 +10,13 @@ from app.db.database import get_db
 from app.models.symbol import Symbol
 from app.models.price import PriceBar
 from app.services.data_fetcher import DataFetcher
+from app.services.ticker_validation import normalize_ticker
 from app.config import settings
 from pydantic import BaseModel
+import asyncio
 import httpx
 import logging
+from app.logging_setup import exc_summary
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -30,8 +34,49 @@ class PriceBarResponse(BaseModel):
         from_attributes = True
 
 
+# Daily-bar history policy for /prices/{symbol}
+MAX_BACKFILL_DAYS = 3 * 365          # never backfill more than ~3 years
+DEFAULT_BACKFILL_DAYS = 2 * 365      # default history for a fresh symbol
+_SYNC_RETRY_SECONDS = 3600           # don't re-hit upstream for the same gap within 1h
+_last_sync_attempt: dict = {}
+
+
+def _last_trading_day(now_utc: Optional[datetime] = None):
+    """Most recent US trading session date whose daily bar should exist.
+
+    Before the close + settle buffer (EOD_BAR_SETTLE_MIN) the current session's
+    bar is not final, so the previous NYSE trading day is used (holiday and
+    early-close aware via data_fetcher.last_completed_session_date).
+    """
+    from app.services.data_fetcher import last_completed_session_date
+
+    return last_completed_session_date(now_utc)
+
+
+def _query_bars(db: Session, symbol_id: int, start, end, limit: int):
+    """Return up to `limit` bars, newest kept, in ascending time order."""
+    query = db.query(PriceBar).filter(PriceBar.symbol_id == symbol_id)
+    if start:
+        query = query.filter(PriceBar.timestamp >= start)
+    if end:
+        query = query.filter(PriceBar.timestamp <= end)
+    bars = query.order_by(PriceBar.timestamp.desc()).limit(limit).all()
+    bars.reverse()
+    return bars
+
+
+def _should_attempt(key) -> bool:
+    import time as _time
+    last = _last_sync_attempt.get(key)
+    now = _time.monotonic()
+    if last is not None and now - last < _SYNC_RETRY_SECONDS:
+        return False
+    _last_sync_attempt[key] = now
+    return True
+
+
 @router.get("/prices/{symbol}", response_model=List[PriceBarResponse])
-async def get_prices(
+def get_prices(
     symbol: str,
     start: Optional[datetime] = Query(None, description="Start date"),
     end: Optional[datetime] = Query(None, description="End date"),
@@ -40,85 +85,106 @@ async def get_prices(
     db: Session = Depends(get_db)
 ):
     """
-    Get price bars for a symbol.
-    Automatically syncs data if not available (even with date ranges).
+    Get daily price bars for a symbol (ascending by time, newest `limit` kept).
+
+    With auto_sync the stored history is kept fresh:
+    - no bars at all -> backfill (requested range, or ~2y / enough for `limit`)
+    - stored history shorter than requested -> backfill the missing older span
+    - newest bar older than the last completed trading day -> refresh the tail
+
+    Plain `def` so FastAPI runs the blocking DB/yfinance work in its threadpool.
+    Unknown tickers return 404 (no Symbol row is created).
     """
-    symbol_upper = symbol.upper()
+    from datetime import timedelta, timezone
+
+    symbol_upper = normalize_ticker(symbol)
     db_symbol = db.query(Symbol).filter(Symbol.symbol == symbol_upper).first()
-    
     if not db_symbol:
-        # Try to sync symbol first
+        if not auto_sync:
+            raise HTTPException(status_code=404, detail=f"Unknown ticker: {symbol_upper}")
+        # Validates upstream and raises UnknownTickerError (404) for junk tickers.
         db_symbol = DataFetcher.sync_symbol_to_db(db, symbol_upper)
-        db.refresh(db_symbol)
-    
-    # Query for existing bars
-    query = db.query(PriceBar).filter(PriceBar.symbol_id == db_symbol.id)
-    
-    if start:
-        query = query.filter(PriceBar.timestamp >= start)
-    if end:
-        query = query.filter(PriceBar.timestamp <= end)
-    
-    bars = query.order_by(PriceBar.timestamp.asc()).limit(limit).all()
-    
-    # If no bars found and auto_sync is enabled, try to fetch data
-    data_synced = False
-    if not bars and auto_sync:
-        try:
-            logger.info(f"No price data found for {symbol_upper} in range {start} to {end}, attempting sync...")
-            
-            # If date range provided, sync with that range
-            # Otherwise, sync last 3 months (90 days) for chart display
-            sync_start = start
-            sync_end = end
-            
-            if not sync_start or not sync_end:
-                from datetime import timedelta
-                sync_end = datetime.utcnow()
-                sync_start = sync_end - timedelta(days=90)  # Default to 3 months
-            
-            sync_count = DataFetcher.sync_price_data_to_db(db, symbol_upper, sync_start, sync_end)
-            
-            if sync_count > 0:
-                logger.info(f"Synced {sync_count} bars for {symbol_upper}")
-                data_synced = True
-                # Re-query after sync
-                db.refresh(db_symbol)
-                query = db.query(PriceBar).filter(PriceBar.symbol_id == db_symbol.id)
-                
-                if start:
-                    query = query.filter(PriceBar.timestamp >= start)
-                if end:
-                    query = query.filter(PriceBar.timestamp <= end)
-                
-                bars = query.order_by(PriceBar.timestamp.asc()).limit(limit).all()
-            else:
-                # If sync returned 0 with date range, try without date range to get any available data
-                logger.info(f"No data synced with date range, trying without date range (last year)...")
-                sync_count = DataFetcher.sync_price_data_to_db(db, symbol_upper)
-                if sync_count > 0:
-                    logger.info(f"Synced {sync_count} bars for {symbol_upper} without date range")
-                    data_synced = True
-                    db.refresh(db_symbol)
-                    query = db.query(PriceBar).filter(PriceBar.symbol_id == db_symbol.id)
-                    if start:
-                        query = query.filter(PriceBar.timestamp >= start)
-                    if end:
-                        query = query.filter(PriceBar.timestamp <= end)
-                    bars = query.order_by(PriceBar.timestamp.asc()).limit(limit).all()
-                else:
-                    logger.warning(f"Failed to sync any price data for {symbol_upper}")
-        except Exception as e:
-            # Log error but don't fail - return empty array
-            logger.error(f"Error syncing price data for {symbol_upper}: {e}", exc_info=True)
-    
-    # Log result
-    if bars:
-        logger.info(f"Returning {len(bars)} bars for {symbol_upper}")
-    else:
+
+    bars = _query_bars(db, db_symbol.id, start, end, limit)
+    if not auto_sync:
+        return _clean_response_bars(db, symbol_upper, bars)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    synced = False
+    try:
+        if start or end:
+            # Explicit range: fill when nothing is stored for it.
+            if not bars and _should_attempt((symbol_upper, "range", start, end)):
+                sync_start = start or (end or now) - timedelta(days=DEFAULT_BACKFILL_DAYS)
+                sync_end = end or now
+                synced = DataFetcher.sync_price_data_to_db(
+                    db, symbol_upper, sync_start, sync_end + timedelta(days=1)) > 0
+            # The research chart always sends start/end, so a range reaching the
+            # last closed session must also refresh a stale tail — otherwise the
+            # chart's last candle lags the live quote until a background job runs.
+            elif bars and (end is None or end.date() >= _last_trading_day()):
+                newest = bars[-1].timestamp.replace(tzinfo=None)
+                if newest.date() < _last_trading_day() and _should_attempt(
+                        (symbol_upper, "refresh", _last_trading_day())):
+                    synced = DataFetcher.sync_price_data_to_db(
+                        db, symbol_upper, newest - timedelta(days=5), now + timedelta(days=1)) > 0
+        else:
+            # ~252 trading days/year -> calendar span needed for `limit` bars.
+            want_days = min(MAX_BACKFILL_DAYS, max(DEFAULT_BACKFILL_DAYS, int(limit * 1.46) + 7))
+            want_start = now - timedelta(days=want_days)
+            oldest = bars[0].timestamp.replace(tzinfo=None) if bars else None
+            newest = bars[-1].timestamp.replace(tzinfo=None) if bars else None
+
+            if not bars or (len(bars) < limit and oldest > want_start + timedelta(days=7)):
+                if _should_attempt((symbol_upper, "backfill")):
+                    # Fresh symbol: fetch through today. Otherwise fill the older gap only.
+                    backfill_end = (oldest + timedelta(days=1)) if oldest else now + timedelta(days=1)
+                    synced |= DataFetcher.sync_price_data_to_db(
+                        db, symbol_upper, want_start, backfill_end) > 0
+
+            if newest is not None and newest.date() < _last_trading_day():
+                if _should_attempt((symbol_upper, "refresh", _last_trading_day())):
+                    synced |= DataFetcher.sync_price_data_to_db(
+                        db, symbol_upper, newest - timedelta(days=5), now + timedelta(days=1)) > 0
+    except HTTPException:
+        raise
+    except Exception as e:
+        # Upstream failure: serve whatever is stored rather than erroring.
+        db.rollback()
+        logger.error(f"Error syncing price data for {symbol_upper}: {exc_summary(e)}", exc_info=True)
+
+    if synced:
+        bars = _query_bars(db, db_symbol.id, start, end, limit)
+
+    if not bars:
         logger.warning(f"No price bars found for {symbol_upper} in range {start} to {end}")
-    
-    return bars
+    return _clean_response_bars(db, symbol_upper, bars)
+
+
+def _clean_response_bars(db: Session, symbol_upper: str, bars: list) -> list:
+    """Never emit a bar without a close (PARA 2026-11-23 was all-null).
+
+    Bars with an unusable close are repaired from Alpaca SIP daily bars when
+    possible (and the stored row is fixed), otherwise dropped; missing
+    open/high/low are filled from the close.
+    """
+    from app.services.bar_hygiene import clean_bar_dicts, is_valid_bar, repair_bars_from_sip, _as_date
+
+    if bars and not all(is_valid_bar(b) for b in bars) and _should_attempt((symbol_upper, "sip-repair")):
+        try:
+            fixes = repair_bars_from_sip(symbol_upper, bars)
+            for b in bars:
+                d = _as_date(b.timestamp)
+                if not is_valid_bar(b) and d in fixes:
+                    o, h, l, c, v = fixes[d]
+                    b.open, b.high, b.low, b.close, b.volume = o, h, l, c, int(v)
+            if fixes:
+                db.commit()
+                logger.info("Repaired %d null daily bars for %s from Alpaca SIP", len(fixes), symbol_upper)
+        except Exception as e:
+            db.rollback()
+            logger.warning("SIP repair failed for %s: %s", symbol_upper, exc_summary(e))
+    return [PriceBarResponse(**b) for b in clean_bar_dicts(bars)]
 
 
 @router.get("/prices/{symbol}/intraday", response_model=List[PriceBarResponse])
@@ -128,6 +194,14 @@ async def get_intraday_prices(
     days: int = Query(1, ge=1, le=30, description="Days of intraday data"),
     extended_hours: bool = Query(False, description="Include pre-market and after-hours data"),
 ):
+    """Intraday OHLCV bars; bars without a usable close are dropped."""
+    from app.services.bar_hygiene import clean_bar_dicts
+
+    bars = await _fetch_intraday_prices(symbol, interval, days, extended_hours)
+    return [PriceBarResponse(**b) for b in clean_bar_dicts(bars or [])]
+
+
+async def _fetch_intraday_prices(symbol: str, interval: str, days: int, extended_hours: bool):
     """
     Get intraday OHLCV bars for candlestick charts.
 
@@ -189,10 +263,10 @@ async def get_intraday_prices(
         import asyncio
         bars = await asyncio.to_thread(_fetch_yf)
         if bars:
-            logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via yfinance")
+            logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via yfinance")
             return bars
     except Exception as e:
-        logger.debug(f"yfinance intraday failed for {symbol_upper}: {e}")
+        logger.debug(f"yfinance intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 2. Alpaca (free historical bars)
     try:
@@ -219,10 +293,10 @@ async def get_intraday_prices(
 
         bars = await asyncio.to_thread(_fetch_alpaca)
         if bars:
-            logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpaca")
+            logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpaca")
             return bars
     except Exception as e:
-        logger.debug(f"Alpaca intraday failed for {symbol_upper}: {e}")
+        logger.debug(f"Alpaca intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 3. Twelve Data (800 credits/day)
     if settings.TWELVEDATA_API_KEY:
@@ -248,10 +322,10 @@ async def get_intraday_prices(
                         volume=int(v.get("volume", 0)),
                     ))
                 if bars:
-                    logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Twelve Data")
+                    logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Twelve Data")
                     return bars
         except Exception as e:
-            logger.debug(f"Twelve Data intraday failed for {symbol_upper}: {e}")
+            logger.debug(f"Twelve Data intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 4. Finnhub stock candles (60 calls/min)
     if settings.FINNHUB_API_KEY:
@@ -286,10 +360,10 @@ async def get_intraday_prices(
                         volume=int(data["v"][i]),
                     ))
                 if bars:
-                    logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Finnhub")
+                    logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Finnhub")
                     return bars
         except Exception as e:
-            logger.debug(f"Finnhub intraday failed for {symbol_upper}: {e}")
+            logger.debug(f"Finnhub intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     # 5. Alpha Vantage TIME_SERIES_INTRADAY (25 calls/day — last resort)
     if settings.ALPHA_VANTAGE_API_KEY:
@@ -321,16 +395,16 @@ async def get_intraday_prices(
                         volume=int(v["5. volume"]),
                     ))
                 if bars:
-                    logger.info(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpha Vantage")
+                    logger.debug(f"Intraday {interval}: {len(bars)} bars for {symbol_upper} via Alpha Vantage")
                     return bars
         except Exception as e:
-            logger.debug(f"Alpha Vantage intraday failed for {symbol_upper}: {e}")
+            logger.debug(f"Alpha Vantage intraday failed for {symbol_upper}: {exc_summary(e)}")
 
     return bars
 
 
-@router.post("/prices/{symbol}/sync")
-async def sync_prices(
+@router.post("/prices/{symbol}/sync", dependencies=[Depends(sync_rate_limit)])
+def sync_prices(
     symbol: str,
     start: Optional[datetime] = Query(None),
     end: Optional[datetime] = Query(None),
@@ -338,7 +412,7 @@ async def sync_prices(
 ):
     """Sync price data for a symbol"""
     try:
-        symbol_upper = symbol.upper()
+        symbol_upper = normalize_ticker(symbol)
         db_symbol = DataFetcher.sync_symbol_to_db(db, symbol_upper)
         
         # If no date range provided, default to last 3 months
@@ -360,14 +434,72 @@ async def sync_prices(
             "bars_inserted": count,
             "message": f"Price data synced successfully. Inserted {count} bars."
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error syncing price data for {symbol}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to sync price data: {str(e)}")
+        logger.error(f"Error syncing price data for {symbol}: {exc_summary(e)}", exc_info=True)
+        logger.exception("Failed to sync price data")
+        raise HTTPException(status_code=500, detail="Failed to sync price data")
+
+
+def _db_fallback_quote(db: Session, symbol: str) -> dict:
+    """Quote from the latest stored price bars (or an empty quote)."""
+    # Fallback to database
+    db_symbol = db.query(Symbol).filter(Symbol.symbol == symbol.upper()).first()
+    if db_symbol:
+        latest_bar = db.query(PriceBar).filter(
+            PriceBar.symbol_id == db_symbol.id
+        ).order_by(PriceBar.timestamp.desc()).first()
+        
+        if latest_bar:
+            # Get previous bar for change calculation
+            prev_bar = db.query(PriceBar).filter(
+                PriceBar.symbol_id == db_symbol.id,
+                PriceBar.timestamp < latest_bar.timestamp
+            ).order_by(PriceBar.timestamp.desc()).first()
+            
+            change = 0
+            change_pct = 0
+            if prev_bar:
+                change = latest_bar.close - prev_bar.close
+                change_pct = (change / prev_bar.close) * 100 if prev_bar.close else 0
+            
+            return {
+                "symbol": symbol.upper(),
+                "price": latest_bar.close,
+                "change": change,
+                "change_percent": change_pct,
+                "volume": latest_bar.volume,
+                "high": latest_bar.high,
+                "low": latest_bar.low,
+                "open": latest_bar.open,
+                "previous_close": prev_bar.close if prev_bar else latest_bar.open,
+                "timestamp": latest_bar.timestamp.isoformat()
+            }
+    
+    # Return empty quote
+    return {
+        "symbol": symbol.upper(),
+        "price": 0,
+        "change": 0,
+        "change_percent": 0,
+        "volume": 0,
+        "high": 0,
+        "low": 0,
+        "open": 0,
+        "previous_close": 0,
+        "timestamp": datetime.now().isoformat()
+    }
 
 
 @router.get("/prices/{symbol}/quote")
 async def get_quote(symbol: str, db: Session = Depends(get_db)):
     """Get live quote for a symbol from Alpha Vantage"""
+    from app.services.ticker_lifecycle import inactive_quote_error
+
+    gone = inactive_quote_error(symbol)
+    if gone is not None:
+        raise gone
     try:
         # Try Alpha Vantage GLOBAL_QUOTE
         if settings.ALPHA_VANTAGE_API_KEY:
@@ -397,52 +529,9 @@ async def get_quote(symbol: str, db: Session = Depends(get_db)):
                     "timestamp": quote.get("07. latest trading day", datetime.now().isoformat())
                 }
         
-        # Fallback to database
-        db_symbol = db.query(Symbol).filter(Symbol.symbol == symbol.upper()).first()
-        if db_symbol:
-            latest_bar = db.query(PriceBar).filter(
-                PriceBar.symbol_id == db_symbol.id
-            ).order_by(PriceBar.timestamp.desc()).first()
-            
-            if latest_bar:
-                # Get previous bar for change calculation
-                prev_bar = db.query(PriceBar).filter(
-                    PriceBar.symbol_id == db_symbol.id,
-                    PriceBar.timestamp < latest_bar.timestamp
-                ).order_by(PriceBar.timestamp.desc()).first()
-                
-                change = 0
-                change_pct = 0
-                if prev_bar:
-                    change = latest_bar.close - prev_bar.close
-                    change_pct = (change / prev_bar.close) * 100 if prev_bar.close else 0
-                
-                return {
-                    "symbol": symbol.upper(),
-                    "price": latest_bar.close,
-                    "change": change,
-                    "change_percent": change_pct,
-                    "volume": latest_bar.volume,
-                    "high": latest_bar.high,
-                    "low": latest_bar.low,
-                    "open": latest_bar.open,
-                    "previous_close": prev_bar.close if prev_bar else latest_bar.open,
-                    "timestamp": latest_bar.timestamp.isoformat()
-                }
-        
-        # Return empty quote
-        return {
-            "symbol": symbol.upper(),
-            "price": 0,
-            "change": 0,
-            "change_percent": 0,
-            "volume": 0,
-            "high": 0,
-            "low": 0,
-            "open": 0,
-            "previous_close": 0,
-            "timestamp": datetime.now().isoformat()
-        }
+        # Fallback to database (blocking queries: run in a worker thread)
+        return await asyncio.to_thread(_db_fallback_quote, db, symbol)
         
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch quote: {str(e)}")
+        logger.exception("Failed to fetch quote")
+        raise HTTPException(status_code=500, detail="Failed to fetch quote")

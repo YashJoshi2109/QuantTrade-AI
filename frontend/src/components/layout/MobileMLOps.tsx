@@ -1,16 +1,20 @@
 'use client'
 
+import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
+import MobileAppBar from './MobileAppBar'
 import { useState, useEffect, useCallback, useMemo } from 'react'
-import { useRouter } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Brain, Activity, Database, AlertTriangle, Play,
   ChevronRight, ChevronDown, Cpu, Layers, Shield,
   Eye, Rocket, Target, SlidersHorizontal, Sparkles,
   Package, GitBranch, ArrowUpRight, ArrowDownRight,
-  Loader2, Lock,
+  Loader2,
 } from 'lucide-react'
-import { useAuth } from '@/contexts/AuthContext'
+import { useRequireSignIn } from '@/lib/useRequireSignIn'
+import { Skeleton } from '@/components/Skeleton'
+import MLStatusPanels, { EmptyReason } from '@/components/mlops/MLStatusPanels'
+import GovernancePanels from '@/components/mlops/GovernancePanels'
 
 const API = process.env.NEXT_PUBLIC_API_URL || ''
 
@@ -110,8 +114,8 @@ function StatCard({ icon: Icon, label, value, sub, color = 'text-cyan-400' }: {
 }
 
 export default function MobileMLOps() {
-  const { isAuthenticated, isLoading } = useAuth()
-  const router = useRouter()
+  // Signed-in only: a signed-out visitor is sent to /auth?redirect=/mlops.
+  const gate = useRequireSignIn('/mlops')
   const [activeTab, setActiveTab] = useState<TabId>('overview')
   const [overview, setOverview] = useState<OverviewData | null>(null)
   const [runs, setRuns] = useState<TrainingRun[]>([])
@@ -158,32 +162,23 @@ export default function MobileMLOps() {
   }, [])
 
   useEffect(() => {
-    if (!isLoading && !isAuthenticated) { router.push('/auth?redirect=/mlops'); return }
+    if (gate !== 'allowed') return
     fetchData()
     const int = setInterval(fetchData, 30_000)
     return () => clearInterval(int)
-  }, [fetchData, isAuthenticated, isLoading, router])
+  }, [fetchData, gate])
 
-  if (isLoading || !isAuthenticated) {
+  // Checking the session or redirecting to sign-in: show a neutral skeleton,
+  // never any MLOps content.
+  if (gate !== 'allowed') {
     return (
-      <div className="min-h-screen flex items-center justify-center flex-col gap-4 bg-surface-base px-6">
-        {isLoading ? (
-          <Loader2 className="w-6 h-6 animate-spin text-fg-muted" />
-        ) : (
-          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="text-center">
-            <div className="w-14 h-14 rounded-xl bg-gradient-to-br from-purple-600/30 to-cyan-600/30 border border-purple-500/20 flex items-center justify-center mx-auto mb-4">
-              <Lock className="w-7 h-7 text-purple-400" />
-            </div>
-            <h2 className="text-lg font-bold text-fg-primary mb-2">Sign In Required</h2>
-            <p className="text-sm text-fg-muted mb-6">MLOps is restricted to authenticated users.</p>
-            <button
-              onClick={() => router.push('/auth?redirect=/mlops')}
-              className="px-6 py-2.5 bg-gradient-to-r from-purple-600/80 to-cyan-600/80 text-white text-sm font-semibold rounded-xl"
-            >
-              Sign In
-            </button>
-          </motion.div>
-        )}
+      <div className="min-h-screen bg-surface-base px-4 pt-6 space-y-4" aria-busy="true" aria-label="Loading MLOps">
+        <Skeleton className="h-8 w-40" />
+        <Skeleton className="h-9 w-full rounded-full" />
+        <div className="grid grid-cols-2 gap-3 keep-cols">
+          {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-20 rounded-xl" />)}
+        </div>
+        <Skeleton className="h-48 rounded-xl" />
       </div>
     )
   }
@@ -200,9 +195,9 @@ export default function MobileMLOps() {
   const activeAlerts = alerts.filter(a => !a.resolved)
 
   return (
-    <div className="flex flex-col min-h-screen bg-surface-base pb-24">
+    <div className="flex flex-col min-h-screen bg-surface-base pb-[var(--bottom-nav-h)]">
       {/* Header */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe px-4 py-3 shrink-0">
+      <MobileAppBar bleed={false} className="shrink-0 pb-3">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-purple-500/20 to-cyan-500/20 border border-purple-500/20 flex items-center justify-center">
@@ -239,10 +234,11 @@ export default function MobileMLOps() {
             </button>
           ))}
         </div>
-      </header>
+      </MobileAppBar>
 
       {/* Content */}
       <main className="flex-1 overflow-y-auto px-4 pt-4 space-y-4">
+        <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} />
         {loading ? (
           <div className="flex justify-center py-12"><Loader2 className="w-6 h-6 text-fg-muted animate-spin" /></div>
         ) : (
@@ -258,6 +254,8 @@ export default function MobileMLOps() {
               {/* OVERVIEW TAB */}
               {activeTab === 'overview' && (
                 <>
+                  <MLStatusPanels compact />
+                  <GovernancePanels compact />
                   <div className="grid grid-cols-2 gap-3">
                     <StatCard icon={Layers} label="Models" value={overview?.models?.registered || 0} sub={`${prodCount} in production`} color="text-purple-400" />
                     <StatCard icon={Database} label="Symbols" value={overview?.feature_store?.symbols || 0} sub={`Schema v${overview?.feature_store?.schema_version || '?'}`} />
@@ -361,6 +359,13 @@ export default function MobileMLOps() {
               {/* MODELS TAB */}
               {activeTab === 'models' && (
                 <div className="space-y-3">
+                  {Object.keys(overview?.models?.production || {}).length === 0 && (
+                    <div className="p-3 bg-surface-raised border border-line-subtle rounded-xl">
+                      <EmptyReason text={overview
+                        ? 'No production model is registered yet. A training run must complete and be promoted (Runs tab) before it appears here.'
+                        : 'Model data could not be loaded. Your session may have expired; sign in again and retry.'} />
+                    </div>
+                  )}
                   {Object.entries(overview?.models?.production || {}).map(([name, info]: [string, any]) => (
                     <div key={name} className="p-3 bg-surface-raised border border-line-subtle rounded-xl">
                       <div className="flex items-center justify-between mb-3">

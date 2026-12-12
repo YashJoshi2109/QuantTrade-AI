@@ -1,4 +1,9 @@
-"""Training loop — production LSTM training with proper validation.
+"""Training loop — LSTM training with proper validation.
+
+Writes checkpoints and metrics only. It computes no promotion gate, registers
+nothing as production and moves no serving pointer: a checkpoint becomes
+servable only through the 11-gate framework in ``ml.governance``
+(docs/ML_MODEL_GOVERNANCE.md).
 
 Usage:
     python -m ml.train --config configs/train_default.yaml

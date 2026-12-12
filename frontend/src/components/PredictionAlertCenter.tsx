@@ -1,92 +1,117 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import Link from 'next/link'
 import { Bell, TrendingDown, TrendingUp } from 'lucide-react'
 import { fetchPredictionAlerts, type PredictionAlert } from '@/lib/api'
-import { useToast } from '@/components/Toast'
+import { markAlertsSeen, readLegacyCutoff, readSeenAlerts, unseenHighAlerts, usMarketDate } from '@/lib/predictionAlertsSeen'
+import { alertBadgeLabel, alertChipClass, alertSummary, alertsEmptyText, alertsHeading, isSessionMove } from '@/lib/predictionAlertCopy'
+import { useAlertsToday } from '@/lib/useAlertsToday'
+import { cn } from '@/lib/utils'
 
-export default function PredictionAlertCenter() {
+/**
+ * Alerts behind a bell: big moves today, or model signals when a model is
+ * promoted. A badge counts high-severity alerts the user has not opened yet; nothing pops up on its own (the old toast covered the
+ * header for signed-out visitors and shifted the layout).
+ */
+export default function PredictionAlertCenter({ className }: { className?: string }) {
   const [open, setOpen] = useState(false)
-  const { warning } = useToast()
-  const { data: alerts = [] } = useQuery<PredictionAlert[]>({
+  const [seen, setSeen] = useState<Set<string>>(() => new Set())
+  const ref = useRef<HTMLDivElement>(null)
+  const { data: alerts = [], dataUpdatedAt } = useQuery<PredictionAlert[]>({
     queryKey: ['predictionAlerts'],
     queryFn: () => fetchPredictionAlerts(0.65, 2.0),
     refetchInterval: 90000,
     staleTime: 45000,
   })
 
+  const today = useAlertsToday(dataUpdatedAt)
+  const [legacyCutoff, setLegacyCutoff] = useState<string | null>(null)
+  useEffect(() => {
+    const d = usMarketDate()
+    setLegacyCutoff(readLegacyCutoff(d))
+    setSeen(readSeenAlerts())
+  }, [])
+
   const topAlerts = useMemo(() => alerts.slice(0, 8), [alerts])
-  const unseenHigh = useMemo(
-    () => topAlerts.filter((a) => a.severity === 'high'),
-    [topAlerts]
-  )
+  const unseen = useMemo(() => unseenHighAlerts(topAlerts, seen, { today, legacyCutoff }), [topAlerts, seen, today, legacyCutoff])
+  // Same input as the home widget (the full fetched list) so the two titles agree.
+  const heading = alertsHeading(alerts, today)
 
   useEffect(() => {
-    if (unseenHigh.length === 0) return
-    const key = `pred-alert-${unseenHigh[0].symbol}-${unseenHigh[0].timeframe}-${unseenHigh[0].direction}`
-    const prev = localStorage.getItem(key)
-    if (!prev) {
-      warning(`Signal alert: ${unseenHigh[0].message}`, 6000)
-      localStorage.setItem(key, '1')
+    if (!open) return
+    setSeen((s) => markAlertsSeen(s, topAlerts, today))
+    const onDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
     }
-  }, [unseenHigh, warning])
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open, topAlerts, today])
 
   return (
-    <div className="relative">
+    <div ref={ref} className={cn('relative', className)}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="hud-button p-2 hidden sm:flex relative"
-        aria-label="Prediction alerts"
+        aria-expanded={open}
+        aria-haspopup="true"
+        aria-label={unseen.length ? `${heading}, ${unseen.length} new` : heading}
+        className="relative flex h-11 w-11 items-center justify-center rounded-full border border-line-subtle bg-surface-raised text-fg-primary active:scale-95 md:h-9 md:w-9"
       >
-        <Bell className="w-5 h-5" />
-        {topAlerts.length > 0 && (
-          <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] flex items-center justify-center font-bold">
-            {Math.min(topAlerts.length, 9)}
+        <Bell className="h-4 w-4" aria-hidden />
+        {unseen.length > 0 && (
+          <span
+            aria-hidden
+            className="absolute right-1 top-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-600 px-1 text-[11px] font-bold leading-none text-white"
+          >
+            {Math.min(unseen.length, 9)}
           </span>
         )}
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-2 w-80 rounded-xl border border-line-default bg-surface-overlay/95 shadow-theme-lg z-50">
-          <div className="px-3 py-2 border-b border-line-subtle flex items-center justify-between">
-            <span className="text-xs font-semibold text-fg-primary">Prediction Alerts</span>
-            <span className="text-[10px] text-fg-muted">Auto-refresh 2m</span>
+        // Phones: the bell sits mid-header, so a right-anchored 20rem panel ran off the
+        // left edge. Below md it is pinned to the 16px screen gutters instead (top stays
+        // auto, i.e. right under the bell); from md up it is the anchored popover.
+        // The header's backdrop-filter makes it the containing block for `fixed`, so
+        // inset-x-4 is measured from the header: it lines up with the screen gutters
+        // only because the home app bar is full-bleed (MobileAppBar bleed, the default).
+        <div className="qt-popover-glass fixed inset-x-4 z-50 mt-2 rounded-xl md:absolute md:inset-x-auto md:right-0 md:top-full md:w-80">
+          <div className="flex items-center justify-between border-b border-line-subtle px-3 py-2">
+            <span className="text-xs font-semibold text-fg-primary">{heading}</span>
+            <span className="text-[11px] text-fg-muted">Updates every 90s</span>
           </div>
           <div className="max-h-80 overflow-y-auto">
             {topAlerts.length === 0 ? (
-              <div className="p-3 text-xs text-fg-muted">No active alerts.</div>
+              <div className="p-3 text-xs text-fg-muted">{alertsEmptyText()}</div>
             ) : (
               topAlerts.map((a, i) => (
                 <Link
+                  prefetch={false}
                   key={`${a.symbol}-${a.timeframe}-${a.direction}-${i}`}
                   href={`/research?symbol=${a.symbol}`}
-                  className="block px-3 py-2 border-b last:border-b-0 border-line-subtle hover:bg-surface-hover transition-colors"
+                  className="block min-h-[44px] border-b border-line-subtle px-3 py-2 transition-colors last:border-b-0 hover:bg-surface-hover"
                   onClick={() => setOpen(false)}
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-fg-primary">{a.symbol}</span>
-                    <span className={`text-[10px] px-1.5 py-0.5 rounded ${
-                      a.severity === 'high'
-                        ? 'bg-red-500/20 text-red-300'
-                        : a.severity === 'medium'
-                        ? 'bg-yellow-500/20 text-yellow-300'
-                        : 'bg-surface-raised text-fg-secondary'
-                    }`}>
-                      {a.severity.toUpperCase()}
+                    <span className={cn('rounded px-1.5 py-0.5 text-[11px] capitalize', alertChipClass(a))}>
+                      {alertBadgeLabel(a)}
                     </span>
                   </div>
-                  <div className="mt-1 text-[11px] text-fg-secondary flex items-center gap-1">
-                    {String(a.direction ?? '')
-                      .trim()
-                      .toUpperCase() === 'UP' ? (
-                      <TrendingUp className="w-3 h-3 text-emerald-400" />
+                  <div className="mt-1 flex items-center gap-1 text-[12px] text-fg-secondary">
+                    {String(a.direction ?? '').trim().toUpperCase() === 'UP' ? (
+                      <TrendingUp className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
                     ) : (
-                      <TrendingDown className="w-3 h-3 text-red-400" />
+                      <TrendingDown className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" aria-hidden />
                     )}
-                    {a.message}
+                    {isSessionMove(a) ? `${a.symbol} ${alertSummary(a, today)}` : alertSummary(a)}
                   </div>
                 </Link>
               ))

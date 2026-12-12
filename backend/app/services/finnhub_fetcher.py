@@ -167,7 +167,7 @@ class FinnhubFetcher:
             endpoint='recommendations',
             params={'symbol': symbol},
             api_function=_fetch,
-            cache_ttl=CACHE_TTL['recommendations'],
+            cache_ttl=CACHE_TTL['recommendation'],
             priority=priority
         )
     
@@ -187,7 +187,7 @@ class FinnhubFetcher:
             endpoint='price_target',
             params={'symbol': symbol},
             api_function=_fetch,
-            cache_ttl=CACHE_TTL['recommendations'],
+            cache_ttl=CACHE_TTL['price_target'],
             priority=priority
         )
     
@@ -205,10 +205,33 @@ class FinnhubFetcher:
         params = {"from": from_date, "to": to_date}
         if symbol:
             params["symbol"] = symbol
-        
-        data = FinnhubFetcher._make_request("calendar/earnings", params)
-        return data
+
+        # Shared 60/min limiter at low priority: a busy minute returns {} instead of
+        # blocking (callers fall back to the Nasdaq calendar). Cached 1 hour.
+        return rate_limited_api_call(
+            endpoint='earnings_calendar',
+            params=params,
+            api_function=lambda: FinnhubFetcher._make_request("calendar/earnings", params),
+            cache_ttl=CACHE_TTL['earnings_calendar'],
+            priority='normal',
+        )
     
+    @staticmethod
+    def get_earnings_surprises(symbol: str, limit: int = 8) -> List[Dict]:
+        """
+        Reported quarterly EPS vs consensus estimate (Finnhub /stock/earnings; the free
+        tier returns the last 4 quarters). Newest first. [] on error or a busy minute.
+        """
+        params = {"symbol": symbol, "limit": limit}
+        data = rate_limited_api_call(
+            endpoint='earnings_surprises',
+            params=params,
+            api_function=lambda: FinnhubFetcher._make_request("stock/earnings", params),
+            cache_ttl=CACHE_TTL['earnings_calendar'],
+            priority='normal',
+        )
+        return data if isinstance(data, list) else []
+
     @staticmethod
     def get_peers(symbol: str, priority: str = 'normal') -> List[str]:
         """
@@ -226,7 +249,7 @@ class FinnhubFetcher:
             endpoint='peers',
             params={'symbol': symbol},
             api_function=_fetch,
-            cache_ttl=CACHE_TTL['company_profile'],  # Cache peers for 1 hour like profile
+            cache_ttl=CACHE_TTL['peers'],  # Cache peers for 1 hour
             priority=priority
         )
     

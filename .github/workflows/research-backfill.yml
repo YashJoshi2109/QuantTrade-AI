@@ -1,0 +1,96 @@
+name: Research Backfill
+
+# The research backfill (backend/data/backfill) as an alternative to running
+# backend/scripts/research_backfill.sh on a workstation. It writes only to the
+# RESEARCH database; it never touches the production database (the code refuses
+# a research URL that names it, or a database that holds production tables).
+#
+# MANUAL ONLY. No schedule, no push trigger, and nothing in the web process
+# schedules it. Every run resumes the persisted work plan in the research
+# database: stopping (the time budget below, a cancelled run, a runner
+# failure) loses at most the batch in hand, which the next run redoes.
+#
+# Prefer the workstation for the first three stages. The 13(f) lists and the
+# OpenFIGI answers are files on the worker's disk, and a GitHub runner starts
+# empty every time. The default stages here are the ones that need only the
+# research database: raw_bars, corporate_actions, action_reconcile. Run
+# sec_13f_lists, openfigi and registry to completion on one machine first.
+#
+# Network: the runner must be able to reach the RDS instance. Whether the
+# research database is reachable from GitHub's runners is the owner's
+# decision; if it is not, this workflow fails at the first connection and
+# changes nothing.
+#
+# Secrets used:
+#   RESEARCH_DATABASE_URL     required. postgresql://quanttrade_research_rw:...@<endpoint>:5432/quanttrade_research
+#                             (the read-write RESEARCH role; never the master user, never DATABASE_URL)
+#   ALPACA_API_KEY            required for the Alpaca stages
+#   ALPACA_SECRET_KEY         required for the Alpaca stages
+#   EDGAR_USER_AGENT          required for the SEC stage ("Name contact@example.com")
+#   OPENFIGI_API_KEY          optional (25 -> 250 requests/min)
+# Not used: DATABASE_URL, AWS credentials, any production secret.
+#
+# Nothing is uploaded as a workflow artifact: this repository is public and so
+# are its artifacts; vendor data stays in the research database.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stages:
+        description: 'space-separated stages (sec_13f_lists openfigi registry raw_bars corporate_actions action_reconcile)'
+        required: true
+        default: 'raw_bars corporate_actions action_reconcile'
+      max_minutes:
+        description: 'time budget of this run in minutes (the job stops cleanly after it; run again to resume)'
+        required: true
+        default: '300'
+
+concurrency:
+  group: research-backfill        # one worker at a time: the limiters are per process
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: ./backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+
+      - name: Run the backfill
+        working-directory: ./backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          APP_ENV: research
+          RESEARCH_DATABASE_URL: ${{ secrets.RESEARCH_DATABASE_URL }}
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          EDGAR_USER_AGENT: ${{ secrets.EDGAR_USER_AGENT }}
+          OPENFIGI_API_KEY: ${{ secrets.OPENFIGI_API_KEY }}
+          STAGES: ${{ github.event.inputs.stages }}
+          MAX_MINUTES: ${{ github.event.inputs.max_minutes }}
+        run: |
+          test -n "$RESEARCH_DATABASE_URL" || { echo "secret RESEARCH_DATABASE_URL is not set: nothing was run"; exit 1; }
+          case "$MAX_MINUTES" in ''|*[!0-9]*) echo "max_minutes must be a whole number"; exit 1;; esac
+          args=()
+          for s in $STAGES; do
+            case "$s" in
+              sec_13f_lists|openfigi|registry|raw_bars|corporate_actions|action_reconcile) args+=(--stage "$s");;
+              *) echo "unknown stage: $s"; exit 1;;
+            esac
+          done
+          scripts/research_backfill.sh "${args[@]}" --max-minutes "$MAX_MINUTES"

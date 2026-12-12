@@ -1,13 +1,16 @@
 'use client'
 
-import { useEffect, useRef, useState, useMemo } from 'react'
+import { Component, type ReactNode, useEffect, useRef, useState, useMemo } from 'react'
 import {
   createChart,
   ColorType,
   IChartApi,
   ISeriesApi,
   Time,
+  type MouseEventParams,
 } from 'lightweight-charts'
+import type { ScrubPoint } from '@/lib/chartScrub'
+import { tapFeedback } from '@/lib/motion'
 import { PriceBar } from '@/lib/api'
 import { useChartSync } from '@/hooks/useChartSync'
 import { useTheme } from 'next-themes'
@@ -37,7 +40,21 @@ interface ChartProps {
   comparisonData?: { symbol: string; data: PriceBar[]; color: string }[]
   /** IANA timezone of the exchange (e.g. 'America/New_York', 'Europe/London') */
   exchangeTimezone?: string
+  /** Line / area colour follows the range direction (green up, red down) instead of the default blue. */
+  trend?: 'up' | 'down'
+  /** Airy sheet look (mobile): no axis borders, ~4 right-axis labels, thin volume strip. */
+  minimal?: boolean
+  /**
+   * Scrub callback: the bar under the pointer (mouse hover or a finger dragged
+   * across the chart), or null when the pointer leaves / the finger lifts.
+   */
+  onScrub?: (p: ScrubPoint | null) => void
 }
+
+const TREND = {
+  up: { line: '#22c55e', top: 'rgba(34,197,94,0.28)', bottom: 'rgba(34,197,94,0.0)' },
+  down: { line: '#ef4444', top: 'rgba(239,68,68,0.28)', bottom: 'rgba(239,68,68,0.0)' },
+} as const
 
 // Deduplicate timestamps — lightweight-charts requires strictly increasing times
 function dedup<T extends { time: Time }>(arr: T[]): T[] {
@@ -50,7 +67,37 @@ function dedup<T extends { time: Time }>(arr: T[]): T[] {
   })
 }
 
-export default function Chart({
+/** Contain chart-library errors to the chart: one bad data row must never
+ *  take down the page around it (PARA, 2026-11-27). Resets on symbol change. */
+class ChartBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  componentDidCatch(error: Error) {
+    console.error('Chart failed to render:', error)
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex h-full min-h-[160px] w-full items-center justify-center rounded-lg text-[12px] text-fg-muted">
+          Chart unavailable for this data.
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+export default function Chart(props: ChartProps) {
+  return (
+    <ChartBoundary key={`${props.symbol}:${props.data?.length ?? 0}`}>
+      <ChartInner {...props} />
+    </ChartBoundary>
+  )
+}
+
+function ChartInner({
   data,
   symbol,
   seriesType = 'candlestick',
@@ -63,6 +110,9 @@ export default function Chart({
   activePanes = [],
   comparisonData,
   exchangeTimezone = 'America/New_York',
+  trend,
+  minimal = false,
+  onScrub,
 }: ChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
@@ -109,20 +159,41 @@ export default function Chart({
         get(tzParts, 'hour'), get(tzParts, 'minute'), get(tzParts, 'second'))
       return (tzD - utcD) / 60000
     }
-    return data.map((bar) => {
+    // Bars with a null/NaN close (delisted symbols such as PARA, provider gaps)
+    // made lightweight-charts throw "Area series item data value must be a
+    // number, got=object, value=null", which crashed the whole Research page.
+    // Drop them; fill a missing open/high/low from the close.
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+    const mapped = data.flatMap((bar) => {
+      const close = num(bar.close)
       const d = new Date(bar.timestamp)
+      if (close === null || Number.isNaN(d.getTime())) return []
       const offsetMin = tzOffsetMinutes(d, exchangeTimezone)
       const utcSec = Math.floor(d.getTime() / 1000)
-      return {
+      const open = num(bar.open) ?? close
+      const high = Math.max(num(bar.high) ?? close, open, close)
+      const low = Math.min(num(bar.low) ?? close, open, close)
+      return [{
         time: (utcSec + offsetMin * 60) as Time,
-        open: bar.open,
-        high: bar.high,
-        low: bar.low,
-        close: bar.close,
-        volume: bar.volume || 0,
-      }
+        open,
+        high,
+        low,
+        close,
+        volume: num(bar.volume) ?? 0,
+      }]
     })
+    // lightweight-charts throws "data must be asc ordered" on duplicate or
+    // out-of-order times (prod had 63 duplicated WDAY daily bars). Sort and keep
+    // the last bar per time so one bad row can't blank the whole chart.
+    mapped.sort((a, b) => (a.time as number) - (b.time as number))
+    return mapped.filter((c, i) => i === mapped.length - 1 || (mapped[i + 1].time as number) !== (c.time as number))
   }, [data, exchangeTimezone])
+
+  const candlesRef = useRef(rawCandles)
+  candlesRef.current = rawCandles
+  const onScrubRef = useRef(onScrub)
+  onScrubRef.current = onScrub
+  const scrubbable = !!onScrub
 
   // Create chart instance
   useEffect(() => {
@@ -141,20 +212,50 @@ export default function Chart({
       height: chartContainerRef.current.clientHeight,
       grid: { vertLines: { color: gridColor }, horzLines: { color: gridColor } },
       crosshair: { mode: 0 },
-      rightPriceScale: { borderColor: borderClr, mode: logScale ? 1 : 0 },
-      timeScale: { borderColor: borderClr, timeVisible: true, secondsVisible: false, rightOffset: 5, minBarSpacing: 1 },
+      rightPriceScale: minimal
+        ? { borderVisible: false, mode: logScale ? 1 : 0, scaleMargins: { top: 0.08, bottom: 0.2 } }
+        : { borderColor: borderClr, mode: logScale ? 1 : 0 },
+      timeScale: minimal
+        ? { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 2, minBarSpacing: 0.5, fixLeftEdge: true, fixRightEdge: true }
+        : { borderColor: borderClr, timeVisible: true, secondsVisible: false, rightOffset: 5, minBarSpacing: 1 },
+      ...(minimal ? { handleScroll: false, handleScale: false } : {}),
     })
+    if (minimal) {
+      // Fewer, rounder right-axis labels: lightweight-charts spaces labels by
+      // font size, so a larger gap yields ~4 labels on a 250px chart.
+      chart.applyOptions({ layout: { background: { type: ColorType.Solid, color: 'transparent' }, textColor, fontSize: 11 } })
+      chart.priceScale('right').applyOptions({ entireTextOnly: true, minimumWidth: 48 })
+    }
 
     chartRef.current = chart
     if (chartId) setChartApiForSync(chart)
 
+    // Follow the CONTAINER's size, not just the window: the sidebar collapsing,
+    // a grid reflow or zoom change its width without a window resize. A chart
+    // that was showing every bar is re-fitted to the new width (otherwise it
+    // keeps its old bar spacing and leaves a blank strip on the left); a view
+    // the user zoomed or panned is left as it is.
+    const container = chartContainerRef.current
+    let lastW = container?.clientWidth ?? 0
+    let lastH = container?.clientHeight ?? 0
     const handleResize = () => {
-      if (chartContainerRef.current && chart) {
-        chart.applyOptions({ width: chartContainerRef.current.clientWidth, height: chartContainerRef.current.clientHeight })
-      }
+      const el = chartContainerRef.current
+      if (!el || !chart) return
+      const w = el.clientWidth, h = el.clientHeight
+      if (w === lastW && h === lastH) return
+      lastW = w; lastH = h
+      const ts = chart.timeScale()
+      const range = ts.getVisibleLogicalRange()
+      const bars = mainSeriesRef.current?.data().length ?? 0
+      const showingAll = !range || bars === 0 || (range.from <= 0.5 && range.to >= bars - 1.5)
+      chart.applyOptions({ width: w, height: h })
+      if (showingAll) ts.fitContent()
     }
+    const ro = container && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null
+    if (ro && container) ro.observe(container)
     window.addEventListener('resize', handleResize)
     return () => {
+      ro?.disconnect()
       window.removeEventListener('resize', handleResize)
       chart.remove()
       chartRef.current = null
@@ -162,7 +263,7 @@ export default function Chart({
       mainSeriesRef.current = null
       extraSeriesRef.current = []
     }
-  }, [showGrid, logScale, chartId, isDark])
+  }, [showGrid, logScale, chartId, isDark, minimal])
 
   // Create main series
   useEffect(() => {
@@ -184,7 +285,7 @@ export default function Chart({
         borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350',
       })
     } else if (seriesType === 'line') {
-      mainSeriesRef.current = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2 })
+      mainSeriesRef.current = chart.addLineSeries({ color: trend ? TREND[trend].line : '#38bdf8', lineWidth: 2 })
     } else if (seriesType === 'baseline') {
       mainSeriesRef.current = chart.addBaselineSeries({
         baseValue: { type: 'price', price: 0 },
@@ -194,11 +295,13 @@ export default function Chart({
         lineWidth: 2,
       })
     } else {
+      const c = trend ? TREND[trend] : { line: '#38bdf8', top: 'rgba(56,189,248,0.35)', bottom: 'rgba(56,189,248,0.02)' }
       mainSeriesRef.current = chart.addAreaSeries({
-        lineColor: '#38bdf8', topColor: 'rgba(56,189,248,0.35)', bottomColor: 'rgba(56,189,248,0.02)', lineWidth: 2,
+        lineColor: c.line, topColor: c.top, bottomColor: c.bottom, lineWidth: 2,
+        ...(minimal ? { priceLineVisible: false, crosshairMarkerRadius: 3 } : {}),
       })
     }
-  }, [seriesType])
+  }, [seriesType, trend, minimal])
 
   // Set data + indicators
   useEffect(() => {
@@ -302,8 +405,13 @@ export default function Chart({
         case 'volume': {
           if (rawCandles.some((c) => c.volume > 0)) {
             const volSeries = chart.addHistogramSeries({ priceFormat: { type: 'volume' }, priceScaleId: 'vol' })
-            chart.priceScale('vol').applyOptions({ scaleMargins: { top: Math.max(top, 0.75), bottom: 0 } })
-            volSeries.setData(dedup(rawCandles.map((c) => ({ time: c.time, value: c.volume, color: c.close >= c.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)' }))))
+            chart.priceScale('vol').applyOptions({ scaleMargins: { top: minimal ? 0.88 : Math.max(top, 0.75), bottom: 0 } })
+            if (minimal) volSeries.applyOptions({ priceLineVisible: false, lastValueVisible: false })
+            const volColor = (c: { close: number; open: number }) =>
+              minimal
+                ? (isDark ? 'rgba(148,163,184,0.35)' : 'rgba(100,116,139,0.3)')
+                : c.close >= c.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)'
+            volSeries.setData(dedup(rawCandles.map((c) => ({ time: c.time, value: c.volume, color: volColor(c) }))))
             extraSeriesRef.current.push(volSeries)
           }
           break
@@ -402,11 +510,89 @@ export default function Chart({
     }
 
     chart.timeScale().fitContent()
-  }, [rawCandles, seriesType, overlays, panes, comparisonData, symbol])
+  }, [rawCandles, seriesType, overlays, panes, comparisonData, symbol, trend, minimal, isDark])
+
+  // Scrub: hover (mouse) via the crosshair event; touch via our own pointer
+  // handlers, so one finger dragged sideways moves the crosshair immediately
+  // (no long-press) while vertical swipes still scroll the page.
+  useEffect(() => {
+    const chart = chartRef.current
+    const el = chartContainerRef.current
+    if (!chart || !el || !scrubbable) return
+    const emit = (p: ScrubPoint | null) => onScrubRef.current?.(p)
+    let touching = false
+
+    const onMove = (param: MouseEventParams) => {
+      if (touching) return
+      const main = mainSeriesRef.current
+      if (!main || param.time === undefined || !param.point) {
+        emit(null)
+        return
+      }
+      const d = param.seriesData.get(main) as { close?: number; value?: number } | undefined
+      const price = d ? (typeof d.close === 'number' ? d.close : d.value) : undefined
+      if (typeof price === 'number') emit({ price, time: param.time as number, index: param.logical ?? undefined })
+    }
+    chart.subscribeCrosshairMove(onMove)
+
+    const fromX = (clientX: number) => {
+      const candles = candlesRef.current
+      const main = mainSeriesRef.current
+      if (!candles.length || !main) return
+      const rect = el.getBoundingClientRect()
+      const logical = chart.timeScale().coordinateToLogical(clientX - rect.left)
+      if (logical === null) return
+      const i = Math.max(0, Math.min(candles.length - 1, Math.round(logical)))
+      const c = candles[i]
+      try {
+        chart.setCrosshairPosition(c.close, c.time, main)
+      } catch {
+        /* series removed mid-gesture */
+      }
+      emit({ price: c.close, time: c.time as number, index: i })
+    }
+    // Touch events, not pointer events: lightweight-charts' own touch
+    // handling makes Chrome fire pointercancel a few moves into a drag, while
+    // touchmove keeps flowing for the whole gesture.
+    const down = (e: TouchEvent) => {
+      // Full charts (desktop/tablet) keep touch for panning and zooming.
+      if (!minimal || e.touches.length !== 1) return
+      touching = true
+      tapFeedback()
+      fromX(e.touches[0].clientX)
+    }
+    const move = (e: TouchEvent) => {
+      if (touching && e.touches.length === 1) fromX(e.touches[0].clientX)
+    }
+    const up = () => {
+      if (!touching) return
+      touching = false
+      try {
+        chart.clearCrosshairPosition()
+      } catch {
+        /* chart gone */
+      }
+      emit(null)
+    }
+    const opts = { passive: true, capture: true } as const
+    el.addEventListener('touchstart', down, opts)
+    el.addEventListener('touchmove', move, opts)
+    el.addEventListener('touchend', up, opts)
+    el.addEventListener('touchcancel', up, opts)
+    return () => {
+      chart.unsubscribeCrosshairMove(onMove)
+      el.removeEventListener('touchstart', down, opts)
+      el.removeEventListener('touchmove', move, opts)
+      el.removeEventListener('touchend', up, opts)
+      el.removeEventListener('touchcancel', up, opts)
+      emit(null)
+    }
+  }, [showGrid, logScale, chartId, isDark, minimal, scrubbable])
 
   return (
     <div className="w-full h-full">
-      <div ref={chartContainerRef} className="w-full h-full" />
+      {/* pan-y: a sideways drag scrubs, an up/down swipe still scrolls the page. */}
+      <div ref={chartContainerRef} className="w-full h-full" style={scrubbable && minimal ? { touchAction: 'pan-y' } : undefined} />
     </div>
   )
 }

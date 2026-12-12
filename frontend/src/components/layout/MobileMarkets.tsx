@@ -1,10 +1,12 @@
 'use client'
 
+import CollapsingHeader from './CollapsingHeader'
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { BarChart3, Globe } from 'lucide-react'
 import MobileSymbolSearch from '@/components/ui/mobile-symbol-search'
 import { Continent } from '@/lib/world-exchanges'
+import { useMarketsContinent, useMarketsCurrency } from '@/lib/marketsPrefs'
 import {
   ContinentTabBar,
   CurrencySelector,
@@ -12,11 +14,16 @@ import {
   ExchangeUniverseSection,
   ExchangeSectorHeatmap,
   useCurrencyRates,
-} from '@/app/markets/page'
+} from '@/app/markets/MarketsClient'
 import MarketHeatmap from '@/components/MarketHeatmap'
 import { useQuery } from '@tanstack/react-query'
 import { fetchSectorPerformance } from '@/lib/api'
 import { useExchangeHeatmap } from '@/hooks/useExchangeHeatmap'
+import { computeBreadth } from '@/lib/marketBreadth'
+import { useSectorPerformance } from '@/lib/marketQueries'
+import YieldCurveCard from '@/components/YieldCurveCard'
+import PageHeading from '@/components/seo/PageHeading'
+import { SkeletonHeatmap } from '@/components/Skeleton'
 
 function MarketPulse({ continent }: { continent: Continent }) {
   const { data, isLoading } = useExchangeHeatmap(continent)
@@ -26,16 +33,8 @@ function MarketPulse({ continent }: { continent: Continent }) {
   }
 
   const sectors = data?.sectors ?? []
-  let gainers = 0, losers = 0, flat = 0, total = 0
-  
-  sectors.forEach(s => {
-    s.stocks.forEach(stock => {
-      total++
-      if (stock.change_percent > 0) gainers++
-      else if (stock.change_percent < 0) losers++
-      else flat++
-    })
-  })
+  // Same classifier as the desktop cards + heatmap.
+  const { total, gainers, losers, flat } = computeBreadth(sectors)
 
   if (total === 0) return null
 
@@ -82,40 +81,37 @@ function MarketPulse({ continent }: { continent: Continent }) {
 export default function MobileMarkets() {
   const router = useRouter()
   const [search, setSearch] = useState('')
-  const [activeContinent, setActiveContinent] = useState<Continent>('global')
-  const [displayCurrency, setDisplayCurrency] = useState('USD')
+  // Region and currency persist per user (lib/marketsPrefs, shared with desktop).
+  const [activeContinent, setActiveContinent] = useMarketsContinent()
+  const [displayCurrency, setDisplayCurrency] = useMarketsCurrency()
   const { data: currencyRates = {} } = useCurrencyRates()
 
-  const { data: usSectors } = useQuery({
-    queryKey: ['sectorPerformance'],
-    queryFn: () => fetchSectorPerformance(),
-    refetchInterval: 120000,
-    staleTime: 60000,
-  })
+  const { data: usSectors, isLoading: usSectorsLoading } = useSectorPerformance()
 
   return (
-    <div className="flex flex-col min-h-screen bg-surface-base pb-24">
-      {/* ── Header ── */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe px-4 py-3 shrink-0">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/20 flex items-center justify-center">
-              <Globe className="w-4 h-4 text-emerald-400" />
-            </div>
-            <div>
-              <h1 className="text-base font-bold text-fg-primary leading-tight">Global Markets</h1>
-              <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="relative flex h-1.5 w-1.5">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" />
-                </span>
-                <p className="text-[10px] text-fg-muted font-mono tracking-wider">LIVE FEED</p>
+    <div className="flex flex-col min-h-screen bg-surface-base">
+      {/* ── Header: title row pinned, search + region tabs collapse on scroll-down ── */}
+      <CollapsingHeader
+        titleClassName="pb-2.5"
+        secondaryClassName="pb-3"
+        title={
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/20 flex items-center justify-center">
+                <Globe className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <div>
+                <PageHeading mobile className="text-base font-bold text-fg-primary leading-tight">Global Markets</PageHeading>
+                <div className="flex items-center gap-1.5 mt-0.5">
+                  <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" aria-hidden />
+                  <p className="text-[11px] text-fg-muted">Live feed</p>
+                </div>
               </div>
             </div>
+            <CurrencySelector value={displayCurrency} onChange={setDisplayCurrency} />
           </div>
-          <CurrencySelector value={displayCurrency} onChange={setDisplayCurrency} />
-        </div>
-
+        }
+      >
         <MobileSymbolSearch
           value={search}
           onChange={setSearch}
@@ -128,7 +124,7 @@ export default function MobileMarkets() {
         <div className="mt-3">
           <ContinentTabBar active={activeContinent} onChange={setActiveContinent} />
         </div>
-      </header>
+      </CollapsingHeader>
 
       {/* ── Content ── */}
       <main className="flex-1 overflow-y-auto px-4 pt-4 space-y-6">
@@ -150,7 +146,9 @@ export default function MobileMarkets() {
                 <BarChart3 className="w-5 h-5 text-blue-400" />
                 <h2 className="text-base font-bold text-fg-primary">1-Day Performance Map</h2>
               </div>
-              <MarketHeatmap sectors={usSectors} />
+              {/* Same skeleton as desktop: MarketHeatmap's "No market data" block
+                  collapsed when data landed and pulled the whole card up (CLS). */}
+              {usSectorsLoading ? <SkeletonHeatmap /> : <MarketHeatmap sectors={usSectors} />}
             </div>
           ) : (
             <ExchangeSectorHeatmap continent={activeContinent} />
@@ -161,6 +159,13 @@ export default function MobileMarkets() {
         <section>
           <MarketPulse continent={activeContinent} />
         </section>
+
+        {/* US Treasury par yield curve (same card as desktop) */}
+        {activeContinent === 'global' && (
+          <section>
+            <YieldCurveCard />
+          </section>
+        )}
 
         {/* Ranked Universe */}
         {activeContinent !== 'global' && (

@@ -19,6 +19,9 @@ import {
 } from 'lucide-react'
 import { votePost, bookmarkPost, unbookmarkPost, addReaction, removeReaction, fetchReactions, resolveMediaUrl, type CommunityPost, type ReactionSummary } from '@/lib/api'
 import ReportModal from '@/components/community/ReportModal'
+import BotBadge from '@/components/community/BotBadge'
+import BotPostBlock from '@/components/community/BotPostBlock'
+import { botProfileHref, botSlugOf } from '@/lib/communityBots'
 import { useStockSnapshot } from '@/context/StockSnapshotContext'
 
 /** Render simple markdown subset to HTML for post body previews */
@@ -253,6 +256,8 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
     }, [showShareMenu])
 
     const sentiment = post.sentiment ? sentimentConfig[post.sentiment.toLowerCase()] : null
+    const isBot = !!(post.is_bot || post.author?.is_bot)
+    const botSlug = botSlugOf(post)
 
     return (
       <motion.div
@@ -271,7 +276,7 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
           <div className="flex items-center gap-1.5 text-xs mb-2 flex-wrap">
             {post.community?.slug && (
               <>
-                <Link
+                <Link prefetch={false}
                   href={`/community/${post.community.slug}`}
                   className="font-semibold text-fg-secondary hover:text-fg-primary transition-colors"
                 >
@@ -280,12 +285,13 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
                 <span className="text-fg-muted">·</span>
               </>
             )}
-            <Link
-              href={`/community/user/${post.author?.username ?? 'unknown'}`}
+            <Link prefetch={false}
+              href={isBot && botSlug ? botProfileHref(botSlug) : `/community/user/${post.author?.username ?? 'unknown'}`}
               className="text-fg-muted hover:text-fg-secondary transition-colors"
             >
-              {post.author?.username ?? 'unknown'}
+              {isBot && post.bot?.bot?.display_name ? post.bot.bot.display_name : (post.author?.username ?? 'unknown')}
             </Link>
+            {isBot && <BotBadge slug={botSlug} />}
             <span className="text-fg-muted">·</span>
             <span className="text-fg-muted">{timeAgo(post.created_at)}</span>
 
@@ -311,14 +317,17 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
           </div>
 
           {/* Title */}
-          <Link href={`/community/post/${post.id}`} className="block">
+          <Link prefetch={false} href={`/community/post/${post.id}`} className="block">
             <h3 className="text-[15px] font-medium text-fg-primary leading-snug mb-1 group-hover:text-fg-primary transition-colors cursor-pointer">
               {post.title}
             </h3>
           </Link>
 
+          {/* Automated bot post: structured data block (labels, sources, as-of) */}
+          {isBot && post.bot ? <BotPostBlock payload={post.bot} compact /> : null}
+
           {/* Body preview */}
-          {post.body && (
+          {post.body && !(isBot && post.bot) && (
             <div
               className="text-[13px] text-fg-secondary line-clamp-3 mb-2 leading-relaxed"
               dangerouslySetInnerHTML={{ __html: renderBodyMarkdown(post.body) }}
@@ -327,7 +336,7 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
 
           {/* Media thumbnail(s) */}
           {post.media_urls && post.media_urls.length > 0 && (
-            <Link href={`/community/post/${post.id}`} className="block mb-2 rounded-xl overflow-hidden">
+            <Link prefetch={false} href={`/community/post/${post.id}`} className="block mb-2 rounded-xl overflow-hidden">
               {post.media_urls[0].match(/\.(mp4|webm|ogg)(\?|$)/i) ? (
                 <video
                   src={resolveMediaUrl(post.media_urls[0])}
@@ -420,7 +429,7 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
           </button>
 
           {/* Comments pill */}
-          <Link
+          <Link prefetch={false}
             href={`/community/post/${post.id}`}
             className="flex items-center gap-1.5 px-3 py-2 sm:py-1.5 bg-surface-raised rounded-full text-xs text-fg-muted hover:text-fg-primary hover:bg-surface-hover transition-colors min-h-[44px] sm:min-h-0"
           >
@@ -442,7 +451,7 @@ const PostCard = forwardRef<HTMLDivElement, PostCardProps>(
               <span className="hidden sm:inline">{shareConfirm ? 'Copied!' : 'Share'}</span>
             </button>
             {showShareMenu && (
-              <div className="absolute left-0 bottom-[calc(100%+6px)] z-30 w-64 bg-surface-overlay border border-line-subtle rounded-2xl shadow-theme-lg overflow-hidden">
+              <div className="qt-popover-glass absolute left-0 bottom-[calc(100%+6px)] z-30 w-64 rounded-2xl overflow-hidden">
                 {/* URL bar */}
                 <div className="px-3 pt-3 pb-2">
                   <p className="text-[10px] font-semibold text-fg-muted uppercase tracking-wider mb-1.5">Share</p>

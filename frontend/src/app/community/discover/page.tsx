@@ -192,6 +192,7 @@ export default function DiscoverPage() {
             <input
               type="text"
               placeholder="Search communities..."
+              aria-label="Search communities"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full bg-surface-base border border-line-subtle rounded-xl pl-10 pr-4 py-2.5 text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:border-blue-500/40 transition-colors"
@@ -294,7 +295,7 @@ export default function DiscoverPage() {
                       {community.icon || community.name.charAt(0).toUpperCase()}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <Link
+                      <Link prefetch={false}
                         href={`/community?c=${community.slug}`}
                         className="text-sm font-semibold text-fg-primary hover:text-blue-400 transition-colors truncate block"
                       >

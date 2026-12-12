@@ -1,7 +1,9 @@
 'use client'
 
 import { useState } from 'react'
-import Link from 'next/link'
+import IntentLink from '@/components/nav/IntentLink'
+
+const FOOTER_LINK = 'inline-flex min-h-[44px] items-center md:min-h-0 hover:text-fg-secondary transition-colors'
 
 export default function SiteFooter() {
   const [email, setEmail] = useState('')
@@ -47,7 +49,7 @@ export default function SiteFooter() {
       {/* Outer container */}
       <div className="max-w-6xl mx-auto">
         {/* Top CTA bar — hidden on mobile to reduce footer bulk */}
-        <div className="hidden md:block relative overflow-hidden rounded-3xl bg-gradient-to-r from-[#0B1220] via-[#020617] to-[#0B1220] border border-sky-500/20 shadow-[0_0_40px_rgba(56,189,248,0.25)] px-5 sm:px-8 py-6 sm:py-7 mb-4">
+        <div className="force-dark force-dark-band hidden md:block relative overflow-hidden rounded-3xl bg-gradient-to-r from-[#0B1220] via-[#020617] to-[#0B1220] border border-sky-500/20 shadow-[0_0_40px_rgba(56,189,248,0.25)] px-5 sm:px-8 py-6 sm:py-7 mb-4">
           <div className="pointer-events-none absolute -right-24 -top-24 h-48 w-48 rounded-full bg-cyan-500/30 blur-3xl" />
           <div className="pointer-events-none absolute -left-16 bottom-0 h-40 w-40 rounded-full bg-indigo-500/25 blur-3xl" />
 
@@ -57,10 +59,10 @@ export default function SiteFooter() {
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 Stay in the order book
               </p>
-              <h3 className="text-lg sm:text-xl font-semibold text-fg-primary">
+              <h3 className="text-lg sm:text-xl font-semibold text-white">
                 Subscribe for macro briefs and product drops.
               </h3>
-              <p className="text-[12px] sm:text-[13px] text-fg-muted">
+              <p className="text-[12px] sm:text-[13px] text-slate-400">
                 Only high-signal updates from QuantTrade AI – no spam, just edge.
               </p>
             </div>
@@ -75,6 +77,7 @@ export default function SiteFooter() {
                     <input
                       type="email"
                       placeholder="Enter your work email"
+                      aria-label="Email address for the newsletter"
                       value={email}
                       onChange={(e) => {
                         setEmail(e.target.value)
@@ -118,11 +121,11 @@ export default function SiteFooter() {
             <div className="md:w-1/3 space-y-2">
               <div className="flex items-center gap-2">
                 <div className="h-8 w-8 rounded-2xl bg-gradient-to-br from-sky-500 via-cyan-400 to-emerald-400 p-[1px]">
-                  <div className="h-full w-full rounded-2xl bg-surface-base flex items-center justify-center text-xs font-bold text-sky-100">
+                  <div className="h-full w-full rounded-2xl bg-surface-base flex items-center justify-center text-xs font-bold text-sky-500">
                     QT
                   </div>
                 </div>
-                <span className="text-sm font-semibold tracking-wide text-slate-100">
+                <span className="text-sm font-semibold tracking-wide text-fg-primary">
                   QuantTrade AI
                 </span>
               </div>
@@ -139,10 +142,9 @@ export default function SiteFooter() {
                   Product
                 </p>
                 <ul className="space-y-1.5 text-fg-muted">
-                  <li>Dashboard</li>
-                  <li>Markets Monitor</li>
-                  <li>Ideas Lab</li>
-                  <li>Backtest Engine</li>
+                  <li><IntentLink href="/" className="hover:text-fg-secondary transition-colors">Dashboard</IntentLink></li>
+                  <li><IntentLink href="/ideas-lab" className="hover:text-fg-secondary transition-colors">Ideas Lab</IntentLink></li>
+                  <li><IntentLink href="/backtest" className="hover:text-fg-secondary transition-colors">Backtest Engine</IntentLink></li>
                 </ul>
               </div>
               <div className="space-y-1.5">
@@ -150,9 +152,11 @@ export default function SiteFooter() {
                   Resources
                 </p>
                 <ul className="space-y-1.5 text-fg-muted">
-                  <li>Changelog</li>
-                  <li>API Docs</li>
-                  <li>Security</li>
+                  <li><IntentLink href="/help" className="hover:text-fg-secondary transition-colors">Help Center</IntentLink></li>
+                  <li><IntentLink href="/about" className="hover:text-fg-secondary transition-colors">About &amp; Data Sources</IntentLink></li>
+                  <li><IntentLink href="/methodology" className="hover:text-fg-secondary transition-colors">Methodology</IntentLink></li>
+                  <li><IntentLink href="/glossary" className="hover:text-fg-secondary transition-colors">Glossary</IntentLink></li>
+                  <li><IntentLink href="/legal" className="hover:text-fg-secondary transition-colors">Legal</IntentLink></li>
                 </ul>
               </div>
               <div className="space-y-1.5">
@@ -160,9 +164,9 @@ export default function SiteFooter() {
                   Contact
                 </p>
                 <ul className="space-y-1.5 text-fg-muted">
-                  <li>quanttrade.us@icloud.com</li>
-                  <li>Feedback & feature requests</li>
-                  <li>Partnerships</li>
+                  <li><a href="mailto:quanttrade.us@icloud.com" className="hover:text-fg-secondary transition-colors break-all">quanttrade.us@icloud.com</a></li>
+                  <li><a href="mailto:quanttrade.us@icloud.com?subject=Feedback" className="hover:text-fg-secondary transition-colors">Feedback & feature requests</a></li>
+                  <li><a href="mailto:quanttrade.us@icloud.com?subject=Partnership" className="hover:text-fg-secondary transition-colors">Partnerships</a></li>
                 </ul>
               </div>
             </div>
@@ -170,34 +174,38 @@ export default function SiteFooter() {
 
           {/* Financial disclaimer */}
           <div className="mt-3 md:mt-4 mb-2 md:mb-3 p-2.5 md:p-3 rounded-xl border border-amber-500/15 bg-amber-500/[0.03]">
-            <p className="text-[10px] text-fg-muted leading-relaxed">
-              <span className="text-amber-400/80 font-semibold">Risk Disclosure:</span>{' '}
-              QuantTrade AI provides market data, research tools, and AI-generated analysis for informational purposes only.
+            <p className="text-[11px] text-fg-muted leading-relaxed">
+              <span className="text-amber-700 dark:text-amber-400/80 font-semibold">Not financial advice.</span>{' '}
+              QuantTrade AI provides market data, research tools, and AI-generated analysis for informational and educational purposes only.
+              Quotes may be delayed.
               Nothing on this platform constitutes personalized investment, tax, or legal advice.
               AI outputs may be inaccurate, delayed, or biased. Past backtest performance does not guarantee future results.
               Securities trading involves substantial risk of loss. You are solely responsible for all trading decisions.
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-t border-line-subtle pt-3">
             <p className="text-[11px] text-fg-muted">
               © {new Date().getFullYear()}{' '}
               <span className="text-fg-secondary">QuantTrade AI</span>. All rights reserved.
               {' '}Crafted by{' '}
-              <Link
+              <IntentLink
                 href="https://www.github.com/YashJoshi2109"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-sky-400 hover:text-sky-300 underline decoration-sky-500/60 decoration-dotted"
+                className="text-sky-700 hover:text-sky-600 dark:text-sky-400 dark:hover:text-sky-300 underline decoration-sky-500/60 decoration-dotted"
               >
                 Yash Joshi
-              </Link>
+              </IntentLink>
               .
             </p>
-            <div className="flex flex-wrap gap-3 text-[11px] text-fg-muted">
-              <Link href="/terms" className="hover:text-fg-secondary transition-colors">Privacy Policy</Link>
-              <Link href="/terms" className="hover:text-fg-secondary transition-colors">Terms of Service</Link>
-              <Link href="/about" className="hover:text-fg-secondary transition-colors">Risk Disclosure</Link>
+            {/* 44px tall tap targets on phones; compact on desktop */}
+            <div className="flex flex-wrap gap-x-4 gap-y-0 md:gap-3 text-[12px] md:text-[11px] text-fg-muted">
+              <IntentLink href="/methodology" className={`md:hidden ${FOOTER_LINK}`}>Methodology</IntentLink>
+              <IntentLink href="/glossary" className={`md:hidden ${FOOTER_LINK}`}>Glossary</IntentLink>
+              <IntentLink href="/privacy" className={FOOTER_LINK}>Privacy Policy</IntentLink>
+              <IntentLink href="/terms" className={FOOTER_LINK}>Terms of Service</IntentLink>
+              <IntentLink href="/terms#risk" className={FOOTER_LINK}>Risk Disclosure</IntentLink>
             </div>
           </div>
         </div>

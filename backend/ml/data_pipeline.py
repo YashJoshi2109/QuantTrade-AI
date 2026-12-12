@@ -1,5 +1,9 @@
 """Data pipeline — runs BEFORE training.
 
+LEGACY, NOT POINT-IN-TIME: ticker-keyed symbol tiers of currently listed names
+(survivorship bias) on adjusted yfinance prices. Its summary says so
+(``fetch.point_in_time: false``). The point-in-time path is ``ml.pit_dataset``.
+
 Stages:
   1. Fetch OHLCV for all symbols in the requested tier
   2. Validate: flag delisted / insufficient data
@@ -28,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from ml.constants import SYMBOL_TIERS, FEATURE_COLUMNS
-from ml.dataset import download_symbol
+from ml.dataset import LAST_DOWNLOAD_OUTCOMES, download_symbol, download_symbol_result
 from ml.feature_store import feature_store, STORE_DIR, _symbol_path
 
 logging.basicConfig(
@@ -49,14 +53,26 @@ SUMMARY_PATH = Path("ml/data_pipeline_summary.json")
 # ── 1. Fetch ──────────────────────────────────────────────────────────
 
 def _fetch_symbol(symbol: str, force: bool) -> dict[str, Any]:
-    """Download OHLCV for one symbol. Returns a result dict."""
+    """Download OHLCV for one symbol. Returns a result dict.
+
+    ``status`` keeps its old values (ok / insufficient / no_data / error), so the
+    validation and the gate behave as before. ``fetch`` is the explicit outcome of
+    the download (``FetchResult.summary()``): a ``no_data`` row now says whether the
+    vendor answered empty, throttled us or failed, instead of only "no rows"."""
     try:
-        df = download_symbol(symbol, period=DATA_PERIOD)
+        try:
+            result = download_symbol_result(symbol, period=DATA_PERIOD)
+            df, fetch = result.bars, result.summary()
+        except ImportError:
+            # Without the ``data`` package (an image that ships ``ml/`` only) the download
+            # runs exactly as before and the outcome is the plain record it leaves behind.
+            df = download_symbol(symbol, period=DATA_PERIOD)
+            fetch = dict(LAST_DOWNLOAD_OUTCOMES.get(symbol) or {"status": "error", "detail": "no outcome"})
         if df is None or len(df) == 0:
-            return {"symbol": symbol, "status": "no_data", "rows": 0}
+            return {"symbol": symbol, "status": "no_data", "rows": 0, "fetch": fetch}
         if len(df) < 200:
-            return {"symbol": symbol, "status": "insufficient", "rows": len(df)}
-        return {"symbol": symbol, "status": "ok", "rows": len(df), "df": df}
+            return {"symbol": symbol, "status": "insufficient", "rows": len(df), "fetch": fetch}
+        return {"symbol": symbol, "status": "ok", "rows": len(df), "df": df, "fetch": fetch}
     except Exception as exc:
         return {"symbol": symbol, "status": "error", "error": str(exc)}
 
@@ -87,7 +103,9 @@ def validate(fetch_results: dict[str, dict]) -> dict[str, list[str]]:
             logger.warning("WARN %s: only %d rows", sym, r.get("rows", 0))
         else:
             failed.append(sym)
-            logger.error("FAIL %s: %s — %s", sym, r["status"], r.get("error", ""))
+            fetch = r.get("fetch") or {}
+            logger.error("FAIL %s: %s — %s", sym, r["status"],
+                         r.get("error") or f"fetch outcome {fetch.get('status')}: {fetch.get('detail')}")
     return {"valid": valid, "warned": warned, "failed": failed}
 
 
@@ -234,6 +252,13 @@ def run(symbol_tier: str = "tier_2", force: bool = False) -> int:
             "warned": len(buckets["warned"]),
             "failed": len(buckets["failed"]),
             "failed_symbols": buckets["failed"],
+            # Why each failed symbol has no data: the explicit fetch outcome, not an empty frame.
+            "failed_outcomes": {s: (fetch_results[s].get("fetch") or {"status": "error",
+                                                                      "detail": fetch_results[s].get("error", "")})
+                                for s in buckets["failed"]},
+            "point_in_time": False,
+            "note": ("LEGACY ticker-keyed pipeline on adjusted yfinance prices: not point-in-time and "
+                     "survivor-biased. The point-in-time path is ml.pit_dataset."),
         },
         "features": feature_results,
         "s3_sync": s3_results,

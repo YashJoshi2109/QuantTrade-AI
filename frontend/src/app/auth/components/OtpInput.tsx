@@ -1,17 +1,24 @@
 'use client'
 
-import { useRef, useState, useEffect, useCallback, KeyboardEvent, ClipboardEvent } from 'react'
+import { useRef, useState, useEffect, useCallback, useId, KeyboardEvent, ClipboardEvent } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { CheckCircle2, RefreshCw } from 'lucide-react'
+import { sanitizeOtp } from '@/lib/authValidation'
 
 interface OtpInputProps {
   length?: number
   onComplete: (otp: string) => void
+  /** Called on every change with the digits entered so far. */
+  onChange?: (otp: string) => void
   onResend: () => void
   resendCooldown?: number // seconds
   isVerified?: boolean
   isLoading?: boolean
   error?: string
+  /** Change this to clear the boxes (e.g. after the server rejects the code). */
+  resetKey?: number
+  /** Text shown once the code is accepted. */
+  verifiedLabel?: string
 }
 
 export function OtpInput({
@@ -22,8 +29,12 @@ export function OtpInput({
   isVerified = false,
   isLoading = false,
   error,
+  onChange,
+  resetKey = 0,
+  verifiedLabel = 'Email verified!',
 }: OtpInputProps) {
   const [digits, setDigits] = useState<string[]>(Array(length).fill(''))
+  const errorId = useId()
   const [countdown, setCountdown] = useState(resendCooldown)
   const [canResend, setCanResend] = useState(false)
   const inputRefs = useRef<(HTMLInputElement | null)[]>([])
@@ -38,9 +49,19 @@ export function OtpInput({
     return () => clearTimeout(t)
   }, [countdown])
 
+  // Parent asked for a clean slate (wrong/expired code): clear and refocus.
+  useEffect(() => {
+    if (resetKey === 0) return
+    setDigits(Array(length).fill(''))
+    onChange?.('')
+    inputRefs.current[0]?.focus()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetKey, length])
+
   const handleResend = () => {
     if (!canResend) return
     setDigits(Array(length).fill(''))
+    onChange?.('')
     setCountdown(resendCooldown)
     setCanResend(false)
     inputRefs.current[0]?.focus()
@@ -53,20 +74,41 @@ export function OtpInput({
     el?.select()
   }
 
+  /** Spread several digits from `index` on (paste, or iOS/Android code autofill). */
+  const fillFrom = useCallback(
+    (index: number, raw: string) => {
+      const incoming = sanitizeOtp(raw).slice(0, length - index)
+      if (!incoming) return
+      const next = [...digits]
+      incoming.split('').forEach((d, i) => { next[index + i] = d })
+      setDigits(next)
+      const full = next.join('')
+      onChange?.(full)
+      focusAt(Math.min(index + incoming.length, length - 1))
+      if (full.length === length && !next.includes('')) onComplete(full)
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [digits, length, onComplete, onChange]
+  )
+
   const updateDigits = useCallback(
     (index: number, value: string) => {
+      const clean = sanitizeOtp(value)
+      if (clean.length > 1) { fillFrom(index, clean); return }
       const next = [...digits]
-      next[index] = value.slice(-1)
+      next[index] = clean
       setDigits(next)
 
-      if (value && index < length - 1) focusAt(index + 1)
+      if (clean && index < length - 1) focusAt(index + 1)
 
       const full = next.join('')
+      onChange?.(full)
       if (full.length === length && !next.includes('')) {
         onComplete(full)
       }
     },
-    [digits, length, onComplete]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [digits, length, onComplete, onChange, fillFrom]
   )
 
   const handleKeyDown = (index: number, e: KeyboardEvent<HTMLInputElement>) => {
@@ -87,15 +129,12 @@ export function OtpInput({
     }
   }
 
-  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+  const handlePaste = (index: number, e: ClipboardEvent<HTMLInputElement>) => {
     e.preventDefault()
-    const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, length)
+    const pasted = sanitizeOtp(e.clipboardData.getData('text'))
     if (!pasted) return
-    const next = Array(length).fill('')
-    pasted.split('').forEach((d, i) => { next[i] = d })
-    setDigits(next)
-    focusAt(Math.min(pasted.length, length - 1))
-    if (pasted.length === length) onComplete(pasted)
+    // A full code always fills every box, whichever box had focus.
+    fillFrom(pasted.length === length ? 0 : index, pasted)
   }
 
   const progressPct = (digits.filter(Boolean).length / length) * 100
@@ -104,7 +143,7 @@ export function OtpInput({
   return (
     <div className="space-y-4">
       {/* Digit boxes */}
-      <div className="flex gap-2.5 justify-center">
+      <div className="flex gap-2.5 justify-center" role="group" aria-label="Verification code">
         {digits.map((digit, i) => (
           <motion.div
             key={i}
@@ -117,17 +156,22 @@ export function OtpInput({
               ref={(el) => { inputRefs.current[i] = el }}
               type="text"
               inputMode="numeric"
-              maxLength={1}
+              pattern="[0-9]*"
+              // Only the first box takes the OS one-time-code autofill (whole code at once).
+              autoComplete={i === 0 ? 'one-time-code' : 'off'}
+              maxLength={i === 0 ? length : 1}
               value={digit}
-              onChange={(e) => updateDigits(i, e.target.value.replace(/\D/g, ''))}
+              onChange={(e) => updateDigits(i, e.target.value)}
               onKeyDown={(e) => handleKeyDown(i, e)}
-              onPaste={handlePaste}
+              onPaste={(e) => handlePaste(i, e)}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
               onFocus={(e) => e.target.select()}
               disabled={isVerified || isLoading}
               aria-label={`OTP digit ${i + 1}`}
               className={[
                 'w-11 h-13 text-center text-lg font-bold rounded-xl border outline-none transition-all duration-200',
-                'bg-[#0D1828] text-white',
+                'bg-[var(--auth-panel)] text-[var(--auth-ink)]',
                 'focus:border-[#00D4FF] focus:shadow-[0_0_0_3px_rgba(0,212,255,0.12)]',
                 'disabled:opacity-60 disabled:cursor-not-allowed',
                 error
@@ -136,7 +180,7 @@ export function OtpInput({
                   ? 'border-[#00E5A0]'
                   : digit
                   ? 'border-[#00D4FF]/60'
-                  : 'border-[#1E293B]',
+                  : 'border-[var(--auth-line)]',
               ].join(' ')}
               style={{ fontFamily: 'JetBrains Mono, monospace', height: '52px', width: '44px' }}
             />
@@ -165,10 +209,12 @@ export function OtpInput({
       <AnimatePresence>
         {error && (
           <motion.p
+            id={errorId}
+            role="alert"
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
-            className="text-[#FF4757] text-xs text-center"
+            className="text-[var(--auth-err)] text-xs text-center"
           >
             {error}
           </motion.p>
@@ -181,10 +227,10 @@ export function OtpInput({
           <motion.div
             initial={{ opacity: 0, scale: 0.8 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="flex items-center justify-center gap-2 text-[#00E5A0] text-sm font-medium"
+            className="flex items-center justify-center gap-2 text-[var(--auth-ok)] text-sm font-medium"
           >
             <CheckCircle2 className="w-4 h-4" />
-            Email verified!
+            {verifiedLabel}
           </motion.div>
         )}
       </AnimatePresence>
@@ -196,15 +242,15 @@ export function OtpInput({
             <button
               type="button"
               onClick={handleResend}
-              className="inline-flex items-center gap-1.5 text-[#00D4FF] text-xs font-medium hover:text-[#00D4FF]/80 transition-colors"
+              className="inline-flex items-center gap-1.5 text-[var(--auth-accent)] text-xs font-medium hover:text-[#00D4FF]/80 transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Resend code
             </button>
           ) : (
-            <p className="text-[#475569] text-xs">
+            <p className="text-[var(--auth-ink-3)] text-xs">
               Resend in{' '}
-              <span className="text-[#64748B] font-semibold" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
+              <span className="text-[var(--auth-ink-3)] font-semibold" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
                 {timerText}
               </span>
             </p>

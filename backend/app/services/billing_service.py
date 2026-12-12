@@ -7,7 +7,7 @@ Implementation Notes:
 """
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -133,7 +133,10 @@ def subscription_entitled(subscription: Optional[Subscription]) -> bool:
         return False
     if subscription.current_period_end is None:
         return True
-    return subscription.current_period_end > datetime.now(timezone.utc)
+    end = subscription.current_period_end
+    if end.tzinfo is None:  # column is naive DateTime storing UTC
+        end = end.replace(tzinfo=timezone.utc)
+    return end > datetime.now(timezone.utc)
 
 
 def plan_label_for_price_id(price_id: Optional[str]) -> str:
@@ -157,3 +160,38 @@ def is_premium(db: Session, user_id: int) -> bool:
     )
     return subscription_entitled(subscription)
 
+
+
+# ── Pro email alerts: one entitlement rule for every alert emailer ───────────
+
+def email_alerts_entitled(db: Session, user: "User") -> bool:
+    """Pro email alerts follow the app-wide tier rule (resolve_tier): admin >
+    admin plan override (either way) > Stripe entitlement. Checking the Stripe
+    row alone skipped admin-granted Pro and ignored a "free" override."""
+    from app.api.ai_quota import resolve_tier
+    return resolve_tier(db, user) in ("pro", "admin")
+
+
+def email_alert_user_ids(db: Session) -> List[int]:
+    """Users who should receive Pro email alerts: candidates are Stripe
+    subscribers, admin-granted Pro accounts and admins; each is then checked
+    with ``email_alerts_entitled`` so overrides apply in both directions."""
+    from app.models.admin import UserAccountControl
+    from app.models.billing import Subscription
+    from app.models.user import User
+
+    ids = {uid for (uid,) in db.query(Subscription.user_id).all()}
+    ids |= {uid for (uid,) in db.query(UserAccountControl.user_id).filter(UserAccountControl.plan_override == "pro").all()}
+    try:
+        from app.config import settings
+        admins = [e.strip().lower() for e in (getattr(settings, "ADMIN_EMAILS", "") or "").split(",") if e.strip()]
+        if admins:
+            ids |= {uid for (uid,) in db.query(User.id).filter(User.email.in_(admins)).all()}
+    except Exception:  # noqa: BLE001
+        pass
+    out: List[int] = []
+    for uid in sorted(ids):
+        user = db.query(User).filter(User.id == uid).first()
+        if user and user.email and email_alerts_entitled(db, user):
+            out.append(uid)
+    return out

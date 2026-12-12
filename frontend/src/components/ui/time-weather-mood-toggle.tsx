@@ -2,6 +2,7 @@
 
 import type { ComponentType } from 'react'
 import { useTheme } from 'next-themes'
+import { chooseTheme } from '@/lib/themeChoice'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { cn } from '@/lib/utils'
@@ -155,7 +156,7 @@ export default function TimeWeatherMoodToggle({ className = '' }: { className?: 
   }, [period, weather, weatherCode, nextTheme])
 
   const onToggle = useCallback(() => {
-    setTheme(nextTheme)
+    chooseTheme(setTheme, nextTheme)
   }, [setTheme, nextTheme])
 
   if (!mounted) {

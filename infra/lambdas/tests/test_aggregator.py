@@ -1,12 +1,19 @@
 """Unit tests for ml-result-aggregator Lambda handler."""
+import importlib.util
 import sys
 import json
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "ml_result_aggregator"))
-
-import handler
+# Every Lambda here is a file called handler.py. A plain ``import handler`` gives
+# whichever one another test module imported first (sys.modules["handler"]), so
+# running the test directory as a whole tested the wrong Lambda. Load this one
+# under its own module name.
+_spec = importlib.util.spec_from_file_location(
+    "ml_result_aggregator_handler", Path(__file__).parent.parent / "ml_result_aggregator" / "handler.py")
+handler = importlib.util.module_from_spec(_spec)
+sys.modules["ml_result_aggregator_handler"] = handler
+_spec.loader.exec_module(handler)
 
 
 def _make_event(run_id, shard_results):
@@ -19,8 +26,8 @@ def test_counts_success_and_failure_shards():
         {"status": "failed", "error": "OOM", "shard_index": 1},
         {"status": "completed", "shard_index": 2},
     ])
-    with patch("handler.requests.post") as mock_post, \
-         patch("handler.boto3.client") as mock_boto:
+    with patch("ml_result_aggregator_handler.requests.post") as mock_post, \
+         patch("ml_result_aggregator_handler.boto3.client") as mock_boto:
         mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -38,8 +45,8 @@ def test_all_success_calls_finalize_completed():
         {"status": "completed", "shard_index": 0},
         {"status": "completed", "shard_index": 1},
     ])
-    with patch("handler.requests.post") as mock_post, \
-         patch("handler.boto3.client") as mock_boto:
+    with patch("ml_result_aggregator_handler.requests.post") as mock_post, \
+         patch("ml_result_aggregator_handler.boto3.client") as mock_boto:
         mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -56,8 +63,8 @@ def test_all_success_calls_finalize_completed():
 
 def test_success_shards_triggers_auto_promote():
     event = _make_event("run-promote", [{"status": "completed"}])
-    with patch("handler.requests.post") as mock_post, \
-         patch("handler.boto3.client") as mock_boto:
+    with patch("ml_result_aggregator_handler.requests.post") as mock_post, \
+         patch("ml_result_aggregator_handler.boto3.client") as mock_boto:
         mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -75,8 +82,8 @@ def test_success_shards_triggers_auto_promote():
 
 def test_all_failed_does_not_trigger_auto_promote():
     event = _make_event("run-fail", [{"status": "failed", "error": "OOM"}])
-    with patch("handler.requests.post") as mock_post, \
-         patch("handler.boto3.client") as mock_boto:
+    with patch("ml_result_aggregator_handler.requests.post") as mock_post, \
+         patch("ml_result_aggregator_handler.boto3.client") as mock_boto:
         mock_resp = MagicMock(status_code=200)
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp

@@ -72,7 +72,7 @@ function MobileCommunitySearchContent() {
     <div className="min-h-screen bg-surface-base pb-safe flex flex-col">
         
         {/* Header / Search Bar */}
-        <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe">
+        <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe">
           <div className="flex items-center gap-3 px-3 py-2.5">
             <button 
               onClick={() => router.back()}
@@ -89,6 +89,7 @@ function MobileCommunitySearchContent() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search QuantTrade..."
+                aria-label="Search QuantTrade"
                 autoFocus
                 className="w-full h-10 bg-surface-raised border border-line-subtle rounded-full pl-9 pr-10 text-sm text-fg-primary placeholder:text-fg-muted focus:outline-none focus:ring-1 focus:ring-blue-500/50"
               />
@@ -141,7 +142,7 @@ function MobileCommunitySearchContent() {
               <div className="space-y-2 px-2">
                 {allCommunities.length > 0 ? (
                   allCommunities.map((c) => (
-                    <Link 
+                    <Link prefetch={false} 
                       key={c.slug} 
                       href={`/community/${c.slug}`}
                       className="flex items-center gap-3 p-3 bg-surface-raised rounded-xl border border-line-subtle active:bg-white/5"
@@ -182,7 +183,7 @@ function MobileCommunitySearchContent() {
                 <div className="space-y-2 px-2">
                   {communities.length > 0 ? (
                     communities.map((c) => (
-                      <Link 
+                      <Link prefetch={false} 
                         key={c.slug} 
                         href={`/community/${c.slug}`}
                         className="flex items-center gap-3 p-3 bg-surface-raised rounded-xl border border-line-subtle active:bg-white/5"

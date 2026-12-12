@@ -1,5 +1,6 @@
 'use client'
 
+import MobileAppBar from './MobileAppBar'
 import { useState } from 'react'
 import Link from 'next/link'
 import {
@@ -12,6 +13,7 @@ import {
   MessageCircle,
   Search,
 } from 'lucide-react'
+import PageHeading from '@/components/seo/PageHeading'
 
 function Category({
   title,
@@ -60,10 +62,10 @@ export default function MobileHelp() {
 
   return (
     <div className="space-y-4 pb-4">
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
-        <h1 className="text-xl font-semibold text-fg-primary">Help Center</h1>
+      <MobileAppBar className="px-5">
+        <PageHeading mobile className="text-xl font-semibold text-fg-primary">Help Center</PageHeading>
         <p className="text-[11px] text-fg-secondary">Find answers fast.</p>
-      </header>
+      </MobileAppBar>
 
       <section className="px-1">
         <div className="relative">
@@ -72,6 +74,7 @@ export default function MobileHelp() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search for help..."
+            aria-label="Search for help"
             className="w-full h-10 rounded-full bg-surface-raised border border-line-subtle pl-9 pr-3 text-[13px] text-fg-primary placeholder:text-fg-muted focus:outline-none focus:ring-1 focus:ring-[#00D9FF]/60"
           />
         </div>
@@ -96,11 +99,21 @@ export default function MobileHelp() {
         </a>
         <Link
           className="rounded-2xl bg-surface-raised border border-line-subtle p-3 text-center active:scale-[0.98] transition-transform"
-          href="/"
+          href="/methodology"
         >
           <ExternalLink className="w-5 h-5 text-emerald-400 mx-auto mb-1" />
-          <p className="text-[11px] text-fg-primary font-semibold">Docs</p>
-          <p className="text-[10px] text-fg-muted">Guides</p>
+          <p className="text-[11px] text-fg-primary font-semibold">Methodology</p>
+          <p className="text-[10px] text-fg-muted">How data works</p>
+        </Link>
+      </section>
+
+      <section className="px-1">
+        <Link
+          href="/glossary"
+          className="block rounded-2xl bg-surface-raised border border-line-subtle p-3 text-[12px] text-fg-secondary active:scale-[0.98] transition-transform"
+        >
+          <span className="font-semibold text-fg-primary">Glossary</span>: definitions of P/E, RSI, Sharpe, WACC and
+          the other metrics used in the app.
         </Link>
       </section>
 

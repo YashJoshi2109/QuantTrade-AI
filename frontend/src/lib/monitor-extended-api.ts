@@ -4,6 +4,9 @@
  * Polymarket Finance, ACLED, Energy, Internet Outages
  */
 
+import { throwIfRateLimited } from '@/lib/httpError'
+import { apiUrl } from '@/lib/api'
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
 
 // ─── Market Radar ────────────────────────────────────────────
@@ -106,6 +109,9 @@ export interface TradePolicyData {
   policies: TradePolicy[]
   total: number
   updated_at: string
+  /** 'unavailable' when every upstream (Guardian, GDELT, Google News RSS) failed. */
+  source_status?: 'ok' | 'unavailable'
+  sources_tried?: string[]
 }
 
 export async function fetchTradePolicy(limit: number = 20): Promise<TradePolicyData> {
@@ -138,6 +144,7 @@ export interface ContinentNewsFeed {
 export interface ContinentNewsData {
   feeds: ContinentNewsFeed[]
   updated_at: string
+  source_status?: 'ok' | 'partial' | 'unavailable'
 }
 
 export async function fetchContinentNews(): Promise<ContinentNewsData> {
@@ -194,7 +201,7 @@ export async function fetchPolymarketStockEvents(
   symbol: string,
   companyName?: string,
 ): Promise<PolymarketStockEvent[]> {
-  const u = new URL(`${API_URL}/api/v1/monitor/polymarket-stock-events`)
+  const u = apiUrl(`/api/v1/monitor/polymarket-stock-events`)
   u.searchParams.set('symbol', symbol)
   if (companyName?.trim()) u.searchParams.set('company', companyName.trim())
   const res = await fetch(u.toString(), { headers: { Accept: 'application/json' } })
@@ -211,7 +218,7 @@ export interface PolymarketBrowseTile {
 }
 
 export async function fetchPolymarketBrowseTiles(limit = 24): Promise<PolymarketBrowseTile[]> {
-  const u = new URL(`${API_URL}/api/v1/monitor/polymarket-events-browse`)
+  const u = apiUrl(`/api/v1/monitor/polymarket-events-browse`)
   u.searchParams.set('limit', String(limit))
   const res = await fetch(u.toString(), { headers: { Accept: 'application/json' } })
   if (!res.ok) throw new Error('Failed to fetch Polymarket browse')
@@ -239,6 +246,7 @@ export interface ACLEDData {
   events: ACLEDEvent[]
   total: number
   updated_at: string
+  source_status?: 'ok' | 'unavailable'
 }
 
 export async function fetchACLEDConflicts(
@@ -304,7 +312,9 @@ export interface LiveVisitorsData {
 }
 
 export async function fetchLiveVisitors(): Promise<LiveVisitorsData> {
-  const res = await fetch(`${API_URL}/api/v1/monitor/live-visitors`)
+  const url = `${API_URL}/api/v1/monitor/live-visitors`
+  const res = await fetch(url)
+  throwIfRateLimited(res, url)
   if (!res.ok) return { count: null, source: 'error' }
   return res.json()
 }

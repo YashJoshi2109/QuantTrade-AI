@@ -77,7 +77,7 @@ class ErrorResponse(BaseModel):
 
 
 @router.get("/watchlist", response_model=List[WatchlistItemResponse])
-async def get_watchlist(
+def get_watchlist(
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user)
 ):
@@ -118,7 +118,7 @@ async def get_watchlist(
         400: {"model": ErrorResponse, "description": "Invalid symbol format"},
     }
 )
-async def add_to_watchlist(
+def add_to_watchlist(
     request: AddToWatchlistRequest,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth)
@@ -170,6 +170,10 @@ async def add_to_watchlist(
             detail=f"Symbol '{symbol}' is already in your watchlist"
         )
 
+    # Keep the default Marketwatch list in step (app.services.marketwatch).
+    from app.services.marketwatch import mirror_classic_add
+    mirror_classic_add(db, user.id, db_symbol.symbol)
+
     return WatchlistItemResponse(
         id=watchlist_item.id,
         symbol=db_symbol.symbol,
@@ -187,7 +191,7 @@ async def add_to_watchlist(
         404: {"model": ErrorResponse, "description": "Symbol not in watchlist"},
     }
 )
-async def remove_from_watchlist(
+def remove_from_watchlist(
     symbol: str,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth)
@@ -219,5 +223,8 @@ async def remove_from_watchlist(
 
     db.delete(item)
     db.commit()
+
+    from app.services.marketwatch import mirror_classic_remove
+    mirror_classic_remove(db, user.id, normalized_symbol)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -39,9 +39,18 @@ def _mock_get(artifacts):
     return m
 
 
-def _mock_post():
+def _mock_post(promoted=None, edge_status="ok"):
+    """Backend answer to the promote request. ``promoted=None`` = an old backend
+    that does not return a decision."""
     m = MagicMock()
     m.raise_for_status = MagicMock()
+    body = {"status": "accepted"}
+    if promoted is not None:
+        body.update({"promoted": promoted, "promotion_status": "production" if promoted else "staging",
+                     "reason": "all 11 gates pass" if promoted else "gates not passed"})
+        if promoted:
+            body["edge_sync"] = {"status": edge_status, "key": "model:lstm:production"}
+    m.json.return_value = body
     return m
 
 
@@ -51,60 +60,53 @@ def _mock_put():
     return m
 
 
-def test_promotes_to_production_when_thresholds_met():
-    with patch.object(handler.requests, "get", return_value=_mock_get(GOOD_ARTIFACTS)), \
-         patch.object(handler.requests, "post", return_value=_mock_post()), \
-         patch.object(handler.requests, "put", return_value=_mock_put()) as mock_put, \
-         patch.object(handler, "CF_KV_NAMESPACE_ID", "ns123"), \
-         patch.object(handler, "CF_API_TOKEN", "tok123"):
-
-        result = handler.handler({"run_id": "run-good"}, None)
-
-    assert result["promoted"] is True
-    assert result["staged"] is False
-    # 3 KV writes for h1, h7, h30
-    assert mock_put.call_count == 3
-    kv_urls = [c[0][0] for c in mock_put.call_args_list]
-    assert any("lstm_h1" in url for url in kv_urls)
-    assert any("lstm_h7" in url for url in kv_urls)
-    assert any("lstm_h30" in url for url in kv_urls)
+def _run(artifacts, post):
+    with patch.object(handler.requests, "get", return_value=_mock_get(artifacts)), \
+         patch.object(handler.requests, "post", return_value=post) as mock_post, \
+         patch.object(handler.requests, "put", return_value=_mock_put()) as mock_put:
+        result = handler.handler({"run_id": "run-1"}, None)
+    return result, mock_post, mock_put
 
 
-def test_registers_as_staging_when_thresholds_not_met():
-    with patch.object(handler.requests, "get", return_value=_mock_get(BAD_ARTIFACTS)), \
-         patch.object(handler.requests, "post", return_value=_mock_post()), \
-         patch.object(handler.requests, "put") as mock_put, \
-         patch.object(handler, "CF_KV_NAMESPACE_ID", "ns123"), \
-         patch.object(handler, "CF_API_TOKEN", "tok123"):
+def test_handler_has_no_thresholds_of_its_own():
+    assert not hasattr(handler, "DA_THRESHOLD") and not hasattr(handler, "IC_THRESHOLD")
 
-        result = handler.handler({"run_id": "run-bad"}, None)
 
-    assert result["promoted"] is False
-    assert result["staged"] is True
+def test_handler_never_writes_the_edge_key_itself():
+    """The backend writes the KV key with the pointer move; the Lambda only reports the outcome."""
+    result, mock_post, mock_put = _run(GOOD_ARTIFACTS, _mock_post(promoted=True))
+    assert result["promoted"] is True and result["staged"] is False
+    mock_put.assert_not_called()
+    assert not hasattr(handler, "_kv_put") and not hasattr(handler, "CF_API_TOKEN")
+    assert result["edge_sync"]["status"] == "ok"
+    # the handler forwards the metrics; it does not decide
+    assert mock_post.call_args.kwargs["json"]["avg_da"] == (0.56 + 0.55) / 2
+
+
+def test_failed_edge_write_is_reported_not_hidden(caplog):
+    result, _, mock_put = _run(GOOD_ARTIFACTS, _mock_post(promoted=True, edge_status="failed"))
+    assert result["promoted"] is True and result["edge_sync"]["status"] == "failed"
+    mock_put.assert_not_called()
+    assert any("edge key was not confirmed" in r.getMessage() for r in caplog.records)
+
+
+def test_good_metrics_do_not_promote_when_backend_refuses():
+    """Metrics above the old thresholds are not enough: the backend's 11-gate decision rules."""
+    result, _, mock_put = _run(GOOD_ARTIFACTS, _mock_post(promoted=False))
+    assert result["promoted"] is False and result["staged"] is True
     mock_put.assert_not_called()
 
 
-def test_da_threshold_boundary():
-    """DA at 0.54 AND IC at 0.06 should promote; DA at 0.539 should not."""
-    at_threshold = [{"directional_accuracy": 0.54, "information_coefficient": 0.06}]
-    below_da = [{"directional_accuracy": 0.539, "information_coefficient": 0.06}]
-
-    with patch.object(handler.requests, "get", return_value=_mock_get(at_threshold)), \
-         patch.object(handler.requests, "post", return_value=_mock_post()), \
-         patch.object(handler.requests, "put", return_value=_mock_put()) as mock_put, \
-         patch.object(handler, "CF_KV_NAMESPACE_ID", "ns"), \
-         patch.object(handler, "CF_API_TOKEN", "tok"):
-        result = handler.handler({"run_id": "r1"}, None)
-    assert result["promoted"] is True
-
-    with patch.object(handler.requests, "get", return_value=_mock_get(below_da)), \
-         patch.object(handler.requests, "post", return_value=_mock_post()), \
-         patch.object(handler.requests, "put") as mock_put2, \
-         patch.object(handler, "CF_KV_NAMESPACE_ID", "ns"), \
-         patch.object(handler, "CF_API_TOKEN", "tok"):
-        result = handler.handler({"run_id": "r2"}, None)
+def test_no_decision_in_response_means_not_promoted():
+    result, _, mock_put = _run(GOOD_ARTIFACTS, _mock_post(promoted=None))
     assert result["promoted"] is False
-    mock_put2.assert_not_called()
+    mock_put.assert_not_called()
+
+
+def test_bad_metrics_follow_backend_decision_too():
+    result, _, mock_put = _run(BAD_ARTIFACTS, _mock_post(promoted=False))
+    assert result["promoted"] is False and result["staged"] is True
+    mock_put.assert_not_called()
 
 
 def test_no_run_id_returns_not_promoted():

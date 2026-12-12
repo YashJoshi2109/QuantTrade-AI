@@ -67,54 +67,125 @@ describe("GET /predict — validation", () => {
   });
 });
 
+const POINTER_V2 = { version: "v2", status: "governed", avg_da: 0.56, avg_ic: 0.06 };
+const pointerKey = (h: number) => `model:lstm_h${h}:production`;
+const cacheKeyFor = (sym: string, h: number, version: string) =>
+  `prediction:${sym}:${h}:${new Date().toISOString().slice(0, 10)}:${version}`;
+
+function stubOrigin(body: unknown, status = 200) {
+  const f = vi.fn().mockResolvedValue(
+    new Response(typeof body === "string" ? body : JSON.stringify(body), {
+      status, headers: { "Content-Type": "application/json" },
+    })
+  );
+  vi.stubGlobal("fetch", f);
+  return f;
+}
+
 describe("GET /predict — cache hit", () => {
-  it("returns cached:true with cached data when KV hit", async () => {
-    const today = new Date().toISOString().slice(0, 10);
-    const kv = makeKv({ [`prediction:AAPL:1:${today}`]: JSON.stringify(AAPL_PREDICTION) });
+  beforeEach(() => { vi.unstubAllGlobals(); });
+
+  it("returns cached:true when the cache entry is for the live version", async () => {
+    const kv = makeKv({
+      [pointerKey(1)]: JSON.stringify(POINTER_V2),
+      [cacheKeyFor("AAPL", 1, "v2")]: JSON.stringify({ ...AAPL_PREDICTION, served_version_id: "v2" }),
+    });
+    const f = stubOrigin({});
     const env = { ML_META: kv, ORIGIN_URL: ORIGIN };
-    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), env as any, makeCtx() as any);
-    expect(resp.status).toBe(200);
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=aapl&horizon=1"), env as any, makeCtx() as any);
     const body = await resp.json() as any;
     expect(body.cached).toBe(true);
     expect(body.symbol).toBe("AAPL");
+    expect(f).not.toHaveBeenCalled();
   });
 
-  it("symbol is uppercased before cache lookup", async () => {
-    const today = new Date().toISOString().slice(0, 10);
-    // Key uses uppercase AAPL — query uses lowercase aapl
-    const kv = makeKv({ [`prediction:AAPL:1:${today}`]: JSON.stringify(AAPL_PREDICTION) });
+  it("a rollback (pointer key rewritten) stops the old version's cached answers", async () => {
+    const kv = makeKv({
+      [pointerKey(1)]: JSON.stringify({ ...POINTER_V2, version: "v1" }),                 // rolled back to v1
+      [cacheKeyFor("AAPL", 1, "v2")]: JSON.stringify({ ...AAPL_PREDICTION, served_version_id: "v2" }),
+    });
+    stubOrigin({ ...AAPL_PREDICTION, served_version_id: "v1" });
     const env = { ML_META: kv, ORIGIN_URL: ORIGIN };
-    const resp = await workerExport.fetch(makeReq("/predict?symbol=aapl&horizon=1"), env as any, makeCtx() as any);
-    expect(resp.status).toBe(200);
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), env as any, makeCtx() as any);
     const body = await resp.json() as any;
-    expect(body.cached).toBe(true);
+    expect(body.cached).toBe(false);
+    expect(body.model_version).toBe("v1");
+    expect(body.edge).toEqual({ kv_version: "v1", served_version: "v1", consistent: true });
   });
 });
 
 describe("GET /predict — cache miss (origin fetch)", () => {
   beforeEach(() => { vi.unstubAllGlobals(); });
 
-  it("fetches origin on cache miss, returns cached:false", async () => {
-    const env = { ML_META: makeKv(), ORIGIN_URL: ORIGIN };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
-      new Response(JSON.stringify(AAPL_PREDICTION), { status: 200, headers: { "Content-Type": "application/json" } })
-    ));
-    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), env as any, makeCtx() as any);
-    expect(resp.status).toBe(200);
+  it("serves the origin's governed version and caches it when KV agrees", async () => {
+    const store: Record<string, string> = { [pointerKey(1)]: JSON.stringify(POINTER_V2) };
+    const kv = makeKv(store);
+    const ctx = makeCtx();
+    ctx.waitUntil.mockImplementation((p: Promise<unknown>) => p);
+    stubOrigin({ ...AAPL_PREDICTION, served_version_id: "v2", model_version: "v2" });
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), { ML_META: kv, ORIGIN_URL: ORIGIN } as any, ctx as any);
     const body = await resp.json() as any;
     expect(body.cached).toBe(false);
+    expect(body.model_version).toBe("v2");
+    expect(body.avg_da).toBe(0.56);
+    expect(body.edge.consistent).toBe(true);
+    await Promise.all(ctx.waitUntil.mock.calls.map((c: unknown[]) => c[0]));
+    expect(store[cacheKeyFor("AAPL", 1, "v2")]).toBeDefined();
+  });
+
+  it("KV pointer stale after a failed edge write: the origin's version wins, is flagged, and is not cached", async () => {
+    const store: Record<string, string> = { [pointerKey(1)]: JSON.stringify(POINTER_V2) };
+    const ctx = makeCtx();
+    stubOrigin({ ...AAPL_PREDICTION, served_version_id: "v3" });
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), { ML_META: makeKv(store), ORIGIN_URL: ORIGIN } as any, ctx as any);
+    const body = await resp.json() as any;
+    expect(body.model_version).toBe("v3");                    // never the KV value, never "unknown"
+    expect(body.edge).toEqual({ kv_version: "v2", served_version: "v3", consistent: false });
+    expect(body.avg_da).toBeUndefined();                      // v2's metrics are not shown for v3
+    expect(ctx.waitUntil).not.toHaveBeenCalled();
+    expect(Object.keys(store)).toEqual([pointerKey(1)]);
+  });
+
+  it("not_ready from the origin is passed through and never cached, even with a KV pointer", async () => {
+    const store: Record<string, string> = { [pointerKey(7)]: JSON.stringify(POINTER_V2) };
+    const ctx = makeCtx();
+    stubOrigin({ symbol: "AAPL", horizon: 7, status: "not_ready", served_version_id: null,
+                 governance: { status: "artifact_hash_mismatch", governed: false } });
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=7"), { ML_META: makeKv(store), ORIGIN_URL: ORIGIN } as any, ctx as any);
+    const body = await resp.json() as any;
+    expect(body.status).toBe("not_ready");
+    expect(body.model_version).toBeUndefined();
+    expect(body.edge).toEqual({ kv_version: "v2", served_version: null, consistent: false });
+    expect(ctx.waitUntil).not.toHaveBeenCalled();
+  });
+
+  it("no pointer and no governed model: consistent, not cached", async () => {
+    const ctx = makeCtx();
+    stubOrigin({ symbol: "AAPL", horizon: 1, status: "not_ready", served_version_id: null });
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), { ML_META: makeKv(), ORIGIN_URL: ORIGIN } as any, ctx as any);
+    const body = await resp.json() as any;
+    expect(body.cached).toBe(false);
+    expect(body.edge).toEqual({ kv_version: null, served_version: null, consistent: true });
+    expect(ctx.waitUntil).not.toHaveBeenCalled();
+  });
+
+  it("a tombstone pointer (version null) is treated as no governed model", async () => {
+    const kv = makeKv({ [pointerKey(1)]: JSON.stringify({ version: null, status: "no_governed_model" }) });
+    stubOrigin({ symbol: "AAPL", horizon: 1, status: "not_ready", served_version_id: null });
+    const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=1"), { ML_META: kv, ORIGIN_URL: ORIGIN } as any, makeCtx() as any);
+    expect(((await resp.json()) as any).edge.consistent).toBe(true);
   });
 
   it("returns 502 when origin returns non-2xx (not 404)", async () => {
     const env = { ML_META: makeKv(), ORIGIN_URL: ORIGIN };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("error", { status: 503 })));
+    stubOrigin("error", 503);
     const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=7"), env as any, makeCtx() as any);
     expect(resp.status).toBe(502);
   });
 
   it("returns 404 when origin returns 404", async () => {
     const env = { ML_META: makeKv(), ORIGIN_URL: ORIGIN };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not found", { status: 404 })));
+    stubOrigin("not found", 404);
     const resp = await workerExport.fetch(makeReq("/predict?symbol=AAPL&horizon=30"), env as any, makeCtx() as any);
     expect(resp.status).toBe(404);
   });

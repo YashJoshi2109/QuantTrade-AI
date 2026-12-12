@@ -1,4 +1,4 @@
-"""ML Training metadata CRUD for Neon PostgreSQL.
+"""ML Training metadata CRUD for PostgreSQL.
 
 Provides read/write operations for training_runs, training_shards,
 training_artifacts, and model_versions tables.
@@ -253,32 +253,6 @@ def create_model_version(
         promotion_status="staging",
     )
     db.add(mv)
-    db.commit()
-    db.refresh(mv)
-    return mv
-
-
-def promote_model_version(
-    db: Session,
-    model_version: str,
-    promoted_by: str = "system",
-) -> ModelVersion | None:
-    # Archive current production
-    current_prod = (
-        db.query(ModelVersion)
-        .filter(ModelVersion.promotion_status == "production")
-        .all()
-    )
-    for mv in current_prod:
-        mv.promotion_status = "archived"
-
-    # Promote new version
-    mv = db.query(ModelVersion).filter(ModelVersion.model_version == model_version).first()
-    if not mv:
-        return None
-    mv.promotion_status = "production"
-    mv.promoted_at = datetime.now(timezone.utc)
-    mv.promoted_by = promoted_by
     db.commit()
     db.refresh(mv)
     return mv

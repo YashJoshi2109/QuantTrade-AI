@@ -15,21 +15,7 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-# We need a shared event loop for async jobs in sync scheduler
-_loop = None
-
-
-def _get_loop():
-    global _loop
-    if _loop is None or _loop.is_closed():
-        _loop = asyncio.new_event_loop()
-    return _loop
-
-
-def _run_async(coro):
-    """Run async coroutine from sync scheduler context."""
-    loop = _get_loop()
-    return loop.run_until_complete(coro)
+from app.services.async_bridge import run_async as _run_async  # one shared loop-safe helper
 
 
 async def _rescore_ideas_async():
@@ -181,7 +167,8 @@ async def _news_sentiment_check_async():
     try:
         # Use Finnhub for market news
         from app.services.finnhub_fetcher import FinnhubFetcher
-        news = FinnhubFetcher.get_market_news(category="general", limit=10, priority="normal")
+        # blocking requests call: a worker thread, not the shared background loop
+        news = await asyncio.to_thread(FinnhubFetcher.get_market_news, category="general", limit=10, priority="normal")
 
         if news:
             # Extract mentioned symbols
@@ -242,23 +229,3 @@ def market_open_scan():
     _run_async(_market_open_scan_async())
 
 
-# ── RAG Data Ingestion ─────────────────────────────────────────────────────
-
-async def _ingest_rag_data_async():
-    """Ingest fundamentals, news, and technical data for top symbols into vector store."""
-    logger.info("📥 Scheduler: running RAG data ingestion...")
-    try:
-        from app.services.data_ingestion_service import ingest_batch
-        results = await ingest_batch()
-        total = sum(r.get("ingested", 0) for r in results)
-        errors = [r for r in results if r.get("error")]
-        logger.info(
-            "✅ Scheduler: RAG ingestion complete — %d docs ingested, %d errors",
-            total, len(errors),
-        )
-    except Exception as e:
-        logger.error("❌ Scheduler RAG ingestion error: %s", e)
-
-
-def ingest_rag_data():
-    _run_async(_ingest_rag_data_async())

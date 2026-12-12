@@ -155,6 +155,10 @@ def _calculate_bollinger(prices: pd.Series, period: int = 20) -> tuple[pd.Series
 # ---------------------------------------------------------------------------
 
 
+class NoTrainedModelError(ModelNotReadyError):
+    """No governed, trained checkpoint is loaded for the requested horizon."""
+
+
 class StockPredictor:
     """Ensemble prediction engine.
 
@@ -180,6 +184,7 @@ class StockPredictor:
         self._trained_scalers: Dict[int, Any] = {}
         self._trained_calibrations: Dict[int, Any] = {}
         self._trained_feature_columns: Dict[int, List[str]] = {}
+        self._governance: Dict[int, Any] = {}   # horizon -> serving decision
         self._trained = False
 
         if _ML_AVAILABLE:
@@ -194,23 +199,27 @@ class StockPredictor:
         self.scaler = MinMaxScaler()
 
     def _get_checkpoint_path(self, horizon: int) -> Optional[str]:
-        """Get best checkpoint: registry production model > latest checkpoint."""
-        # Try model registry first
-        try:
-            from ml.model_registry import model_registry
-            prod_model = model_registry.get_production_model(f"lstm_h{horizon}")
-            if prod_model and prod_model.checkpoint_path:
-                if os.path.exists(prod_model.checkpoint_path):
-                    return prod_model.checkpoint_path
-        except Exception:
-            pass
+        """The governed checkpoint for the horizon, or None.
 
-        # Fall back to latest checkpoint
+        Only the version the governance registry's production pointer names
+        is used, and only after its sha256 matched the version record
+        (ml.governance.serving). There is no fallback to the newest file on
+        disk: without a governed model this returns None, the horizon is not
+        loaded, and predict() raises NoTrainedModelError (not_ready)."""
         try:
-            ckpt = find_latest_checkpoint(DEFAULT_CHECKPOINT_DIR, horizon=horizon)
-            return str(ckpt) if ckpt else None
-        except Exception:
+            from ml.governance import serving
+            decision = serving.resolve_with_own_session(
+                serving.prediction_model_name(horizon), artifact_dir=DEFAULT_CHECKPOINT_DIR)
+        except Exception as exc:  # noqa: BLE001  (fail closed)
+            logger.error("governed checkpoint lookup failed for h=%d: %s", horizon, type(exc).__name__)
             return None
+        self._governance[horizon] = decision.public()
+        if not decision.servable:
+            if decision.status != serving.NO_POINTER:
+                logger.error("no governed model for h=%d: %s (%s)", horizon, decision.status, decision.reason)
+            return None
+        logger.info("governed checkpoint for h=%d: version %s", horizon, decision.version_id)
+        return decision.artifact_path
 
     def _load_all_checkpoints(self) -> None:
         """Attempt to load trained models for each horizon."""
@@ -290,23 +299,21 @@ class StockPredictor:
 
     # ── Prediction ─────────────────────────────────────────────────────
     def predict(self, symbol: str, timeframe_days: int = 1) -> PricePrediction:
-        """Generate a single-horizon price prediction.
+        """Single-horizon prediction from a *trained* checkpoint for exactly that horizon.
 
-        Raises ModelNotReadyError when no trained checkpoint is loaded.
+        Raises NoTrainedModelError (a ModelNotReadyError) otherwise: when no
+        governed, schema-valid checkpoint is loaded at all, or none is loaded
+        for this exact horizon. Previously this (a) served the closest trained
+        horizon relabelled as the requested one (h=1 output shown as
+        "7_day"/"30_day"), and (b) with no checkpoint at all, fell back to a
+        randomly initialised LSTM whose noise reached users as high-confidence
+        alerts. Neither is acceptable to show.
         """
-        # Pick the closest available trained horizon
-        horizon_key = self._closest_horizon(timeframe_days) if self._trained else None
-
-        if horizon_key is None:
-            raise ModelNotReadyError(
-                f"No trained checkpoint loaded; prediction for {symbol} is not_ready"
+        if not self._trained or timeframe_days not in self._trained_models:
+            raise NoTrainedModelError(
+                f"no trained model for horizon={timeframe_days}; prediction for {symbol} is not_ready"
             )
-        return self._predict_trained(symbol, timeframe_days, horizon_key)
-
-    def _closest_horizon(self, horizon: int) -> Optional[int]:
-        if not self._trained_models:
-            return None
-        return min(self._trained_models.keys(), key=lambda h: abs(h - horizon))
+        return self._predict_trained(symbol, timeframe_days, timeframe_days)
 
     def _predict_trained(self, symbol: str, timeframe_days: int, horizon_key: int) -> PricePrediction:
         t0 = time.time()
@@ -421,13 +428,14 @@ async def predict(symbol: str, horizons: Optional[List[int]] = None) -> Dict[str
     predictor = _get_predictor()
     predictions = []
 
-    if predictor.is_trained:
-        for h in horizons:
-            try:
-                pred = predictor.predict(symbol, timeframe_days=h)
-                predictions.append(asdict(pred))
-            except Exception as exc:
-                logger.warning("LSTM prediction failed for %s/%dd: %s", symbol, h, exc)
+    for h in horizons:
+        try:
+            pred = predictor.predict(symbol, timeframe_days=h)
+            predictions.append(asdict(pred))
+        except ModelNotReadyError:
+            continue  # only governed, trained horizons are served
+        except Exception as exc:
+            logger.warning("LSTM prediction failed for %s/%dd: %s", symbol, h, exc)
 
     result = {
         "symbol": symbol,

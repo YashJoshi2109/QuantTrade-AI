@@ -1,5 +1,6 @@
 'use client'
 
+import { exchangeLabel } from '@/lib/researchTechnicals'
 import { motion } from 'framer-motion'
 import {
   BarChart3,
@@ -12,11 +13,18 @@ import {
   Phone,
   Target,
   Users,
+  Scale,
+  TrendingUp,
+  Wallet,
 } from 'lucide-react'
+import { MetricGroupCard, type MetricRow } from './MetricGroupCard'
 import { useId, useState } from 'react'
 import type { CompanyOfficer, TickerInfo } from '@/app/api/quotes/ticker/route'
+import { sanitizeTickerInfo } from '@/lib/fundamentalSanity'
+import { PriceContextCards } from './PriceContextCards'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { TONE_TEXT, type Tone } from '@/lib/toneClasses'
 import TickerLogo from '@/components/TickerLogo'
 
 /** Display string is treated as “no data” (hide row/cell). */
@@ -55,6 +63,7 @@ interface ReturnMetric {
   thresholds: Readonly<{ good: number; great: number }>
   suffix: string
   invertThreshold?: boolean
+  tone: Tone
 }
 
 function qualityTag(
@@ -65,13 +74,13 @@ function qualityTag(
   if (!value || !isFinite(value)) return { text: '—', bg: 'bg-surface-raised', fg: 'text-fg-muted' }
   const v = Math.abs(value)
   if (invert) {
-    if (v <= thresholds.great) return { text: 'Excellent', bg: 'bg-emerald-500/15', fg: 'text-emerald-400' }
-    if (v <= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: 'text-cyan-400' }
-    return { text: 'High', bg: 'bg-amber-500/15', fg: 'text-amber-400' }
+    if (v <= thresholds.great) return { text: 'Excellent', bg: 'bg-emerald-500/15', fg: TONE_TEXT.positive }
+    if (v <= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: TONE_TEXT.info }
+    return { text: 'High', bg: 'bg-amber-500/15', fg: TONE_TEXT.caution }
   }
-  if (v >= thresholds.great) return { text: 'Strong', bg: 'bg-emerald-500/15', fg: 'text-emerald-400' }
-  if (v >= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: 'text-cyan-400' }
-  return { text: 'Low', bg: 'bg-amber-500/15', fg: 'text-amber-400' }
+  if (v >= thresholds.great) return { text: 'Strong', bg: 'bg-emerald-500/15', fg: TONE_TEXT.positive }
+  if (v >= thresholds.good) return { text: 'Good', bg: 'bg-cyan-500/15', fg: TONE_TEXT.info }
+  return { text: 'Low', bg: 'bg-amber-500/15', fg: TONE_TEXT.caution }
 }
 
 function ReturnsCard({ metrics }: { metrics: ReturnMetric[] }) {
@@ -80,7 +89,7 @@ function ReturnsCard({ metrics }: { metrics: ReturnMetric[] }) {
   return (
     <div className="rounded-lg border border-line-subtle bg-surface-raised p-4 overflow-hidden">
       <h5 className="mb-4 flex items-center gap-2 text-xs font-bold text-fg-primary">
-        <Target className="h-3.5 w-3.5 text-emerald-400" /> Returns &amp; efficiency
+        <Target className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" /> Returns &amp; efficiency
       </h5>
       <div className="space-y-3.5">
         {metrics.map((m, i) => {
@@ -97,10 +106,9 @@ function ReturnsCard({ metrics }: { metrics: ReturnMetric[] }) {
                   <span className={cn('rounded-full px-2 py-0.5 text-[9px] font-bold', tag.bg, tag.fg)}>
                     {tag.text}
                   </span>
-                  <span
-                    className="font-mono text-xs font-extrabold tabular-nums"
-                    style={{ color: m.colors[1] }}
-                  >
+                  {/* Theme-safe tone (the bar keeps the bright gradient; the 400-shade
+                      text was 1.7-2.7:1 on white). */}
+                  <span className={cn('font-mono text-xs font-extrabold tabular-nums', TONE_TEXT[m.tone])}>
                     {m.displayValue}
                   </span>
                 </div>
@@ -145,16 +153,24 @@ export interface CompanyFolioPanelProps {
   symbol: string
   info: TickerInfo | undefined
   isLoading: boolean
+  /** Narrow column (Research right rail): one/two-column layouts regardless
+   *  of viewport width, since the lg:/sm: breakpoints track the window. */
+  compact?: boolean
 }
 
-export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanelProps) {
+export function CompanyFolioPanel({ symbol, info: rawInfo, isLoading, compact = false }: CompanyFolioPanelProps) {
+  // Implausible values (unadjusted splits: PARA's $39,200 52W high, $25,891
+  // EPS) are hidden and explained in a note instead of shown as facts.
+  const sane = rawInfo ? sanitizeTickerInfo(rawInfo) : null
+  const info = sane ? sane.info : rawInfo
+  const hiddenFields = sane?.hidden ?? []
   const [bioExpanded, setBioExpanded] = useState(false)
 
   if (isLoading && !info) {
     return (
       <div className="col-span-12">
         <div className="relative overflow-hidden rounded-xl border border-blue-500/15 bg-surface-raised">
-          <div className="absolute inset-0 animate-research-flow bg-[length:400%_400%] bg-gradient-to-r from-blue-600/10 via-indigo-500/5 to-cyan-600/10 opacity-50" />
+          <div className="absolute -inset-[30%] animate-research-flow will-change-transform bg-gradient-to-r from-blue-600/10 via-indigo-500/5 to-cyan-600/10 opacity-50" />
           <div className="relative space-y-4 p-5">
             <div className="flex gap-3">
               <div className="h-10 w-10 animate-pulse rounded-lg bg-surface-active" />
@@ -163,7 +179,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
                 <div className="h-3 w-full max-w-md animate-pulse rounded bg-surface-hover" />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className={compact ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-2 gap-2 sm:grid-cols-4'}>
               {Array.from({ length: 8 }).map((_, i) => (
                 <div key={i} className="h-14 animate-pulse rounded-lg bg-surface-hover" />
               ))}
@@ -203,10 +219,10 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
 
   const recColor = (r: string) =>
     r === 'buy' || r === 'strongBuy'
-      ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-400'
+      ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
       : r === 'sell' || r === 'strongSell'
-        ? 'border-red-500/20 bg-red-500/10 text-red-400'
-        : 'border-amber-500/20 bg-amber-500/10 text-amber-400'
+        ? 'border-red-500/20 bg-red-500/10 text-red-600 dark:text-red-400'
+        : 'border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-400'
 
   const marginBar = (label: string, value: number) => {
     const color =
@@ -218,7 +234,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
           <span
             className={cn(
               'font-mono text-[10px] font-bold',
-              value > 0 ? 'text-emerald-400' : value < 0 ? 'text-red-400' : 'text-fg-muted',
+              value > 0 ? 'text-emerald-700 dark:text-emerald-400' : value < 0 ? 'text-red-600 dark:text-red-400' : 'text-fg-muted',
             )}
           >
             {value.toFixed(1)}%
@@ -238,36 +254,54 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
   const addressLine = [info.address, info.city, info.state, info.zip].filter(Boolean).join(', ')
 
   const balanceSheetRows = [
-    { label: 'Total Cash', value: fmtBig(info.total_cash) },
-    { label: 'Total Debt', value: fmtBig(info.total_debt) },
+    { label: 'Total Cash', value: fmtBig(info.total_cash), hint: 'Cash and short-term investments the company holds.' },
+    { label: 'Total Debt', value: fmtBig(info.total_debt), hint: 'Everything the company has borrowed and must repay.' },
     {
       label: 'Shares Out',
       value: info.shares_outstanding ? `${(info.shares_outstanding / 1e9).toFixed(2)}B` : '—',
+      hint: 'Number of shares that exist. Fewer shares (buybacks) means each owns more of the company.',
     },
-    { label: 'Insider %', value: fmtPct(info.held_percent_insiders) },
-    { label: 'Institutional %', value: fmtPct(info.held_percent_institutions) },
-    { label: 'Short % Float', value: fmtPct(info.short_percent_of_float) },
-  ].filter((m) => !isMissingStatDisplay(m.value))
+    { label: 'Insider %', value: fmtPct(info.held_percent_insiders), hint: 'Share of the company owned by executives and directors.' },
+    { label: 'Institutional %', value: fmtPct(info.held_percent_institutions), hint: 'Share owned by funds, pensions and other large investors.' },
+    { label: 'Short % Float', value: fmtPct(info.short_percent_of_float), hint: 'Share of tradable stock sold short, i.e. bets the price will fall.' },
+  ].filter((m) => !isMissingStatDisplay(m.value)) as MetricRow[]
   const showBalanceSheetCard = balanceSheetRows.length > 0
 
-  const financialStripMetrics = [
-    { label: 'Market Cap', value: fmtBig(info.market_cap) },
-    { label: 'Enterprise Val', value: fmtBig(info.enterprise_value) },
-    { label: 'Revenue', value: fmtBig(info.revenue) },
-    { label: 'Rev Growth', value: fmtPct(info.revenue_growth), highlight: info.revenue_growth > 0 },
-    { label: 'Net Income', value: fmtBig(info.net_income) },
-    { label: 'EBITDA', value: fmtBig(info.ebitda) },
-    { label: 'Free Cash Flow', value: fmtBig(info.free_cash_flow) },
-    { label: 'Op. Cash Flow', value: fmtBig(info.operating_cashflow) },
-    { label: 'P/E Ratio', value: fmtNum(info.pe_ratio) },
-    { label: 'Fwd P/E', value: fmtNum(info.forward_pe) },
-    { label: 'PEG Ratio', value: fmtNum(info.peg_ratio) },
-    { label: 'EPS', value: info.eps ? `$${fmtNum(info.eps)}` : '—' },
-    { label: 'P/B', value: fmtNum(info.price_to_book) },
-    { label: 'EV/EBITDA', value: fmtNum(info.enterprise_to_ebitda) },
-    { label: 'EV/Revenue', value: fmtNum(info.enterprise_to_revenue) },
-    { label: 'D/E Ratio', value: fmtNum(info.debt_to_equity) },
-  ].filter((m) => !isMissingStatDisplay(m.value))
+  const keep = (rows: MetricRow[]) => rows.filter((m) => !isMissingStatDisplay(m.value))
+  const growthTone = (v: number | null | undefined) => (typeof v === 'number' && isFinite(v) && v !== 0 ? (v > 0 ? 'up' : 'down') : null)
+  const metricGroups = [
+    {
+      key: 'size', title: 'Size & growth', icon: <TrendingUp className="h-3.5 w-3.5" aria-hidden />,
+      rows: keep([
+        { label: 'Market Cap', value: fmtBig(info.market_cap), hint: 'What the whole company is worth on the stock market: share price × shares.' },
+        { label: 'Enterprise Value', value: fmtBig(info.enterprise_value), hint: 'Market cap plus debt minus cash: roughly the price to buy the whole business.' },
+        { label: 'Revenue', value: fmtBig(info.revenue), hint: 'Total sales over the last 12 months.' },
+        { label: 'Revenue Growth', value: fmtPct(info.revenue_growth), tone: growthTone(info.revenue_growth), hint: 'How much sales grew versus a year earlier.' },
+      ]),
+    },
+    {
+      key: 'earnings', title: 'Earnings & cash flow', icon: <Wallet className="h-3.5 w-3.5" aria-hidden />,
+      rows: keep([
+        { label: 'Net Income', value: fmtBig(info.net_income), tone: growthTone(info.net_income) === 'down' ? 'down' : null, hint: 'Profit left after every cost, interest and tax (last 12 months).' },
+        { label: 'EBITDA', value: fmtBig(info.ebitda), hint: 'Profit before interest, taxes and accounting charges for wear on assets. A rough view of operating earnings.' },
+        { label: 'Free Cash Flow', value: fmtBig(info.free_cash_flow), tone: growthTone(info.free_cash_flow) === 'down' ? 'down' : null, hint: 'Cash left after running and investing in the business. It pays dividends, buybacks and debt.' },
+        { label: 'Operating Cash Flow', value: fmtBig(info.operating_cashflow), hint: 'Cash the day-to-day business brought in.' },
+      ]),
+    },
+    {
+      key: 'valuation', title: 'Valuation & leverage', icon: <Scale className="h-3.5 w-3.5" aria-hidden />,
+      rows: keep([
+        { label: 'P/E Ratio', value: fmtNum(info.pe_ratio), hint: 'Price ÷ last year\'s earnings per share. Dollars paid for $1 of profit.' },
+        { label: 'Forward P/E', value: fmtNum(info.forward_pe), hint: 'Price ÷ expected earnings for next year.' },
+        { label: 'PEG Ratio', value: fmtNum(info.peg_ratio), hint: 'P/E divided by expected growth. Around 1 is often seen as fair for the growth.' },
+        { label: 'EPS', value: info.eps ? `$${fmtNum(info.eps)}` : '—', hint: 'Profit per share over the last 12 months.' },
+        { label: 'P/B', value: fmtNum(info.price_to_book), hint: 'Price ÷ book value (assets minus debts) per share.' },
+        { label: 'EV/EBITDA', value: fmtNum(info.enterprise_to_ebitda), hint: 'Enterprise value ÷ EBITDA. Compares value across companies with different debt.' },
+        { label: 'EV/Revenue', value: fmtNum(info.enterprise_to_revenue), hint: 'Enterprise value ÷ yearly sales.' },
+        { label: 'Debt/Equity', value: fmtNum(info.debt_to_equity), hint: 'Debt compared with shareholders\' equity. Higher means more borrowed money.' },
+      ]),
+    },
+  ].filter((g) => g.rows.length > 0)
 
   const marginEntries = (
     [
@@ -285,6 +319,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
       displayValue: fmtPct(info.return_on_equity),
       maxScale: 60,
       colors: ['#F59E0B', '#FBBF24'] as const,
+      tone: 'caution' as const,
       thresholds: { good: 15, great: 25 } as const,
       suffix: '%',
     },
@@ -294,6 +329,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
       displayValue: fmtPct(info.return_on_assets),
       maxScale: 30,
       colors: ['#10B981', '#34D399'] as const,
+      tone: 'positive' as const,
       thresholds: { good: 5, great: 10 } as const,
       suffix: '%',
     },
@@ -303,6 +339,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
       displayValue: fmtPct(info.revenue_growth),
       maxScale: 50,
       colors: ['#06B6D4', '#22D3EE'] as const,
+      tone: 'info' as const,
       thresholds: { good: 10, great: 20 } as const,
       suffix: '%',
     },
@@ -312,6 +349,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
       displayValue: fmtNum(info.beta),
       maxScale: 3,
       colors: ['#8B5CF6', '#A78BFA'] as const,
+      tone: 'accent' as const,
       thresholds: { good: 1.2, great: 0.8 } as const,
       suffix: '',
       invertThreshold: true,
@@ -328,23 +366,15 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
     !!(info.target_low && isFinite(info.target_low)) ||
     !!(info.target_price && isFinite(info.target_price))
 
-  const priceTargetStrip = [
-    { label: '52W High', value: info.week_52_high ? `$${fmtNum(info.week_52_high)}` : '—' },
-    { label: '52W Low', value: info.week_52_low ? `$${fmtNum(info.week_52_low)}` : '—' },
-    { label: 'Avg Volume', value: info.avg_volume ? `${(info.avg_volume / 1e6).toFixed(1)}M` : '—' },
-    { label: 'Div Yield', value: fmtPct(info.dividend_yield) },
-    { label: 'Div Rate', value: info.dividend_rate ? `$${fmtNum(info.dividend_rate)}` : '—' },
-    ...(hasAnalystPriceTargets
-      ? [
-          { label: 'Target High', value: info.target_high ? `$${fmtNum(info.target_high)}` : '—' },
-          { label: 'Target Low', value: info.target_low ? `$${fmtNum(info.target_low)}` : '—' },
-          {
-            label: 'Target Avg',
-            value: info.target_price ? `$${fmtNum(info.target_price)}` : '—',
-            highlight: true as const,
-          },
-        ]
-      : []),
+  // Price context (52W range, analyst targets) is drawn by PriceContextCards;
+  // these are the remaining plain values, shown as tiles when present.
+  const contextTiles = [
+    { label: 'Avg volume', value: info.avg_volume ? `${(info.avg_volume / 1e6).toFixed(1)}M` : '—',
+      hint: 'Shares traded on an average day. Higher means easier to buy or sell without moving the price.' },
+    { label: 'Dividend yield', value: fmtPct(info.dividend_yield),
+      hint: 'Yearly dividends as a % of the share price.' },
+    { label: 'Dividend rate', value: info.dividend_rate ? `$${fmtNum(info.dividend_rate)}` : '—',
+      hint: 'Dividends paid per share over a year.' },
   ].filter((m) => !isMissingStatDisplay(m.value))
 
   const bottomCardsCount =
@@ -361,7 +391,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
         <div className="pointer-events-none absolute inset-0 opacity-[0.45]" aria-hidden>
           <div
             className={cn(
-              'absolute -inset-[30%] animate-research-flow bg-[length:400%_400%]',
+              'absolute -inset-[30%] animate-research-flow will-change-transform',
               'bg-gradient-to-br from-blue-600/15 via-violet-600/10 to-cyan-600/12',
             )}
           />
@@ -396,7 +426,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
           >
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+            <div className={compact ? 'flex flex-col gap-4' : 'flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between'}>
               <div className="min-w-0 flex-1">
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <Building2 className="h-5 w-5 shrink-0 text-[#007AFF]" />
@@ -416,7 +446,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
 
                 <div className="mb-3 flex flex-wrap gap-2">
                   {info.sector && (
-                    <span className="rounded-md border border-violet-500/25 bg-violet-500/10 px-2 py-0.5 text-[10px] font-bold text-violet-300">
+                    <span className="rounded-md border border-violet-500/25 bg-violet-500/10 px-2 py-0.5 text-[10px] font-bold text-violet-700 dark:text-violet-300">
                       {info.sector}
                     </span>
                   )}
@@ -442,7 +472,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
                   )}
                   {info.exchange_display && (
                     <span className="rounded-md bg-surface-raised px-2 py-0.5 font-mono text-[10px] text-fg-muted">
-                      {info.exchange_display} · {info.currency}
+                      {exchangeLabel(info.exchange_display)} · {info.currency}
                     </span>
                   )}
                 </div>
@@ -526,7 +556,7 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
               <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-fg-muted">
                 Executive team
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className={compact ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2 sm:grid-cols-4'}>
                 {info.officers.slice(0, 4).map((o, i) => (
                   <div
                     key={`${o.name}-${i}`}
@@ -545,21 +575,11 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
             </div>
           )}
 
-          {/* Financials strip — only cells with real values */}
-          {financialStripMetrics.length > 0 && (
-            <div className="grid grid-cols-2 divide-x divide-y divide-line-subtle sm:grid-cols-3 lg:grid-cols-[repeat(auto-fill,minmax(7.5rem,1fr))]">
-              {financialStripMetrics.map((m) => (
-                <div key={m.label} className="flex flex-col gap-0.5 p-3">
-                  <span className="text-[9px] uppercase tracking-wider text-fg-muted">{m.label}</span>
-                  <span
-                    className={cn(
-                      'font-mono text-xs font-bold',
-                      (m as { highlight?: boolean }).highlight ? 'text-emerald-400' : 'text-fg-primary',
-                    )}
-                  >
-                    {m.value}
-                  </span>
-                </div>
+          {/* Key figures, grouped (glass cards) */}
+          {metricGroups.length > 0 && (
+            <div className={cn('grid gap-3 border-t border-line-subtle p-3', !compact && 'lg:grid-cols-3 lg:p-4')} data-testid="folio-metric-groups">
+              {metricGroups.map((grp) => (
+                <MetricGroupCard key={grp.key} icon={grp.icon} title={grp.title} rows={grp.rows} testId={`folio-${grp.key}`} />
               ))}
             </div>
           )}
@@ -567,16 +587,16 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
           {bottomCardsCount > 0 && (
             <div
               className={cn(
-                'grid grid-cols-1 gap-4 p-4 lg:p-5',
-                bottomCardsCount === 1 && 'lg:grid-cols-1',
-                bottomCardsCount === 2 && 'lg:grid-cols-2',
-                bottomCardsCount >= 3 && 'lg:grid-cols-3',
+                compact ? 'grid grid-cols-1 gap-3 p-3' : 'grid grid-cols-1 gap-4 p-4 lg:p-5',
+                !compact && bottomCardsCount === 1 && 'lg:grid-cols-1',
+                !compact && bottomCardsCount === 2 && 'lg:grid-cols-2',
+                !compact && bottomCardsCount >= 3 && 'lg:grid-cols-3',
               )}
             >
               {marginEntries.length > 0 && (
                 <div className="rounded-lg border border-line-subtle bg-surface-raised p-4">
                   <h5 className="mb-3 flex items-center gap-2 text-xs font-bold text-fg-primary">
-                    <BarChart3 className="h-3.5 w-3.5 text-cyan-400" /> Profitability margins
+                    <BarChart3 className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-400" /> Profitability margins
                   </h5>
                   <div className="space-y-2.5">
                     {marginEntries.map(([label, v]) => (
@@ -589,51 +609,36 @@ export function CompanyFolioPanel({ symbol, info, isLoading }: CompanyFolioPanel
                 <ReturnsCard metrics={returnsMetrics} />
               )}
               {showBalanceSheetCard && (
-                <div className="rounded-lg border border-line-subtle bg-surface-raised p-4">
-                  <h5 className="mb-3 flex items-center gap-2 text-xs font-bold text-fg-primary">
-                    <DollarSign className="h-3.5 w-3.5 text-amber-400" /> Balance sheet &amp; ownership
-                  </h5>
-                  <div className="space-y-2">
-                    {balanceSheetRows.map((m) => (
-                      <div
-                        key={m.label}
-                        className="flex items-center justify-between border-b border-line-subtle py-1.5 last:border-0"
-                      >
-                        <span className="text-[11px] text-fg-muted">{m.label}</span>
-                        <span className="font-mono text-[11px] font-bold text-fg-primary">{m.value}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                <MetricGroupCard
+                  icon={<DollarSign className="h-3.5 w-3.5" aria-hidden />}
+                  title="Balance sheet & ownership"
+                  rows={balanceSheetRows}
+                  testId="folio-balance"
+                />
               )}
             </div>
           )}
 
-          {priceTargetStrip.length > 0 && (
-            <div
-              className={cn(
-                'grid divide-x divide-y divide-line-subtle border-t border-line-subtle',
-                priceTargetStrip.length <= 4
-                  ? 'grid-cols-2 sm:grid-cols-4'
-                  : priceTargetStrip.length <= 6
-                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-                    : 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8',
-              )}
+          <div className="border-t border-line-subtle">
+            <PriceContextCards
+              price={info.price}
+              week52Low={info.week_52_low}
+              week52High={info.week_52_high}
+              targetLow={hasAnalystPriceTargets ? info.target_low : null}
+              targetHigh={hasAnalystPriceTargets ? info.target_high : null}
+              targetAvg={hasAnalystPriceTargets ? info.target_price : null}
+              recommendation={info.recommendation}
+              tiles={contextTiles}
+            />
+          </div>
+          {hiddenFields.length > 0 && (
+            <p
+              data-testid="folio-hidden-fields"
+              title={hiddenFields.map((h) => `${h.label}: ${h.reason}`).join('\n')}
+              className="cursor-help border-t border-line-subtle px-4 py-2 text-[11px] text-fg-muted"
             >
-              {priceTargetStrip.map((m) => (
-              <div key={m.label} className="flex flex-col gap-0.5 p-3">
-                <span className="text-[9px] uppercase tracking-wider text-fg-muted">{m.label}</span>
-                <span
-                  className={cn(
-                    'font-mono text-xs font-bold',
-                    (m as { highlight?: boolean }).highlight ? 'text-[#007AFF]' : 'text-fg-primary',
-                  )}
-                >
-                  {m.value}
-                </span>
-              </div>
-              ))}
-            </div>
+              Hidden as implausible: {hiddenFields.map((h) => h.label).join(', ')} (hover for why)
+            </p>
           )}
         </div>
       </motion.section>

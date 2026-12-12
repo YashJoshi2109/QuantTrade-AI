@@ -1,5 +1,5 @@
 """
-Quote Cache Service - Neon-backed caching for real-time quotes
+Quote Cache Service - PostgreSQL-backed caching for real-time quotes
 
 Implementation Notes:
 - Fetches quotes from multiple providers with fallback chain:
@@ -7,7 +7,7 @@ Implementation Notes:
   2. yfinance library (fallback - uses Yahoo's data)
   3. Finnhub API (tertiary - requires API key)
   4. TradingView API (final fallback - ensures data availability, handles null values)
-- Caches results in Neon PostgreSQL (quote_snapshots table)
+- Caches results in PostgreSQL (quote_snapshots table)
 - TTL-based expiration: 60s market hours, 300s after hours, 600s weekends
 - PARALLEL fetching for bulk operations (critical for performance)
 - TradingView fallback automatically handles null/zero values from other sources
@@ -29,18 +29,82 @@ from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 import asyncio
+import threading
 import pytz
 import httpx
 import concurrent.futures
 
 from app.models.quote_snapshot import QuoteSnapshot
 from app.config import settings
+from app.services.yf_guard import run_yf
+from app.services.canonical_quote import QUOTE_VERSION, canonicalize
+from app.services import quote_freshness as qf
+
+
+# Outcome of recent live fetches (all symbols, this process) for the status page.
+_PIPELINE_RECENT: "collections.deque" = None  # type: ignore[assignment]
+_PIPELINE_LOCK = threading.Lock()
+
+
+def _pipeline_record(ok: bool, source: Optional[str], latency_ms: float) -> None:
+    global _PIPELINE_RECENT
+    import collections
+    import time as _t
+    with _PIPELINE_LOCK:
+        if _PIPELINE_RECENT is None:
+            _PIPELINE_RECENT = collections.deque(maxlen=200)
+        _PIPELINE_RECENT.append((_t.time(), ok, source, latency_ms))
+
+
+def pipeline_stats(window: int = 50) -> Dict[str, Any]:
+    """Recent live-fetch outcomes: success count, providers that answered, p50."""
+    with _PIPELINE_LOCK:
+        rows = list(_PIPELINE_RECENT or [])
+    recent = rows[-window:]
+    sources: Dict[str, int] = {}
+    for _, ok, src, _ms in rows:
+        if ok and src:
+            sources[src] = sources.get(src, 0) + 1
+    lat = sorted(r[3] for r in recent if r[1])
+    oks = [r[0] for r in rows if r[1]]
+    return {
+        "recent_n": len(recent),
+        "recent_ok": sum(1 for r in recent if r[1]),
+        "sources": dict(sorted(sources.items(), key=lambda kv: -kv[1])),
+        "p50_ms": round(lat[len(lat) // 2], 1) if lat else None,
+        "last_ok_at": oks[-1] if oks else None,
+    }
+
+
+def _canonical_or_none(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Cached payload in the canonical contract, or None when it cannot be."""
+    if data.get('quote_version') == QUOTE_VERSION:
+        return data
+    if data.get('quote_version') is not None:
+        # A row from an older contract version is a miss. Re-canonicalising
+        # it looked like a regular quote (it already was one), kept the old
+        # fields and re-stamped it current: after the v3 bump NVDA kept its
+        # overnight volume (1.9M vs 366.6M) from v2 rows.
+        return None
+    c = canonicalize(data)
+    if not c or c.get('unavailable') or c.get('needs_regular') or not c.get('price'):
+        return None
+    return c
+
+
+def _newer_regular(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Is quote ``a`` newer than ``b``: by regular session first, then by print time?"""
+    from datetime import datetime as _dt
+    floor = _dt.min.replace(tzinfo=timezone.utc)
+    ka = (qf.print_session_date(a) or floor.date(), qf.print_time(a) or floor)
+    kb = (qf.print_session_date(b) or floor.date(), qf.print_time(b) or floor)
+    return ka > kb
 
 
 class QuoteCacheService:
     """
     Service for fetching and caching real-time quotes.
-    Uses Neon PostgreSQL as the cache store with PARALLEL fetching.
+    Uses PostgreSQL as the cache store with PARALLEL fetching.
     
     Data Provider Priority:
     1. Yahoo Finance Direct API (primary - free, unlimited, real-time)
@@ -60,50 +124,65 @@ class QuoteCacheService:
     def __init__(self, db: Session):
         self.db = db
         self.et_tz = pytz.timezone('America/New_York')
+        # Serialises this instance's session use across worker threads.
+        self._db_lock = threading.Lock()
+
+    async def _db(self, fn, *args):
+        """Run a blocking session operation in a worker thread.
+
+        get_quote/get_quotes are awaited from async handlers; running the query
+        inline froze the event loop for every request whenever the DB pool was
+        exhausted (pool_timeout) or RDS was slow.
+        """
+        def call():
+            with self._db_lock:
+                return fn(*args)
+        return await asyncio.to_thread(call)
+
+    def _release_connection(self) -> None:
+        """End the read-only transaction so the pooled connection is returned
+        while we wait on quote providers (seconds to tens of seconds)."""
+        try:
+            if not (self.db.new or self.db.dirty or self.db.deleted):
+                self.db.commit()
+        except Exception:
+            self.db.rollback()
     
-    def _get_current_ttl(self) -> int:
-        """Determine TTL based on current market status"""
-        now_et = datetime.now(self.et_tz)
-        
-        # Check if weekend
-        if now_et.weekday() >= 5:  # Saturday = 5, Sunday = 6
-            return self.TTL_MARKET_CLOSED
-        
-        # Check market hours (9:30 AM - 4:00 PM ET)
-        market_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
-        market_close = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
-        
-        if market_open <= now_et <= market_close:
+    def _get_current_ttl(self, at: Optional[datetime] = None) -> int:
+        """TTL for the current session (exchange holidays count as closed)."""
+        from app.services import market_calendar as mc
+        session = mc.session_at(at)
+        if session == mc.REGULAR:
             return self.TTL_MARKET_OPEN
-        
-        # Extended hours (4:00 AM - 9:30 AM, 4:00 PM - 8:00 PM ET)
-        extended_open = now_et.replace(hour=4, minute=0, second=0, microsecond=0)
-        extended_close = now_et.replace(hour=20, minute=0, second=0, microsecond=0)
-        
-        if extended_open <= now_et <= extended_close:
+        if session in (mc.PRE_MARKET, mc.AFTER_HOURS):
             return self.TTL_EXTENDED_HOURS
-        
         return self.TTL_MARKET_CLOSED
-    
+
+    def _effective_ttl(self, stored_ttl: Optional[int]) -> int:
+        """A snapshot written while the market was closed carries a 600s TTL;
+        once the session opens it must not be served for longer than the
+        session's own TTL (that is how an overnight quote outlived the open)."""
+        return min(int(stored_ttl or 0), self._get_current_ttl())
+
     def _is_cache_fresh(self, snapshot: QuoteSnapshot) -> bool:
         """Check if cached snapshot is still fresh"""
         if not snapshot or not snapshot.fetched_at:
             return False
-        
+
         now = datetime.now(timezone.utc)
         fetched_at = snapshot.fetched_at
         if fetched_at.tzinfo is None:
             fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-        
+
         age_seconds = (now - fetched_at).total_seconds()
-        return age_seconds < snapshot.ttl_seconds
+        return age_seconds < self._effective_ttl(snapshot.ttl_seconds)
     
     async def _fetch_from_yfinance(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Fetch quote from yfinance - runs in thread pool to avoid blocking"""
         try:
             # Run yfinance in thread pool since it's sync
             loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, self._fetch_yfinance_sync, symbol)
+            return await run_yf(self._fetch_yfinance_sync, symbol)
         except Exception as e:
             print(f"yfinance error for {symbol}: {e}")
             return None
@@ -144,12 +223,35 @@ class QuoteCacheService:
                 "previous_close": round(previous_close, 2) if previous_close else 0,
                 "market_cap": None,  # Not available in history
                 "timestamp": datetime.now(timezone.utc).isoformat(),
+                "market_time": hist.index[-1].to_pydatetime().isoformat(),
                 "data_source": "yfinance"
             }
         except Exception as e:
             print(f"yfinance sync error for {symbol}: {e}")
             return None
     
+    @staticmethod
+    def _yahoo_prev_close_by_calendar(chart: Dict[str, Any], meta: Dict[str, Any]) -> Optional[float]:
+        """Close of previous_trading_day(session of regularMarketTime) from the
+        chart's daily bars, or None when that bar is not in the response."""
+        try:
+            from app.services import market_calendar as mc
+            rmt = meta.get("regularMarketTime")
+            stamps = chart.get("timestamp") or []
+            closes = (chart.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+            if not rmt or not stamps:
+                return None
+            session_date = datetime.fromtimestamp(rmt, tz=timezone.utc).astimezone(mc.ET).date()
+            if not mc.is_trading_day(session_date):
+                session_date = mc.previous_trading_day(session_date)
+            want = mc.previous_trading_day(session_date)
+            for ts, c in zip(stamps, closes):
+                if c is not None and datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(mc.ET).date() == want:
+                    return float(c)
+        except Exception:
+            return None
+        return None
+
     async def _fetch_from_yahoo_direct(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Fetch quote directly from Yahoo Finance API (no library dependency)"""
         try:
@@ -202,6 +304,12 @@ class QuoteCacheService:
                 valid_closes = [c for c in close_prices if c is not None]
                 if len(valid_closes) >= 2:
                     previous_close = valid_closes[-2]
+                # Better: the close of the trading day before the session the
+                # price is from (NYSE calendar), matched by bar date, so a
+                # partial/missing bar for today cannot shift the baseline.
+                keyed = self._yahoo_prev_close_by_calendar(chart, meta)
+                if keyed:
+                    previous_close = keyed
             else:
                 open_price = 0
                 high_price = meta.get("regularMarketDayHigh", 0) or 0
@@ -222,6 +330,12 @@ class QuoteCacheService:
                 "previous_close": round(previous_close, 2) if previous_close else 0,
                 "market_cap": meta.get("marketCap"),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
+                # Last trade time — lets callers drop delisted tickers whose
+                # frozen price would otherwise read as a 0% day.
+                "market_time": (
+                    datetime.fromtimestamp(meta["regularMarketTime"], tz=timezone.utc).isoformat()
+                    if meta.get("regularMarketTime") else None
+                ),
                 "data_source": "yahoo_direct"
             }
         except Exception as e:
@@ -257,6 +371,10 @@ class QuoteCacheService:
                     "open": round(data.get('o', 0), 2),
                     "previous_close": round(data.get('pc', 0), 2),
                     "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "market_time": (
+                        datetime.fromtimestamp(data['t'], tz=timezone.utc).isoformat()
+                        if data.get('t') else None
+                    ),
                     "data_source": "finnhub"
                 }
         except Exception as e:
@@ -265,15 +383,15 @@ class QuoteCacheService:
         return None
     
     async def _fetch_from_fmp(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """Fetch quote from Financial Modeling Prep API (250 calls/day free)"""
-        fmp_key = settings.FMP_API_KEY
-        if not fmp_key:
+        """Fetch quote from Financial Modeling Prep (250 calls/day free).
+
+        Last resort: goes through app.services.fmp_guard (cache, daily budget,
+        quota breaker), so a quota-exhausted FMP costs nothing."""
+        if not settings.FMP_API_KEY:
             return None
         try:
-            url = f"https://financialmodelingprep.com/api/v3/quote/{symbol.upper()}?apikey={fmp_key}"
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(url)
-                data = response.json()
+            from app.services import fmp_guard
+            data = await fmp_guard.get_json_async("quote", {"symbol": symbol.upper()}, ttl=fmp_guard.TTL_QUOTE)
             if not isinstance(data, list) or not data:
                 return None
             q = data[0]
@@ -284,7 +402,7 @@ class QuoteCacheService:
                 "symbol": symbol.upper(),
                 "price": round(price, 2),
                 "change": round(float(q.get('change') or 0), 2),
-                "change_percent": round(float(q.get('changesPercentage') or 0), 4),
+                "change_percent": round(float(q.get('changePercentage', q.get('changesPercentage')) or 0), 4),
                 "volume": int(q.get('volume') or 0),
                 "high": round(float(q.get('dayHigh') or 0), 2),
                 "low": round(float(q.get('dayLow') or 0), 2),
@@ -368,6 +486,19 @@ class QuoteCacheService:
             return None
 
     async def _fetch_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Live fetch through the provider chain, recording the outcome for
+        /api/v1/system/status (which provider answered, success rate, latency)."""
+        import time as _t
+        t0 = _t.perf_counter()
+        quote = None
+        try:
+            quote = await self._fetch_quote_chain(symbol)
+            return quote
+        finally:
+            ok = bool(quote and quote.get('price'))
+            _pipeline_record(ok, (quote or {}).get('data_source') if ok else None, (_t.perf_counter() - t0) * 1000)
+
+    async def _fetch_quote_chain(self, symbol: str) -> Optional[Dict[str, Any]]:
         """
         Fetch quote from providers with multiple fallbacks
 
@@ -375,39 +506,67 @@ class QuoteCacheService:
         1. Public.com (primary - real-time, 10 req/s, US stocks/ETFs/crypto)
         2. Yahoo Finance direct API (free, unlimited)
         3. yfinance library (fallback)
-        4. Financial Modeling Prep (250 calls/day)
-        5. Twelve Data (800 credits/day)
-        6. Finnhub API (if configured)
-        7. Alpaca Markets (free, US stocks)
-        8. Robinhood (US stocks, requires credentials)
-        9. TradingView API (final fallback)
+        4. Twelve Data (800 credits/day)
+        5. Finnhub API (if configured)
+        6. Alpaca Markets (free, US stocks)
+        7. Robinhood (US stocks, requires credentials)
+        8. TradingView API
+        9. Financial Modeling Prep (250 calls/day; last, guarded by fmp_guard)
         """
+        # Every provider payload leaves here in the canonical contract
+        # (app.services.canonical_quote): headline = regular session, any
+        # pre/after-hours/overnight print in `extended`.
+        from app.services.canonical_quote import attach_extended, canonicalize
+
         # 1. Public.com (real-time quotes)
-        quote = await self._fetch_from_public(symbol)
-        if quote and quote.get('price') and quote.get('price') > 0:
-            # Public.com may return change_percent=0 after market close when
-            # oneDayChange is absent and previousClose is unavailable.
-            # Supplement with Yahoo Direct change data in that case.
-            if not quote.get('change_percent') and not quote.get('change'):
-                yahoo = await self._fetch_from_yahoo_direct(symbol)
-                if yahoo and (yahoo.get('change_percent') or yahoo.get('change')):
-                    quote['change'] = yahoo.get('change', 0)
-                    quote['change_percent'] = yahoo.get('change_percent', 0)
-                    quote['previous_close'] = yahoo.get('previous_close', 0)
-            return quote
+        public = await self._fetch_from_public(symbol)
+        stale_public = None
+        if public and public.get('price') and public.get('price') > 0:
+            quote = canonicalize(public)
+            if quote and not quote.get('needs_regular'):
+                if not quote.get('stale'):
+                    return quote
+                # Public's `last` is an old (overnight-venue) trade, so the regular price derived from
+                # it is an old session's close: ask the regular-session providers for the current
+                # one, and keep this only if none of them has a newer print.
+                stale_public = quote
+                quote = None
+            # Public's print is extended-hours (or has no usable baseline) and
+            # it did not say what the regular close was: take the regular
+            # session from Yahoo and keep Public's print as `extended`. (The
+            # old code spliced Yahoo's change onto Public's overnight price.)
+            for regular_src in (self._fetch_from_yahoo_direct, self._fetch_from_alpaca):
+                reg = await regular_src(symbol)
+                if reg and reg.get('price'):
+                    merged = attach_extended(reg, public)
+                    if merged and not merged.get('needs_regular'):
+                        if stale_public is not None and not _newer_regular(merged, stale_public):
+                            return stale_public
+                        return merged
+            if quote and quote.get('regular'):
+                return quote  # regular price known, baseline unknown: change 0
+
+        provider = await self._fetch_from_regular_providers(symbol)
+        found = canonicalize(provider) if provider else None
+        if stale_public is not None:
+            return found if (found and not found.get('unavailable') and _newer_regular(found, stale_public)) else stale_public
+        return found
+
+    async def _fetch_from_regular_providers(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fallback chain after Public.com (raw provider payloads)."""
 
         # 2. Yahoo Finance direct API
         quote = await self._fetch_from_yahoo_direct(symbol)
         if quote and quote.get('price') and quote.get('price') > 0:
             return quote
 
-        # 3. yfinance library
-        quote = await self._fetch_from_yfinance(symbol)
+        # 2b. Alpaca (official keyed API: IEX live trade + SIP daily bars)
+        quote = await self._fetch_from_alpaca(symbol)
         if quote and quote.get('price') and quote.get('price') > 0:
             return quote
 
-        # 3. Financial Modeling Prep
-        quote = await self._fetch_from_fmp(symbol)
+        # 3. yfinance library
+        quote = await self._fetch_from_yfinance(symbol)
         if quote and quote.get('price') and quote.get('price') > 0:
             return quote
 
@@ -440,6 +599,12 @@ class QuoteCacheService:
         except Exception as e:
             print(f"TradingView fallback failed for {symbol}: {e}")
 
+        # 9. Financial Modeling Prep, last: 250 calls/day on the free key and
+        # every source above is free. Guarded by app.services.fmp_guard.
+        quote = await self._fetch_from_fmp(symbol)
+        if quote and quote.get('price') and quote.get('price') > 0:
+            return quote
+
         return None
     
     def _update_cache(self, symbol: str, data: Dict[str, Any], ttl: int) -> Optional[QuoteSnapshot]:
@@ -450,14 +615,13 @@ class QuoteCacheService:
             ).first()
 
             if snapshot:
-                snapshot.payload = data
-                snapshot.fetched_at = datetime.now(timezone.utc)
-                snapshot.ttl_seconds = ttl
-                snapshot.data_source = data.get('data_source')
+                # fetched_at moves only for a current print or one newer than the stored print;
+                # an old print answered again is recorded as an attempt, not as a fresh fetch.
+                qf.apply_to_row(snapshot, data, ttl)
             else:
                 snapshot = QuoteSnapshot(
                     symbol=symbol.upper(),
-                    payload=data,
+                    payload=qf.clean_for_store(data),
                     ttl_seconds=ttl,
                     data_source=data.get('data_source')
                 )
@@ -471,6 +635,31 @@ class QuoteCacheService:
             print(f"Cache update failed for {symbol}: {e}")
             return None
     
+    def _update_cache_bulk(self, quotes: Dict[str, Dict[str, Any]], ttl: int) -> int:
+        """Upsert many quotes with one query + one commit (was one commit per symbol)."""
+        if not quotes:
+            return 0
+        try:
+            upper = {s.upper(): q for s, q in quotes.items()}
+            existing = {
+                snap.symbol: snap
+                for snap in self.db.query(QuoteSnapshot).filter(QuoteSnapshot.symbol.in_(list(upper))).all()
+            }
+            now = qf._now()
+            for symbol, data in upper.items():
+                snap = existing.get(symbol)
+                if snap:
+                    qf.apply_to_row(snap, data, ttl, now)
+                else:
+                    self.db.add(QuoteSnapshot(symbol=symbol, payload=qf.clean_for_store(data, now), fetched_at=now,
+                                              ttl_seconds=ttl, data_source=data.get('data_source')))
+            self.db.commit()
+            return len(upper)
+        except Exception as e:
+            self.db.rollback()
+            print(f"Bulk cache update failed for {len(quotes)} symbols: {e}")
+            return 0
+
     async def get_quote(self, symbol: str, force_refresh: bool = False) -> Dict[str, Any]:
         """
         Get quote for a symbol, using cache if fresh.
@@ -481,26 +670,19 @@ class QuoteCacheService:
         """
         symbol = symbol.upper().strip()
         
-        # Check cache first (unless force refresh)
-        if not force_refresh:
-            snapshot = self.db.query(QuoteSnapshot).filter(
-                QuoteSnapshot.symbol == symbol
-            ).first()
-            
-            if snapshot and self._is_cache_fresh(snapshot):
-                data = snapshot.payload.copy()
-                data['cached'] = True
-                data['cache_age_seconds'] = (
-                    datetime.now(timezone.utc) - snapshot.fetched_at.replace(tzinfo=timezone.utc)
-                ).total_seconds()
+        # Check cache first (unless force refresh). db=None = no cache (no DB configured).
+        if not force_refresh and self.db is not None:
+            data = (await self._db(self._get_cached_quotes_bulk, [symbol])).get(symbol)
+            if data:
                 return data
-        
+
         # Fetch fresh data
         quote = await self._fetch_quote(symbol)
         
         if quote:
             ttl = self._get_current_ttl()
-            self._update_cache(symbol, quote, ttl)
+            if self.db is not None:
+                await self._db(self._update_cache, symbol, quote, ttl)
             quote['cached'] = False
             return quote
         
@@ -528,7 +710,7 @@ class QuoteCacheService:
         
         # First, check cache for all symbols (fast database query)
         if not force_refresh:
-            cached = self._get_cached_quotes_bulk(symbols)
+            cached = await self._db(self._get_cached_quotes_bulk, symbols)
             for symbol, data in cached.items():
                 if data:
                     results[symbol] = data
@@ -541,14 +723,15 @@ class QuoteCacheService:
         if symbols_to_fetch:
             fresh_quotes = await self._fetch_quotes_parallel(symbols_to_fetch)
             
-            # Update cache with fresh data
+            # Update cache with fresh data (one worker-thread pass, one commit)
             ttl = self._get_current_ttl()
+            to_store = {}
             for symbol, quote in fresh_quotes.items():
                 if quote and not quote.get("unavailable"):
                     price = quote.get("price", 0)
                     # Only cache if price is valid (not null, not zero)
                     if price and price > 0:
-                        self._update_cache(symbol, quote, ttl)
+                        to_store[symbol] = dict(quote)
                         quote['cached'] = False
                     else:
                         # Invalid price, mark as unavailable
@@ -559,6 +742,8 @@ class QuoteCacheService:
                             "timestamp": datetime.now(timezone.utc).isoformat()
                         }
                 results[symbol] = quote
+            if to_store:
+                await self._db(self._update_cache_bulk, to_store, ttl)
         
         # Return unavailable for any remaining symbols
         for symbol in symbols:
@@ -573,6 +758,20 @@ class QuoteCacheService:
         
         return results
     
+    @staticmethod
+    def _print_ok(data: Dict[str, Any], fetched_at: Optional[datetime], now: datetime) -> bool:
+        """A cached row is served only while its PRINT is from the current session. A row whose print
+        is older is a miss (so it gets refetched whatever its fetched_at / TTL say), unless a refetch
+        already found nothing newer within the last session TTL: then it is served as it is, marked
+        stale, instead of sending every request through the whole provider chain again."""
+        if not qf.is_stale_print(data, fetched_at, now):
+            return True
+        last = qf.last_attempt_at(data)
+        if last is not None and (now - last).total_seconds() < QuoteCacheService.TTL_MARKET_CLOSED:
+            data['stale'] = True
+            return True
+        return False
+
     def _get_cached_quotes_bulk(self, symbols: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
         """
         Get multiple cached quotes in a single database query.
@@ -585,19 +784,28 @@ class QuoteCacheService:
             QuoteSnapshot.symbol.in_(upper_symbols)
         ).all()
         
-        snapshot_map = {s.symbol: s for s in snapshots}
+        payloads = {s.symbol: (dict(s.payload or {}), s.fetched_at, s.ttl_seconds) for s in snapshots}
+        self._release_connection()
         
+        now = qf._now()
+        session_ttl = self._get_current_ttl()
         for symbol in upper_symbols:
-            snapshot = snapshot_map.get(symbol)
-            if snapshot and self._is_cache_fresh(snapshot):
-                data = snapshot.payload.copy()
-                data['cached'] = True
-                data['cache_age_seconds'] = (
-                    datetime.now(timezone.utc) - snapshot.fetched_at.replace(tzinfo=timezone.utc)
-                ).total_seconds()
-                results[symbol] = data
-            else:
-                results[symbol] = None
+            entry = payloads.get(symbol)
+            if entry and entry[1] is not None:
+                data, fetched_at, ttl = entry
+                if fetched_at.tzinfo is None:
+                    fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+                age = (now - fetched_at).total_seconds()
+                # One cache row per symbol, one meaning: pre-contract rows are
+                # canonicalised on read, and one whose regular price cannot be
+                # derived (an overnight print stored as `price`) is a miss.
+                data = _canonical_or_none(data)
+                if data is not None and age < min(ttl or 0, session_ttl) and self._print_ok(data, fetched_at, now):
+                    data['cached'] = True
+                    data['cache_age_seconds'] = age
+                    results[symbol] = data
+                    continue
+            results[symbol] = None
         
         return results
     
@@ -649,9 +857,10 @@ class QuoteCacheService:
                     from app.services.tradingview_fetcher import TradingViewFetcher
                     tv_quotes = await TradingViewFetcher.get_quotes_bulk(failed_symbols)
                     
+                    from app.services.canonical_quote import canonicalize
                     for symbol, quote in tv_quotes.items():
                         if quote and quote.get("price") and quote.get("price") > 0:
-                            results[symbol.upper()] = quote
+                            results[symbol.upper()] = canonicalize(quote)
                         else:
                             # Still failed, mark as unavailable
                             results[symbol.upper()] = {
@@ -683,8 +892,9 @@ class QuoteCacheService:
             QuoteSnapshot.symbol == symbol.upper()
         ).first()
         
-        if snapshot and self._is_cache_fresh(snapshot):
-            data = snapshot.payload.copy()
+        data = _canonical_or_none(dict(snapshot.payload or {})) if snapshot else None
+        if snapshot and data is not None and self._is_cache_fresh(snapshot) \
+                and self._print_ok(data, snapshot.fetched_at, qf._now()):
             data['cached'] = True
             return data
         

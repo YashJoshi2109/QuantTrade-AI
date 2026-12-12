@@ -7,14 +7,14 @@ import { useAuth } from '@/contexts/AuthContext'
 import { ArrowLeft, User } from 'lucide-react'
 
 function MobileProfile() {
-  const { user, neonUser, isAuthenticated, isLoading } = useAuth()
-  const displayName = user?.full_name || user?.username || neonUser?.name || 'Trader'
-  const email = user?.email || neonUser?.email || '—'
+  const { user, isAuthenticated, isLoading } = useAuth()
+  const displayName = user?.full_name || user?.username || 'Trader'
+  const email = user?.email || '—'
 
   if (!isLoading && !isAuthenticated) {
     return (
       <div className="space-y-4">
-        <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1 flex items-center gap-2">
+        <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1 flex items-center gap-2">
           <Link
             href="/settings"
             className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center"
@@ -38,7 +38,7 @@ function MobileProfile() {
 
   return (
     <div className="space-y-4 pb-4">
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1 flex items-center gap-2">
+      <header className="sticky top-0 z-30 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1 flex items-center gap-2">
         <Link
           href="/settings"
           className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center"
@@ -72,9 +72,9 @@ function MobileProfile() {
 }
 
 function DesktopProfile() {
-  const { user, neonUser, isAuthenticated, isLoading } = useAuth()
-  const displayName = user?.full_name || user?.username || neonUser?.name || 'Trader'
-  const email = user?.email || neonUser?.email || '—'
+  const { user, isAuthenticated, isLoading } = useAuth()
+  const displayName = user?.full_name || user?.username || 'Trader'
+  const email = user?.email || '—'
   const username = user?.username || ''
 
   if (!isLoading && !isAuthenticated) {

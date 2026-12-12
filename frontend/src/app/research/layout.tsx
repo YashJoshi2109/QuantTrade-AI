@@ -1,22 +1,21 @@
 import type { Metadata } from 'next'
 import type { ReactNode } from 'react'
+import { JsonLd } from '@/components/seo/JsonLd'
+import { routeMetadata } from '@/lib/routeSeo'
+import { breadcrumbSchema } from '@/lib/schema'
+import RouteDisclaimer from '@/components/seo/RouteDisclaimer'
 
-export const metadata: Metadata = {
-  title: 'Research — AI Stock Analysis | QuantTrade AI',
-  description:
-    'Deep stock research workspace. Real-time quotes, technical charts, SEC 10-K/10-Q filing analysis with RAG, AI investment theses, insider transactions, IPO calendar, earnings history, and recommendations.',
-  keywords: [
-    'AI stock research', 'stock analysis tool', 'SEC filing analysis',
-    'technical analysis', 'investment research platform', 'stock fundamentals', 'earnings analysis',
-  ],
-  openGraph: {
-    title: 'Research Workspace — AI Stock Analysis | QuantTrade AI',
-    description: 'Deep symbol research with real-time data, SEC filings, AI thesis generation, and technical indicators.',
-    url: 'https://quanttrade.us/research',
-  },
-  alternates: { canonical: 'https://quanttrade.us/research' },
-}
+export const metadata: Metadata = routeMetadata('/research')
 
 export default function ResearchLayout({ children }: { children: ReactNode }) {
-  return <>{children}</>
+  return (
+    <>
+      <JsonLd data={breadcrumbSchema([{ name: 'Research', path: '/research' }])} />
+      {/* The page body renders client-side; until it does, hold a viewport of
+          height so the disclaimer below isn't painted at the top and then
+          pushed down (measured CLS 0.21 on mobile). */}
+      <div className="min-h-[100svh]">{children}</div>
+      <RouteDisclaimer />
+    </>
+  )
 }

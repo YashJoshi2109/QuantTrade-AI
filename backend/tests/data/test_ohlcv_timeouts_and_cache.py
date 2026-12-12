@@ -16,6 +16,7 @@ import pytest
 from data.config import FreeDataConfig
 from data.ingestion.ohlcv import OHLCVIngestion
 from data.providers.ohlcv.yfinance_provider import YFinanceProvider
+from data.providers.outcome import FetchResult, FetchStatus
 
 
 def _bars(start: str, end: str, symbol: str = "AAPL") -> pd.DataFrame:
@@ -184,7 +185,9 @@ def test_cache_with_empty_end_date_uses_today(tmp_path: Path):
 def test_stale_cache_triggers_download(tmp_path: Path):
     prov = _write_cache(tmp_path, _bars("2022-01-03", "2022-12-09"))
     fresh = _bars("2022-01-03", "2022-12-30")
-    with patch.object(prov, "_download_with_retry", return_value=fresh.set_index("date")) as dl, \
+    downloaded = FetchResult(FetchStatus.DATA, "yfinance", "AAPL", bars=fresh.set_index("date"),
+                             price_basis="adjusted")
+    with patch.object(prov, "_download", return_value=downloaded) as dl, \
          patch.object(YFinanceProvider, "_normalise", return_value=fresh):
         out = prov.fetch_daily_bars("AAPL", "2022-01-01", "2022-12-31")
     dl.assert_called_once()

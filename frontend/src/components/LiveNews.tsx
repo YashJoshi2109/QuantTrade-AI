@@ -1,289 +1,155 @@
 'use client'
 
-import { useMemo, useState } from 'react'
-import { NewsArticle } from '@/lib/api'
-import { useRealtimeNews, useBreakingNews } from '@/hooks/useRealtimeNews'
-import { 
-  Newspaper, 
-  TrendingUp, 
-  TrendingDown, 
-  Minus, 
-  ExternalLink,
-  RefreshCw,
-  Clock,
-  Image as ImageIcon,
-  Zap
-} from 'lucide-react'
+import { FileText, Newspaper, RefreshCw } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import { useNewsFeed } from '@/hooks/useNewsFeed'
+import NewsFeedCard from '@/components/news/NewsFeedCard'
+import { NewsLiveStatus } from '@/components/news/NewsLiveStatus'
+import { emptyTickerMessage, fetchRecentFilings, formatRelativeTime } from '@/lib/newsFeed'
+
+const FALLBACK_MARKET_LIMIT = 5
+const FALLBACK_FILINGS_LIMIT = 4
+
+/**
+ * Shown when a ticker has no tagged stories: says which window was searched,
+ * then offers the company's latest SEC filings and broader market news
+ * instead of a blank card. Shared by desktop and mobile Research.
+ */
+function QuietTickerFallback({ symbol, coverageSince, onRefresh }: {
+  symbol: string
+  coverageSince: string | null
+  onRefresh: () => void
+}) {
+  const market = useNewsFeed({ limit: FALLBACK_MARKET_LIMIT, live: false })
+  const filings = useQuery({
+    queryKey: ['news-fallback-filings', symbol],
+    queryFn: ({ signal }) => fetchRecentFilings(symbol, FALLBACK_FILINGS_LIMIT, signal),
+    staleTime: 3_600_000,
+    retry: false,
+  })
+  const filingItems = filings.data ?? []
+
+  return (
+    <div className="space-y-3" data-testid="news-quiet-fallback">
+      <div className="rounded-xl border border-line-subtle p-4 text-center text-fg-muted">
+        <Newspaper className="mx-auto mb-2 h-8 w-8 opacity-50" aria-hidden />
+        <p className="text-sm font-medium text-fg-primary">{emptyTickerMessage(symbol, coverageSince)}</p>
+        <p className="mt-1 text-xs">
+          A story shows here once a headline names {symbol}. Below: its latest SEC filings and broader market news.
+        </p>
+        <button type="button" onClick={onRefresh} className="mt-2 text-xs text-blue-400 hover:text-blue-300">
+          Refresh
+        </button>
+      </div>
+
+      {filingItems.length > 0 && (
+        <section aria-label={`Recent ${symbol} SEC filings`}>
+          <h4 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-fg-muted">
+            Recent {symbol} SEC filings
+          </h4>
+          <ul className="space-y-1.5">
+            {filingItems.map((f) => (
+              <li key={f.url}>
+                <a
+                  href={f.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-2 rounded-lg border border-line-subtle px-3 py-2 text-xs hover:bg-surface-overlay/50"
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden />
+                  <span className="font-mono font-semibold text-fg-primary">{f.form_type}</span>
+                  <span className="text-fg-muted">filed {f.filing_date}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {market.items.length > 0 && (
+        <section aria-label="Market news">
+          <h4 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-fg-muted">
+            Market news
+            {market.items[0]?.published_at && (
+              <span className="ml-1 font-normal normal-case">· latest {formatRelativeTime(market.items[0].published_at)}</span>
+            )}
+          </h4>
+          <div className="space-y-2">
+            {market.items.map((item) => (
+              <NewsFeedCard key={item.cluster_id} item={item} variant="row" />
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  )
+}
 
 interface LiveNewsProps {
   symbol?: string
   limit?: number
   showTitle?: boolean
   className?: string
-  sources?: string // 'yfinance', 'google', 'newsapi', 'marketwatch' or 'all'
 }
 
-function formatTimeAgo(dateString: string): string {
-  if (!dateString) return ''
-  
-  const date = new Date(dateString)
-  if (Number.isNaN(date.getTime())) return ''
-  const now = new Date()
-  const diffMs = now.getTime() - date.getTime()
-  const diffMins = Math.floor(diffMs / 60000)
-  const diffHours = Math.floor(diffMins / 60)
-  const diffDays = Math.floor(diffHours / 24)
-  
-  if (diffMins < 1) return 'Just now'
-  if (diffMins < 60) return `${diffMins}m ago`
-  if (diffHours < 24) return `${diffHours}h ago`
-  return `${diffDays}d ago`
-}
-
-function SentimentBadge({ sentiment }: { sentiment: string | null }) {
-  if (!sentiment) return null
-  
-  const config = {
-    Bullish: { icon: TrendingUp, color: 'text-green-400', bg: 'bg-green-500/20', border: 'border-green-500/30' },
-    Bearish: { icon: TrendingDown, color: 'text-red-400', bg: 'bg-red-500/20', border: 'border-red-500/30' },
-    Neutral: { icon: Minus, color: 'text-gray-400', bg: 'bg-gray-500/20', border: 'border-gray-500/30' },
-  }
-  
-  const { icon: Icon, color, bg, border } = config[sentiment as keyof typeof config] || config.Neutral
-  
-  return (
-    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs ${bg} ${color} border ${border}`}>
-      <Icon className="w-3 h-3" />
-      {sentiment}
-    </span>
-  )
-}
-
-function SourceBadge({ source }: { source: string | null }) {
-  if (!source) {
-    return (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-gray-500/20 text-fg-muted">
-        <Zap className="w-3 h-3" />
-        Unknown
-      </span>
-    )
-  }
-  const sourceConfig: Record<string, { color: string; bg: string; label: string }> = {
-    yfinance: { color: 'text-purple-400', bg: 'bg-purple-500/20', label: 'Yahoo' },
-    google: { color: 'text-blue-400', bg: 'bg-blue-500/20', label: 'Google' },
-    newsapi: { color: 'text-orange-400', bg: 'bg-orange-500/20', label: 'NewsAPI' },
-    marketwatch: { color: 'text-emerald-400', bg: 'bg-emerald-500/20', label: 'MW' },
-  }
-  
-  const config = sourceConfig[source.toLowerCase()] || { 
-    color: 'text-fg-muted',
-    bg: 'bg-gray-500/20',
-    label: source
-  }
-  
-  return (
-    <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs ${config.bg} ${config.color}`}>
-      <Zap className="w-3 h-3" />
-      {config.label}
-    </span>
-  )
-}
-
-function NewsCard({ item }: { item: NewsArticle }) {
-  const [imgFailed, setImgFailed] = useState(false)
-  const showImage = Boolean(item.thumbnail) && !imgFailed
-
-  const content = (
-      <div className="flex items-start gap-3">
-        <div className="shrink-0 w-20 h-20 rounded-lg overflow-hidden bg-surface-overlay/50 flex items-center justify-center">
-          {showImage ? (
-            <img 
-              src={item.thumbnail || ''} 
-              alt="" 
-              className="w-full h-full object-cover"
-              onError={() => setImgFailed(true)}
-            />
-          ) : (
-            <ImageIcon className="w-6 h-6 text-fg-muted" />
-          )}
-        </div>
-        <div className="flex-1 min-w-0">
-          <h4 className="font-medium text-sm text-fg-primary group-hover:text-blue-400 transition-colors line-clamp-2">
-            {item.title}
-          </h4>
-          {(item as any).summary && (
-            <p className="text-xs text-fg-muted mt-1 line-clamp-2">
-              {(item as any).summary}
-            </p>
-          )}
-          <div className="flex items-center gap-2 mt-2 flex-wrap">
-            <SourceBadge source={item.source} />
-            <span className="text-xs text-fg-muted flex items-center gap-1">
-              <Clock className="w-3 h-3" />
-              {formatTimeAgo(item.published_at)}
-            </span>
-            {item.sentiment && <SentimentBadge sentiment={item.sentiment} />}
-          </div>
-          {item.related_tickers && item.related_tickers.length > 0 && (
-            <div className="flex gap-1 mt-2 flex-wrap">
-              {item.related_tickers.slice(0, 5).map((ticker) => (
-                <span key={ticker} className="text-xs px-1.5 py-0.5 bg-blue-500/20 text-blue-400 rounded">
-                  ${ticker}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-        {item.url && (
-          <ExternalLink className="w-4 h-4 text-fg-muted group-hover:text-blue-400 transition-colors shrink-0" />
-        )}
-      </div>
-  )
-
-  if (!item.url) {
-    return (
-      <div className="block p-4 glass rounded-lg">
-        {content}
-      </div>
-    )
-  }
+/**
+ * Symbol (or market-wide) news from the unified feed. Same items, sentiment and
+ * categories as the home page — one source of truth on desktop and mobile.
+ */
+export default function LiveNews({ symbol, limit = 20, showTitle = true, className = '' }: LiveNewsProps) {
+  const feed = useNewsFeed({ ticker: symbol || null, limit })
+  const { items, isLoading, isError, isFetching, refetch, newIds, coverageSince } = feed
 
   return (
-    <a
-      href={item.url}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="block p-4 glass rounded-lg hover:bg-surface-overlay/50 transition-all group"
-    >
-      {content}
-    </a>
-  )
-}
-
-export default function LiveNews({ 
-  symbol, 
-  limit = 20, 
-  showTitle = true, 
-  className = '',
-  sources = 'all' 
-}: LiveNewsProps) {
-  // Use breaking news if no symbol provided, otherwise use symbol news
-  const symbolNewsQuery = useRealtimeNews({ 
-    symbol, 
-    enabled: !!symbol,
-    refetchInterval: 30000, // 30 seconds
-    limit,
-    sources: sources === 'all' ? undefined : sources
-  })
-  
-  const breakingNewsQuery = useBreakingNews(limit, 60000) // 1 minute
-  
-  // Choose the appropriate query based on whether symbol is provided
-  const { data, isLoading, error, refetch, isFetching } = symbol ? symbolNewsQuery : breakingNewsQuery
-  
-  const news = useMemo(() => normalizeNewsData(data), [data])
-
-  if (isLoading) {
-    return (
-      <div className={`glass rounded-xl p-4 ${className}`}>
-        {showTitle && (
-          <div className="flex items-center gap-2 mb-4">
-            <Newspaper className="w-5 h-5 text-blue-400" />
-            <h3 className="font-semibold">Live News</h3>
-          </div>
-        )}
-        <div className="space-y-3">
-          {[...Array(3)].map((_, i) => (
-            <div key={i} className="animate-pulse">
-              <div className="h-4 bg-surface-overlay rounded w-3/4 mb-2"></div>
-              <div className="h-3 bg-surface-overlay rounded w-full"></div>
-              <div className="h-3 bg-surface-overlay rounded w-1/2 mt-2"></div>
-            </div>
-          ))}
-        </div>
-      </div>
-    )
-  }
-  
-  if (error) {
-    return (
-      <div className={`glass rounded-xl p-4 ${className}`}>
-        {showTitle && (
-          <div className="flex items-center gap-2 mb-4">
-            <Newspaper className="w-5 h-5 text-blue-400" />
-            <h3 className="font-semibold">Live News</h3>
-          </div>
-        )}
-        <p className="text-red-400 text-sm">
-          {error instanceof Error ? error.message : 'Failed to load real-time news'}
-        </p>
-        <button 
-          onClick={() => refetch()}
-          className="mt-2 text-sm text-blue-400 hover:text-blue-300"
-        >
-          Try again
-        </button>
-      </div>
-    )
-  }
-  
-  return (
-    <div className={`glass rounded-xl overflow-hidden ${className}`}>
+    <div className={`overflow-hidden ${showTitle ? 'glass rounded-xl' : ''} ${className}`}>
       {showTitle && (
-        <div className="flex items-center justify-between p-4 border-b border-slate-700/50">
+        <div className="flex items-center justify-between border-b border-line-subtle p-4">
           <div className="flex items-center gap-2">
-            <div className="p-2 bg-blue-500/20 rounded-lg relative">
-              <Newspaper className="w-5 h-5 text-blue-400" />
-              {isFetching && (
-                <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-400 rounded-full animate-pulse"></span>
-              )}
-            </div>
-            <div>
-              <h3 className="font-semibold text-fg-primary flex items-center gap-2">
-                {symbol ? `${symbol} News` : 'Breaking Market News'}
-                <span className="text-xs text-green-400 flex items-center gap-1">
-                  <Zap className="w-3 h-3" />
-                  LIVE
-                </span>
-              </h3>
-              <p className="text-xs text-fg-muted">
-                {news.length} articles • Updates every {symbol ? '30s' : '60s'}
-              </p>
-            </div>
+            <Newspaper className="h-5 w-5 text-blue-400" aria-hidden />
+            <h3 className="font-semibold text-fg-primary">{symbol ? `${symbol} News` : 'Breaking Market News'}</h3>
           </div>
           <button
-            onClick={() => refetch()}
+            type="button"
+            onClick={refetch}
             disabled={isFetching}
-            className="p-2 hover:bg-surface-overlay/50 rounded-lg transition-colors"
-            title="Refresh news"
+            className="rounded-lg p-2 transition-colors hover:bg-surface-overlay/50"
+            aria-label="Refresh news"
           >
-            <RefreshCw className={`w-4 h-4 text-fg-muted ${isFetching ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 text-fg-muted ${isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden />
           </button>
         </div>
       )}
-      
-      <div className="divide-y divide-slate-700/30 max-h-[600px] overflow-y-auto">
-        {news.length > 0 ? (
-          news.map((item, index) => {
-            const key = item.id ?? item.url ?? `${item.title}-${index}`
-            return <NewsCard key={key} item={item} />
-          })
-        ) : (
-          <div className="p-8 text-center text-fg-muted">
-            <Newspaper className="w-12 h-12 mx-auto mb-3 opacity-50" />
-            <p className="font-medium">No news available</p>
-            <p className="text-xs mt-1">Try refreshing or check back later</p>
-          </div>
-        )}
+
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <NewsLiveStatus feed={feed} />
+        {items.length > 0 && <span className="font-mono text-[10px] text-fg-muted">{items.length} stories</span>}
       </div>
+
+      {isLoading ? (
+        <div className="space-y-2" aria-busy="true">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-24 rounded-xl bg-surface-raised motion-safe:animate-pulse" />
+          ))}
+        </div>
+      ) : items.length === 0 && symbol && !isError ? (
+        <QuietTickerFallback symbol={symbol} coverageSince={coverageSince} onRefresh={refetch} />
+      ) : items.length === 0 ? (
+        <div className="p-6 text-center text-fg-muted">
+          <Newspaper className="mx-auto mb-2 h-10 w-10 opacity-50" aria-hidden />
+          <p className="text-sm font-medium">
+            {isError ? 'News is temporarily unavailable.' : 'No stories right now.'}
+          </p>
+          <button type="button" onClick={refetch} className="mt-2 text-xs text-blue-400 hover:text-blue-300">
+            Refresh
+          </button>
+        </div>
+      ) : (
+        <div className="max-h-[600px] space-y-2 overflow-y-auto overscroll-contain pr-0.5">
+          {items.map((item) => (
+            <NewsFeedCard key={item.cluster_id} item={item} variant="row" isNew={newIds.has(item.cluster_id)} />
+          ))}
+        </div>
+      )}
     </div>
   )
-}
-
-function normalizeNewsData(data: unknown): NewsArticle[] {
-  if (Array.isArray(data)) return data as NewsArticle[]
-  if (data && typeof data === 'object' && Array.isArray((data as { articles?: unknown }).articles)) {
-    return (data as { articles: NewsArticle[] }).articles
-  }
-  return []
 }

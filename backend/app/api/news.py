@@ -7,7 +7,10 @@ Enhanced with:
 - Image extraction fallback for missing images
 - Caching in news_cache table
 """
+import asyncio
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
+from app.api.auth import require_admin
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime
@@ -19,6 +22,8 @@ from app.services.news_image_extractor import extract_og_image
 from app.config import settings
 from pydantic import BaseModel
 import httpx
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 news_fetcher = NewsFetcher()
@@ -83,8 +88,19 @@ async def _fetch_finnhub_news(symbol: str, limit: int = 10) -> List[dict]:
         return []
 
 
+
+async def _classify_inplace(items: List[dict], only_flagged: bool = False) -> None:
+    """Sentiment for items whose provider gives none: news_items lookup (FinBERT,
+    scored by the news-worker) else keyword rule. Never loads a model here."""
+    from app.services.news_intel.legacy import apply_legacy_sentiment
+
+    targets = [it for it in items if it.pop("_needs_sentiment", False) or not only_flagged]
+    if targets:
+        await asyncio.to_thread(apply_legacy_sentiment, targets)
+
+
 @router.get("/news/{symbol}", response_model=List[NewsArticleResponse])
-async def get_news(
+def get_news(
     symbol: str,
     limit: int = Query(20, ge=1, le=100),
     start_date: Optional[datetime] = Query(None),
@@ -112,8 +128,8 @@ async def get_news(
     return articles
 
 
-@router.post("/news/{symbol}/sync")
-async def sync_news(
+@router.post("/news/{symbol}/sync", dependencies=[Depends(require_admin)])
+def sync_news(
     symbol: str,
     use_mock: bool = Query(False, description="Use mock data for testing (default: use real Alpha Vantage data)"),
     db: Session = Depends(get_db)
@@ -128,12 +144,13 @@ async def sync_news(
             "source": "mock" if use_mock else "alpha_vantage"
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # GET endpoint for easy browser testing
-@router.get("/news/{symbol}/sync")
-async def sync_news_get(
+@router.get("/news/{symbol}/sync", dependencies=[Depends(require_admin)])
+def sync_news_get(
     symbol: str,
     use_mock: bool = Query(False, description="Use mock data for testing"),
     db: Session = Depends(get_db)
@@ -148,7 +165,8 @@ async def sync_news_get(
             "source": "mock" if use_mock else "alpha_vantage"
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.get("/news/live/market")
@@ -210,7 +228,8 @@ async def get_live_market_news(
         }
         
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch live news: {str(e)}")
+        logger.exception("Failed to fetch live news")
+        raise HTTPException(status_code=500, detail="Failed to fetch live news")
 
 
 @router.get("/news/live/{symbol}")
@@ -266,7 +285,8 @@ async def get_live_symbol_news(
         }
         
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch live news: {str(e)}")
+        logger.exception("Failed to fetch live news")
+        raise HTTPException(status_code=500, detail="Failed to fetch live news")
 
 
 @router.get("/news/finnhub/{symbol}")
@@ -309,13 +329,14 @@ async def get_finnhub_news(
             "source": item.get("source", "Unknown"),
             "url": item.get("url", ""),
             "published_at": published_at,
-            "sentiment": "Neutral",  # Finnhub doesn't provide sentiment
+            "sentiment": "Neutral",  # Finnhub has no sentiment: FinBERT below
             "sentiment_score": 0,
             "image_url": image_url,
             "category": item.get("category", ""),
             "related": item.get("related", "")
         })
     
+    await _classify_inplace(news_items)
     return {
         "news": news_items,
         "count": len(news_items),
@@ -361,6 +382,7 @@ async def get_combined_news(
                 "url": item.get("url", ""),
                 "published_at": published_at.isoformat(),
                 "sentiment": "Neutral",
+                "_needs_sentiment": True,
                 "image_url": item.get("image", ""),
                 "data_source": "finnhub"
             })
@@ -409,10 +431,14 @@ async def get_combined_news(
     
     # Sort by date (most recent first) and limit
     all_news.sort(key=lambda x: x["published_at"], reverse=True)
-    
+    all_news = all_news[:limit]
+    await _classify_inplace(all_news, only_flagged=True)
+    for it in all_news:
+        it.pop("_needs_sentiment", None)
+
     return {
-        "news": all_news[:limit],
-        "count": min(len(all_news), limit),
+        "news": all_news,
+        "count": len(all_news),
         "symbol": symbol.upper()
     }
 
@@ -425,7 +451,7 @@ async def get_realtime_market_news(
     Get real-time market/business news from NewsAPI (primary source).
     Returns top business headlines with sentiment analysis.
     """
-    articles = news_fetcher.fetch_market_news(limit)
+    articles = await asyncio.to_thread(news_fetcher.fetch_market_news, limit)
     
     if not articles:
         # Fallback to Alpha Vantage if NewsAPI fails
@@ -440,7 +466,7 @@ async def get_realtime_market_news(
                 "url": a["url"],
                 "published_at": a["published_at"].isoformat() if hasattr(a["published_at"], 'isoformat') else str(a["published_at"]),
                 "sentiment": a["sentiment"],
-                "sentiment_score": 0.2 if a["sentiment"] == "Bullish" else (-0.2 if a["sentiment"] == "Bearish" else 0),
+                "sentiment_score": a.get("sentiment_score", 0.0),
                 "image_url": a.get("image_url", ""),
                 "tickers": []
             }
@@ -461,7 +487,7 @@ async def get_realtime_symbol_news(
     Falls back to Finnhub and Alpha Vantage if NewsAPI fails.
     """
     # Try NewsAPI first
-    articles = news_fetcher.fetch_newsapi_news(symbol, limit)
+    articles = await asyncio.to_thread(news_fetcher.fetch_newsapi_news, symbol, limit)
     
     if articles:
         return {
@@ -473,7 +499,7 @@ async def get_realtime_symbol_news(
                     "url": a["url"],
                     "published_at": a["published_at"].isoformat() if hasattr(a["published_at"], 'isoformat') else str(a["published_at"]),
                     "sentiment": a["sentiment"],
-                    "sentiment_score": 0.2 if a["sentiment"] == "Bullish" else (-0.2 if a["sentiment"] == "Bearish" else 0),
+                    "sentiment_score": a.get("sentiment_score", 0.0),
                     "image_url": a.get("image_url", "")
                 }
                 for a in articles
@@ -502,7 +528,7 @@ async def get_all_news_sources(
     seen_urls = set()
     
     # 1. Try NewsAPI first (real-time)
-    newsapi_articles = news_fetcher.fetch_newsapi_news(symbol, limit)
+    newsapi_articles = await asyncio.to_thread(news_fetcher.fetch_newsapi_news, symbol, limit)
     for a in newsapi_articles:
         if a["url"] and a["url"] not in seen_urls:
             seen_urls.add(a["url"])
@@ -533,6 +559,7 @@ async def get_all_news_sources(
                 "url": url,
                 "published_at": published_at,
                 "sentiment": "Neutral",
+                "_needs_sentiment": True,
                 "image_url": item.get("image", ""),
                 "data_source": "finnhub"
             })

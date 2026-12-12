@@ -607,7 +607,7 @@ def test_deployment_readiness():
     # 9a: Dockerfile uses UvicornWorker (WebSocket support)
     try:
         df = open("Dockerfile").read()
-        assert "uvicorn.workers.UvicornWorker" in df, "Missing UvicornWorker"
+        assert "app.gunicorn_worker.QuantUvicornWorker" in df, "Missing UvicornWorker subclass"
         log("PASS", "Dockerfile UvicornWorker", "WebSocket-compatible worker class")
     except Exception as e:
         log("FAIL", "Dockerfile check", str(e))

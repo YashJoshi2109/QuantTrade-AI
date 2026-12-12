@@ -161,7 +161,7 @@ export function ShortcutHelpModal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 20 }}
             transition={{ duration: 0.2 }}
-            className="w-full max-w-md bg-surface-overlay border border-line-subtle rounded-2xl shadow-theme-lg overflow-hidden"
+            className="qt-popover-glass w-full max-w-md rounded-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}

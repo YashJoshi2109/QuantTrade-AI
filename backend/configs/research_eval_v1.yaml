@@ -1,0 +1,64 @@
+# Quantitative research and evaluation on the canonical point-in-time dataset.
+#
+# Loaded by ml.research_eval.config.load_research_config(). The dataclass
+# defaults in that module and this file are kept identical (a test asserts it).
+# Every evaluation records this config and its hash. Bump config_version on
+# any change of meaning.
+#
+# Units: every "sessions" value counts trading sessions of the pipeline's
+# exchange calendar (data.security_master.trading_calendar), not calendar days.
+config_version: "research-eval/1.0.0"
+
+walk_forward:
+  # Ordered folds by signal date, expanding window, training strictly on the past.
+  n_folds: 5
+  # Signal dates the first fold must be able to train on (after the purge and embargo).
+  min_train_signal_dates: 252
+  # null = horizon + 1: a label window spans the entry session plus horizon
+  # sessions, so with this purge no training label ends on or after the first
+  # test signal date. Smaller values are refused.
+  purge_sessions: null
+  # Extra gap before each test block, and rows within this many sessions after
+  # the end of an earlier test block are not used to train later folds.
+  embargo_sessions: 5
+
+models:
+  # The model whose out-of-sample predictions are evaluated by the gates.
+  candidate: lightgbm
+  # Sanity comparators, run on the same folds. ridge is mandatory.
+  comparators: [ridge]
+  seed: 42
+  ridge_alpha: 10.0
+
+evaluation:
+  # A date's cross-sectional IC needs at least this many names with a prediction and a label.
+  min_names_per_date: 10
+
+placebo:
+  # Retrain with the labels permuted within each signal date, same folds, one run per seed.
+  seeds: [101, 102, 103]
+
+portfolio:
+  # Long the top fraction of names by prediction on each rebalance date, equal weight,
+  # fully invested, long-only (the research backtest engine is long-only).
+  top_fraction: 0.2
+  min_names: 1
+  # null = the label horizon: rebalance every horizon sessions, so one holding period is one label.
+  rebalance_every_sessions: null
+
+naive_benchmark:
+  # No-skill (random-walk) benchmark: under a random walk every name has the same
+  # expected return, so a no-skill selection is a uniformly random draw of the same
+  # number of names from the same candidates on the same dates. Monte Carlo test:
+  # p = (1 + #draws with net cumulative return >= the strategy's) / (n_draws + 1);
+  # edge when p <= alpha.
+  n_draws: 99
+  alpha: 0.05
+  seed: 7
+
+robustness:
+  # Re-run i (i = 0 .. n_planned - 1, n_planned from the gate config's G11 min_runs)
+  # uses seed seed_base + i and moves the first test block fold_offsets[i % len]
+  # signal dates later (different fold boundaries).
+  seed_base: 1000
+  fold_offsets: [0, 21, 42]

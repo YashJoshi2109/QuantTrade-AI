@@ -1,14 +1,10 @@
 """
-Transactional emails: billing (Brevo + Resend fallback) and Pro watchlist alerts
-(dual send via Brevo and Resend when both API keys are configured).
+Transactional emails: billing and Pro watchlist alerts, sent through Brevo.
 """
 from __future__ import annotations
 
 from app.config import settings
-from app.services.email_service import (
-    send_email_sync,
-    send_redundant_transactional_email_sync,
-)
+from app.services.email_service import send_email_sync
 
 
 def _feedback_href() -> str:
@@ -86,7 +82,7 @@ def send_watchlist_price_alert_email(
         f"Price ${old_price:.2f} -> ${new_price:.2f} ({change_pct:+.2f}%). "
         f"You receive this because Pro email alerts are enabled in Settings."
     )
-    return send_redundant_transactional_email_sync(
+    return send_email_sync(
         to_email,
         f"QuantTrade AI - {symbol} price alert ({change_pct:+.2f}%)",
         html,
@@ -114,7 +110,7 @@ def send_watchlist_news_alert_email(
     """
     url_line = f" Link: {url}" if url else ""
     text_plain = f"Watchlist news ({symbol}): {title}.{url_line}"
-    return send_redundant_transactional_email_sync(
+    return send_email_sync(
         to_email,
         f"QuantTrade AI - News: {symbol}",
         html,

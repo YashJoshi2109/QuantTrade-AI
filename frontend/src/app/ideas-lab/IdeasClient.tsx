@@ -15,10 +15,9 @@ import {
   Sparkles, TrendingUp, TrendingDown, RefreshCw, Activity,
   Target, Shield, Zap, ChevronDown, ChevronUp, BarChart3,
   Clock, Crosshair, AlertTriangle, Layers, ArrowUpRight,
-  ArrowDownRight, Flame, Brain,
+  ArrowDownRight, Flame, Brain, Info,
 } from 'lucide-react'
 import MobileLayout from '@/components/layout/MobileLayout'
-import BottomNav from '@/components/layout/BottomNav'
 import { getUser } from '@/lib/auth'
 import TickerLogo from '@/components/TickerLogo'
 import {
@@ -28,6 +27,8 @@ import {
   type IndexDefinition, type IndexSnapshot, type RegimeData,
 } from '@/lib/api'
 import { useMarketWebSocket } from '@/lib/websocket'
+import { basketCoverageNote } from '@/lib/basketCoverage'
+import PageHeading from '@/components/seo/PageHeading'
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -166,19 +167,22 @@ function BasketLoader({ progress: externalProgress }: { progress?: number }) {
 
 function SkeletonCard() {
   return (
-    <div className="bg-surface-raised border border-line-subtle/50 rounded-2xl p-5 animate-pulse">
+    // Placeholder blocks use surface-hover: the previous surface-raised blocks
+    // sat on a surface-raised card and were invisible.
+    <div className="bg-surface-raised border border-line-subtle/50 rounded-2xl p-5 animate-pulse" aria-hidden>
       <div className="flex items-center gap-3 mb-4">
-        <div className="h-7 w-16 bg-surface-raised rounded-full" />
-        <div className="h-4 w-24 bg-surface-raised rounded" />
-        <div className="ml-auto h-8 w-14 bg-surface-raised rounded-lg" />
+        <div className="h-5 w-16 bg-surface-hover rounded-full" />
+        <div className="h-4 w-24 bg-surface-hover rounded" />
+        <div className="ml-auto h-12 w-12 bg-surface-hover rounded-full" />
       </div>
-      <div className="grid grid-cols-3 gap-3 mb-4">
-        <div className="h-12 bg-surface-hover rounded-xl" />
-        <div className="h-12 bg-surface-hover rounded-xl" />
-        <div className="h-12 bg-surface-hover rounded-xl" />
+      <div className="keep-cols grid grid-cols-4 gap-2 mb-4">
+        <div className="h-10 bg-surface-hover rounded-lg" />
+        <div className="h-10 bg-surface-hover rounded-lg" />
+        <div className="h-10 bg-surface-hover rounded-lg" />
+        <div className="h-10 bg-surface-hover rounded-lg" />
       </div>
-      <div className="h-3 w-full bg-surface-raised rounded mb-2" />
-      <div className="h-3 w-2/3 bg-surface-raised rounded" />
+      <div className="h-2 w-full bg-surface-hover rounded-full mb-3" />
+      <div className="h-9 w-full bg-surface-hover rounded-xl" />
     </div>
   )
 }
@@ -295,7 +299,7 @@ function IdeaCard({ idea, index }: { idea: TradeIdea; index: number }) {
               <div className="flex items-center gap-2.5">
                 <TickerLogo symbol={idea.symbol} companyName={idea.company_name} size={32} />
                 <div className="flex items-baseline gap-2 min-w-0">
-                  <Link
+                  <Link prefetch={false}
                     href={`/research?symbol=${idea.symbol}`}
                     onClick={e => e.stopPropagation()}
                     className="text-lg font-black text-fg-primary hover:text-cyan-300 transition-colors font-mono"
@@ -311,7 +315,7 @@ function IdeaCard({ idea, index }: { idea: TradeIdea; index: number }) {
           </div>
 
           {/* Price levels */}
-          <div className="grid grid-cols-3 gap-2 mb-4">
+          <div className="keep-cols grid grid-cols-3 gap-2 mb-4">
             <div className="bg-surface-raised/30 rounded-xl px-3 py-2 text-center">
               <div className="text-[9px] text-fg-muted uppercase tracking-wider mb-0.5">Entry</div>
               <div className="text-sm font-black text-fg-primary font-mono">
@@ -416,7 +420,7 @@ function IdeaCard({ idea, index }: { idea: TradeIdea; index: number }) {
                       </div>
                     </div>
                   </div>
-                  <Link
+                  <Link prefetch={false}
                     href={`/research?symbol=${idea.symbol}`}
                     onClick={e => e.stopPropagation()}
                     className="mt-4 flex items-center justify-center gap-2 w-full py-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400 text-xs font-bold hover:bg-cyan-500/20 transition-all"
@@ -530,11 +534,15 @@ function LiveIndicator({ status, sources }: { status: 'connected' | 'connecting'
   const colors = {
     connected: { dot: 'bg-emerald-500', ping: 'bg-emerald-400', text: 'text-emerald-400', label: 'LIVE' },
     connecting: { dot: 'bg-amber-500', ping: 'bg-amber-400', text: 'text-amber-400', label: 'CONNECTING' },
-    disconnected: { dot: 'bg-surface-overlay', ping: 'bg-fg-muted', text: 'text-fg-muted', label: 'POLLING' },
+    // Live stream unavailable: data still refreshes over REST every 60s.
+    disconnected: { dot: 'bg-surface-overlay', ping: 'bg-fg-muted', text: 'text-fg-muted', label: 'DELAYED · 60s POLL' },
   }
   const c = colors[status]
   return (
-    <div className="flex items-center gap-1.5">
+    <div
+      className="flex items-center gap-1.5"
+      title={status === 'disconnected' ? 'Live stream unavailable. Refreshing every 60 seconds.' : undefined}
+    >
       <span className="relative flex h-2.5 w-2.5">
         {status === 'connected' && (
           <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${c.ping} opacity-75`} />
@@ -542,7 +550,7 @@ function LiveIndicator({ status, sources }: { status: 'connected' | 'connecting'
         <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${c.dot}`} />
       </span>
       <span className={`text-[10px] font-mono font-bold ${c.text}`}>{c.label}</span>
-      {sources && sources.length > 0 && (
+      {status !== 'connecting' && sources && sources.length > 0 && (
         <span className="text-[9px] text-fg-muted font-mono">
           via {sources.join(', ')}
         </span>
@@ -652,8 +660,15 @@ function BasketCard({
               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${categoryColors[index.category] || 'bg-surface-raised border-line-default text-fg-muted'}`}>
                 {index.category}
               </span>
-              <span className={`text-[10px] font-bold ${riskColors[index.risk_profile] || 'text-fg-muted'}`}>
-                {index.risk_profile} Risk
+              {/* risk_profile is the basket's design target; the "Measured
+                  risk" stat below is computed from the current holdings, so
+                  the two can differ. Label both so they don't read as a
+                  contradiction. */}
+              <span
+                className={`text-[10px] font-bold ${riskColors[index.risk_profile] || 'text-fg-muted'}`}
+                title="The risk level this basket is designed for"
+              >
+                Target: {index.risk_profile} risk
               </span>
             </div>
             <h3 className="text-base font-black text-fg-primary">{index.short_name}</h3>
@@ -667,16 +682,16 @@ function BasketCard({
 
         {/* Quick stats when data available */}
         {hasData && (
-          <div className="grid grid-cols-4 gap-2 mb-3">
+          <div className="keep-cols grid grid-cols-4 gap-2 mb-3">
             {[
-              { label: 'Holdings', value: snapshot!.num_holdings, color: 'text-fg-primary' },
-              { label: 'Avg Score', value: `${snapshot!.avg_ai_score?.toFixed(0)}`, color: 'text-cyan-400' },
-              { label: 'Beta', value: snapshot!.portfolio_beta?.toFixed(2), color: 'text-blue-400' },
-              { label: 'Risk', value: snapshot!.risk_level, color: riskColors[snapshot!.risk_level || ''] || 'text-fg-muted' },
+              { label: 'Holdings', value: snapshot!.num_holdings ?? '—', color: 'text-fg-primary', title: undefined },
+              { label: 'Avg score', value: snapshot!.avg_ai_score != null ? snapshot!.avg_ai_score.toFixed(0) : '—', color: 'text-fg-primary', title: 'Average model score of the holdings, 0–100' },
+              { label: 'Beta', value: snapshot!.portfolio_beta != null ? snapshot!.portfolio_beta.toFixed(2) : '—', color: 'text-fg-primary', title: 'Weighted beta vs the S&P 500' },
+              { label: 'Measured risk', value: snapshot!.risk_level || '—', color: riskColors[snapshot!.risk_level || ''] || 'text-fg-muted', title: "Computed from the current holdings' risk scores" },
             ].map(s => (
-              <div key={s.label} className="bg-surface-raised/30 rounded-lg px-2 py-1.5 text-center">
-                <div className="text-[8px] text-fg-muted uppercase">{s.label}</div>
-                <div className={`text-xs font-black font-mono ${s.color}`}>{s.value}</div>
+              <div key={s.label} className="bg-surface-hover/40 rounded-lg px-1.5 py-1.5 text-center min-w-0" title={s.title}>
+                <div className="text-[9px] text-fg-muted uppercase tracking-wide truncate">{s.label}</div>
+                <div className={`text-xs font-bold font-mono tabular-nums ${s.color}`}>{s.value}</div>
               </div>
             ))}
           </div>
@@ -777,6 +792,7 @@ function DesktopIdeasLab() {
   const [loading, setLoading] = useState(true)
   const [generating, setGenerating] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [basketNotice, setBasketNotice] = useState<string | null>(null)
   const [sentiment, setSentiment] = useState<Sentiment>('all')
   const [timeframe, setTimeframe] = useState<Timeframe>('all')
   const [sector, setSector] = useState('All Sectors')
@@ -867,6 +883,7 @@ function DesktopIdeasLab() {
       return
     }
     setError(null)
+    setBasketNotice(null)
     setRefreshingIndex(indexId)
     try {
       const snap = await refreshIndex(indexId, true, true)
@@ -876,6 +893,7 @@ function DesktopIdeasLab() {
       }
       if (snap && Array.isArray(snap.holdings) && snap.holdings.length > 0) {
         setSnapshots(prev => ({ ...prev, [indexId]: snap as IndexSnapshot }))
+        setBasketNotice(basketCoverageNote(snap.data_coverage))
       } else {
         setError('No holdings returned — check market data and database seed.')
       }
@@ -963,7 +981,7 @@ function DesktopIdeasLab() {
                     <LiveIndicator status={connectionStatus} sources={dataSources} />
                   </div>
                   <p className="text-[11px] text-fg-muted mt-0.5">
-                    Real-time AI stock baskets & trade setups
+                    AI stock baskets and trade setups for research
                   </p>
                 </div>
               </div>
@@ -1037,10 +1055,12 @@ function DesktopIdeasLab() {
             {/* Filters Bar */}
             <div className="flex items-center gap-3 flex-wrap">
               {/* Sentiment */}
-              <div className="flex items-center gap-1 bg-surface-raised/80 dark:bg-[#0F1629]/80 border border-line-subtle/50 rounded-xl p-1">
+              <div role="group" aria-label="Filter by sentiment" className="flex items-center gap-1 bg-surface-raised/80 dark:bg-[#0F1629]/80 border border-line-subtle/50 rounded-xl p-1">
                 {(['all', 'bullish', 'bearish'] as const).map(s => (
                   <button
                     key={s}
+                    type="button"
+                    aria-pressed={sentiment === s}
                     onClick={() => setSentiment(s)}
                     className={`px-4 py-1.5 rounded-lg text-xs font-bold capitalize transition-all ${
                       sentiment === s
@@ -1056,10 +1076,12 @@ function DesktopIdeasLab() {
               </div>
 
               {/* Timeframe */}
-              <div className="flex items-center gap-1 bg-surface-raised/80 dark:bg-[#0F1629]/80 border border-line-subtle/50 rounded-xl p-1">
+              <div role="group" aria-label="Filter by timeframe" className="flex items-center gap-1 bg-surface-raised/80 dark:bg-[#0F1629]/80 border border-line-subtle/50 rounded-xl p-1">
                 {(['all', 'intraday', 'swing', 'position'] as const).map(t => (
                   <button
                     key={t}
+                    type="button"
+                    aria-pressed={timeframe === t}
                     onClick={() => setTimeframe(t)}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold capitalize transition-all ${
                       timeframe === t
@@ -1074,6 +1096,7 @@ function DesktopIdeasLab() {
 
               {/* Sector dropdown */}
               <select
+                aria-label="Filter by sector"
                 value={sector}
                 onChange={e => setSector(e.target.value)}
                 className="bg-surface-raised/80 dark:bg-[#0F1629]/80 border border-line-subtle/50 rounded-xl px-3 py-2 text-xs font-bold text-fg-primary outline-none focus:border-cyan-500/30 cursor-pointer appearance-none"
@@ -1097,6 +1120,15 @@ function DesktopIdeasLab() {
               <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
               <span className="text-xs text-red-300">{error}</span>
             </motion.div>
+          )}
+          {basketNotice && !error && (
+            <div
+              role="status"
+              className="flex items-center gap-2 px-4 py-3 mb-6 bg-amber-500/10 border border-amber-500/20 rounded-xl"
+            >
+              <Info className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="text-xs text-amber-200">{basketNotice}</span>
+            </div>
           )}
 
           {/* ── Tab Content ──────────────────────────── */}
@@ -1224,6 +1256,7 @@ function MobileIdeasLab() {
   const [loading, setLoading] = useState(true)
   const [generating, setGenerating] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [basketNotice, setBasketNotice] = useState<string | null>(null)
   const [sentiment, setSentiment] = useState<Sentiment>('all')
   const isAuthed = typeof window !== 'undefined' && !!getUser()
   const mqc = useQueryClient()
@@ -1287,6 +1320,7 @@ function MobileIdeasLab() {
   const handleRefreshIndex = async (indexId: string) => {
     if (!isAuthed) { setError('Sign in to generate AI baskets'); return }
     setError(null)
+    setBasketNotice(null)
     setRefreshingIndex(indexId)
     try {
       const snap = await refreshIndex(indexId, true, true)
@@ -1296,6 +1330,7 @@ function MobileIdeasLab() {
       }
       if (snap && Array.isArray(snap.holdings) && snap.holdings.length > 0) {
         setSnapshots(prev => ({ ...prev, [indexId]: snap as IndexSnapshot }))
+        setBasketNotice(basketCoverageNote(snap.data_coverage))
       } else {
         setError('No holdings returned — check market data and database seed.')
       }
@@ -1345,7 +1380,7 @@ function MobileIdeasLab() {
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
             <Brain className="w-5 h-5 text-violet-400" />
-            <h1 className="text-lg font-black text-fg-primary">AI Ideas Lab</h1>
+            <PageHeading mobile className="text-lg font-black text-fg-primary">AI Ideas Lab</PageHeading>
             <LiveIndicator status={mobileWsStatus} />
           </div>
         </div>
@@ -1374,6 +1409,12 @@ function MobileIdeasLab() {
           <div className="flex items-center gap-2 px-3 py-2 mb-4 bg-red-500/10 border border-red-500/20 rounded-xl">
             <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
             <span className="text-[11px] text-red-300">{error}</span>
+          </div>
+        )}
+        {basketNotice && !error && (
+          <div role="status" className="flex items-center gap-2 px-3 py-2 mb-4 bg-amber-500/10 border border-amber-500/20 rounded-xl">
+            <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="text-[11px] text-amber-200">{basketNotice}</span>
           </div>
         )}
 
@@ -1423,7 +1464,7 @@ function MobileIdeasLab() {
             </div>
 
             {/* Quick stats */}
-            <div className="grid grid-cols-3 gap-2 mb-4">
+            <div className="keep-cols grid grid-cols-3 gap-2 mb-4">
               <div className="bg-surface-raised/80 dark:bg-[#0F1629]/80 border border-line-subtle/50 rounded-xl px-3 py-2 text-center">
                 <div className="text-[9px] text-fg-muted uppercase">Ideas</div>
                 <div className="text-base font-black text-fg-primary font-mono">{ideas.length}</div>
@@ -1491,7 +1532,6 @@ function MobileIdeasLab() {
           </span>
         </div>
       </div>
-      <BottomNav />
     </MobileLayout>
   )
 }

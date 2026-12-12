@@ -20,6 +20,16 @@ Parameters:
   DashboardName:
     Type: String
     Default: QuantTrade-Production
+  AppInstanceRoleName:
+    Type: String
+    Default: ''
+    Description: >
+      Optional IAM role name of the EC2 app host. When set, the stack attaches a policy
+      that lets the backend publish QuantTrade/Copilot metrics (cloudwatch:PutMetricData,
+      that namespace only). The backend publishes only with COPILOT_CLOUDWATCH_METRICS=1.
+
+Conditions:
+  AttachAppMetricsPolicy: !Not [!Equals [!Ref AppInstanceRoleName, '']]
 
 Resources:
   # ── Alerting ──────────────────────────────────────────────────────────
@@ -113,6 +123,26 @@ Resources:
       Threshold: 80
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  RdsConnectionsZero:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${DBInstanceIdentifier}-DatabaseConnections-zero'
+      AlarmDescription: 'CRITICAL: RDS has had zero client connections for 10 minutes. The instance is up but nothing is connected: the app cannot log in (for example after the 7-day master password rotation, outage 2026-12-02) or is down. Check /api/v1/system/status (postgres) and docs/db-credential-rotation.md.'
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DBInstanceIdentifier
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
       AlarmActions: [!Ref AlertTopic]
       OKActions: [!Ref AlertTopic]
 
@@ -217,6 +247,46 @@ Resources:
       AlarmActions: [!Ref AlertTopic]
       OKActions: [!Ref AlertTopic]
 
+  Ec2CpuCreditsLow:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'quanttrade-ec2-${EC2InstanceId}-CPUCreditBalance-low'
+      AlarmDescription: 'HIGH: t3.small CPU credit balance < 10. At 0 the instance is throttled to its 20% baseline: requests slow down although CPUUtilization never looks high.'
+      Namespace: AWS/EC2
+      MetricName: CPUCreditBalance
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref EC2InstanceId
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  RdsCpuCreditsLow:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${DBInstanceIdentifier}-CPUCreditBalance-low'
+      AlarmDescription: 'HIGH: db.t4g.micro CPU credit balance < 10. At 0 RDS is throttled to baseline and every query slows down.'
+      Namespace: AWS/RDS
+      MetricName: CPUCreditBalance
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DBInstanceIdentifier
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
   RedisMemoryHigh:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -237,6 +307,49 @@ Resources:
       AlarmActions: [!Ref AlertTopic]
       OKActions: [!Ref AlertTopic]
 
+  # ── Copilot (app-published metric) ───────────────────────────────────
+  # The status collector's copilot_rag probe (backend/app/services/system_probes.py)
+  # counts points in the Qdrant filing index every 60 s and publishes
+  # QuantTrade/Copilot VectorIndexUp = 1 / 0 when COPILOT_CLOUDWATCH_METRICS=1.
+  # Missing data (flag off, API down) is not treated as an outage here; the EC2
+  # status-check alarm covers a dead host.
+  CopilotVectorIndexDown:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: quanttrade-copilot-VectorIndexUp-down
+      AlarmDescription: >-
+        HIGH: the copilot's Qdrant filing index has been unreachable for 15 minutes.
+        Filing questions still work through the live BM25 fallback (slower, no dense
+        retrieval). Check GET /api/v1/copilot/health; if the Qdrant Cloud cluster is
+        suspended, resume or recreate it and run backend/scripts/reindex_copilot_filings.py.
+      Namespace: QuantTrade/Copilot
+      MetricName: VectorIndexUp
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  AppMetricsPolicy:
+    Type: AWS::IAM::Policy
+    Condition: AttachAppMetricsPolicy
+    Properties:
+      PolicyName: quanttrade-app-copilot-metrics
+      Roles: [!Ref AppInstanceRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: '*'
+            Condition:
+              StringEquals:
+                cloudwatch:namespace: QuantTrade/Copilot
+
   # ── Dashboard ─────────────────────────────────────────────────────────
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -252,7 +365,8 @@ Resources:
              "properties":{"title":"Alarm status","alarms":[
                "${RdsCpuCritical.Arn}","${RdsFreeStorageCritical.Arn}","${RdsFreeableMemoryHigh.Arn}",
                "${RdsConnectionsHigh.Arn}","${RdsReadLatencyHigh.Arn}","${RdsWriteLatencyHigh.Arn}",
-               "${RdsDiskQueueDepthMedium.Arn}","${Ec2StatusCheckCritical.Arn}","${Ec2CpuHigh.Arn}","${RedisMemoryHigh.Arn}"]}},
+               "${RdsDiskQueueDepthMedium.Arn}","${Ec2StatusCheckCritical.Arn}","${Ec2CpuHigh.Arn}","${RedisMemoryHigh.Arn}",
+               "${CopilotVectorIndexDown.Arn}"]}},
 
             {"type":"text","x":0,"y":4,"width":24,"height":1,"properties":{"markdown":"## RDS PostgreSQL"}},
 
@@ -336,7 +450,14 @@ Resources:
             {"type":"metric","x":16,"y":31,"width":8,"height":6,
              "properties":{"title":"Redis cache hits / misses","region":"${AWS::Region}","view":"timeSeries","stat":"Sum","period":300,
                "metrics":[["AWS/ElastiCache","CacheHits","CacheClusterId","${CacheClusterId}"],
-                          ["AWS/ElastiCache","CacheMisses","CacheClusterId","${CacheClusterId}"]]}}
+                          ["AWS/ElastiCache","CacheMisses","CacheClusterId","${CacheClusterId}"]]}},
+
+            {"type":"text","x":0,"y":37,"width":24,"height":1,"properties":{"markdown":"## AI Copilot"}},
+
+            {"type":"metric","x":0,"y":38,"width":12,"height":6,
+             "properties":{"title":"Copilot Qdrant filing index up (1) / down (0)","region":"${AWS::Region}","view":"timeSeries","stat":"Minimum","period":300,
+               "metrics":[["QuantTrade/Copilot","VectorIndexUp"]],
+               "yAxis":{"left":{"min":0,"max":1}}}}
           ]
         }
 

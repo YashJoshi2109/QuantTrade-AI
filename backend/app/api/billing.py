@@ -42,12 +42,13 @@ Webhook Events Mapping:
 
 Important:
 - Never trust client for subscription status.
-- Stripe is the source of truth; only webhooks update billing state in Neon.
+- Stripe is the source of truth; only webhooks update billing state in PostgreSQL.
 """
 
 from datetime import datetime
 from typing import Any, Dict, Optional
 
+import asyncio
 import logging
 import stripe
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -266,9 +267,10 @@ def _validate_recurring_subscription_price(price_id: str) -> None:
     try:
         price = stripe.Price.retrieve(price_id)
     except stripe.error.StripeError as exc:
+        logger.error("Stripe price retrieve failed for %s: %s", price_id, exc)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid or inaccessible Stripe price: {exc}",
+            detail="Invalid or inaccessible Stripe price",
         ) from exc
     if price.get("type") != "recurring":
         raise HTTPException(
@@ -351,7 +353,7 @@ def _get_stripe_customer_for_user(db: Session, user: User) -> BillingCustomer:
     "/checkout-session",
     response_model=CheckoutSessionResponse,
 )
-async def create_checkout_session(
+def create_checkout_session(
     body: CheckoutSessionRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -411,7 +413,7 @@ async def create_checkout_session(
             logger.error("Stripe Checkout error for user_id=%s: %s", user.id, exc)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Stripe Checkout error: {str(exc)}",
+                detail="Could not start checkout. Please try again or contact support.",
             ) from exc
 
 
@@ -419,7 +421,7 @@ async def create_checkout_session(
     "/session-status",
     response_model=SessionStatusResponse,
 )
-async def get_session_status(session_id: str):
+def get_session_status(session_id: str):
     """
     Retrieve a Checkout Session from Stripe and expose a minimal status snapshot.
     """
@@ -467,7 +469,7 @@ async def get_session_status(session_id: str):
     "/subscription",
     response_model=SubscriptionStatusResponse,
 )
-async def get_subscription_status(
+def get_subscription_status(
     current_user: Dict[str, Any] = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -476,6 +478,30 @@ async def get_subscription_status(
     """
     user_id = int(current_user["user_id"])
     sub = db.query(Subscription).filter(Subscription.user_id == user_id).first()
+
+    # Admin entitlements: ADMIN_EMAILS (verified) = top tier with every feature;
+    # an admin plan override forces Pro / Free. Stripe stays the source otherwise.
+    from app.api.auth import is_admin_user
+    from app.models.user import User as _User
+    from app.services.account_controls import get_controls
+    _u = db.query(_User).filter(_User.id == user_id).first()
+    _c = get_controls(db, user_id)
+    if _u is not None and is_admin_user(_u):
+        return SubscriptionStatusResponse(
+            has_active=True, is_pro=True, plan_label="Admin (all features)",
+            status=sub.status if sub else None, price_id=sub.price_id if sub else None,
+            current_period_end=sub.current_period_end if sub else None,
+            cancel_at_period_end=sub.cancel_at_period_end if sub else None,
+        )
+    if _c is not None and _c.plan_override == "pro" and not (sub and subscription_entitled(sub)):
+        return SubscriptionStatusResponse(has_active=True, is_pro=True, plan_label="QuantTrade Pro (granted)")
+    if _c is not None and _c.plan_override == "free":
+        return SubscriptionStatusResponse(
+            has_active=False, is_pro=False, plan_label="Free",
+            status=sub.status if sub else None, price_id=sub.price_id if sub else None,
+            current_period_end=sub.current_period_end if sub else None,
+            cancel_at_period_end=sub.cancel_at_period_end if sub else None,
+        )
 
     if not sub:
         return SubscriptionStatusResponse(
@@ -501,7 +527,7 @@ async def get_subscription_status(
     "/portal",
     response_model=PortalSessionResponse,
 )
-async def create_billing_portal_session(
+def create_billing_portal_session(
     current_user: Dict[str, Any] = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -606,7 +632,7 @@ async def create_billing_portal_session(
     "/cancel-subscription",
     status_code=status.HTTP_200_OK,
 )
-async def cancel_subscription(
+def cancel_subscription(
     body: CancelSubscriptionBody,
     current_user: Dict[str, Any] = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -654,7 +680,7 @@ async def cancel_subscription(
         logger.error("Stripe cancel error user_id=%s: %s", user_id, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Stripe could not cancel subscription: {exc}",
+            detail="Stripe could not cancel subscription. Please try again or contact support.",
         )
 
     access_until = None
@@ -704,6 +730,12 @@ async def stripe_webhook(
             detail="Missing Stripe-Signature header",
         )
 
+    # Signature check, Stripe API calls and DB writes are all blocking: run
+    # them in a worker thread, not on the event loop.
+    return await asyncio.to_thread(_process_stripe_webhook, payload, sig_header, db)
+
+
+def _process_stripe_webhook(payload: bytes, sig_header: str, db: Session) -> dict:
     try:
         event = stripe.Webhook.construct_event(
             payload=payload,

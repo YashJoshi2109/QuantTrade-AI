@@ -5,9 +5,10 @@ import asyncio
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from typing import List, Optional
 from datetime import datetime, timedelta, date
 import jwt
@@ -27,6 +28,15 @@ from app.services.otp_service import (
     send_otp_email,
 )
 from app.services.turnstile_service import verify_turnstile
+from app.services.auth_validation import (
+    PASSWORD_MAX_BYTES,
+    full_name_error,
+    normalize_full_name,
+    normalize_username,
+    otp_error,
+    password_error,
+    username_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +64,7 @@ router = APIRouter()
 security = HTTPBearer(auto_error=False)
 
 # JWT Settings
-SECRET_KEY = settings.SECRET_KEY or "your-secret-key-change-in-production"
+SECRET_KEY = settings.SECRET_KEY
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_DAYS = 7
 
@@ -72,18 +82,65 @@ class UserRegister(BaseModel):
     gender: Optional[str] = None  # male | female | non-binary | prefer_not_to_say
     turnstile_token: Optional[str] = None  # Cloudflare Turnstile CAPTCHA token
 
+    # Validated here (422) so bad input is rejected before Turnstile or the
+    # one-time code is spent. Rules live in app/services/auth_validation.py and
+    # mirror frontend/src/lib/authValidation.ts.
+    @field_validator("username")
+    @classmethod
+    def _check_username(cls, value: str) -> str:
+        err = username_error(value)
+        if err:
+            raise ValueError(err)
+        return normalize_username(value)
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        err = password_error(value)
+        if err:
+            raise ValueError(err)
+        return value
+
+    @field_validator("full_name")
+    @classmethod
+    def _check_full_name(cls, value: Optional[str]) -> Optional[str]:
+        err = full_name_error(value)
+        if err:
+            raise ValueError(err)
+        return normalize_full_name(value)
+
+    @field_validator("otp")
+    @classmethod
+    def _check_otp(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            return None
+        err = otp_error(value)
+        if err:
+            raise ValueError(err)
+        return value.strip() if value else value
+
 
 class UserLogin(BaseModel):
     email: str
     password: str
     turnstile_token: Optional[str] = None  # Cloudflare Turnstile CAPTCHA token
 
+    # Sign-in only checks presence: password rules apply to new passwords, and
+    # existing accounts may predate them.
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, value: str) -> str:
+        if not (value or "").strip():
+            raise ValueError("Enter your email address.")
+        return value.strip()
 
-class GoogleLogin(BaseModel):
-    google_id: str
-    email: str
-    name: str
-    avatar_url: Optional[str] = None
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Enter your password.")
+        return value
+
 
 
 class TokenResponse(BaseModel):
@@ -111,27 +168,71 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+    # bcrypt only ever used the first 72 bytes (bcrypt<5 truncated silently,
+    # bcrypt>=5 raises). Truncating keeps old long-password hashes working and
+    # turns an over-long guess into a normal mismatch instead of a 500.
+    try:
+        return bcrypt.checkpw(password.encode('utf-8')[:PASSWORD_MAX_BYTES], hashed.encode('utf-8'))
+    except ValueError:
+        return False
 
 
-def create_access_token(user_id: int) -> str:
+def create_access_token(user_id: int, session_version: int = 0) -> str:
+    """JWT for a user. ``sv`` is the account's session version at issue time:
+    an admin "revoke sessions" (or a suspension) bumps the stored version,
+    which invalidates every token issued before."""
     expire = datetime.utcnow() + timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS)
     payload = {
         "sub": str(user_id),
+        "sv": int(session_version or 0),
         "exp": expire,
         "iat": datetime.utcnow()
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
-def decode_token(token: str) -> Optional[int]:
+def issue_token_for(db: Session, user: User) -> str:
+    from app.services.account_controls import session_version
+    return create_access_token(user.id, session_version(db, user.id))
+
+
+def decode_claims(token: str) -> Optional[tuple]:
+    """(user_id, session_version) from a valid token, else None."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return int(payload.get("sub"))
-    except jwt.ExpiredSignatureError:
+        return int(payload.get("sub")), int(payload.get("sv") or 0)
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, TypeError, ValueError):
         return None
-    except jwt.InvalidTokenError:
+
+
+def decode_token(token: str) -> Optional[int]:
+    claims = decode_claims(token)
+    return claims[0] if claims else None
+
+
+def _request_ip(request: Optional[Request]) -> Optional[str]:
+    if request is None:
         return None
+    return (
+        request.headers.get("cf-connecting-ip")
+        or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        or request.headers.get("x-real-ip")
+        or (request.client.host if request.client else None)
+    )
+
+
+def _request_ua(request: Optional[Request]) -> Optional[str]:
+    return request.headers.get("user-agent") if request is not None else None
+
+
+def _ensure_not_suspended(db: Session, user: User, method: str, request: Optional[Request]) -> None:
+    """Sign-in gate: a suspended account gets 403 and no token is issued."""
+    from app.services.account_controls import get_controls, is_suspended, record_login
+    if is_suspended(get_controls(db, user.id)):
+        db.rollback()  # drop pending sign-in side effects (account link, sign count)
+        record_login(db, user.id, method, _request_ip(request), _request_ua(request), success=False, note="suspended")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="This account is suspended. Contact support.")
 
 
 def get_current_user(
@@ -152,11 +253,21 @@ def get_current_user(
     if not token:
         return None
 
-    user_id = decode_token(token)
-    if not user_id:
+    claims = decode_claims(token)
+    if not claims:
         return None
+    user_id, sv = claims
 
     user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        return None
+    if _is_bot_account(user):
+        return None  # bot accounts never authenticate (community bots post server-side)
+    from app.services.account_controls import get_controls, token_allowed
+    if not token_allowed(get_controls(db, user.id), sv):
+        return None
+    from app.services.admin_metrics import touch_activity
+    touch_activity(user.id)
     return user
 
 
@@ -173,27 +284,101 @@ def _guard_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated"
         )
-    user_id = decode_token(token)
-    if not user_id:
+    claims = decode_claims(token)
+    if not claims:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token"
         )
+    user_id, sv = claims
+    # DB-less routes (backtests, reports) still honour suspension / revocation
+    # through a short-TTL cached lookup (account_controls.fast_token_check).
+    from app.services.account_controls import fast_token_verdict
+    verdict = fast_token_verdict(user_id, sv)
+    if verdict == "suspended":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is suspended.")
+    if verdict != "ok":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked")
+    request.state.token_sv = sv
     return user_id
 
 
 def require_auth(
+    request: Request,
     user_id: int = Depends(_guard_token),
     db: Session = Depends(get_db),
 ) -> User:
     """Require authentication - raises 401 if not authenticated.
-    _guard_token validates JWT first; DB is only acquired for valid tokens."""
+    _guard_token validates JWT first; DB is only acquired for valid tokens.
+    Suspended accounts get 403; tokens issued before a revocation get 401."""
     user = db.query(User).filter(User.id == user_id).first()
-    if not user:
+    if not user or _is_bot_account(user):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found"
         )
+    from app.services.account_controls import get_controls, is_suspended, token_allowed
+    controls = get_controls(db, user.id)
+    if is_suspended(controls):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is suspended.")
+    if not token_allowed(controls, getattr(request.state, "token_sv", 0)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked")
+    from app.services.admin_metrics import touch_activity
+    touch_activity(user.id)
+    return user
+
+
+def _is_bot_account(user: User) -> bool:
+    """Community bot accounts (reserved .invalid email domain) are not loginable."""
+    from app.services.community_bots.accounts import is_bot_email
+    return is_bot_email(getattr(user, "email", None))
+
+
+
+def normalize_email(email: Optional[str]) -> str:
+    """Canonical form used for storing and comparing emails (strip + lowercase)."""
+    return (email or "").strip().lower()
+
+
+def find_user_by_email(db: Session, email: Optional[str]) -> Optional[User]:
+    """Case-insensitive email lookup."""
+    norm = normalize_email(email)
+    if not norm:
+        return None
+    return db.query(User).filter(func.lower(User.email) == norm).first()
+
+
+def email_verification_configured() -> bool:
+    """True when a transactional email provider is configured, so OTP can be required."""
+    return bool(getattr(settings, "BREVO_API_KEY", None))
+
+
+def _admin_emails() -> set:
+    return {normalize_email(e) for e in (getattr(settings, "ADMIN_EMAILS", "") or "").split(",") if e.strip()}
+
+
+def is_admin_user(user: Optional[User]) -> bool:
+    """Admin = verified account whose STORED email is exactly a lowercase ADMIN_EMAILS entry.
+
+    Requiring the stored value to already be canonical (no case/whitespace variants)
+    prevents registering e.g. "Admin@x.com" alongside the real "admin@x.com" and
+    inheriting admin rights; requiring is_verified prevents claiming an admin
+    address that was never proven to belong to the registrant.
+    """
+    if not user or not user.email:
+        return False
+    if not getattr(user, "is_verified", False):
+        return False
+    stored = user.email
+    if stored != stored.strip().lower():
+        return False
+    return stored in _admin_emails()
+
+
+def require_admin(user: User = Depends(require_auth)) -> User:
+    """Require an authenticated, verified user whose email is in ADMIN_EMAILS (comma-separated)."""
+    if not is_admin_user(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin only")
     return user
 
 
@@ -210,7 +395,9 @@ def user_to_dict(user: User) -> dict:
         "phone_number": getattr(user, "phone_number", None),
         "date_of_birth": dob.isoformat() if dob else None,
         "gender": getattr(user, "gender", None),
-        "created_at": user.created_at.isoformat() if user.created_at else None
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+        # Server-decided; the frontend uses it only to show the Admin nav entry.
+        "is_admin": is_admin_user(user),
     }
 
 
@@ -239,29 +426,46 @@ class SendOtpRequest(BaseModel):
     email: EmailStr
 
 
+NO_ACCOUNT_DETAIL = "No account found with this email. Check the address or create an account."
+
+
+def _reset_lookup_guard(email: str) -> None:
+    """Throttle reset lookups for unregistered emails like real sends (429)."""
+    if not check_rate_limit(email):
+        wait = get_rate_limit_remaining_seconds(email)
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=f"Please wait {wait} seconds before trying again" if wait > 0
+                            else "Please wait a moment before trying again")
+    set_rate_limit(email)
+
+
 @router.post("/send-otp")
-async def send_otp_endpoint(
+def send_otp_endpoint(
     req: SendOtpRequest,
-    purpose: str = Query("register", regex="^(register|reset)$"),
+    purpose: str = Query("register", pattern="^(register|reset)$"),
     db: Session = Depends(get_db),
 ):
     """Send OTP to email for verification. Rate limited to 1 per minute.
     For registration: rejects if email is already registered.
     For password reset: rejects if email is NOT registered.
     """
+    email = normalize_email(req.email)
     # Check email existence based on purpose
-    existing_user = db.query(User).filter(User.email == req.email).first()
+    existing_user = find_user_by_email(db, email)
     if purpose == "register" and existing_user:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This email is already registered. Please sign in instead.",
         )
     if purpose == "reset" and not existing_user:
-        # Anti-enumeration: still return 200-like response
-        return {"message": "Verification code sent to your email"}
+        # Owner decision (2026-11-29): say plainly that no account exists
+        # (signup already reveals registration via 409). Rate-limited like a
+        # real send, so it can't be used to sweep addresses quickly.
+        _reset_lookup_guard(email)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_ACCOUNT_DETAIL)
 
-    if not check_rate_limit(req.email):
-        wait_seconds = get_rate_limit_remaining_seconds(req.email)
+    if not check_rate_limit(email):
+        wait_seconds = get_rate_limit_remaining_seconds(email)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(
@@ -271,24 +475,35 @@ async def send_otp_endpoint(
             ),
         )
     otp = generate_otp()
-    if not store_otp(req.email, otp):
+    if not store_otp(email, otp):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="OTP service temporarily unavailable"
         )
-    sent, mail_error = await asyncio.to_thread(send_otp_email, req.email, otp)
+    sent, mail_error = send_otp_email(email, otp)
     if not sent:
+        logger.error("send-otp email delivery failed: %s", mail_error)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=mail_error or "Failed to send verification email.",
+            # Provider details (HTTP codes, which key failed) stay in the logs;
+            # they are operator information, not something to show visitors.
+            detail="We couldn't send the verification email right now. Please try again in a few minutes.",
         )
-    set_rate_limit(req.email)
+    set_rate_limit(email)
     return {"message": "Verification code sent to your email"}
 
 
 class VerifyOtpRequest(BaseModel):
     email: EmailStr
     otp: str
+
+    @field_validator("otp")
+    @classmethod
+    def _check_otp(cls, value: str) -> str:
+        err = otp_error(value)
+        if err:
+            raise ValueError(err)
+        return value.strip()
 
 
 @router.post("/verify-otp")
@@ -302,49 +517,97 @@ async def verify_otp_endpoint(req: VerifyOtpRequest):
     )
 
 
+async def _require_turnstile(token: Optional[str], request: Request) -> None:
+    """Enforce Cloudflare Turnstile when TURNSTILE_SECRET_KEY is configured.
+
+    With a secret configured a token is mandatory (omitting it no longer
+    bypasses the CAPTCHA). Without a secret, a supplied token is still checked
+    (verify_turnstile no-ops) so local dev keeps working.
+    """
+    secret_configured = bool(getattr(settings, "TURNSTILE_SECRET_KEY", None))
+    if not token:
+        if secret_configured:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CAPTCHA verification failed. Please try again.",
+            )
+        return
+    ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or (request.client.host if request.client else None)
+    if not await verify_turnstile(token, ip):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CAPTCHA verification failed. Please try again.")
+
+
 # Endpoints
 @router.post("/register", response_model=TokenResponse)
 async def register(user_data: UserRegister, request: Request, response: Response, db: Session = Depends(get_db)):
-    """Register a new user with optional email verification and phone"""
-    # Cloudflare Turnstile verification
-    if user_data.turnstile_token:
-        ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or (request.client.host if request.client else None)
-        if not await verify_turnstile(user_data.turnstile_token, ip):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CAPTCHA verification failed. Please try again.")
+    """Register a new user.
 
-    # Optional: require OTP verification if OTP provided
+    When an email provider is configured, a valid OTP (from /send-otp) is
+    required and the account is created verified. Without a provider (local
+    dev) registration still works, but the account stays unverified unless a
+    valid OTP was supplied.
+    """
+    await _require_turnstile(user_data.turnstile_token, request)
+
+    # Blocking DB work runs in a worker thread, not on the event loop.
+    user_id, token_response = await asyncio.to_thread(_register_sync, user_data, response, db, request)
+
+    # schedule_welcome_promo_email needs the running event loop, so it stays here.
+    if WELCOME_PROMO_AVAILABLE:
+        try:
+            schedule_welcome_promo_email(user_id)
+        except Exception as exc:
+            logger.debug("welcome promo schedule skipped: %s", exc)
+
+    return token_response
+
+
+def _register_sync(user_data: UserRegister, response: Response, db: Session, request: Optional[Request] = None):
+    email = normalize_email(user_data.email)
+
+    # Check if email exists (case-insensitive)
+    if find_user_by_email(db, email):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email already registered. Sign in instead, or reset your password."
+        )
+
+    # Username shape (incl. the reserved "*_bot" suffix) is enforced by
+    # UserRegister; the model hands us a trimmed, lowercased value.
+    # Case-insensitive so "Trader" can't sit beside an existing "trader".
+    if db.query(User).filter(func.lower(User.username) == user_data.username.lower()).first():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username already taken"
+        )
+
+    # OTP is checked after the cheap duplicate checks so a taken username
+    # doesn't burn the user's one-time code.
+    otp_ok = False
     if user_data.otp:
-        if not verify_otp(user_data.email, user_data.otp):
+        if not verify_otp(email, user_data.otp):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid or expired verification code. Please request a new one."
             )
+        otp_ok = True
+    elif email_verification_configured():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email verification code is required. Please request a code and try again."
+        )
 
-    # Check if email exists
-    if db.query(User).filter(User.email == user_data.email).first():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered"
-        )
-    
-    # Check if username exists
-    if db.query(User).filter(User.username == user_data.username).first():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Username already taken"
-        )
-    
     # Create user
     user = User(
-        email=user_data.email,
+        email=email,
         username=user_data.username,
         hashed_password=hash_password(user_data.password),
         full_name=user_data.full_name,
         country_code=user_data.country_code,
         phone_number=user_data.phone_number,
-        is_verified=True,
-        otp_verified=bool(user_data.otp),
-        email_verified_at=datetime.utcnow() if user_data.otp else None,
+        is_verified=otp_ok,
+        otp_verified=otp_ok,
+        email_verified_at=datetime.utcnow() if otp_ok else None,
         date_of_birth=user_data.date_of_birth,
         gender=user_data.gender,
     )
@@ -353,17 +616,13 @@ async def register(user_data: UserRegister, request: Request, response: Response
     db.commit()
     db.refresh(user)
 
-    if WELCOME_PROMO_AVAILABLE:
-        try:
-            schedule_welcome_promo_email(user.id)
-        except Exception as exc:
-            logger.debug("welcome promo schedule skipped: %s", exc)
-    
     # Generate token
-    token = create_access_token(user.id)
+    token = issue_token_for(db, user)
     set_auth_cookie(response, token)
+    from app.services.account_controls import record_login
+    record_login(db, user.id, "register", _request_ip(request), _request_ua(request))
 
-    return TokenResponse(
+    return user.id, TokenResponse(
         access_token=token,
         user=user_to_dict(user)
     )
@@ -372,13 +631,38 @@ async def register(user_data: UserRegister, request: Request, response: Response
 @router.post("/login", response_model=TokenResponse)
 async def login(credentials: UserLogin, request: Request, response: Response, db: Session = Depends(get_db)):
     """Login with email and password"""
-    # Cloudflare Turnstile verification
-    if credentials.turnstile_token:
-        ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or (request.client.host if request.client else None)
-        if not await verify_turnstile(credentials.turnstile_token, ip):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CAPTCHA verification failed. Please try again.")
+    await _require_turnstile(credentials.turnstile_token, request)
 
-    user = db.query(User).filter(User.email == credentials.email).first()
+    # Blocking DB work (and bcrypt) runs in a worker thread, not on the event loop.
+    user_id, user_email, token_response = await asyncio.to_thread(_login_sync, credentials, response, db, request)
+
+    # OWASP A09: Security event — notify user of new sign-in with IP (fire-and-forget)
+    if LOGIN_NOTIFY_AVAILABLE:
+        ip_address = (
+            request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            or request.headers.get("X-Real-IP", "")
+            or (request.client.host if request.client else "unknown")
+        )
+        user_agent = request.headers.get("User-Agent", "Unknown")
+        asyncio.create_task(
+            send_login_notification(
+                email=user_email,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        )
+
+    if WELCOME_PROMO_AVAILABLE:
+        try:
+            schedule_welcome_promo_email(user_id)
+        except Exception as exc:
+            logger.debug("welcome promo schedule skipped: %s", exc)
+
+    return token_response
+
+
+def _login_sync(credentials: UserLogin, response: Response, db: Session, request: Optional[Request] = None):
+    user = find_user_by_email(db, credentials.email)
     
     if not user or not user.hashed_password:
         raise HTTPException(
@@ -392,37 +676,19 @@ async def login(credentials: UserLogin, request: Request, response: Response, db
             detail="Invalid email or password"
         )
     
+    _ensure_not_suspended(db, user, "password", request)
+
     # Update last login
     user.last_login = datetime.utcnow()
     db.commit()
-    
-    # OWASP A09: Security event — notify user of new sign-in with IP (fire-and-forget)
-    if LOGIN_NOTIFY_AVAILABLE:
-        ip_address = (
-            request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or request.headers.get("X-Real-IP", "")
-            or (request.client.host if request.client else "unknown")
-        )
-        user_agent = request.headers.get("User-Agent", "Unknown")
-        asyncio.create_task(
-            send_login_notification(
-                email=user.email,
-                ip_address=ip_address,
-                user_agent=user_agent,
-            )
-        )
 
-    if WELCOME_PROMO_AVAILABLE:
-        try:
-            schedule_welcome_promo_email(user.id)
-        except Exception as exc:
-            logger.debug("welcome promo schedule skipped: %s", exc)
-    
     # Generate token
-    token = create_access_token(user.id)
+    token = issue_token_for(db, user)
     set_auth_cookie(response, token)
+    from app.services.account_controls import record_login
+    record_login(db, user.id, "password", _request_ip(request), _request_ua(request))
 
-    return TokenResponse(
+    return user.id, user.email, TokenResponse(
         access_token=token,
         user=user_to_dict(user)
     )
@@ -435,10 +701,27 @@ class GoogleTokenVerify(BaseModel):
 @router.post("/google/verify", response_model=TokenResponse)
 async def google_verify_token(
     token_data: GoogleTokenVerify,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db)
 ):
     """Verify Google ID token and login/register user"""
+    # Token verification (HTTP cert fetch) and DB work are blocking: run them in
+    # a worker thread, not on the event loop.
+    user_id, token_response = await asyncio.to_thread(_google_verify_token_sync, token_data, response, db, request)
+
+    # schedule_welcome_promo_email needs the running event loop, so it stays here.
+    if WELCOME_PROMO_AVAILABLE:
+        try:
+            schedule_welcome_promo_email(user_id)
+        except Exception as exc:
+            logger.debug("welcome promo schedule skipped: %s", exc)
+
+    return token_response
+
+
+def _google_verify_token_sync(token_data: GoogleTokenVerify, response: Response, db: Session,
+                              request: Optional[Request] = None):
     if not GOOGLE_AUTH_AVAILABLE:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -461,26 +744,43 @@ async def google_verify_token(
         
         # Extract user info
         google_id = idinfo.get('sub')
-        email = idinfo.get('email')
+        email = normalize_email(idinfo.get('email'))
         name = idinfo.get('name', '')
         picture = idinfo.get('picture')
-        
+        ev = idinfo.get('email_verified')
+        google_email_verified = ev is True or (isinstance(ev, str) and ev.lower() == "true")
+
         if not google_id or not email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid Google token"
             )
-        
+
         # Check if user exists by Google ID
         user = db.query(User).filter(User.google_id == google_id).first()
-        
+
         if not user:
-            # Check if email exists (link accounts)
-            user = db.query(User).filter(User.email == email).first()
-            
+            # Check if email exists (link accounts) — case-insensitive
+            user = find_user_by_email(db, email)
+
             if user:
-                # Link Google account to existing user
+                # Only link when Google asserts the address is verified;
+                # otherwise anyone controlling an unverified Google identity
+                # with the victim's address could take over the account.
+                if not google_email_verified:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="An account with this email already exists. Please sign in with your password.",
+                    )
+                if not user.is_verified:
+                    # The existing account never proved ownership of this
+                    # address; drop its password so a squatter who pre-registered
+                    # the address cannot keep access (owner can reset it).
+                    user.hashed_password = None
                 user.google_id = google_id
+                user.is_verified = True
+                if not user.email_verified_at:
+                    user.email_verified_at = datetime.utcnow()
                 if picture:
                     user.avatar_url = picture
             else:
@@ -499,92 +799,40 @@ async def google_verify_token(
                     google_id=google_id,
                     full_name=name,
                     avatar_url=picture,
-                    is_verified=True
+                    is_verified=google_email_verified,
+                    email_verified_at=datetime.utcnow() if google_email_verified else None,
                 )
                 db.add(user)
         
+        if user.id is not None:
+            _ensure_not_suspended(db, user, "google", request)
+
         # Update last login
         user.last_login = datetime.utcnow()
         db.commit()
         db.refresh(user)
 
-        if WELCOME_PROMO_AVAILABLE:
-            try:
-                schedule_welcome_promo_email(user.id)
-            except Exception as exc:
-                logger.debug("welcome promo schedule skipped: %s", exc)
-        
         # Generate token
-        token = create_access_token(user.id)
+        token = issue_token_for(db, user)
         set_auth_cookie(response, token)
+        from app.services.account_controls import record_login
+        record_login(db, user.id, "google", _request_ip(request), _request_ua(request))
 
-        return TokenResponse(
+        return user.id, TokenResponse(
             access_token=token,
             user=user_to_dict(user)
         )
 
     except ValueError as e:
-        logger.info("Google token verification failed: %s", e)
+        logger.info("Google token verification failed: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired Google sign-in. Please try again.",
         )
 
 
-@router.post("/google", response_model=TokenResponse)
-async def google_auth(google_data: GoogleLogin, response: Response, db: Session = Depends(get_db)):
-    """Login or register with Google OAuth (legacy endpoint - use /google/verify instead)"""
-    # Check if user exists by Google ID
-    user = db.query(User).filter(User.google_id == google_data.google_id).first()
-    
-    if not user:
-        # Check if email exists (link accounts)
-        user = db.query(User).filter(User.email == google_data.email).first()
-        
-        if user:
-            # Link Google account to existing user
-            user.google_id = google_data.google_id
-            if google_data.avatar_url:
-                user.avatar_url = google_data.avatar_url
-        else:
-            # Create new user
-            # Generate unique username from email
-            base_username = google_data.email.split('@')[0]
-            username = base_username
-            counter = 1
-            while db.query(User).filter(User.username == username).first():
-                username = f"{base_username}{counter}"
-                counter += 1
-            
-            user = User(
-                email=google_data.email,
-                username=username,
-                google_id=google_data.google_id,
-                full_name=google_data.name,
-                avatar_url=google_data.avatar_url,
-                is_verified=True
-            )
-            db.add(user)
-    
-    # Update last login
-    user.last_login = datetime.utcnow()
-    db.commit()
-    db.refresh(user)
-
-    if WELCOME_PROMO_AVAILABLE:
-        try:
-            schedule_welcome_promo_email(user.id)
-        except Exception as exc:
-            logger.debug("welcome promo schedule skipped: %s", exc)
-    
-    # Generate token
-    token = create_access_token(user.id)
-    set_auth_cookie(response, token)
-
-    return TokenResponse(
-        access_token=token,
-        user=user_to_dict(user)
-    )
+# NOTE: legacy POST /google (trusted client-supplied email/google_id with no
+# token verification -> account takeover) was removed. Use POST /google/verify.
 
 
 @router.get("/me", response_model=UserResponse)
@@ -599,11 +847,15 @@ async def check_session(user: User = Depends(get_current_user)):
     if user:
         return {
             "authenticated": True,
-            "user": user_to_dict(user)
+            "user": user_to_dict(user),
+            # Server-decided. It only drives whether the UI shows the Admin
+            # entry; every /api/v1/admin/* route enforces admin on its own.
+            "is_admin": is_admin_user(user),
         }
     return {
         "authenticated": False,
-        "user": None
+        "user": None,
+        "is_admin": False,
     }
 
 
@@ -654,9 +906,10 @@ def _b64url_decode(s: str) -> bytes:
 
 def _clean_challenges() -> None:
     now = _time.time()
-    expired = [k for k, (_, _, exp) in _passkey_challenges.items() if exp < now]
+    # Handlers run in the threadpool, so snapshot + pop() to tolerate concurrent use.
+    expired = [k for k, (_, _, exp) in list(_passkey_challenges.items()) if exp < now]
     for k in expired:
-        del _passkey_challenges[k]
+        _passkey_challenges.pop(k, None)
 
 
 class PasskeyRegisterChallengeRequest(BaseModel):
@@ -695,7 +948,7 @@ class PasskeyAuthVerifyRequest(BaseModel):
 
 
 @router.post("/passkey/register/challenge")
-async def passkey_register_challenge(
+def passkey_register_challenge(
     req: PasskeyRegisterChallengeRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_auth),
@@ -726,7 +979,7 @@ async def passkey_register_challenge(
 
 
 @router.post("/passkey/register/verify")
-async def passkey_register_verify(
+def passkey_register_verify(
     req: PasskeyRegisterVerifyRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_auth),
@@ -735,12 +988,11 @@ async def passkey_register_verify(
     if not WEBAUTHN_AVAILABLE:
         raise HTTPException(status_code=503, detail="WebAuthn library not installed. Run: pip install webauthn")
 
-    entry = _passkey_challenges.get(req.session_token)
+    entry = _passkey_challenges.pop(req.session_token, None)  # one-time; atomic consume
     if not entry or _time.time() > entry[2]:
         raise HTTPException(status_code=400, detail="Challenge expired or invalid — please try again")
 
     challenge_b64, user_id, _ = entry
-    del _passkey_challenges[req.session_token]
 
     if not user_id:
         raise HTTPException(status_code=400, detail="No user_id associated with this challenge")
@@ -827,7 +1079,7 @@ async def passkey_status():
 
 
 @router.get("/passkey/list")
-async def passkey_list(
+def passkey_list(
     current_user: User = Depends(require_auth),
     db: Session = Depends(get_db),
 ):
@@ -869,17 +1121,17 @@ async def passkey_auth_challenge():
 
 
 @router.post("/passkey/auth/verify", response_model=TokenResponse)
-async def passkey_auth_verify(req: PasskeyAuthVerifyRequest, response: Response, db: Session = Depends(get_db)):
+def passkey_auth_verify(req: PasskeyAuthVerifyRequest, request: Request, response: Response,
+                        db: Session = Depends(get_db)):
     """Verify WebAuthn assertion and return a JWT if valid."""
     if not WEBAUTHN_AVAILABLE:
         raise HTTPException(status_code=503, detail="WebAuthn library not installed. Run: pip install webauthn")
 
-    entry = _passkey_challenges.get(req.session_token)
+    entry = _passkey_challenges.pop(req.session_token, None)  # one-time; atomic consume
     if not entry or _time.time() > entry[2]:
         raise HTTPException(status_code=400, detail="Challenge expired or invalid — please try again")
 
     challenge_b64, _, _ = entry
-    del _passkey_challenges[req.session_token]
 
     passkey = db.query(PasskeyCredential).filter(
         PasskeyCredential.credential_id == req.credential_id
@@ -922,11 +1174,15 @@ async def passkey_auth_verify(req: PasskeyAuthVerifyRequest, response: Response,
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
 
+        _ensure_not_suspended(db, user, "passkey", request)
+
         user.last_login = datetime.utcnow()
         db.commit()
 
-        token = create_access_token(user.id)
+        token = issue_token_for(db, user)
         set_auth_cookie(response, token)
+        from app.services.account_controls import record_login
+        record_login(db, user.id, "passkey", _request_ip(request), _request_ua(request))
         return TokenResponse(access_token=token, user=user_to_dict(user))
 
     except HTTPException:
@@ -956,9 +1212,9 @@ _RESET_TOKEN_TTL = 3600  # 1 hour
 
 def _clean_reset_tokens() -> None:
     now = _pw_time.time()
-    expired = [k for k, (_, exp) in _reset_tokens.items() if now > exp]
+    expired = [k for k, (_, exp) in list(_reset_tokens.items()) if now > exp]
     for k in expired:
-        del _reset_tokens[k]
+        _reset_tokens.pop(k, None)
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -971,37 +1227,65 @@ class ResetPasswordRequest(BaseModel):
     email: Optional[EmailStr] = None  # OTP-based reset
     otp: Optional[str] = None  # OTP code for verification
 
+    # Same rules as sign-up, checked before the endpoint runs so a rejected
+    # password never consumes the emailed one-time code.
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, value: str) -> str:
+        err = password_error(value)
+        if err:
+            raise ValueError(err)
+        return value
+
+    @field_validator("otp")
+    @classmethod
+    def _check_otp(cls, value: Optional[str]) -> Optional[str]:
+        err = otp_error(value)
+        if err:
+            raise ValueError(err)
+        return value.strip() if value else value
+
 
 @router.post("/forgot-password")
-async def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
+def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
     """
-    Send OTP to email for password reset.
-    Always returns 200 to prevent email enumeration (OWASP A07).
-    Uses the same OTP service as registration verification.
+    Send OTP to email for password reset (same OTP service as registration).
+    Unregistered email: 404 with a plain "no account" message (owner decision;
+    signup already reveals registration). Throttled per email either way.
     """
-    user = db.query(User).filter(User.email == req.email.lower()).first()
-    if user:
-        if not check_rate_limit(req.email):
-            # Still return 200 for anti-enumeration
-            return {"message": "If that email is registered, you'll receive a verification code shortly."}
-
-        otp = generate_otp()
-        store_otp(req.email, otp)
-        await asyncio.to_thread(send_otp_email, req.email, otp)
-        set_rate_limit(req.email)
-
-    return {"message": "If that email is registered, you'll receive a verification code shortly."}
+    email = normalize_email(req.email)
+    user = find_user_by_email(db, email)
+    if not user:
+        _reset_lookup_guard(email)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NO_ACCOUNT_DETAIL)
+    if not check_rate_limit(email):
+        wait = get_rate_limit_remaining_seconds(email)
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail=f"Please wait {wait} seconds before requesting another code" if wait > 0
+                            else "Please wait a moment before requesting another code")
+    otp = generate_otp()
+    store_otp(email, otp)
+    sent, mail_error = send_otp_email(user.email, otp)
+    if not sent:
+        logger.error("forgot-password email delivery failed: %s", mail_error)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="We couldn't send the verification email right now. Please try again in a few minutes.")
+    set_rate_limit(email)
+    return {"message": "Verification code sent to your email"}
 
 
 @router.post("/reset-password")
-async def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db)):
+def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db)):
     """Verify OTP and update the user's password."""
     # Support both legacy token-based and new OTP-based reset
+    otp_reset = False
     if req.otp and req.email:
         # OTP-based reset
-        if not verify_otp(req.email, req.otp):
+        email = normalize_email(req.email)
+        if not verify_otp(email, req.otp):
             raise HTTPException(status_code=400, detail="Invalid or expired verification code. Please request a new one.")
-        user = db.query(User).filter(User.email == req.email).first()
+        user = find_user_by_email(db, email)
+        otp_reset = True
     elif req.token:
         # Legacy token-based reset
         _clean_reset_tokens()
@@ -1009,18 +1293,21 @@ async def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db
         if not entry or _pw_time.time() > entry[1]:
             raise HTTPException(status_code=400, detail="Reset link is invalid or has expired. Please request a new one.")
         email, _ = entry
-        user = db.query(User).filter(User.email == email).first()
-        del _reset_tokens[req.token]
+        user = find_user_by_email(db, email)
+        _reset_tokens.pop(req.token, None)
     else:
         raise HTTPException(status_code=400, detail="Verification code or reset token required.")
 
     if not user:
         raise HTTPException(status_code=400, detail="Account not found.")
 
-    if len(req.new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
-
     user.hashed_password = hash_password(req.new_password)
+    if otp_reset and not user.is_verified:
+        # A valid emailed OTP proves ownership of the address.
+        user.is_verified = True
+        user.otp_verified = True
+        if not user.email_verified_at:
+            user.email_verified_at = datetime.utcnow()
     db.commit()
 
     return {"message": "Password updated successfully. You can now sign in with your new password."}
@@ -1033,8 +1320,8 @@ class TestEmailRequest(BaseModel):
     subject: str = "QuantTrade AI — Test Email"
 
 
-@router.post("/test-email")
-async def test_email(req: TestEmailRequest):
+@router.post("/test-email", dependencies=[Depends(require_admin)])
+def test_email(req: TestEmailRequest):
     """
     Diagnostic endpoint: send a test email via Brevo and return detailed result.
     Remove or gate behind admin check in production.
@@ -1044,7 +1331,6 @@ async def test_email(req: TestEmailRequest):
     import os
 
     brevo_key_set = bool(getattr(_cfg, "BREVO_API_KEY", None))
-    resend_key_set = bool(getattr(_cfg, "RESEND_API_KEY", None))
     from_email = getattr(_cfg, "BREVO_FROM_EMAIL", "NOT SET")
 
     html = """
@@ -1058,13 +1344,11 @@ async def test_email(req: TestEmailRequest):
         "success": ok,
         "error": detail if not ok else None,
         "brevo_key_set": brevo_key_set,
-        "resend_key_set": resend_key_set,
         "from_email": from_email,
         "hint": (
             "Email sent successfully." if ok
             else (
-                "Check BREVO_FROM_EMAIL in Brevo (Senders & IPs) and/or RESEND_FROM_EMAIL in Resend; "
-                "at least one provider must succeed."
+                "Check BREVO_API_KEY and that BREVO_FROM_EMAIL is a verified sender in Brevo (Senders & IPs)."
             )
         ),
     }

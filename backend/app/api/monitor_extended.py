@@ -13,7 +13,7 @@ import httpx
 import asyncio
 import re
 from datetime import datetime, timezone, timedelta
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Literal, Optional
 from fastapi import APIRouter, Query, HTTPException, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -24,9 +24,17 @@ from app.db.database import get_db
 from app.models.symbols_master import SymbolsMaster
 from app.models.symbol import Symbol as SymbolModel
 
+from app.services.swr_cache import SWRCache
+from app.logging_setup import exc_summary
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/monitor", tags=["Global Monitor Extended"])
+
+# Last-good responses for slow upstreams (Yahoo, FRED, Guardian): stale data is
+# served instantly while one background refresh runs, instead of every request
+# waiting 60s+ on a struggling provider.
+_monitor_cache = SWRCache()
 
 # ─── Guardian API Config ────────────────────────────────────────
 _GUARDIAN_BASE = "https://content.guardianapis.com/search"
@@ -94,6 +102,9 @@ class TradePolicyResponse(BaseModel):
     policies: List[TradePolicy]
     total: int
     updated_at: str
+    # "ok" when any source returned rows, "unavailable" when every source failed.
+    source_status: str = "ok"
+    sources_tried: List[str] = []
 
 class ContinentNews(BaseModel):
     title: str
@@ -123,12 +134,12 @@ _TICKER_KEYWORDS: Dict[str, List[str]] = {
     "tiktok": ["META", "GOOGL"], "bytedance": ["META"],
     "uber": ["UBER"], "airbnb": ["ABNB"], "spotify": ["SPOT"],
     "salesforce": ["CRM"], "oracle": ["ORCL"], "ibm": ["IBM"],
-    "snap": ["SNAP"], "snapchat": ["SNAP"], "twitter": ["TWTR"], "x corp": ["TWTR"],
+    "snap": ["SNAP"], "snapchat": ["SNAP"],
     # Finance
     "jpmorgan": ["JPM"], "jp morgan": ["JPM"], "goldman sachs": ["GS"], "goldman": ["GS"],
     "morgan stanley": ["MS"], "bank of america": ["BAC"], "citigroup": ["C"], "citi": ["C"],
     "wells fargo": ["WFC"], "blackrock": ["BLK"], "visa": ["V"], "mastercard": ["MA"],
-    "paypal": ["PYPL"], "square": ["SQ"], "block inc": ["SQ"],
+    "paypal": ["PYPL"], "square": ["XYZ"], "block inc": ["XYZ"],
     "berkshire": ["BRK.B"], "buffett": ["BRK.B"],
     "hsbc": ["HSBC"], "barclays": ["BCS"], "deutsche bank": ["DB"], "ubs": ["UBS"],
     "credit suisse": ["UBS"],
@@ -168,7 +179,7 @@ _TICKER_KEYWORDS: Dict[str, List[str]] = {
     "china": ["FXI", "KWEB"], "chinese": ["FXI"],
     "japan": ["EWJ"], "japanese": ["EWJ"],
     "india": ["INDA"], "indian": ["INDA"],
-    "brazil": ["EWZ"], "russia": ["RSX"],
+    "brazil": ["EWZ"],
     "fed": ["SPY"], "federal reserve": ["SPY", "TLT"],
     "interest rate": ["TLT"], "treasury": ["TLT"],
     "tariff": ["SPY"], "sanctions": ["SPY"],
@@ -265,6 +276,89 @@ async def _yahoo_search_symbol(client: httpx.AsyncClient, query: str) -> List[st
     return symbols[:5]
 
 
+# phrase (lower) -> symbol or None. Each miss costs up to 4 LIKE '%x%' scans that
+# cannot use an index, and headlines repeat the same phrases every refresh.
+_PHRASE_SYMBOL_CACHE: Dict[str, Optional[str]] = {}
+
+
+def _lookup_phrase_symbol(db: Session, phrase: str) -> Optional[str]:
+    pl = phrase.lower()
+    if pl in _PHRASE_SYMBOL_CACHE:
+        return _PHRASE_SYMBOL_CACHE[pl]
+    found: Optional[str] = None
+    try:
+        row = (
+            db.query(SymbolsMaster)
+            .filter(SymbolsMaster.is_active == "Y")
+            .filter(
+                func.lower(SymbolsMaster.name).like(f"{pl}%")
+                | (func.upper(SymbolsMaster.symbol) == phrase.upper())
+            )
+            .order_by(SymbolsMaster.symbol)
+            .first()
+        )
+        if not row:
+            row = (
+                db.query(SymbolsMaster)
+                .filter(SymbolsMaster.is_active == "Y")
+                .filter(func.lower(SymbolsMaster.name).like(f"%{pl}%"))
+                .order_by(SymbolsMaster.symbol)
+                .first()
+            )
+        found = row.symbol if row else None
+    except Exception:
+        db.rollback()  # aborted transaction would fail the fallback query too
+        # Fallback to the smaller symbols table
+        try:
+            row2 = (
+                db.query(SymbolModel)
+                .filter(
+                    func.lower(SymbolModel.name).like(f"{pl}%")
+                    | (func.upper(SymbolModel.symbol) == phrase.upper())
+                )
+                .order_by(SymbolModel.symbol)
+                .first()
+            )
+            if not row2:
+                row2 = (
+                    db.query(SymbolModel)
+                    .filter(func.lower(SymbolModel.name).like(f"%{pl}%"))
+                    .order_by(SymbolModel.symbol)
+                    .first()
+                )
+            found = row2.symbol if row2 else None
+        except Exception:
+            db.rollback()
+            return None  # DB trouble: do not cache
+    if len(_PHRASE_SYMBOL_CACHE) > 5000:
+        _PHRASE_SYMBOL_CACHE.clear()
+    _PHRASE_SYMBOL_CACHE[pl] = found
+    return found
+
+
+def _resolve_tickers_batch(titles: List[str], limit: int = 5) -> List[List[str]]:
+    """Sync (worker thread): resolve tickers for many headlines with ONE short-lived session.
+
+    continent-news used to run these lookups on the event loop with the request
+    session - hundreds of sequential queries that froze every other request.
+    """
+    from app.db import database
+
+    if database.SessionLocal is None:
+        return [[] for _ in titles]
+    db = database.SessionLocal()
+    try:
+        out: List[List[str]] = []
+        for t in titles:
+            try:
+                out.append(_resolve_tickers_from_db(db, t, limit=limit))
+            except Exception:
+                out.append([])
+        return out
+    finally:
+        db.close()
+
+
 def _resolve_tickers_from_db(db: Session, title: str, limit: int = 5) -> List[str]:
     """
     Resolve related tickers using the local symbol database (symbols_master preferred).
@@ -314,51 +408,7 @@ def _resolve_tickers_from_db(db: Session, title: str, limit: int = 5) -> List[st
     for phrase in phrases:
         if len(out) >= limit:
             break
-        pl = phrase.lower()
-        try:
-            row = (
-                db.query(SymbolsMaster)
-                .filter(SymbolsMaster.is_active == "Y")
-                .filter(
-                    func.lower(SymbolsMaster.name).like(f"{pl}%")
-                    | (func.upper(SymbolsMaster.symbol) == phrase.upper())
-                )
-                .order_by(SymbolsMaster.symbol)
-                .first()
-            )
-            if not row:
-                row = (
-                    db.query(SymbolsMaster)
-                    .filter(SymbolsMaster.is_active == "Y")
-                    .filter(func.lower(SymbolsMaster.name).like(f"%{pl}%"))
-                    .order_by(SymbolsMaster.symbol)
-                    .first()
-                )
-            if row:
-                add_symbol(row.symbol)
-        except Exception:
-            # Fallback to the smaller symbols table
-            try:
-                row2 = (
-                    db.query(SymbolModel)
-                    .filter(
-                        func.lower(SymbolModel.name).like(f"{pl}%")
-                        | (func.upper(SymbolModel.symbol) == phrase.upper())
-                    )
-                    .order_by(SymbolModel.symbol)
-                    .first()
-                )
-                if not row2:
-                    row2 = (
-                        db.query(SymbolModel)
-                        .filter(func.lower(SymbolModel.name).like(f"%{pl}%"))
-                        .order_by(SymbolModel.symbol)
-                        .first()
-                    )
-                if row2:
-                    add_symbol(row2.symbol)
-            except Exception:
-                pass
+        add_symbol(_lookup_phrase_symbol(db, phrase))
 
     return out[:limit]
 
@@ -371,6 +421,7 @@ class ContinentNewsFeed(BaseModel):
 class ContinentNewsResponse(BaseModel):
     feeds: List[ContinentNewsFeed]
     updated_at: str
+    source_status: str = "ok"  # ok | partial | unavailable
 
 class PolymarketOutcome(BaseModel):
     name: str
@@ -663,62 +714,97 @@ async def get_market_radar():
 
 # ─── Economic Indicators ───────────────────────────────────────
 
+# (display name, series id, kind). `kind` is the series' native FRED unit; see
+# app/services/fred_transforms.py. A series id prefixed "yahoo:" is read from the
+# Yahoo chart API instead, so the Energy tab and the Commodities widget
+# (/commodities, also Yahoo CL=F / NG=F) show the same oil and gas prices.
 FRED_SERIES = {
     "indicators": [
-        ("Fed Total Assets", "WALCL", "B"),
-        ("Fed Funds Rate", "FEDFUNDS", "%"),
-        ("10Y-2Y Spread", "T10Y2Y", "%"),
-        ("Unemployment", "UNRATE", "%"),
-        ("CPI (YoY)", "CPIAUCSL", "%"),
-        ("GDP Growth", "GDP", "B"),
+        ("Fed Total Assets", "WALCL", "usd_millions"),
+        ("Fed Funds Rate", "FEDFUNDS", "pct"),
+        ("10Y-2Y Spread", "T10Y2Y", "pct"),
+        ("Unemployment", "UNRATE", "pct"),
+        ("CPI (YoY)", "CPIAUCSL", "yoy_pct"),
+        # Real GDP growth, % change from preceding quarter (SAAR). The old "GDP"
+        # series is the nominal level in $B, not growth.
+        ("GDP Growth (QoQ ann.)", "A191RL1Q225SBEA", "pct"),
     ],
     "oil": [
-        ("WTI Crude", "DCOILWTICO", "$"),
-        ("Brent Crude", "DCOILBRENTEU", "$"),
-        ("Henry Hub NatGas", "DHHNGSP", "$"),
-        ("Gasoline", "GASREGW", "$"),
+        ("WTI Crude", "yahoo:CL=F", "usd"),
+        ("Brent Crude", "yahoo:BZ=F", "usd"),
+        ("Henry Hub NatGas", "yahoo:NG=F", "usd"),
+        ("Gasoline (US retail)", "GASREGW", "usd"),
     ],
     "gov": [
-        ("US 10Y Yield", "DGS10", "%"),
-        ("US 2Y Yield", "DGS2", "%"),
-        ("US 30Y Yield", "DGS30", "%"),
-        ("US Debt to GDP", "GFDEGDQ188S", "%"),
+        ("US 10Y Yield", "DGS10", "pct"),
+        ("US 2Y Yield", "DGS2", "pct"),
+        ("US 30Y Yield", "DGS30", "pct"),
+        ("US Debt to GDP", "GFDEGDQ188S", "pct"),
     ],
     "central_banks": [
-        ("Fed Balance Sheet", "WALCL", "B"),
-        ("M2 Money Supply", "M2SL", "B"),
-        ("Bank Prime Rate", "DPRIME", "%"),
-        ("Excess Reserves", "EXCSRESNS", "B"),
+        ("Fed Balance Sheet", "WALCL", "usd_millions"),
+        ("M2 Money Supply", "M2SL", "usd_billions"),
+        ("Bank Prime Rate", "DPRIME", "pct"),
+        # EXCSRESNS was discontinued in 2020; WRESBAL is the live reserve series.
+        ("Reserve Balances", "WRESBAL", "usd_millions"),
     ],
 }
 
 @router.get("/economic-indicators", response_model=EconomicIndicatorsResponse)
 async def get_economic_indicators(
-    tab: str = Query("indicators", enum=["indicators", "oil", "gov", "central_banks"])
+    tab: Literal["indicators", "oil", "gov", "central_banks"] = Query("indicators")
 ):
     """
     FRED-powered Economic Indicators — exactly like the Bloomberg terminal screenshot.
     Tabs: Indicators, Oil, Gov, Central Banks
     """
     series_list = FRED_SERIES.get(tab, FRED_SERIES["indicators"])
+    try:
+        # FRED series are daily at best: 10 min fresh, then last-good while refreshing.
+        return await _monitor_cache.get(
+            f"economic-indicators:{tab}",
+            lambda: _build_economic_indicators(tab, series_list),
+            fresh_for=600,
+            wait=12,
+            is_good=lambda r: any(i.value != "N/A" for i in r.indicators),
+        )
+    except asyncio.TimeoutError:
+        return EconomicIndicatorsResponse(
+            tab=tab,
+            indicators=[
+                EconomicIndicator(name=name, series_id=sid.split(":", 1)[-1], value="N/A", date="—")
+                for name, sid, _kind in series_list
+            ],
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+
+async def _build_economic_indicators(tab: str, series_list) -> "EconomicIndicatorsResponse":
     indicators: List[EconomicIndicator] = []
-    
-    async with httpx.AsyncClient(timeout=15) as client:
+    # connect=5: a stalled DNS/TLS handshake must not eat the whole budget.
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
         tasks = []
-        for name, series_id, unit in series_list:
-            tasks.append(_fetch_fred_series(client, name, series_id, unit))
+        for name, series_id, kind in series_list:
+            if series_id.startswith("yahoo:"):
+                tasks.append(_fetch_yahoo_indicator(client, name, series_id))
+            else:
+                tasks.append(_fetch_fred_series(client, name, series_id, kind))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for r in results:
             if isinstance(r, EconomicIndicator):
                 indicators.append(r)
-    
+
     return EconomicIndicatorsResponse(
         tab=tab,
         indicators=indicators,
         updated_at=datetime.now(timezone.utc).isoformat()
     )
 
-async def _fetch_fred_series(client: httpx.AsyncClient, name: str, series_id: str, unit: str) -> EconomicIndicator:
+async def _fetch_fred_series(client: httpx.AsyncClient, name: str, series_id: str, kind: str) -> EconomicIndicator:
+    from app.services.fred_transforms import obs_limit, transform_observations
+
+    if not settings.FRED_API_KEY:
+        return EconomicIndicator(name=name, series_id=series_id, value="N/A", date="FRED_API_KEY not set")
     try:
         resp = await client.get(
             "https://api.stlouisfed.org/fred/series/observations",
@@ -727,40 +813,63 @@ async def _fetch_fred_series(client: httpx.AsyncClient, name: str, series_id: st
                 "api_key": settings.FRED_API_KEY,
                 "file_type": "json",
                 "sort_order": "desc",
-                "limit": 5
+                "limit": obs_limit(kind),
             }
         )
         if resp.status_code == 200:
-            obs = resp.json().get("observations", [])
-            valid = [o for o in obs if o["value"] != "."]
-            if valid:
-                current = float(valid[0]["value"])
-                prev = float(valid[1]["value"]) if len(valid) > 1 else current
-                change = current - prev
-                
-                if unit == "B":
-                    value_str = f"{current:,.0f}$B" if current > 100 else f"{current:.1f}$B"
-                elif unit == "$":
-                    value_str = f"${current:,.2f}"
-                else:
-                    value_str = f"{current:.2f}%"
-                
-                change_str = f"{change:+.2f}" + ("$B" if unit == "B" else "%" if unit == "%" else "$")
-                
+            shown = transform_observations(kind, resp.json().get("observations", []))
+            if shown:
                 return EconomicIndicator(
                     name=name,
                     series_id=series_id,
-                    value=value_str,
-                    date=valid[0]["date"],
-                    change=change_str,
-                    change_direction="up" if change > 0 else "down" if change < 0 else "flat"
+                    value=shown.value,
+                    date=shown.date,
+                    change=shown.change,
+                    change_direction=shown.change_direction,
                 )
+        else:
+            logger.warning("FRED %s returned HTTP %s", series_id, resp.status_code)
     except Exception as e:
-        pass
-    
+        logger.warning("FRED %s fetch failed: %s", series_id, exc_summary(e))
+
     return EconomicIndicator(
         name=name, series_id=series_id, value="N/A", date="—"
     )
+
+
+async def _fetch_yahoo_indicator(client: httpx.AsyncClient, name: str, series_id: str) -> EconomicIndicator:
+    """Front-month futures price from Yahoo (same source as /commodities)."""
+    yf_sym = series_id.split(":", 1)[1]
+    try:
+        resp = await client.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}",
+            params={"interval": "1d", "range": "2d"},
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if resp.status_code == 200:
+            chart = resp.json().get("chart", {}).get("result", [])
+            if chart:
+                meta = chart[0].get("meta", {})
+                price = meta.get("regularMarketPrice")
+                prev = meta.get("chartPreviousClose") or meta.get("previousClose") or price
+                if price:
+                    change = float(price) - float(prev or price)
+                    ts = meta.get("regularMarketTime")
+                    date = (
+                        datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                        if isinstance(ts, (int, float)) else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    )
+                    return EconomicIndicator(
+                        name=name,
+                        series_id=yf_sym,
+                        value=f"${float(price):,.2f}",
+                        date=date,
+                        change=f"{change:+.2f}",
+                        change_direction="up" if change > 0 else "down" if change < 0 else "flat",
+                    )
+    except Exception as e:
+        logger.warning("Yahoo %s fetch failed: %s", yf_sym, exc_summary(e))
+    return EconomicIndicator(name=name, series_id=yf_sym, value="N/A", date="—")
 
 
 # ─── Economic Calendar (Finnhub) ───────────────────────────────
@@ -848,7 +957,7 @@ async def get_economic_calendar():
                         unit=unit,
                     ))
     except Exception as exc:
-        logger.warning("economic-calendar fetch error: %s", exc)
+        logger.warning("economic-calendar fetch error: %s", exc_summary(exc))
 
     # Filter out market holidays — they are not economic data releases
     events = [
@@ -925,7 +1034,7 @@ async def get_economic_calendar_range(
                         unit=unit,
                     ))
     except Exception as exc:
-        logger.warning("economic-calendar range fetch error: %s", exc)
+        logger.warning("economic-calendar range fetch error: %s", exc_summary(exc))
 
     # Filter out market holidays — they are not economic data releases
     events = [
@@ -975,36 +1084,13 @@ async def get_trade_policy(
     """
     policies: List[TradePolicy] = []
     
+    sources_tried: List[str] = []
     async with httpx.AsyncClient(timeout=20) as client:
-        # WTO ePing API — SPS/TBT notifications
-        try:
-            resp = await client.get(
-                "https://eping.wto.org/en/Search/Index",
-                params={"PageSize": limit, "DateFrom": "2026-01-01"},
-                headers={"Accept": "application/json"},
-                follow_redirects=True
-            )
-            # Fallback: WTO Timeseries for trade indicators
-            ts_resp = await client.get(
-                "https://api.wto.org/timeseries/v1/data",
-                params={
-                    "i": "TP_A_0010",  # Trade policy indicator
-                    "r": "all",
-                    "ps": "2025",
-                    "pc": "all",
-                    "fmt": "json",
-                    "mode": "full",
-                    "lang": "1",
-                    "head": "H",
-                    "max": 20
-                },
-                headers={"Ocp-Apim-Subscription-Key": "open"},
-                follow_redirects=True
-            )
-        except Exception:
-            pass
-        
+        # (The WTO ePing / timeseries calls that used to sit here were never parsed
+        # and only added ~10s of latency, so they were removed.)
+
         # ── Guardian trade policy news (primary) ──
+        sources_tried.append("guardian")
         try:
             g_resp = await client.get(
                 _GUARDIAN_BASE,
@@ -1030,10 +1116,11 @@ async def get_trade_policy(
                         url=art.get("webUrl"),
                     ))
         except Exception as exc:
-            logger.warning("Guardian trade-policy failed: %s", exc)
+            logger.warning("Guardian trade-policy failed: %s", exc_summary(exc))
 
         # ── GDELT fallback (only if Guardian returned nothing) ──
         if not policies:
+            sources_tried.append("gdelt")
             try:
                 gdelt_resp = await client.get(
                     "https://api.gdeltproject.org/api/v2/doc/doc",
@@ -1058,13 +1145,35 @@ async def get_trade_policy(
                             category="trade_news",
                             url=art.get("url"),
                         ))
+                elif gdelt_resp.status_code == 429:
+                    logger.warning("GDELT trade-policy rate limited (429)")
             except Exception:
                 pass
-    
+
+        # ── Google News RSS fallback (free, no key) ──
+        if not policies:
+            from app.services.google_news_rss import fetch_google_news
+
+            sources_tried.append("google_news_rss")
+            for item in await fetch_google_news(
+                client, "tariff OR sanctions OR \"trade policy\" OR \"export ban\"", limit=limit
+            ):
+                policies.append(TradePolicy(
+                    title=str(item["title"]),
+                    country=None,
+                    date=str(item["date"]),
+                    description=None,
+                    source=str(item["source"]),
+                    category="trade_news",
+                    url=item.get("url"),  # type: ignore[arg-type]
+                ))
+
     return TradePolicyResponse(
         policies=policies,
         total=len(policies),
-        updated_at=datetime.now(timezone.utc).isoformat()
+        updated_at=datetime.now(timezone.utc).isoformat(),
+        source_status="ok" if policies else "unavailable",
+        sources_tried=sources_tried,
     )
 
 
@@ -1097,11 +1206,30 @@ _GDELT_CONTINENT_QUERIES = {
 }
 
 @router.get("/continent-news", response_model=ContinentNewsResponse)
-async def get_continent_news(db: Session = Depends(get_db)):
+async def get_continent_news():
     """
     Continent-wise news feed — like the Bloomberg/WorldMonitor grid.
     Primary: The Guardian Open Platform. Per-column GDELT when a category is empty.
+    Served stale-while-revalidate: a slow Guardian/GDELT never blocks the response
+    once one good feed has been cached.
     """
+    try:
+        return await _monitor_cache.get(
+            "continent-news",
+            _build_continent_news,
+            fresh_for=300,
+            wait=30,
+            is_good=lambda r: any(f.count for f in r.feeds),
+        )
+    except asyncio.TimeoutError:
+        return ContinentNewsResponse(
+            feeds=[ContinentNewsFeed(continent=c, live=True, count=0, articles=[]) for c in _GUARDIAN_CONTINENT_QUERIES],
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            source_status="unavailable",
+        )
+
+
+async def _build_continent_news() -> ContinentNewsResponse:
     feeds_by_continent: Dict[str, ContinentNewsFeed] = {}
 
     continent_order = list(_GUARDIAN_CONTINENT_QUERIES.keys())
@@ -1131,16 +1259,16 @@ async def get_continent_news(db: Session = Depends(get_db)):
                 if isinstance(r, ContinentNewsFeed) and r.count > 0:
                     feeds_by_continent[r.continent] = r
 
-    # If everything failed, one-shot GDELT for all categories
-    if not feeds_by_continent or all(f.count == 0 for f in feeds_by_continent.values()):
-        logger.warning("Guardian/GDELT sparse — full GDELT sweep")
-        async with httpx.AsyncClient(timeout=20) as client:
-            tasks = [
-                _fetch_continent_news_gdelt(client, continent, query)
-                for continent, query in _GDELT_CONTINENT_QUERIES.items()
-            ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for r in results:
+    # Columns still empty: Google News RSS (free, no key). GDELT allows one request
+    # per 5s, so the old 9-way parallel GDELT re-sweep always came back HTTP 429.
+    still_empty = [c for c in _GUARDIAN_CONTINENT_QUERIES if feeds_by_continent.get(c) is None or feeds_by_continent[c].count == 0]
+    if still_empty:
+        async with httpx.AsyncClient(timeout=12) as client:
+            rss_results = await asyncio.gather(
+                *[_fetch_continent_news_rss(client, c, _GUARDIAN_CONTINENT_QUERIES[c]["q"]) for c in still_empty],
+                return_exceptions=True,
+            )
+            for r in rss_results:
                 if isinstance(r, ContinentNewsFeed) and r.count > 0:
                     feeds_by_continent[r.continent] = r
 
@@ -1157,20 +1285,24 @@ async def get_continent_news(db: Session = Depends(get_db)):
     feeds.sort(key=lambda f: order.index(f.continent) if f.continent in order else 99)
 
     # Enrich with DB-resolved tickers (up to 5), keeping any existing tickers first.
-    for f in feeds:
-        for a in f.articles:
-            try:
-                existing = a.tickers or []
-                resolved = _resolve_tickers_from_db(db, a.title, limit=5)
-                merged: List[str] = []
-                for t in existing + resolved:
-                    if t and t not in merged:
-                        merged.append(t)
-                    if len(merged) >= 5:
-                        break
-                a.tickers = merged
-            except Exception:
-                continue
+    # All lookups run in ONE worker thread with its own session (never on the loop).
+    articles = [a for f in feeds for a in f.articles]
+    try:
+        resolved_all = await asyncio.wait_for(
+            asyncio.to_thread(_resolve_tickers_batch, [a.title for a in articles], 5),
+            timeout=10,
+        )
+    except Exception as e:
+        logger.warning("continent-news ticker resolution skipped: %s", exc_summary(e))
+        resolved_all = [[] for _ in articles]
+    for a, resolved in zip(articles, resolved_all):
+        merged: List[str] = []
+        for t in (a.tickers or []) + resolved:
+            if t and t not in merged:
+                merged.append(t)
+            if len(merged) >= 5:
+                break
+        a.tickers = merged
 
     # Yahoo fallback (only if still empty) — strict per-request cap + caching
     yahoo_calls = 0
@@ -1199,10 +1331,38 @@ async def get_continent_news(db: Session = Depends(get_db)):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    filled = sum(1 for f in feeds if f.count > 0)
     return ContinentNewsResponse(
         feeds=feeds,
         updated_at=datetime.now(timezone.utc).isoformat(),
+        source_status="ok" if filled == len(feeds) else "partial" if filled else "unavailable",
     )
+
+
+async def _fetch_continent_news_rss(
+    client: httpx.AsyncClient, continent: str, query: str
+) -> ContinentNewsFeed:
+    from app.services.google_news_rss import fetch_google_news, time_ago
+
+    articles: List[ContinentNews] = []
+    for item in await fetch_google_news(client, query, limit=35):
+        title = str(item["title"])
+        tl = title.lower()
+        tags: List[str] = []
+        if "conflict" in tl or "war" in tl:
+            tags.append("CONFLICT")
+        if "military" in tl:
+            tags.append("MILITARY")
+        articles.append(ContinentNews(
+            title=title,
+            source=str(item["source"]),
+            url=item.get("url"),  # type: ignore[arg-type]
+            time_ago=time_ago(item.get("published_ts")),  # type: ignore[arg-type]
+            tags=tags,
+            tickers=_extract_tickers(title),
+            category=continent,
+        ))
+    return ContinentNewsFeed(continent=continent, live=True, count=len(articles), articles=articles)
 
 
 async def _fetch_continent_news_guardian(
@@ -1263,7 +1423,7 @@ async def _fetch_continent_news_guardian(
                     category=continent,
                 ))
     except Exception as exc:
-        logger.warning("Guardian fetch failed for %s: %s", continent, exc)
+        logger.warning("Guardian fetch failed for %s: %s", continent, exc_summary(exc))
 
     return ContinentNewsFeed(
         continent=continent,
@@ -1407,6 +1567,11 @@ _STOCK_KEYWORDS = frozenset([
 ])
 
 
+def _matches_keywords(haystack: str, keywords: frozenset) -> bool:
+    """Whole-word keyword match ("stock" must not match "stockpile", "rate" not "pirates")."""
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", haystack) for kw in keywords)
+
+
 def _format_volume(vol: Any) -> str:
     """Format numeric volume into human-readable string. None → '—'."""
     if vol is None:
@@ -1473,6 +1638,72 @@ def _parse_outcomes(first_market: dict) -> List[PolymarketOutcome]:
     return parsed[:5]
 
 
+def _is_open_market(m: dict) -> bool:
+    """True when a Gamma sub-market is still tradable (not closed / archived / inactive)."""
+    if not isinstance(m, dict):
+        return False
+    if m.get("closed") in (True, "true"):
+        return False
+    if m.get("archived") in (True, "true"):
+        return False
+    if m.get("active") in (False, "false"):
+        return False
+    return True
+
+
+def _market_yes_price(m: dict) -> Optional[float]:
+    """Yes price (0-1) of a binary Gamma market; outcomePrices is a JSON-encoded string array."""
+    names = [str(n).lower() for n in _safe_json_list(m.get("outcomes"))]
+    prices = _safe_json_list(m.get("outcomePrices"))
+    idx = names.index("yes") if "yes" in names else 0
+    if idx >= len(prices):
+        return None
+    try:
+        val = float(prices[idx])
+    except (ValueError, TypeError):
+        return None
+    if val != val or val < 0 or val > 1:  # NaN / out of range
+        return None
+    return val
+
+
+def _event_outcomes(ev: dict) -> tuple[List[PolymarketOutcome], Optional[float], Optional[float]]:
+    """
+    Resolve (outcomes, yes_price, no_price) for a Gamma event.
+
+    Single-market events are binary: outcomes come from that market's outcomePrices.
+    Multi-market events (e.g. "Fed decision in December?", date ladders "...by...?")
+    hold one binary market per option. Blindly reading markets[0] returned a
+    resolved/expired sub-market priced 0.0, so instead every OPEN sub-market
+    becomes an outcome labelled by groupItemTitle with its Yes price.
+    """
+    markets = [m for m in (ev.get("markets") or []) if isinstance(m, dict)]
+    if not markets:
+        return [], None, None
+
+    open_markets = [m for m in markets if _is_open_market(m)] or markets
+
+    if len(open_markets) == 1:
+        outcomes = _parse_outcomes(open_markets[0])
+        yes_price: Optional[float] = None
+        no_price: Optional[float] = None
+        if len(outcomes) == 2:
+            outcome_map = {o.name.lower(): o.price for o in outcomes}
+            yes_price = outcome_map.get("yes")
+            no_price = outcome_map.get("no")
+        return outcomes, yes_price, no_price
+
+    multi: List[PolymarketOutcome] = []
+    for m in open_markets:
+        yp = _market_yes_price(m)
+        if yp is None:
+            continue
+        label = str(m.get("groupItemTitle") or m.get("question") or "Option").strip()
+        multi.append(PolymarketOutcome(name=label[:80], price=round(yp, 4)))
+    multi.sort(key=lambda o: o.price, reverse=True)
+    return multi[:5], None, None
+
+
 def _parse_polymarket_event(ev: dict, category: str) -> Optional[PolymarketFinanceItem]:
     """Parse a single Gamma event into a PolymarketFinanceItem. Returns None on failure."""
     try:
@@ -1480,20 +1711,9 @@ def _parse_polymarket_event(ev: dict, category: str) -> Optional[PolymarketFinan
         if not question:
             return None
 
-        markets = ev.get("markets") or []
-        first_market = markets[0] if isinstance(markets, list) and markets else {}
-        if not isinstance(first_market, dict):
-            first_market = {}
-
-        outcomes = _parse_outcomes(first_market) if first_market else []
-
-        # Extract Yes/No shorthand for binary markets
-        yes_price: Optional[float] = None
-        no_price: Optional[float] = None
-        if len(outcomes) == 2:
-            outcome_map = {o.name.lower(): o.price for o in outcomes}
-            yes_price = outcome_map.get("yes")
-            no_price = outcome_map.get("no")
+        outcomes, yes_price, no_price = _event_outcomes(ev)
+        if not outcomes:
+            return None
 
         vol_24h = _extract_volume_24h(ev)
 
@@ -1512,21 +1732,18 @@ def _parse_polymarket_event(ev: dict, category: str) -> Optional[PolymarketFinan
 
 
 def _yes_price_from_gamma_event(ev: dict) -> float:
-    """Implied Yes price 0–1 from first market (Gamma uses JSON strings; use _parse_outcomes)."""
-    markets = ev.get("markets") or []
-    if not markets or not isinstance(markets[0], dict):
-        return 0.0
-    parsed = _parse_outcomes(markets[0])
-    for o in parsed:
-        if str(o.name).lower() == "yes":
-            return float(o.price)
-    return float(parsed[0].price) if parsed else 0.0
+    """Implied Yes price 0–1: binary Yes, or the leading option of a multi-market event."""
+    outcomes, yes_price, _ = _event_outcomes(ev)
+    if yes_price is not None:
+        return float(yes_price)
+    return float(outcomes[0].price) if outcomes else 0.0
 
 
 def _normalize_event_for_stock_card(ev: dict) -> dict:
     """JSON shape expected by copilot PolymarketStockCard (outcomes as [{name, price}])."""
     eid = str(ev.get("id") or ev.get("slug") or "")
     markets_raw = ev.get("markets") or []
+    markets_raw = [m for m in markets_raw if _is_open_market(m)] or markets_raw
     markets_out: List[dict] = []
     vol_event = _extract_volume_24h(ev)
 
@@ -1624,17 +1841,17 @@ async def get_polymarket_finance():
                     title = item.question.lower()
                     haystack = f"{title} {tag_str}"
 
-                    if any(kw in haystack for kw in _STOCK_KEYWORDS):
+                    if _matches_keywords(haystack, _STOCK_KEYWORDS):
                         item.category = "stocks"
                         stocks.append(item)
-                    elif any(kw in haystack for kw in _MACRO_KEYWORDS):
+                    elif _matches_keywords(haystack, _MACRO_KEYWORDS):
                         item.category = "macro"
                         macro.append(item)
                     else:
                         item.category = "trending"
                         trending.append(item)
         except Exception as exc:
-            logger.warning("Polymarket fetch failed: %s", exc)
+            logger.warning("Polymarket fetch failed: %s", exc_summary(exc))
 
     return PolymarketFinanceResponse(
         stocks=stocks[:_POLYMARKET_RETURN_LIMIT],
@@ -1708,7 +1925,7 @@ async def get_polymarket_stock_events(
                         else:
                             fallback.append(normalized)
         except Exception as exc:
-            logger.debug("polymarket-stock-events tag_slug=stocks: %s", exc)
+            logger.debug("polymarket-stock-events tag_slug=stocks: %s", exc_summary(exc))
 
     # Return matched events first, pad with top stock events as fallback
     results = matched[:6]
@@ -1734,7 +1951,8 @@ async def get_polymarket_events_browse(
                 params={
                     "active": "true",
                     "closed": "false",
-                    "order": "volume_24hr",
+                    # Gamma field is camelCase; "volume_24hr" returns 422 "order fields are not valid".
+                    "order": "volume24hr",
                     "ascending": "false",
                     "limit": str(limit),
                 },
@@ -1764,7 +1982,7 @@ async def get_polymarket_events_browse(
                     )
                 )
         except Exception as exc:
-            logger.warning("polymarket-events-browse failed: %s", exc)
+            logger.warning("polymarket-events-browse failed: %s", exc_summary(exc))
 
     return PolymarketBrowseResponse(tiles=tiles)
 
@@ -1788,6 +2006,8 @@ class ACLEDResponse(BaseModel):
     events: List[ACLEDEvent]
     total: int
     updated_at: str
+    # "unavailable" when ACLED (ACLED_API_KEY + ACLED_EMAIL), Guardian and GDELT all returned nothing.
+    source_status: str = "ok"
 
 @router.get("/acled-conflicts", response_model=ACLEDResponse)
 async def get_acled_conflicts(
@@ -1992,7 +2212,7 @@ async def get_acled_conflicts(
                             source="The Guardian",
                         ))
             except Exception as exc:
-                logger.warning("Guardian ACLED-fallback failed: %s", exc)
+                logger.warning("Guardian ACLED-fallback failed: %s", exc_summary(exc))
 
         # ── GDELT fallback (if Guardian also failed) ──
         if not events:
@@ -2044,7 +2264,8 @@ async def get_acled_conflicts(
     return ACLEDResponse(
         events=events,
         total=len(events),
-        updated_at=datetime.now(timezone.utc).isoformat()
+        updated_at=datetime.now(timezone.utc).isoformat(),
+        source_status="ok" if events else "unavailable",
     )
 
 
@@ -2066,88 +2287,102 @@ class CommoditiesResponse(BaseModel):
 # Yahoo Finance v8 quote endpoint (public, no key required)
 _YF_QUOTE = "https://query1.finance.yahoo.com/v8/finance/chart"
 
+_COMMODITY_SYMBOLS = [
+    ("^VIX", "VIX", "VIX", "macro"),
+    ("GC=F", "Gold", "XAUUSD", "commodities"),
+    ("CL=F", "Crude Oil", "CL", "commodities"),
+    ("NG=F", "Nat Gas", "NG", "commodities"),
+    ("DX-Y.NYB", "DXY", "DXY", "forex"),
+    ("BTC-USD", "Bitcoin", "BTC", "crypto"),
+    ("ETH-USD", "Ethereum", "ETH", "crypto"),
+    ("EURUSD=X", "EUR/USD", "EURUSD", "forex"),
+    ("JPY=X", "USD/JPY", "USDJPY", "forex"),
+    ("GBPUSD=X", "GBP/USD", "GBPUSD", "forex"),
+    ("DAL", "Delta Air", "DAL", "airlines"),
+    ("UAL", "United Air", "UAL", "airlines"),
+    ("AAL", "American Air", "AAL", "airlines"),
+    ("LUV", "Southwest", "LUV", "airlines"),
+]
+
+
+def _commodity_placeholder(display_name: str, display_sym: str, quote_group: str) -> CommodityQuote:
+    return CommodityQuote(
+        name=display_name, symbol=display_sym, group=quote_group,
+        price="--", change="--", change_pct="", direction="flat",
+    )
+
+
+async def _fetch_commodity(client: httpx.AsyncClient, yf_sym: str, display_name: str,
+                           display_sym: str, quote_group: str) -> CommodityQuote:
+    try:
+        resp = await client.get(
+            f"{_YF_QUOTE}/{yf_sym}",
+            params={"interval": "1d", "range": "2d"},
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if resp.status_code == 200:
+            chart = resp.json().get("chart", {}).get("result", [])
+            if chart:
+                meta = chart[0].get("meta", {})
+                price = meta.get("regularMarketPrice", 0)
+                prev = meta.get("chartPreviousClose") or meta.get("previousClose") or price
+
+                if price and prev and prev != 0:
+                    chg = price - prev
+                    chg_pct = (chg / prev) * 100
+                    direction = "up" if chg > 0 else "down" if chg < 0 else "flat"
+
+                    # Format price based on magnitude
+                    if price >= 1000:
+                        p_str = f"${price:,.0f}"
+                    elif price >= 10:
+                        p_str = f"${price:,.2f}"
+                    else:
+                        p_str = f"${price:,.3f}"
+                    if display_name == "VIX" or display_name == "DXY":
+                        p_str = f"{price:,.2f}"
+
+                    return CommodityQuote(
+                        name=display_name,
+                        symbol=display_sym,
+                        group=quote_group,
+                        price=p_str,
+                        change=f"{'+' if chg > 0 else ''}{chg:.2f}",
+                        change_pct=f"{'+' if chg_pct > 0 else ''}{chg_pct:.2f}%",
+                        direction=direction,
+                    )
+    except Exception as exc:
+        logger.debug("YF fetch failed for %s: %s", yf_sym, exc_summary(exc))
+    return _commodity_placeholder(display_name, display_sym, quote_group)
+
+
+async def _build_commodities() -> CommoditiesResponse:
+    # Parallel, not sequential: 14 requests x 10s timeout used to take up to 140s
+    # (55.8s observed) whenever Yahoo was slow.
+    async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
+        quotes = await asyncio.gather(*[
+            _fetch_commodity(client, *row) for row in _COMMODITY_SYMBOLS
+        ])
+    return CommoditiesResponse(commodities=list(quotes), updated_at=datetime.now(timezone.utc).isoformat())
+
+
 @router.get("/commodities", response_model=CommoditiesResponse)
 async def get_commodities():
-    """Live commodity, volatility & crypto quotes via Yahoo Finance."""
-    symbols = [
-        ("^VIX", "VIX", "VIX", "macro"),
-        ("GC=F", "Gold", "XAUUSD", "commodities"),
-        ("CL=F", "Crude Oil", "CL", "commodities"),
-        ("NG=F", "Nat Gas", "NG", "commodities"),
-        ("DX-Y.NYB", "DXY", "DXY", "forex"),
-        ("BTC-USD", "Bitcoin", "BTC", "crypto"),
-        ("ETH-USD", "Ethereum", "ETH", "crypto"),
-        ("EURUSD=X", "EUR/USD", "EURUSD", "forex"),
-        ("JPY=X", "USD/JPY", "USDJPY", "forex"),
-        ("GBPUSD=X", "GBP/USD", "GBPUSD", "forex"),
-        ("DAL", "Delta Air", "DAL", "airlines"),
-        ("UAL", "United Air", "UAL", "airlines"),
-        ("AAL", "American Air", "AAL", "airlines"),
-        ("LUV", "Southwest", "LUV", "airlines"),
-    ]
-    quotes: List[CommodityQuote] = []
-
-    async with httpx.AsyncClient(timeout=10) as client:
-        for yf_sym, display_name, display_sym, quote_group in symbols:
-            try:
-                resp = await client.get(
-                    f"{_YF_QUOTE}/{yf_sym}",
-                    params={"interval": "1d", "range": "2d"},
-                    headers={"User-Agent": "Mozilla/5.0"},
-                )
-                if resp.status_code == 200:
-                    chart = resp.json().get("chart", {}).get("result", [])
-                    if chart:
-                        meta = chart[0].get("meta", {})
-                        price = meta.get("regularMarketPrice", 0)
-                        prev = meta.get("chartPreviousClose") or meta.get("previousClose") or price
-
-                        if price and prev and prev != 0:
-                            chg = price - prev
-                            chg_pct = (chg / prev) * 100
-                            direction = "up" if chg > 0 else "down" if chg < 0 else "flat"
-
-                            # Format price based on magnitude
-                            if price >= 1000:
-                                p_str = f"${price:,.0f}"
-                            elif price >= 10:
-                                p_str = f"${price:,.2f}"
-                            else:
-                                p_str = f"${price:,.3f}"
-                            if display_name == "VIX" or display_name == "DXY":
-                                p_str = f"{price:,.2f}"
-
-                            c_str = f"{'+' if chg > 0 else ''}{chg:.2f}"
-                            cp_str = f"{'+' if chg_pct > 0 else ''}{chg_pct:.2f}%"
-
-                            quotes.append(CommodityQuote(
-                                name=display_name,
-                                symbol=display_sym,
-                                group=quote_group,
-                                price=p_str,
-                                change=c_str,
-                                change_pct=cp_str,
-                                direction=direction,
-                            ))
-                            continue
-            except Exception as exc:
-                logger.debug("YF fetch failed for %s: %s", yf_sym, exc)
-
-            # fallback placeholder for this symbol
-            quotes.append(CommodityQuote(
-                name=display_name,
-                symbol=display_sym,
-                group=quote_group,
-                price="--",
-                change="--",
-                change_pct="",
-                direction="flat",
-            ))
-
-    return CommoditiesResponse(
-        commodities=quotes,
-        updated_at=datetime.now(timezone.utc).isoformat(),
-    )
+    """Live commodity, volatility & crypto quotes via Yahoo Finance (last-good while refreshing)."""
+    try:
+        return await _monitor_cache.get(
+            "commodities",
+            _build_commodities,
+            fresh_for=60,
+            wait=12,
+            # Keep the last-good board unless at least half the quotes came back.
+            is_good=lambda r: sum(q.price != "--" for q in r.commodities) * 2 >= len(r.commodities),
+        )
+    except asyncio.TimeoutError:
+        return CommoditiesResponse(
+            commodities=[_commodity_placeholder(n, d, g) for _y, n, d, g in _COMMODITY_SYMBOLS],
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
 
 
 # ─── Energy Data (EIA API) ────────────────────────────────────
@@ -2176,8 +2411,23 @@ async def get_energy_data():
         ("Strategic Reserve", "PET.WCSSTUS1.W", "K barrels"),
     ]
     
+    # Spot prices come from the same Yahoo front-month futures as /commodities and
+    # the Economic Indicators "oil" tab, so the monitor shows one oil price, not
+    # three (EIA daily spot lags ~1 week). EIA stays as the fallback.
+    yahoo_price_source = {"PET.RWTC.D": "CL=F", "NG.RNGWHHD.D": "NG=F"}
+
     async with httpx.AsyncClient(timeout=15) as client:
         for name, series_id, unit in series:
+            yf_sym = yahoo_price_source.get(series_id)
+            if yf_sym:
+                live = await _fetch_yahoo_indicator(client, name, f"yahoo:{yf_sym}")
+                if live.value != "N/A":
+                    data_points.append(EnergyDataPoint(
+                        name=name, series_id=yf_sym,
+                        value=live.value.lstrip("$"), date=live.date, unit=unit,
+                        change=live.change,
+                    ))
+                    continue
             try:
                 resp = await client.get(
                     f"https://api.eia.gov/v2/seriesid/{series_id}",
@@ -2318,7 +2568,7 @@ def _fetch_ga4_realtime_count() -> Optional[int]:
         logger.warning("google-analytics-data not installed — pip install google-analytics-data")
         return None
     except Exception as exc:
-        logger.warning("GA4 real-time fetch error: %s", exc)
+        logger.warning("GA4 real-time fetch error: %s", exc_summary(exc))
         return None
 
 
@@ -2343,7 +2593,7 @@ async def _fetch_cloudflare_worker_count() -> Optional[int]:
             if isinstance(data, int):
                 return max(0, data)
     except Exception as exc:
-        logger.warning("Cloudflare live worker fetch error: %s", exc)
+        logger.warning("Cloudflare live worker fetch error: %s", exc_summary(exc))
     return None
 
 
@@ -2391,7 +2641,7 @@ async def _fetch_cloudflare_graphql_proxy_count() -> Optional[int]:
             if req is not None:
                 return max(0, int(req))
     except Exception as exc:
-        logger.warning("Cloudflare GraphQL live visitors error: %s", exc)
+        logger.warning("Cloudflare GraphQL live visitors error: %s", exc_summary(exc))
     return None
 
 

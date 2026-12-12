@@ -136,3 +136,46 @@ def free_data_config(tmp_path: Path) -> FreeDataConfig:
         ohlcv_start_date="2022-01-01",
         ohlcv_end_date="2022-12-31",
     )
+
+
+# ---------------------------------------------------------------------------
+# Security-master session: in-memory SQLite with only the security-master tables
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def sm_session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import Base
+    from app.models.security_master import SECURITY_MASTER_TABLES
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[m.__table__ for m in SECURITY_MASTER_TABLES])
+    session = sessionmaker(bind=engine)()
+    yield session
+    session.close()
+    engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Point-in-time data session: security-master, rename-lifecycle and pit_data tables
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def pit_session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import Base
+    from app.models.pit_data import PIT_DATA_TABLES
+    from app.models.security_lifecycle import SECURITY_LIFECYCLE_TABLES
+    from app.models.security_master import SECURITY_MASTER_TABLES
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[
+        m.__table__ for m in SECURITY_MASTER_TABLES + SECURITY_LIFECYCLE_TABLES + PIT_DATA_TABLES])
+    session = sessionmaker(bind=engine)()
+    yield session
+    session.close()
+    engine.dispose()

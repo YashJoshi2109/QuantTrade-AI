@@ -16,13 +16,17 @@ import {
   Eye, CheckCircle, Loader2, TrendingUp,
   GitBranch, Package, Terminal, ArrowUpRight,
   ArrowDownRight, Hash,
-  Rocket, Target, Lock,
+  Rocket, Target,
   SlidersHorizontal, Sparkles, Search, X, ChevronUp,
   Crown, Archive, RefreshCw, Zap, Radio,
 } from 'lucide-react'
 import AppLayout from '@/components/AppLayout'
 import MobileMLOps from '@/components/layout/MobileMLOps'
-import { useAuth } from '@/contexts/AuthContext'
+import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
+import BottomNav from '@/components/layout/BottomNav'
+import MLStatusPanels from '@/components/mlops/MLStatusPanels'
+import GovernancePanels from '@/components/mlops/GovernancePanels'
+import { useRequireSignIn } from '@/lib/useRequireSignIn'
 
 const API = process.env.NEXT_PUBLIC_API_URL || ''
 
@@ -472,7 +476,7 @@ function PipelineFlowStrip({ sfn, batch, run, models, staging }: {
       detail: batch ? `${batch.running}R ${batch.succeeded}✓ ${batch.failed}✗` : '—',
     },
     {
-      label: 'Neon DB', icon: Database,
+      label: 'PostgreSQL (RDS)', icon: Database,
       status: ((batch?.running ?? 0) > 0
         ? 'running'
         : run
@@ -749,6 +753,12 @@ function OverviewTab() {
 
   return (
     <div className="space-y-6">
+      {/* What prod has: ML gate, benchmarks vs ARIMA(0,1,0), registry, data freshness */}
+      <MLStatusPanels />
+
+      {/* Governed live version, monitoring report, change proposals (admin) */}
+      <GovernancePanels />
+
       {/* Health Banner */}
       <motion.div
         initial={{ opacity: 0, y: -8 }}
@@ -1177,8 +1187,11 @@ function TrainingRunsTab() {
     <div className="space-y-4">
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="text-sm text-fg-muted">{runs.length} runs</span>
+          <span className="text-[11px] text-fg-muted" title="The LSTM has not passed the promotion gate">
+            Scheduled LSTM retraining is paused; runs are manual only.
+          </span>
           {triggerMsg && (
             <motion.span
               initial={{ opacity: 0, x: -8 }}
@@ -2356,6 +2369,7 @@ function DesktopMLOps() {
     <AppLayout>
       <div className="min-h-screen bg-surface-base">
         <div className="w-full max-w-[1400px] mx-auto px-4 sm:px-6 py-4 sm:py-8">
+          <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} className="mb-4" />
 
           {/* ── Header ─────────────────────────────────────────────────── */}
           <motion.div
@@ -2443,58 +2457,34 @@ function DesktopMLOps() {
   )
 }
 
+/**
+ * Placeholder while the session is checked or the signed-out redirect runs.
+ * Deliberately generic: nothing from behind the gate is rendered or fetched.
+ */
+function MLOpsGatePlaceholder() {
+  return (
+    <div className="mx-auto max-w-5xl space-y-4 p-6" aria-busy="true" aria-label="Loading MLOps">
+      <Skeleton className="h-8 w-56" />
+      <div className="keep-cols grid grid-cols-2 gap-3 md:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-24 rounded-xl" />)}
+      </div>
+      <Skeleton className="h-64 rounded-xl" />
+    </div>
+  )
+}
+
 export default function MLOpsDashboard() {
-  const { isAuthenticated, isLoading } = useAuth()
-  const router = useRouter()
-
-  useEffect(() => {
-    if (!isLoading && !isAuthenticated) {
-      router.push('/auth?redirect=/mlops')
-    }
-  }, [isAuthenticated, isLoading, router])
-
-  if (isLoading) {
-    return (
-      <AppLayout>
-        <div className="min-h-screen flex items-center justify-center">
-          <Loader2 className="w-6 h-6 animate-spin text-fg-muted" />
-        </div>
-      </AppLayout>
-    )
-  }
-
-  if (!isAuthenticated) {
-    return (
-      <AppLayout>
-        <div className="min-h-screen flex items-center justify-center p-4">
-          <motion.div
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="bg-surface-raised border border-line-subtle rounded-2xl p-8 max-w-sm w-full text-center"
-          >
-            <div className="w-14 h-14 rounded-xl bg-gradient-to-br from-purple-600/30 to-cyan-600/30 border border-purple-500/20 flex items-center justify-center mx-auto mb-4">
-              <Lock className="w-7 h-7 text-purple-400" />
-            </div>
-            <h2 className="text-lg font-bold text-fg-primary mb-2">Sign In Required</h2>
-            <p className="text-sm text-fg-muted mb-6">
-              MLOps Command Center is restricted to authenticated users.
-            </p>
-            <button
-              onClick={() => router.push('/auth?redirect=/mlops')}
-              className="w-full py-2.5 px-4 bg-gradient-to-r from-purple-600/80 to-cyan-600/80 hover:from-purple-600 hover:to-cyan-600 text-white text-sm font-semibold rounded-xl transition-all"
-            >
-              Sign In
-            </button>
-          </motion.div>
-        </div>
-      </AppLayout>
-    )
-  }
+  // Signed-in only (desktop and phone): a signed-out visitor is sent to
+  // /auth?redirect=/mlops and lands back here after signing in or signing up.
+  const gate = useRequireSignIn('/mlops')
+  if (gate !== 'allowed') return <MLOpsGatePlaceholder />
 
   return (
     <>
       <div className="hidden md:block"><DesktopMLOps /></div>
-      <div className="md:hidden"><MobileMLOps /></div>
+      {/* The bottom nav is the phone's way around the app; without it the phone view was
+          a dead end with no way back to the rest of the app. */}
+      <div className="md:hidden"><MobileMLOps /><BottomNav /></div>
     </>
   )
 }

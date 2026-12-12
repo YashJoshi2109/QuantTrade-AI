@@ -9,13 +9,18 @@ import { useState, useRef, useEffect, useCallback } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
 import AppLayout from '@/components/AppLayout'
+import AppearanceSettings from '@/components/settings/AppearanceSettings'
 import { motion, AnimatePresence } from 'framer-motion'
-import {
+import { Palette,
   Brain, Bell, CheckCircle, LogIn, Camera, CreditCard, Shield, User,
   Trash2, AlertTriangle, Zap, Lock,
-  Settings, Fingerprint, Crown, Sparkles, X,
+  Settings, Fingerprint, Crown, Sparkles, X, Landmark,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import LinkedConnectionsList from '@/components/linked/LinkedConnectionsList'
+import LinkedFeatureGate from '@/components/linked/LinkedFeatureGate'
+import SignInPrompt from '@/components/ui/SignInPrompt'
+import { Skeleton } from '@/components/Skeleton'
 import { useAuth } from '@/contexts/AuthContext'
 import {
   createBillingPortalSession,
@@ -36,8 +41,10 @@ import MobileLayout from '@/components/layout/MobileLayout'
 import { Switch as Toggle } from '@/components/ui/switch'
 
 // ─── Section card ────────────────────────────────────────────────────
-function SettingsCard({ icon: Icon, title, subtitle, children, accent = 'cyan' }: {
+function SettingsCard({ icon: Icon, title, subtitle, children, accent = 'cyan', id }: {
   icon: LucideIcon; title: string; subtitle?: string; children: React.ReactNode; accent?: string
+  /** Anchor for /settings#<id> (Copilot open_settings action, deep links). */
+  id?: string
 }) {
   const colors: Record<string, string> = {
     cyan:   'text-cyan-400 bg-cyan-500/10 border-cyan-500/20',
@@ -48,10 +55,11 @@ function SettingsCard({ icon: Icon, title, subtitle, children, accent = 'cyan' }
   }
   return (
     <motion.section
+      id={id}
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35 }}
-      className="bg-surface-raised border border-line-subtle rounded-2xl overflow-hidden backdrop-blur-sm"
+      className="bg-surface-raised border border-line-subtle rounded-2xl overflow-hidden backdrop-blur-sm scroll-mt-24"
     >
       <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-line-subtle flex items-center gap-3">
         <div className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${colors[accent]}`}>
@@ -125,9 +133,14 @@ function SettingsPageContent() {
 
   useEffect(() => {
     isPasskeySupported().then(setPasskeySupported)
-    // Auth is via httpOnly cookie now; listPasskeys sends credentials: 'include'
-    listPasskeys('').then(setSavedPasskeys).catch(() => setSavedPasskeys([]))
   }, [])
+
+  useEffect(() => {
+    // Auth is via httpOnly cookie now; listPasskeys sends credentials: 'include'.
+    // Only ask once signed in: logged out it is a guaranteed 401 console error.
+    if (authLoading || !isAuthenticated) return
+    listPasskeys('').then(setSavedPasskeys).catch(() => setSavedPasskeys([]))
+  }, [authLoading, isAuthenticated])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -140,6 +153,21 @@ function SettingsPageContent() {
       refreshBillingAndPrefs()
     }
   }, [authLoading, isAuthenticated, refreshBillingAndPrefs])
+
+  // /settings#billing (Copilot "open billing settings"): the cards render after
+  // auth resolves, so scroll to the anchor once they exist. Desktop and mobile
+  // layouts are both mounted: scroll to the visible copy.
+  useEffect(() => {
+    if (authLoading) return
+    const id = window.location.hash.slice(1)
+    if (!/^[a-z]+$/.test(id)) return
+    const t = setTimeout(() => {
+      const els = Array.from(document.querySelectorAll<HTMLElement>(`[id="${id}"]`))
+      const el = els.find((e) => e.offsetParent !== null) ?? els[0]
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 50)
+    return () => clearTimeout(t)
+  }, [authLoading, isAuthenticated])
 
   async function patchPreferences(patch: Record<string, unknown>) {
     setPrefsSaving(true)
@@ -183,20 +211,48 @@ function SettingsPageContent() {
     }
   }
 
-  // Auth gate
+  // Auth gate: the same sign-in card every signed-out tab uses.
   if (!authLoading && !isAuthenticated) {
     return (
-      <div className="min-h-screen bg-surface-base flex items-center justify-center py-12 px-4">
-        <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="text-center max-w-md px-6">
-          <div className="w-20 h-20 rounded-2xl bg-surface-raised border border-cyan-500/20 flex items-center justify-center mx-auto mb-6">
-            <Lock className="w-8 h-8 text-cyan-500" />
+      <div className="mx-auto max-w-md px-1 py-10 sm:py-14">
+        <h1 className="mb-6 text-2xl font-bold text-fg-primary">Settings</h1>
+        <SignInPrompt
+          icon={Lock}
+          title="Sign in to open settings"
+          description="Profile, passkeys, notification preferences and billing are tied to your account."
+          returnTo="/settings"
+        />
+        {/* Theme needs no account: signed-out visitors can switch it here too
+            (stored on this device; saved to the account once they sign in). */}
+        {/* Mobile only: desktop has the theme toggle in the header. */}
+        <div className="mt-6 md:hidden">
+          <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme on this device" accent="cyan">
+            <AppearanceSettings />
+          </SettingsCard>
+        </div>
+      </div>
+    )
+  }
+
+  // While the session resolves, hold the layout instead of rendering a
+  // placeholder "Trader" profile that then jumps to the real one.
+  if (authLoading) {
+    return (
+      <div className="max-w-4xl mx-auto px-3 sm:px-6 py-6 sm:py-10 space-y-6" aria-busy="true" aria-label="Loading settings">
+        <div className="flex items-center gap-4">
+          <Skeleton className="h-10 w-10 rounded-xl" />
+          <div className="space-y-2">
+            <Skeleton className="h-6 w-40" />
+            <Skeleton className="h-3 w-56" />
           </div>
-          <h2 className="text-2xl font-black text-fg-primary mb-3">Authentication Required</h2>
-          <p className="text-fg-muted mb-8 text-sm leading-relaxed">Sign in to access your settings and personalize your QuantTrade AI experience.</p>
-          <Link href="/auth" className="inline-flex items-center gap-2 px-8 py-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-sky-500 text-white font-bold hover:from-cyan-400 hover:to-sky-400 transition-all shadow-lg shadow-cyan-500/25">
-            <LogIn className="w-4 h-4" /> Sign In to Continue
-          </Link>
-        </motion.div>
+        </div>
+        {Array.from({ length: 3 }).map((_, i) => (
+          <div key={i} className="rounded-2xl border border-line-subtle bg-surface-raised p-5 space-y-3">
+            <Skeleton className="h-4 w-32" />
+            <Skeleton className="h-10 w-full rounded-xl" />
+            <Skeleton className="h-10 w-full rounded-xl" />
+          </div>
+        ))}
       </div>
     )
   }
@@ -208,7 +264,7 @@ function SettingsPageContent() {
           {/* Header */}
           <motion.div className="flex items-center gap-4 mb-10" initial={{ opacity: 0, y: -12 }} animate={{ opacity: 1, y: 0 }}>
             <div className="w-10 h-10 rounded-xl bg-surface-raised border border-cyan-500/20 overflow-hidden">
-              <Image src="/logo.png" alt="QuantTrade AI" width={40} height={40} className="object-contain" />
+              <Image src="/logo.png" alt="QuantTrade AI" width={40} height={40} className="brand-logo object-contain scale-150" />
             </div>
             <div>
               <div className="flex items-center gap-2">
@@ -221,8 +277,15 @@ function SettingsPageContent() {
 
           <div className="space-y-5">
 
+            {/* Appearance: mobile only; desktop has the theme toggle in the header. */}
+            <div className="md:hidden">
+              <SettingsCard icon={Palette} title="Appearance" id="appearance" subtitle="Light or dark theme, saved to your account" accent="cyan">
+                <AppearanceSettings />
+              </SettingsCard>
+            </div>
+
             {/* Profile */}
-            <SettingsCard icon={User} title="Profile" subtitle="Your account identity and avatar" accent="cyan">
+            <SettingsCard icon={User} title="Profile" id="profile" subtitle="Your account identity and avatar" accent="cyan">
               <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4 sm:gap-6">
                 <div className="relative group shrink-0">
                   {avatarUrl ? (
@@ -259,7 +322,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* Passkey / Security */}
-            <SettingsCard icon={Fingerprint} title="Passkeys & Security" subtitle="Sign in with biometrics — no password needed" accent="violet">
+            <SettingsCard icon={Fingerprint} title="Passkeys & Security" id="security" subtitle="Sign in with biometrics — no password needed" accent="violet">
               <div className="space-y-4">
                 <p className="text-sm text-fg-muted leading-relaxed">
                   Passkeys use your device's biometrics (Face ID, Touch ID, Windows Hello) to sign you
@@ -336,7 +399,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* AI Customization */}
-            <SettingsCard icon={Brain} title="AI Copilot" subtitle="Tailor the AI to your trading style (Pro)" accent="violet">
+            <SettingsCard icon={Brain} title="AI Copilot" id="copilot" subtitle="Tailor the AI to your trading style (Pro)" accent="violet">
               <div className="relative min-h-[200px]">
                 {!isPro && (
                   <div className="absolute inset-0 z-10 flex flex-col items-center justify-center rounded-xl bg-surface-overlay backdrop-blur-md border border-line-default/50 px-6 py-8 text-center">
@@ -411,7 +474,7 @@ function SettingsPageContent() {
             </SettingsCard>
 
             {/* Account info & billing */}
-            <SettingsCard icon={CreditCard} title="Billing & Subscription" subtitle="Manage your plan and payment method" accent="emerald">
+            <SettingsCard icon={CreditCard} title="Billing & Subscription" id="billing" subtitle="Manage your plan and payment method" accent="emerald">
               <div className="space-y-4">
                 {feedbackBanner && (
                   <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-xs text-cyan-100 flex items-start justify-between gap-2">
@@ -518,8 +581,15 @@ function SettingsPageContent() {
               </div>
             </SettingsCard>
 
+            {/* Linked brokerage (read-only); hidden entirely while the feature is off */}
+            <LinkedFeatureGate>
+              <SettingsCard icon={Landmark} title="Brokerage" id="brokerage" subtitle="See your holdings, read-only" accent="emerald">
+                <LinkedConnectionsList />
+              </SettingsCard>
+            </LinkedFeatureGate>
+
             {/* Notifications */}
-            <SettingsCard icon={Bell} title="Notifications" subtitle="Configure alert preferences" accent="amber">
+            <SettingsCard icon={Bell} title="Notifications" id="notifications" subtitle="Configure alert preferences" accent="amber">
               <div className="space-y-4">
                 {[
                   { id: 'volatility', label: 'Market Volatility Alerts', desc: 'Notify when watched assets move >5% in 1 hour' },
@@ -636,7 +706,7 @@ function SettingsPageContent() {
                     initial={{ scale: 0.95, opacity: 0 }}
                     animate={{ scale: 1, opacity: 1 }}
                     exit={{ scale: 0.95, opacity: 0 }}
-                    className="w-full max-w-md rounded-2xl border border-line-default bg-surface-raised p-6 shadow-2xl"
+                    className="qt-popover-glass w-full max-w-md rounded-2xl p-6"
                   >
                     <div className="flex items-center justify-between mb-4">
                       <h3 className="text-lg font-bold text-fg-primary">Delete account</h3>

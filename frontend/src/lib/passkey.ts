@@ -3,6 +3,8 @@
  * OWASP: credentials never leave the device — only signed assertions are transmitted
  */
 
+import { authErrorMessage, readDetail } from './authErrors'
+
 const CONFIGURED_API = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/$/, '')
 
 /**
@@ -118,7 +120,7 @@ export async function registerPasskey(
     })
     if (!challengeRes.ok) {
       const err = await challengeRes.json().catch(() => ({}))
-      return { success: false, error: err.detail || 'Failed to get registration challenge' }
+      return { success: false, error: readDetail(err.detail).message || 'Failed to get registration challenge' }
     }
     const { challenge, session_token, rp_id, rp_name, user_id: userIdB64, user_name, user_display_name } =
       await challengeRes.json()
@@ -165,7 +167,7 @@ export async function registerPasskey(
 
     if (!verifyRes.ok) {
       const err = await verifyRes.json().catch(() => ({}))
-      return { success: false, error: err.detail || 'Passkey registration verification failed' }
+      return { success: false, error: readDetail(err.detail).message || 'Passkey registration verification failed' }
     }
 
     return { success: true }
@@ -174,7 +176,7 @@ export async function registerPasskey(
     if (e.name === 'NotAllowedError') return { success: false, error: 'Passkey setup was cancelled or timed out' }
     if (e.name === 'InvalidStateError')
       return { success: false, error: 'A passkey already exists for this account on this device' }
-    return { success: false, error: e.message || 'Passkey registration failed' }
+    return { success: false, error: authErrorMessage(err, 'Passkey registration failed') }
   }
 }
 
@@ -218,7 +220,7 @@ export async function authenticatePasskey(): Promise<{ success: boolean; token?:
     })
     if (!challengeRes.ok) {
       const err = await challengeRes.json().catch(() => ({}))
-      return { success: false, error: err.detail || 'Failed to get authentication challenge' }
+      return { success: false, error: readDetail(err.detail).message || 'Failed to get authentication challenge' }
     }
     const { challenge, session_token, rp_id } = await challengeRes.json()
 
@@ -251,7 +253,7 @@ export async function authenticatePasskey(): Promise<{ success: boolean; token?:
 
     if (!verifyRes.ok) {
       const err = await verifyRes.json().catch(() => ({}))
-      return { success: false, error: err.detail || 'Passkey authentication failed' }
+      return { success: false, error: readDetail(err.detail).message || 'Passkey authentication failed' }
     }
 
     const data = await verifyRes.json()
@@ -262,6 +264,6 @@ export async function authenticatePasskey(): Promise<{ success: boolean; token?:
       return { success: false, error: 'Biometric authentication was cancelled or timed out' }
     if (e.name === 'SecurityError')
       return { success: false, error: 'Security error — ensure you are on HTTPS' }
-    return { success: false, error: e.message || 'Passkey authentication failed' }
+    return { success: false, error: authErrorMessage(err, 'Passkey authentication failed') }
   }
 }

@@ -13,6 +13,7 @@ from app.models.fundamentals import Fundamentals
 from app.models.realtime_quote import RealtimeQuote, MarketIndex
 from app.services.finviz_fetcher import FinvizFetcher
 from app.config import settings
+from app.services.ticker_validation import yahoo_symbol
 from sqlalchemy.orm import Session
 
 
@@ -94,7 +95,7 @@ class EnhancedDataFetcher:
         
         # Final fallback to yfinance
         try:
-            ticker = yf.Ticker(symbol)
+            ticker = yf.Ticker(yahoo_symbol(symbol))
             info = ticker.info
             latency_ms = int((datetime.utcnow() - start_time).total_seconds() * 1000)
             
@@ -168,8 +169,13 @@ class EnhancedDataFetcher:
                 from app.services.data_fetcher import DataFetcher
                 db_symbol = DataFetcher.sync_symbol_to_db(db, symbol.upper())
             
-            # Fetch from Finviz
+            # Fetch from Finviz; fall back to yfinance when Finviz blocks us (403)
+            # or returns no valuation data, filling only the fields Finviz left empty.
             data = FinvizFetcher.fetch_stock_fundamentals(symbol)
+            if data.get("error") or data.get("market_cap") is None:
+                fallback = FinvizFetcher.fetch_yfinance_fundamentals(symbol)
+                if not fallback.get("error"):
+                    data = {**fallback, **{k: v for k, v in data.items() if v not in (None, "") and k != "error"}}
             
             # Check if fundamentals exist
             fundamentals = db.query(Fundamentals).filter(
@@ -199,7 +205,12 @@ class EnhancedDataFetcher:
             fundamentals.peg_ratio = data.get('peg_ratio')
             fundamentals.price_to_sales = data.get('price_to_sales')
             fundamentals.price_to_book = data.get('price_to_book')
-            
+            # EV multiples (copilot answers "EV/EBITDA"); keep an older value
+            # when this fetch did not report one
+            for k in ('enterprise_value', 'ev_to_ebitda', 'ev_to_sales'):
+                if data.get(k) is not None:
+                    setattr(fundamentals, k, data.get(k))
+
             # Dividends
             fundamentals.dividend_yield = data.get('dividend_yield')
             
@@ -263,7 +274,7 @@ class EnhancedDataFetcher:
         
         for symbol, name in indices.items():
             try:
-                ticker = yf.Ticker(symbol)
+                ticker = yf.Ticker(yahoo_symbol(symbol))
                 info = ticker.info
                 hist = ticker.history(period="1d")
                 

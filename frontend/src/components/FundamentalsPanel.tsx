@@ -3,6 +3,8 @@
 import { useId, useMemo } from 'react'
 import { FundamentalsData } from '@/lib/api'
 import { isNumber, formatNumber } from '@/lib/format'
+import { earningsTiming, formatMarketCap, meaningfulPeg } from '@/lib/valuation'
+import { fieldTooltip, sanitizeFundamentals } from '@/lib/fundamentalSanity'
 import { Zap, RefreshCw, Loader2 } from 'lucide-react'
 
 /* ────────────────── Health Score Computation ────────────────── */
@@ -29,7 +31,7 @@ function computeHealthScore(f: FundamentalsData | null): HealthScore {
     const pe = f.pe_ratio as number
     valuation += pe < 15 ? 12 : pe < 25 ? 9 : pe < 40 ? 5 : 2
   }
-  if (isNumber(f.peg_ratio)) {
+  if (meaningfulPeg(f.peg_ratio) !== null) {
     const peg = f.peg_ratio as number
     valuation += peg < 1 ? 13 : peg < 2 ? 8 : 3
   }
@@ -489,13 +491,27 @@ interface FundamentalsPanelProps {
   syncing?: boolean
 }
 
+const NOTE_LABELS: Record<string, string> = {
+  market_cap: 'Market cap', pe_ratio: 'P/E', forward_pe: 'Forward P/E', eps: 'EPS', roe: 'ROE', roa: 'ROA',
+  week_52_high: '52W high', week_52_low: '52W low', target_price: 'Target', beta: 'Beta', dividend_yield: 'Dividend yield',
+}
+
 export default function FundamentalsPanel({
   fundamentals,
+  price,
   loading,
   onSync,
   syncing,
 }: FundamentalsPanelProps) {
-  const f = fundamentals
+  // Implausible values are hidden ("—") with the reason in a note; derived
+  // ones (market cap = shares x price, P/E from SEC EPS) name their source.
+  const { values: f, notes } = useMemo(
+    () => sanitizeFundamentals(fundamentals, price, fundamentals?.field_notes),
+    [fundamentals, price],
+  )
+  const noteRows = Object.keys(notes)
+    .filter((k) => NOTE_LABELS[k] && fieldTooltip(notes, k))
+    .map((k) => ({ key: k, label: NOTE_LABELS[k], text: fieldTooltip(notes, k) as string }))
   const score = useMemo(() => computeHealthScore(f), [f])
   const roi = (f as unknown as Record<string, unknown>)?.roi as number | undefined
 
@@ -521,23 +537,11 @@ export default function FundamentalsPanel({
   const marketCap = f?.market_cap
   const pe = f?.pe_ratio
   const forwardPe = f?.forward_pe
-  const peg = f?.peg_ratio
+  const peg = meaningfulPeg(f?.peg_ratio) // ≤ 0 is not meaningful (SOFI −12.62)
   const priceToSales = f?.price_to_sales
   const priceToBook = f?.price_to_book
 
-  const fmtMarketCap = (() => {
-    if (!isNumber(marketCap)) return '\u2014'
-    const mc = marketCap as number
-    const [val, suffix] =
-      mc >= 1e12
-        ? [mc / 1e12, 'T']
-        : mc >= 1e9
-          ? [mc / 1e9, 'B']
-          : mc >= 1e6
-            ? [mc / 1e6, 'M']
-            : [mc, '']
-    return `$${formatNumber(val, 2)}${suffix}`
-  })()
+  const fmtMarketCap = formatMarketCap(marketCap)
 
   return (
     <div className="hud-panel p-5 h-full flex flex-col">
@@ -701,18 +705,40 @@ export default function FundamentalsPanel({
               </div>
             </div>
           </div>
-          {f?.earnings_date && (
-            <div className="mt-2 flex items-center justify-between bg-amber-500/5 border border-amber-500/20 rounded-lg p-2.5">
-              <span className="text-[10px] text-amber-400 font-medium">
-                Next Earnings
-              </span>
-              <span className="text-[11px] font-mono text-amber-300 font-bold">
-                {f.earnings_date}
-              </span>
-            </div>
-          )}
+          {(() => {
+            // A past date is the last report, not the next one (NVDA showed
+            // "Next Earnings 2026-11-17" ten days after reporting).
+            const t = earningsTiming(f?.earnings_date)
+            if (!t) return null
+            const upcoming = t.kind === 'upcoming'
+            return (
+              <div className="mt-2 flex items-center justify-between bg-amber-500/5 border border-amber-500/20 rounded-lg p-2.5">
+                <span className="text-[10px] text-amber-400 font-medium">
+                  {upcoming ? 'Next Earnings' : 'Last Reported'}
+                </span>
+                <span className="text-[11px] font-mono text-amber-300 font-bold">
+                  {t.label}
+                  <span className="ml-1.5 font-normal text-fg-muted">
+                    {upcoming
+                      ? t.days === 0 ? 'today' : `in ${t.days}d`
+                      : `${t.days}d ago · next not confirmed`}
+                  </span>
+                </span>
+              </div>
+            )
+          })()}
         </div>
       </div>
+
+      {noteRows.length > 0 && (
+        <ul data-testid="fundamentals-field-notes" className="mt-3 space-y-0.5 text-[11px] text-fg-muted">
+          {noteRows.map((n) => (
+            <li key={n.key} title={n.text} className="cursor-help truncate">
+              <span className="font-medium text-fg-secondary">{n.label}:</span> {n.text}
+            </li>
+          ))}
+        </ul>
+      )}
 
       {/* ── Refresh Button ── */}
       {onSync && (

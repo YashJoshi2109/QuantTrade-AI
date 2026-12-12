@@ -2,8 +2,8 @@
 # Excludes heavy ML packages for smaller deployments
 
 # Core Framework
-fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
+fastapi>=0.115.0,<0.166.0
+uvicorn[standard]==0.55.0
 pydantic>=2.7.4
 pydantic-settings>=2.1.0
 
@@ -30,7 +30,7 @@ numpy>=1.26.2
 requests>=2.33.0
 beautifulsoup4==4.12.2
 httpx==0.25.2
-lxml>=5.3.1
+lxml>=5.3.1,<6.2
 ta==0.11.0
 
 # AI/Chat (Lightweight - no local models)

@@ -1,4 +1,12 @@
-"""Evaluation metrics for regression and portfolio performance."""
+"""Evaluation metrics for regression and portfolio performance.
+
+The canonical research evaluation (``ml.research_eval.evaluation``) reuses
+``compute_metrics`` for ``directional_accuracy`` only. The portfolio fields here
+(long when the prediction is positive, cost charged once per position change,
+returns summed per row) are LEGACY diagnostics: they are not the research
+backtest's next-close execution or its per-side cost model and feed no
+promotion gate.
+"""
 
 from __future__ import annotations
 

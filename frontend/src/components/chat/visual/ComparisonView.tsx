@@ -77,7 +77,7 @@ const rows: CompRow[] = [
   { label: 'RSI', getValue: (s) => s.indicators?.rsi != null ? fmt(s.indicators.rsi, 1) : '—' },
   { label: 'EPS', getValue: (s) => s.fundamentals?.eps != null ? `$${fmt(s.fundamentals.eps)}` : '—' },
   { label: 'Signal', getValue: (s) => s.technical_signal?.trend || s.regime?.regime?.toLowerCase() || '—' },
-  { label: 'Risk', getValue: (s) => s.risk?.risk_level || '—' },
+  { label: 'Risk', getValue: (s) => (s.risk ? (s.risk.risk_score != null ? s.risk.risk_level : 'Unavailable') : '—') },
 ]
 
 export default function ComparisonView({ data }: Props) {

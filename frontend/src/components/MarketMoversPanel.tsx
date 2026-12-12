@@ -15,6 +15,9 @@ import {
 import { StockPerformance } from '@/lib/api'
 import { formatNumber, formatPercent, isNumber } from '@/lib/format'
 import { useStockSnapshot } from '@/context/StockSnapshotContext'
+import { LivePrice } from '@/components/motion/PriceFlash'
+const fmtUsd2 = (v: number) => '$' + formatNumber(v, 2)
+
 
 /* ────────────────── Types ────────────────── */
 
@@ -282,7 +285,7 @@ function StockRow({
       {/* Price + Change + Volume */}
       <div className="text-right flex-shrink-0">
         <div className="font-mono text-[13px] sm:text-[12px] text-white">
-          {isNumber(stock.price) ? `$${formatNumber(stock.price, 2)}` : '—'}
+          <LivePrice value={isNumber(stock.price) ? stock.price : null} format={fmtUsd2} />
         </div>
         <div
           className={`font-mono text-[12px] sm:text-[11px] flex items-center justify-end gap-0.5 ${

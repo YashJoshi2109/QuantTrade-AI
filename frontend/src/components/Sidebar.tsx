@@ -13,8 +13,7 @@ import {
   User,
   Swords,
 } from 'lucide-react'
-import { useQuery } from '@tanstack/react-query'
-import { fetchLiveVisitors } from '@/lib/monitor-extended-api'
+import { useLiveVisitors } from '@/lib/marketQueries'
 import LiveVisitorCounter from '@/components/ui/live-visitor'
 import ThemeToggle from '@/components/ui/theme-toggle'
 
@@ -25,12 +24,7 @@ interface SidebarProps {
 
 export default function Sidebar({ activeTab, onTabChange }: SidebarProps) {
   const pathname = usePathname()
-  const { data: gaData } = useQuery({
-    queryKey: ['live-visitors'],
-    queryFn: fetchLiveVisitors,
-    refetchInterval: 30_000,
-    staleTime: 25_000,
-  })
+  const { data: gaData } = useLiveVisitors()
   const menuItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: '/' },
     { id: 'markets', label: 'Markets', icon: TrendingUp, href: '/markets' },
@@ -51,7 +45,7 @@ export default function Sidebar({ activeTab, onTabChange }: SidebarProps) {
       <div className="p-6 border-b border-line-default space-y-3">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-surface-overlay border border-cyan-500/20 flex items-center justify-center overflow-hidden">
-            <img src="/logo.png" alt="QuantTrade AI" className="w-8 h-8 object-contain" />
+            <img src="/logo-sm.webp" width={32} height={32} decoding="async" alt="QuantTrade AI" className="w-8 h-8 object-contain" />
           </div>
           <h1 className="text-xl font-bold text-blue-400">QuantTrade AI</h1>
         </div>

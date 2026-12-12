@@ -51,7 +51,7 @@ export default function BrandedNewsLoading({ rows = 12 }: { rows?: number }) {
             variants={rowVariants}
             initial="hidden"
             animate="show"
-            className="flex gap-3 rounded-lg border border-line-subtle bg-surface-base/40 p-3 overflow-hidden"
+            className="flex gap-3 rounded-lg border border-line-subtle p-3 overflow-hidden"
           >
             <div className="mt-0.5 h-9 w-9 shrink-0 rounded-lg bg-surface-raised/80 skeleton-shimmer" />
             <div className="flex-1 space-y-2 min-w-0">

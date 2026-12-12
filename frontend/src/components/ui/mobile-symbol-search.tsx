@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { Search, X, Loader2 } from 'lucide-react'
 import TickerLogo from '@/components/TickerLogo'
 import { searchSymbols, type SearchResult } from '@/lib/api'
+import { formatMarketCap } from '@/lib/valuation'
 
 interface MobileSymbolSearchProps {
   value: string
@@ -108,7 +109,7 @@ export default function MobileSymbolSearch({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.98 }}
             transition={{ duration: 0.2, ease: 'easeOut' }}
-            className="absolute top-full left-0 right-0 mt-1 z-50 max-h-72 overflow-y-auto rounded-xl border border-line-subtle bg-surface-overlay backdrop-blur-xl shadow-theme-lg"
+            className="qt-popover-glass absolute top-full left-0 right-0 mt-1 z-50 max-h-72 overflow-y-auto rounded-xl"
           >
             {isLoading ? (
               <div className="flex items-center justify-center gap-2 py-6 text-fg-muted text-sm">
@@ -150,6 +151,12 @@ export default function MobileSymbolSearch({
                       {result.name}
                     </p>
                   </div>
+                  {/* Same source (fundamentals row) and formatter as Research / desktop search */}
+                  {result.market_cap != null && result.market_cap > 0 && (
+                    <span className="text-[10px] font-mono text-[#007AFF] shrink-0">
+                      {formatMarketCap(result.market_cap)}
+                    </span>
+                  )}
                   {result.asset_type && (
                     <span className="text-[8px] px-1.5 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/20 text-cyan-400 uppercase font-bold shrink-0">
                       {result.asset_type}

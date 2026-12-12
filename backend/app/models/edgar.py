@@ -82,3 +82,26 @@ class FinancialStatement(Base):
         UniqueConstraint("symbol_id", "period", "form", name="uq_financial_statement"),
         Index("idx_fs_symbol_period", "symbol_id", "period"),
     )
+
+
+class StatementRefreshState(Base):
+    """Per-ticker state of the scheduled statement refresh (app.services.statement_refresh).
+
+    One row per stock-page ticker the job has looked at: what it found, why it
+    skipped (foreign filer, no CIK, SEC has not published the facts yet) and when
+    to look again. ``next_check_at`` always expires, so no state is permanent.
+    New table: created by Base.metadata.create_all. Rollback: DROP TABLE statement_refresh_state;
+    """
+    __tablename__ = "statement_refresh_state"
+
+    id = Column(Integer, primary_key=True)
+    symbol = Column(String(16), nullable=False, unique=True, index=True)
+    cik = Column(String(20))
+    # up_to_date | synced | sec_lag | foreign_filer | no_periodic_filings | no_cik | no_symbol | error
+    status = Column(String(24), nullable=False)
+    reason = Column(Text)
+    sec_newest_filed = Column(String(20))       # newest 10-K/10-Q filing date SEC lists
+    stored_newest_filed = Column(String(20))    # newest filed_date we store after this check
+    attempts = Column(Integer, nullable=False, default=0)   # consecutive checks that did not reach SEC's newest
+    last_checked_at = Column(DateTime(timezone=True))
+    next_check_at = Column(DateTime(timezone=True))

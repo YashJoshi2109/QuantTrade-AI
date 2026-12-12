@@ -10,15 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
-import asyncio
 import logging
 
 logger = logging.getLogger(__name__)
 from app.db.database import get_db
-from app.models.symbol import Symbol
-from app.models.quote_snapshot import QuoteSnapshot
 from app.config import settings
-from app.services.quote_cache import QuoteCacheService
+from app.services.market_snapshot import MarketSnapshot, MarketSnapshotService, SnapshotRow
 from pydantic import BaseModel
 import httpx
 
@@ -74,20 +71,20 @@ SP500_STOCKS = {
         ("TEAM", "Atlassian Corp"), ("HUBS", "HubSpot Inc"), ("DOCU", "DocuSign Inc"),
         ("BILL", "Bill Holdings"), ("MDB", "MongoDB Inc"), ("PANW", "Palo Alto Networks"),
         ("OKTA", "Okta Inc"), ("ZM", "Zoom Video Comms"), ("U", "Unity Software"),
-        ("PATH", "UiPath Inc"), ("GTLB", "GitLab Inc"), ("CFLT", "Confluent Inc"),
+        ("PATH", "UiPath Inc"), ("GTLB", "GitLab Inc"),
         ("S", "SentinelOne Inc"), ("ESTC", "Elastic NV"), ("DT", "Dynatrace Inc"),
         ("FIVN", "Five9 Inc"), ("RNG", "RingCentral Inc"), ("TWLO", "Twilio Inc"),
-        ("ZI", "ZoomInfo Technologies"), ("GEN", "Gen Digital Inc"),
+        ("GEN", "Gen Digital Inc"),
         ("MNDY", "monday.com Ltd"), ("PAYC", "Paycom Software"), ("PCTY", "Paylocity Holding"),
         ("TOST", "Toast Inc"), ("QLYS", "Qualys Inc"), ("RPD", "Rapid7 Inc"),
-        ("TENB", "Tenable Holdings"), ("VRNS", "Varonis Systems"), ("CYBR", "CyberArk Software"),
+        ("TENB", "Tenable Holdings"), ("VRNS", "Varonis Systems"),
         ("BSY", "Bentley Systems"), ("APPF", "AppFolio Inc"), ("PTC", "PTC Inc"),
-        ("AZPN", "Aspen Technology"), ("CDNS", "Cadence Design"), ("SNPS", "Synopsys Inc"),
+        ("CDNS", "Cadence Design"), ("SNPS", "Synopsys Inc"),
         ("TYL", "Tyler Technologies"), ("MANH", "Manhattan Associates"),
-        ("CDAY", "Ceridian HCM"), ("WEX", "WEX Inc"), ("SMAR", "Smartsheet Inc"),
-        ("BOX", "Box Inc"), ("JAMF", "Jamf Holding"), ("PEGA", "Pegasystems Inc"),
-        ("FOUR", "Shift4 Payments"), ("SQSP", "Squarespace Inc"), ("CWAN", "Clearwater Analytics"),
-        ("RIOT", "Riot Platforms"), ("MARA", "Marathon Digital"), ("DELL", "Dell Technologies"),
+        ("WEX", "WEX Inc"),
+        ("BOX", "Box Inc"), ("PEGA", "Pegasystems Inc"),
+        ("FOUR", "Shift4 Payments"),
+        ("RIOT", "Riot Platforms"), ("MARA", "MARA Holdings"), ("DELL", "Dell Technologies"),
         ("SMCI", "Super Micro Computer"), ("IOT", "Samsara Inc"), ("CRDO", "Credo Technology"),
         ("FLEX", "Flex Ltd"), ("HPE", "Hewlett Packard Enterprise"), ("ANET", "Arista Networks"),
         ("NTAP", "NetApp Inc"), ("FFIV", "F5 Inc"), ("CTSH", "Cognizant Technology"),
@@ -107,15 +104,15 @@ SP500_STOCKS = {
         ("CI", "Cigna Group"), ("HUM", "Humana Inc"), ("A", "Agilent Technologies"),
         ("IDXX", "IDEXX Labs"), ("EW", "Edwards Lifesciences"), ("IQV", "IQVIA Holdings"),
         # --- new additions to reach ~55 ---
-        ("DXCM", "DexCom Inc"), ("HOLX", "Hologic Inc"), ("MTD", "Mettler-Toledo"),
+        ("DXCM", "DexCom Inc"), ("MTD", "Mettler-Toledo"),
         ("RMD", "ResMed Inc"), ("ALGN", "Align Technology"), ("TFX", "Teleflex Inc"),
         ("BAX", "Baxter International"), ("BDX", "Becton Dickinson"), ("COO", "Cooper Companies"),
         ("PODD", "Insulet Corp"), ("VEEV", "Veeva Systems"), ("WAT", "Waters Corp"),
-        ("PKI", "Revvity Inc"), ("CNC", "Centene Corp"), ("MOH", "Molina Healthcare"),
+        ("CNC", "Centene Corp"), ("MOH", "Molina Healthcare"),
         ("HCA", "HCA Healthcare"), ("THC", "Tenet Healthcare"), ("UHS", "Universal Health Svcs"),
         ("DVA", "DaVita Inc"), ("HSIC", "Henry Schein"), ("XRAY", "Dentsply Sirona"),
         ("STE", "STERIS PLC"), ("INSP", "Inspire Medical Sys"),
-        ("MASI", "Masimo Corp"), ("ENSG", "Ensign Group"), ("GEHC", "GE HealthCare"),
+        ("ENSG", "Ensign Group"), ("GEHC", "GE HealthCare"),
         ("SOLV", "Solventum Corp"), ("GMED", "Globus Medical"), ("NVST", "Envista Holdings"),
         ("PEN", "Penumbra Inc"), ("TNDM", "Tandem Diabetes Care"), ("WRBY", "Warby Parker"),
         ("OMCL", "Omnicell Inc"), ("HAE", "Haemonetics Corp"), ("AZTA", "Azenta Inc"),
@@ -128,7 +125,7 @@ SP500_STOCKS = {
         ("AXP", "American Express"), ("C", "Citigroup Inc"), ("SPGI", "S&P Global"),
         ("CME", "CME Group"), ("PNC", "PNC Financial"), ("USB", "US Bancorp"),
         ("TFC", "Truist Financial"), ("MCO", "Moody's Corp"), ("ICE", "Intercontinental Exch"),
-        ("COF", "Capital One"), ("DFS", "Discover Financial"), ("AIG", "AIG Inc"),
+        ("COF", "Capital One"), ("AIG", "American International Group"),
         ("PRU", "Prudential Financial"), ("MET", "MetLife Inc"), ("AFL", "Aflac Inc"),
         ("ALL", "Allstate Corp"), ("MTB", "M&T Bank"), ("FITB", "Fifth Third Bancorp"),
         ("RF", "Regions Financial"), ("KEY", "KeyCorp"), ("CFG", "Citizens Financial"),
@@ -137,19 +134,18 @@ SP500_STOCKS = {
         ("MSCI", "MSCI Inc"), ("NDAQ", "Nasdaq Inc"), ("CBOE", "Cboe Global Markets"),
         ("FIS", "Fidelity National Info"), ("FISV", "Fiserv Inc"), ("GPN", "Global Payments"),
         ("WRB", "W.R. Berkley"), ("TRV", "Travelers Companies"), ("CB", "Chubb Ltd"),
-        ("MMC", "Marsh & McLennan"), ("AON", "Aon PLC"), ("AJG", "Arthur J Gallagher"),
+        ("AON", "Aon PLC"), ("AJG", "Arthur J Gallagher"),
         ("BRO", "Brown & Brown"), ("RJF", "Raymond James"), ("LPLA", "LPL Financial"),
-        ("NTRS", "Northern Trust"), ("STT", "State Street Corp"), ("BK", "Bank of New York Mellon"),
-        ("SIVB", "SVB Financial Group"), ("ZION", "Zions Bancorporation"),
-        ("CMA", "Comerica Inc"), ("FHN", "First Horizon"), ("ALLY", "Ally Financial"),
+        ("NTRS", "Northern Trust"), ("STT", "State Street Corp"),
+        ("ZION", "Zions Bancorporation"),
+        ("FHN", "First Horizon"), ("ALLY", "Ally Financial"),
         ("SYF", "Synchrony Financial"), ("CINF", "Cincinnati Financial"),
-        ("L", "Loews Corp"), ("EG", "Everest Group"), ("RE", "Everest Group Ltd"),
+        ("L", "Loews Corp"), ("EG", "Everest Group"),
         ("GL", "Globe Life Inc"), ("ACGL", "Arch Capital Group"),
         ("FNF", "Fidelity Natl Financial"), ("TROW", "T Rowe Price"),
         ("IVZ", "Invesco Ltd"), ("BEN", "Franklin Resources"),
         ("EWBC", "East West Bancorp"), ("WAL", "Western Alliance Bancorp"),
-        ("FRC", "First Republic Bank"), ("SBNY", "Signature Bank"),
-        ("PYPL", "PayPal Holdings"), ("SQ", "Block Inc"),
+        ("PYPL", "PayPal Holdings"),
         ("COIN", "Coinbase Global"), ("SOFI", "SoFi Technologies"),
         ("HOOD", "Robinhood Markets"), ("MKTX", "MarketAxess Holdings"),
         ("VIRT", "Virtu Financial"), ("OWL", "Blue Owl Capital"),
@@ -180,7 +176,7 @@ SP500_STOCKS = {
         ("LCID", "Lucid Group"), ("ULTA", "Ulta Beauty"), ("BIRK", "Birkenstock Holding"),
         ("CAVA", "CAVA Group"), ("SHAK", "Shake Shack"), ("SIX", "Six Flags Entertainment"),
         ("NCLH", "Norwegian Cruise Line"), ("RCL", "Royal Caribbean"), ("CCL", "Carnival Corp"),
-        ("PENN", "PENN Entertainment"), ("MTN", "Vail Resorts"), ("SKX", "Skechers USA"),
+        ("PENN", "PENN Entertainment"), ("MTN", "Vail Resorts"),
         ("CROX", "Crocs Inc"), ("VFC", "VF Corp"), ("HAS", "Hasbro Inc"),
         ("MAT", "Mattel Inc"),
     ],
@@ -188,18 +184,18 @@ SP500_STOCKS = {
         # --- existing 20 ---
         ("GOOG", "Alphabet Inc C"), ("NFLX", "Netflix Inc"), ("DIS", "Walt Disney"),
         ("CMCSA", "Comcast Corp"), ("VZ", "Verizon Comms"), ("T", "AT&T Inc"),
-        ("TMUS", "T-Mobile US"), ("CHTR", "Charter Comms"), ("EA", "Electronic Arts"),
-        ("WBD", "Warner Bros Discovery"), ("SNAP", "Snap Inc"), ("PINS", "Pinterest Inc"),
+        ("TMUS", "T-Mobile US"), ("CHTR", "Charter Comms"),
+        ("SNAP", "Snap Inc"), ("PINS", "Pinterest Inc"),
         ("MTCH", "Match Group"), ("LYV", "Live Nation Ent"), ("FOXA", "Fox Corp"),
-        ("IPG", "Interpublic Group"), ("OMC", "Omnicom Group"), ("TTWO", "Take-Two Interactive"),
+        ("OMC", "Omnicom Group"), ("TTWO", "Take-Two Interactive"),
         ("RBLX", "Roblox Corp"), ("SPOT", "Spotify Technology"),
         # --- new additions to reach ~35 ---
-        ("PARA", "Paramount Global"), ("NWSA", "News Corp"), ("NWS", "News Corp B"),
-        ("LBRDA", "Liberty Broadband A"), ("SIRI", "Sirius XM Holdings"),
-        ("ROKU", "Roku Inc"), ("ZG", "Zillow Group"), ("YELP", "Yelp Inc"),
-        ("IAC", "IAC Inc"), ("ANGI", "Angi Inc"), ("CARG", "CarGurus Inc"),
+        ("NWSA", "News Corp"), ("NWS", "News Corp B"),
+        ("SIRI", "Sirius XM Holdings"),
+        ("ZG", "Zillow Group"), ("YELP", "Yelp Inc"),
+        ("ANGI", "Angi Inc"), ("CARG", "CarGurus Inc"),
         ("GENI", "Genius Sports"), ("MGNI", "Magnite Inc"), ("TTD", "Trade Desk Inc"),
-        ("PUBM", "PubMatic Inc"), ("LBRDK", "Liberty Broadband C"),
+        ("PUBM", "PubMatic Inc"),
         ("FWONA", "Liberty Formula One"), ("MSGS", "Madison Square Garden Sports"),
         ("MSGE", "Madison Square Garden Ent"), ("IMAX", "IMAX Corp"),
     ],
@@ -225,16 +221,16 @@ SP500_STOCKS = {
         ("ACM", "AECOM"), ("J", "Jacobs Solutions"), ("MTZ", "MasTec Inc"),
         ("FIX", "Comfort Systems USA"), ("CLH", "Clean Harbors"), ("ALLE", "Allegion PLC"),
         ("AXON", "Axon Enterprise"), ("BR", "Broadridge Financial"),
-        ("DNB", "Dun & Bradstreet"), ("DAL", "Delta Air Lines"), ("AAL", "American Airlines"),
+        ("DAL", "Delta Air Lines"), ("AAL", "American Airlines"),
         ("LUV", "Southwest Airlines"), ("ALK", "Alaska Air Group"),
         ("BLDR", "Builders FirstSource"), ("HUBB", "Hubbell Inc"), ("WCC", "WESCO Intl"),
         ("AIT", "Applied Industrial"), ("AGCO", "AGCO Corp"), ("OSK", "Oshkosh Corp"),
         ("TEX", "Terex Corp"), ("MIDD", "Middleby Corp"), ("ENTG", "Entegris Inc"),
         ("VRSK", "Verisk Analytics"), ("CPRT", "Copart Inc"), ("RRX", "Regal Rexnord"),
-        ("TREX", "Trex Co"), ("SRCL", "Stericycle Inc"), ("NFE", "New Fortress Energy"),
+        ("TREX", "Trex Co"), ("NFE", "New Fortress Energy"),
         ("APG", "APi Group Corp"), ("FERG", "Ferguson Enterprises"),
-        ("AZEK", "AZEK Company"), ("SITE", "SiteOne Landscape"),
-        ("CNHI", "CNH Industrial"), ("GATX", "GATX Corp"),
+        ("SITE", "SiteOne Landscape"),
+        ("GATX", "GATX Corp"),
         ("CSL", "Carlisle Companies"), ("RHI", "Robert Half Intl"),
     ],
     "Transportation": [
@@ -251,8 +247,7 @@ SP500_STOCKS = {
         ("HUBG", "Hub Group Inc"), ("ARCB", "ArcBest Corp"),
         ("LSTR", "Landstar System"), ("RXO", "RXO Inc"),
         ("UAL", "United Airlines"), ("SKYW", "SkyWest Inc"),
-        ("SAVE", "Spirit Airlines"), ("JBLU", "JetBlue Airways"),
-        ("ATSG", "Air Transport Services"), ("AAWW", "Atlas Air Worldwide"),
+        ("JBLU", "JetBlue Airways"),
         ("FWRD", "Forward Air Corp"),
     ],
     "Consumer Defensive": [
@@ -261,7 +256,7 @@ SP500_STOCKS = {
         ("COST", "Costco Wholesale"), ("WMT", "Walmart Inc"), ("PM", "Philip Morris"),
         ("MDLZ", "Mondelez Intl"), ("MO", "Altria Group"), ("CL", "Colgate-Palmolive"),
         ("KMB", "Kimberly-Clark"), ("GIS", "General Mills"), ("SYY", "Sysco Corp"),
-        ("KR", "Kroger Co"), ("HSY", "Hershey Co"), ("K", "Kellanova"),
+        ("KR", "Kroger Co"), ("HSY", "Hershey Co"),
         ("STZ", "Constellation Brands"), ("TAP", "Molson Coors"), ("TSN", "Tyson Foods"),
         ("HRL", "Hormel Foods"), ("CAG", "Conagra Brands"), ("CPB", "Campbell Soup"),
         ("MKC", "McCormick & Co"), ("CHD", "Church & Dwight"), ("CLX", "Clorox Co"),
@@ -269,10 +264,9 @@ SP500_STOCKS = {
         ("ADM", "Archer-Daniels-Midland"), ("BG", "Bunge Global"),
         ("KDP", "Keurig Dr Pepper"), ("MNST", "Monster Beverage"), ("SAM", "Boston Beer Co"),
         ("SJM", "J.M. Smucker"), ("INGR", "Ingredion Inc"), ("DAR", "Darling Ingredients"),
-        ("EL", "Estee Lauder"), ("KVUE", "Kenvue Inc"), ("COTY", "Coty Inc"),
-        ("LW", "Lamb Weston"), ("POST", "Post Holdings"), ("THS", "TreeHouse Foods"),
+        ("EL", "Estee Lauder"), ("COTY", "Coty Inc"),
+        ("LW", "Lamb Weston"), ("POST", "Post Holdings"),
         ("FLO", "Flowers Foods"), ("USFD", "US Foods Holding"), ("PFGC", "Performance Food Group"),
-        ("SPTN", "SpartanNash Co"), ("WBA", "Walgreens Boots Alliance"),
         ("DG", "Dollar General"), ("DLTR", "Dollar Tree"), ("FIVE", "Five Below"),
         ("BJ", "BJ's Wholesale"), ("GO", "Grocery Outlet"), ("CELH", "Celsius Holdings"),
         ("SMPL", "Simply Good Foods"),
@@ -287,16 +281,15 @@ SP500_STOCKS = {
         ("KMI", "Kinder Morgan"), ("WMB", "Williams Companies"), ("OKE", "ONEOK Inc"),
         ("ET", "Energy Transfer"), ("TRGP", "Targa Resources"),
         # --- new additions to reach ~45 ---
-        ("HES", "Hess Corp"), ("MRO", "Marathon Oil"), ("CTRA", "Coterra Energy"),
         ("EQT", "EQT Corp"), ("AR", "Antero Resources"), ("RRC", "Range Resources"),
-        ("SWN", "Southwestern Energy"), ("PR", "Permian Resources"),
+        ("PR", "Permian Resources"),
         ("CHRD", "Chord Energy"), ("SM", "SM Energy"), ("MTDR", "Matador Resources"),
         ("DINO", "HF Sinclair Corp"), ("DK", "Delek US Holdings"),
         ("PBF", "PBF Energy Inc"), ("PARR", "Par Pacific Holdings"),
-        ("AM", "Antero Midstream"), ("ENLC", "EnLink Midstream"), ("DTM", "DT Midstream"),
+        ("AM", "Antero Midstream"), ("DTM", "DT Midstream"),
         ("HESM", "Hess Midstream Partners"), ("EPD", "Enterprise Products Partners"),
         ("MPLX", "MPLX LP"), ("PAA", "Plains All American"),
-        ("VNOM", "Viper Energy"), ("CIVI", "Civitas Resources"),
+        ("VNOM", "Viper Energy"),
         ("NOV", "NOV Inc"), ("FTI", "TechnipFMC"),
     ],
     "Utilities": [
@@ -313,8 +306,8 @@ SP500_STOCKS = {
         ("AES", "AES Corp"), ("PCG", "PG&E Corp"), ("EIX", "Edison International"),
         ("CNP", "CenterPoint Energy"), ("AEE", "Ameren Corp"), ("LNT", "Alliant Energy"),
         ("EVRG", "Evergy Inc"), ("PEG", "Public Service Enterprise"),
-        ("BKH", "Black Hills Corp"), ("AVA", "Avista Corp"), ("NWE", "NorthWestern Energy"),
-        ("SR", "Spire Inc"), ("SJW", "SJW Group"), ("WTRG", "Essential Utilities"),
+        ("BKH", "Bright Horizon Energy (fka Black Hills)"), ("AVA", "Avista Corp"),
+        ("SR", "Spire Inc"), ("WTRG", "Essential Utilities"),
         ("CWT", "California Water Svc"), ("MSEX", "Middlesex Water"),
         ("UTL", "Unitil Corp"), ("IDA", "IDACORP Inc"), ("OGS", "ONE Gas Inc"),
         ("POR", "Portland General Elec"), ("MGEE", "MGE Energy"),
@@ -324,7 +317,7 @@ SP500_STOCKS = {
         ("PLD", "Prologis Inc"), ("AMT", "American Tower"), ("CCI", "Crown Castle"),
         ("EQIX", "Equinix Inc"), ("PSA", "Public Storage"), ("O", "Realty Income"),
         ("WELL", "Welltower Inc"), ("SPG", "Simon Property Group"), ("DLR", "Digital Realty"),
-        ("AVB", "AvalonBay Communities"), ("EQR", "Equity Residential"), ("ARE", "Alexandria RE"),
+        ("ARE", "Alexandria RE"),
         ("VTR", "Ventas Inc"), ("HST", "Host Hotels"), ("KIM", "Kimco Realty"),
         ("REG", "Regency Centers"), ("WPC", "W.P. Carey"), ("IRM", "Iron Mountain"),
         ("INVH", "Invitation Homes"), ("EXR", "Extra Space Storage"),
@@ -333,13 +326,13 @@ SP500_STOCKS = {
         ("SUI", "Sun Communities"), ("ELS", "Equity LifeStyle Prop"),
         ("MAA", "Mid-America Apartment"), ("CPT", "Camden Property Trust"),
         ("UDR", "UDR Inc"), ("ESS", "Essex Property Trust"),
-        ("BXP", "Boston Properties"), ("SLG", "SL Green Realty"), ("VNO", "Vornado Realty"),
+        ("BXP", "BXP Inc"), ("SLG", "SL Green Realty"), ("VNO", "Vornado Realty"),
         ("HIW", "Highwoods Properties"), ("DEI", "Douglas Emmett"),
-        ("CUBE", "CubeSmart"), ("LSI", "Life Storage Inc"), ("NSA", "National Storage"),
+        ("CUBE", "CubeSmart"),
         ("REXR", "Rexford Industrial"), ("STAG", "STAG Industrial"), ("FR", "First Industrial"),
         ("TRNO", "Terreno Realty"), ("NNN", "NNN REIT Inc"), ("ADC", "Agree Realty"),
-        ("STOR", "STORE Capital"), ("SKT", "Tanger Factory Outlet"),
-        ("MPW", "Medical Properties Trust"), ("COLD", "Americold Realty"),
+        ("SKT", "Tanger Factory Outlet"),
+        ("COLD", "Americold Realty"),
         ("SBAC", "SBA Communications"), ("LTC", "LTC Properties"),
         ("OHI", "Omega Healthcare"), ("DOC", "Healthpeak Properties"),
         ("HR", "Healthcare Realty Trust"),
@@ -350,14 +343,14 @@ SP500_STOCKS = {
         ("ECL", "Ecolab Inc"), ("FCX", "Freeport-McMoRan"), ("NEM", "Newmont Corp"),
         ("NUE", "Nucor Corp"), ("DOW", "Dow Inc"), ("DD", "DuPont de Nemours"),
         ("VMC", "Vulcan Materials"), ("MLM", "Martin Marietta"), ("IP", "International Paper"),
-        ("PKG", "Packaging Corp"), ("AVY", "Avery Dennison"), ("SEE", "Sealed Air Corp"),
+        ("PKG", "Packaging Corp"), ("AVY", "Avery Dennison"),
         ("CE", "Celanese Corp"), ("EMN", "Eastman Chemical"), ("RPM", "RPM International"),
         ("CC", "Chemours Co"),
         # --- new additions to reach ~40 ---
         ("BALL", "Ball Corp"), ("CF", "CF Industries"), ("MOS", "Mosaic Co"),
-        ("FMC", "FMC Corp"), ("ALB", "Albemarle Corp"), ("LTHM", "Livent Corp"),
+        ("FMC", "FMC Corp"), ("ALB", "Albemarle Corp"),
         ("RS", "Reliance Steel"), ("STLD", "Steel Dynamics"),
-        ("CLF", "Cleveland-Cliffs"), ("X", "United States Steel"),
+        ("CLF", "Cleveland-Cliffs"),
         ("AA", "Alcoa Corp"), ("CENX", "Century Aluminum"),
         ("OLN", "Olin Corp"), ("HUN", "Huntsman Corp"), ("WLK", "Westlake Corp"),
         ("AXTA", "Axalta Coating Sys"), ("PPG", "PPG Industries"),
@@ -371,29 +364,29 @@ SP500_STOCKS = {
         ("BIIB", "Biogen Inc"), ("MRNA", "Moderna Inc"), ("ILMN", "Illumina Inc"),
         ("ALNY", "Alnylam Pharma"), ("BMRN", "BioMarin Pharma"),
         ("EXEL", "Exelixis Inc"), ("HALO", "Halozyme Therapeutics"), ("IONS", "Ionis Pharma"),
-        ("FOLD", "Amicus Therapeutics"), ("RARE", "Ultragenyx Pharma"), ("ACAD", "ACADIA Pharma"),
+        ("RARE", "Ultragenyx Pharma"), ("ACAD", "ACADIA Pharma"),
         ("PCVX", "Vaxcyte Inc"), ("RXRX", "Recursion Pharma"), ("RVMD", "Revolution Medicines"),
         # --- new additions to reach ~35 ---
-        ("SGEN", "Seagen Inc"), ("SRPT", "Sarepta Therapeutics"), ("NBIX", "Neurocrine Bio"),
+        ("SRPT", "Sarepta Therapeutics"), ("NBIX", "Neurocrine Bio"),
         ("UTHR", "United Therapeutics"), ("INSM", "Insmed Inc"), ("NTRA", "Natera Inc"),
         ("ARGX", "argenx SE"), ("LEGN", "Legend Biotech"), ("RPRX", "Royalty Pharma"),
         ("TECH", "Bio-Techne Corp"), ("BIO", "Bio-Rad Labs"), ("BNTX", "BioNTech SE"),
         ("NVAX", "Novavax Inc"), ("TWST", "Twist Bioscience"), ("CRSP", "CRISPR Therapeutics"),
         ("BEAM", "Beam Therapeutics"), ("NTLA", "Intellia Therapeutics"),
         ("EDIT", "Editas Medicine"), ("FATE", "Fate Therapeutics"),
-        ("IMVT", "Immunovant Inc"), ("DAWN", "Day One Biopharma"),
-        ("RCKT", "Rocket Pharma"), ("ARVN", "Arvinas Inc"), ("CRNX", "Crinetics Pharma"),
+        ("IMVT", "Immunovant Inc"),
+        ("RCKT", "Rocket Pharma"), ("ARVN", "Arvinas Inc"),
         ("KRYS", "Krystal Biotech"), ("IOVA", "Iovance Biotherapeutics"),
     ],
     "Aerospace & Defense": [
         ("BA", "Boeing Co"), ("RTX", "RTX Corp"), ("LMT", "Lockheed Martin"),
         ("GD", "General Dynamics"), ("NOC", "Northrop Grumman"), ("LHX", "L3Harris Technologies"),
-        ("TDG", "TransDigm Group"), ("HEI", "HEICO Corp"), ("HEI.A", "HEICO Corp A"),
-        ("TXT", "Textron Inc"), ("CW", "Curtiss-Wright"), ("MOG.A", "Moog Inc"),
+        ("TDG", "TransDigm Group"), ("HEI", "HEICO Corp"),
+        ("TXT", "Textron Inc"), ("CW", "Curtiss-Wright"),
         ("KTOS", "Kratos Defense"), ("BWXT", "BWX Technologies"), ("LDOS", "Leidos Holdings"),
         ("SAIC", "Science Applications"), ("BAH", "Booz Allen Hamilton"),
         ("PSN", "Parsons Corp"), ("KBR", "KBR Inc"), ("CACI", "CACI International"),
-        ("MRCY", "Mercury Systems"), ("SPR", "Spirit AeroSystems"),
+        ("MRCY", "Mercury Systems"),
         ("DCO", "Ducommun Inc"), ("AIR", "AAR Corp"), ("WWD", "Woodward Inc"),
         ("AVAV", "AeroVironment Inc"), ("RKLB", "Rocket Lab USA"),
         ("LUNR", "Intuitive Machines"), ("RDW", "Redwire Corp"),
@@ -408,7 +401,7 @@ SP500_STOCKS = {
         ("NXPI", "NXP Semiconductors"), ("ONTO", "Onto Innovation"), ("TER", "Teradyne Inc"),
         ("MPWR", "Monolithic Power"),
         # --- new additions to reach ~35 ---
-        ("ON", "ON Semiconductor"), ("SWKS", "Skyworks Solutions"), ("QRVO", "Qorvo Inc"),
+        ("ON", "ON Semiconductor"), ("SWKS", "Skyworks Solutions"),
         ("MCHP", "Microchip Technology"), ("GFS", "GlobalFoundries"), ("ARM", "Arm Holdings"),
         ("WOLF", "Wolfspeed Inc"), ("DIOD", "Diodes Inc"), ("SLAB", "Silicon Laboratories"),
         ("LSCC", "Lattice Semiconductor"), ("RMBS", "Rambus Inc"), ("CRUS", "Cirrus Logic"),
@@ -419,286 +412,50 @@ SP500_STOCKS = {
 }
 
 
-async def fetch_stock_performance(
-    symbol: str, 
-    name: str, 
-    sector: str, 
-    db: Session
-) -> Optional[StockPerformance]:
-    """
-    Fetch real stock performance using QuoteCacheService.
-    Returns None if quote is unavailable (NO FAKE DATA).
-    """
-    cache_service = QuoteCacheService(db)
-    
-    try:
-        quote = await cache_service.get_quote(symbol)
-        
-        if not quote or quote.get("unavailable"):
-            return None
-        
-        return StockPerformance(
-            symbol=symbol,
-            name=name,
-            price=round(quote.get("price", 0), 2),
-            change=round(quote.get("change", 0), 2),
-            change_percent=round(quote.get("change_percent", 0), 2),
-            volume=int(quote.get("volume", 0)),
-            market_cap=quote.get("market_cap"),
-            sector=sector
-        )
-    except Exception as e:
-        print(f"Error fetching quote for {symbol}: {e}")
-        return None
-
-
-async def fetch_bulk_quotes(
-    symbols_info: List[tuple], 
-    db: Session,
-    force_refresh: bool = False
-) -> List[StockPerformance]:
-    """
-    Fetch quotes for multiple symbols using cache service.
-    Returns list of StockPerformance (only available quotes).
-    Uses TradingView as final fallback to ensure we have data.
-    """
-    cache_service = QuoteCacheService(db)
-    results = []
-    
-    # Extract just symbols for bulk fetch
-    symbols = [s[0] for s in symbols_info]
-    symbol_map = {s[0]: (s[1], s[2]) for s in symbols_info}  # symbol -> (name, sector)
-    
-    try:
-        # Use force_refresh to bypass stale cache when needed
-        quotes = await cache_service.get_quotes(symbols, force_refresh=force_refresh)
-        
-        # Track symbols that failed to get quotes
-        failed_symbols = []
-        
-        for symbol, quote in quotes.items():
-            if quote and not quote.get("unavailable"):
-                price = quote.get("price", 0)
-                # Only include stocks with valid prices
-                if price and price > 0:
-                    name, sector = symbol_map.get(symbol, (symbol, None))
-                    results.append(StockPerformance(
-                        symbol=symbol,
-                        name=name,
-                        price=round(price, 2),
-                        change=round(quote.get("change", 0), 2),
-                        change_percent=round(quote.get("change_percent", 0), 2),
-                        volume=int(quote.get("volume", 0)),
-                        market_cap=quote.get("market_cap"),
-                        sector=sector
-                    ))
-                else:
-                    failed_symbols.append(symbol)
-            else:
-                failed_symbols.append(symbol)
-        
-        # If we have failed symbols, try TradingView as final fallback
-        if failed_symbols:
-            try:
-                from app.services.tradingview_fetcher import TradingViewFetcher
-                tv_quotes = await TradingViewFetcher.get_quotes_bulk(failed_symbols)
-                
-                for symbol, quote in tv_quotes.items():
-                    if quote and quote.get("price") and quote.get("price") > 0:
-                        name, sector = symbol_map.get(symbol, (symbol, None))
-                        results.append(StockPerformance(
-                            symbol=symbol,
-                            name=name,
-                            price=round(quote.get("price", 0), 2),
-                            change=round(quote.get("change", 0), 2),
-                            change_percent=round(quote.get("change_percent", 0), 2),
-                            volume=int(quote.get("volume", 0)),
-                            market_cap=quote.get("market_cap"),
-                            sector=sector
-                        ))
-            except Exception as e:
-                print(f"TradingView fallback error: {e}")
-                import traceback
-                traceback.print_exc()
-                
-    except Exception as e:
-        print(f"Error fetching bulk quotes: {e}")
-        import traceback
-        traceback.print_exc()
-    
-    return results
-
-
 def _flatten_sp500_symbol_rows() -> List[tuple]:
     """All (symbol, name, sector) rows for one bulk quote fetch."""
+    from app.services.ticker_lifecycle import excluded_from_curated
+
     rows: List[tuple] = []
     for sector_name, stock_list in SP500_STOCKS.items():
         for symbol, name in stock_list:
+            if excluded_from_curated(symbol):  # retired / reused (ticker_lifecycle)
+                continue
             rows.append((symbol, name, sector_name))
     return rows
 
 
-def _fast_mover_symbol_rows(limit: int = 140) -> List[Tuple[str, str, str]]:
-    """
-    Fast subset used when full-universe movers are slow.
-    Keeps broad sector coverage while returning quickly.
-    """
-    rows = _flatten_sp500_symbol_rows()
-    return [(s[0], s[1], s[2]) for s in rows[:limit]]
+# One snapshot for movers / sectors / heatmap / breadth (see app.services.market_snapshot).
+# Requests never fan out to quote providers; a single background task refreshes
+# expired quote_snapshots rows, so these endpoints cannot hold DB connections
+# or the event loop hostage while Yahoo/Public are slow.
+market_snapshots = MarketSnapshotService(_flatten_sp500_symbol_rows())
 
 
-def _load_cached_mover_rows(
-    db: Session,
-    max_symbols: Optional[int] = None,
-) -> List[StockPerformance]:
-    """
-    Fastest path for movers: use cached quote_snapshots only (no network).
-    By default loads the full heatmap universe (all SP500_STOCKS rows).
-    """
-    flat = _flatten_sp500_symbol_rows()
-    if max_symbols is not None:
-        flat = flat[:max_symbols]
-    rows = flat
-    symbol_meta = {s[0]: (s[1], s[2]) for s in rows}
-    symbols = list(symbol_meta.keys())
-    snapshots = (
-        db.query(QuoteSnapshot)
-        .filter(QuoteSnapshot.symbol.in_(symbols))
-        .all()
+def _perf(row: SnapshotRow) -> StockPerformance:
+    return StockPerformance(
+        symbol=row.symbol,
+        name=row.name,
+        price=row.price,
+        change=row.change,
+        change_percent=row.change_percent,
+        volume=row.volume,
+        market_cap=row.market_cap,
+        sector=row.sector,
     )
 
-    out: List[StockPerformance] = []
-    for snap in snapshots:
-        payload = snap.payload or {}
-        price = float(payload.get("price", 0) or 0)
-        if price <= 0:
-            continue
-        name, sector = symbol_meta.get(snap.symbol, (snap.symbol, None))
-        out.append(
-            StockPerformance(
-                symbol=snap.symbol,
-                name=name,
-                price=round(price, 2),
-                change=round(float(payload.get("change", 0) or 0), 2),
-                change_percent=round(float(payload.get("change_percent", 0) or 0), 2),
-                volume=int(payload.get("volume", 0) or 0),
-                market_cap=payload.get("market_cap"),
-                sector=sector,
-            )
-        )
-    return out
+
+async def _snapshot(force_refresh: bool = False) -> MarketSnapshot:
+    # `is True`: chat/copilot call get_top_gainers(10, db) positionally, which
+    # used to pass the Session as force_refresh and force a live refetch.
+    return await market_snapshots.get(force_refresh=force_refresh is True)
 
 
-async def _yfinance_fallback_performances(
-    db: Session,
-    symbols_info: List[Tuple[str, str, str]],
-    max_symbols: int = 72,
-) -> List[StockPerformance]:
-    """
-    When cache + TradingView return nothing (cold cache, provider outages), pull a
-    slice of the universe directly via yfinance so gainers/losers stay populated.
-    """
-    cache_service = QuoteCacheService(db)
-    batch = symbols_info[:max_symbols]
-    sem = asyncio.Semaphore(12)
-
-    async def one(row: Tuple[str, str, str]) -> Optional[StockPerformance]:
-        symbol, name, sector = row
-        try:
-            quote = await cache_service._fetch_from_yfinance(symbol)
-            if not quote or quote.get("unavailable"):
-                return None
-            price = float(quote.get("price", 0) or 0)
-            if price <= 0:
-                return None
-            return StockPerformance(
-                symbol=symbol,
-                name=name,
-                price=round(price, 2),
-                change=round(float(quote.get("change", 0) or 0), 2),
-                change_percent=round(float(quote.get("change_percent", 0) or 0), 2),
-                volume=int(quote.get("volume", 0) or 0),
-                market_cap=quote.get("market_cap"),
-                sector=sector,
-            )
-        except Exception as e:
-            print(f"yfinance fallback error for {symbol}: {e}")
-            return None
-
-    async def guarded(row: Tuple[str, str, str]) -> Optional[StockPerformance]:
-        async with sem:
-            return await one(row)
-
-    results = await asyncio.gather(*[guarded(r) for r in batch])
-    return [r for r in results if r is not None]
-
-
-async def load_sp500_performances(
-    db: Session,
-    force_refresh: bool = False,
-) -> List[StockPerformance]:
-    """
-    Load the full S&P watchlist in a single fetch_bulk_quotes call.
-
-    The previous implementation looped every sector and called fetch_bulk_quotes
-    once per sector, and get_market_movers called get_top_gainers + get_top_losers
-    which duplicated the entire pass — often timing out or returning empty lists.
-    """
-    symbols_info = [(s[0], s[1], s[2]) for s in _flatten_sp500_symbol_rows()]
-    stocks = await fetch_bulk_quotes(symbols_info, db, force_refresh=force_refresh)
-    if not stocks and not force_refresh:
-        stocks = await fetch_bulk_quotes(symbols_info, db, force_refresh=True)
-    if not stocks:
-        stocks = await _yfinance_fallback_performances(db, symbols_info)
-    return stocks
-
-
-async def _load_movers_universe(
-    db: Session,
-    force_refresh: bool = False,
-) -> List[StockPerformance]:
-    """
-    Robust movers loader:
-    1) Full S&P pass with timeout guard
-    2) Fast subset (cached + force refresh)
-    3) yfinance subset fallback
-    """
-    try:
-        return await asyncio.wait_for(
-            load_sp500_performances(db, force_refresh=force_refresh),
-            timeout=22.0,
-        )
-    except asyncio.TimeoutError:
-        print("load_sp500_performances timed out; using fast movers subset")
-    except Exception as e:
-        print(f"load_sp500_performances failed; using fast movers subset: {e}")
-
-    fast_rows = _fast_mover_symbol_rows()
-    try:
-        stocks = await asyncio.wait_for(
-            fetch_bulk_quotes(fast_rows, db, force_refresh=force_refresh),
-            timeout=12.0,
-        )
-        if not stocks and not force_refresh:
-            stocks = await asyncio.wait_for(
-                fetch_bulk_quotes(fast_rows, db, force_refresh=True),
-                timeout=12.0,
-            )
-    except asyncio.TimeoutError:
-        print("fetch_bulk_quotes (fast subset) timed out")
-        stocks = []
-    if stocks:
-        return stocks
-
-    try:
-        stocks = await asyncio.wait_for(
-            _yfinance_fallback_performances(db, fast_rows, max_symbols=90),
-            timeout=15.0,
-        )
-    except asyncio.TimeoutError:
-        print("_yfinance_fallback_performances timed out")
-        stocks = []
-    return stocks
+def _sector_performances(snap: MarketSnapshot) -> List[SectorPerformance]:
+    return [
+        SectorPerformance(sector=name, change_percent=chg, stocks=[_perf(r) for r in rows])
+        for name, chg, rows in snap.sector_changes()
+    ]
 
 
 @router.get("/market/ipo-calendar")
@@ -713,10 +470,20 @@ async def get_ipo_calendar(
     ),
 ) -> List[dict]:
     """
-    Upcoming IPOs from Finnhub calendar when FINNHUB_API_KEY is set; otherwise [].
+    Upcoming IPOs. Finnhub calendar first (when FINNHUB_API_KEY is set); Finnhub's
+    free tier often returns an empty forward window, so fall back to the free
+    Nasdaq IPO calendar (upcoming + recently priced + filed, cached 30 min).
     """
-    if not settings.FINNHUB_API_KEY:
-        return []
+    rows = await _finnhub_ipo_calendar(from_date, to_date) if settings.FINNHUB_API_KEY else []
+    if rows:
+        return rows
+    from app.services.ipo_calendar import fetch_nasdaq_ipo_calendar
+
+    return await fetch_nasdaq_ipo_calendar()
+
+
+async def _finnhub_ipo_calendar(from_date: Optional[str], to_date: Optional[str]) -> List[dict]:
+    """Finnhub /calendar/ipo normalized rows; [] on any failure or empty window."""
 
     start = from_date or datetime.utcnow().strftime("%Y-%m-%d")
     end = to_date or (datetime.utcnow() + timedelta(days=90)).strftime("%Y-%m-%d")
@@ -774,7 +541,8 @@ class MarketCoverageStats(BaseModel):
 
 
 @router.get("/market/coverage", response_model=MarketCoverageStats)
-async def get_market_coverage(db: Session = Depends(get_db)) -> MarketCoverageStats:
+def get_market_coverage(  # sync: DB counts run in the threadpool
+    db: Session = Depends(get_db)) -> MarketCoverageStats:
     """
     Heatmap and movers use a curated US large-cap sample (fast quote batching).
     Autocomplete search uses `symbols_master` when seeded (can be 10k+ rows).
@@ -808,155 +576,40 @@ async def get_market_coverage(db: Session = Depends(get_db)) -> MarketCoverageSt
 async def get_all_stocks(
     sector: Optional[str] = Query(None, description="Filter by sector"),
     limit: int = Query(100, ge=1, le=500),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),  # unused; kept for direct callers
 ) -> List[StockPerformance]:
-    """
-    Get all stocks with real performance data from QuoteCacheService.
-    NO FAKE DATA - only returns stocks with available quotes.
-    """
-    # Build list of symbols to fetch
-    symbols_to_fetch = []
-    
-    for sec, stock_list in SP500_STOCKS.items():
-        if sector and sec.lower() != sector.lower():
-            continue
-            
-        for symbol, name in stock_list:
-            symbols_to_fetch.append((symbol, name, sec))
-    
-    # Fetch real quotes using cache service
-    stocks = await fetch_bulk_quotes(symbols_to_fetch[:limit], db)
-    
-    return stocks[:limit]
+    """Universe stocks with real quotes (shared snapshot). NO FAKE DATA."""
+    snap = await _snapshot()
+    rows = [r for r in snap.rows if not sector or r.sector.lower() == sector.lower()]
+    return [_perf(r) for r in rows[:limit]]
 
 
 @router.get("/market/sectors")
 async def get_sector_performance(db: Session = Depends(get_db)) -> List[SectorPerformance]:
+    """Sector performance (median member move) from the shared market snapshot.
+
+    Same rows as /market/heatmap and /market/movers, so breadth derived from any
+    of them agrees. NO FAKE DATA - only stocks with usable quotes.
     """
-    Get sector performance with real stock data.
-    Fast path: reads cached quote_snapshots from DB (no network calls).
-    Fallback: if cache has < 50 stocks, fetches a fast subset live.
-    NO FAKE DATA - only includes stocks with available quotes.
-    """
-    from app.models.quote_snapshot import QuoteSnapshot
-    from datetime import datetime, timezone, timedelta
-
-    # Fast path: read all cached snapshots from DB (no network calls)
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=12)
-    cached = (
-        db.query(QuoteSnapshot)
-        .filter(QuoteSnapshot.fetched_at >= cutoff)
-        .all()
-    )
-    cached_map = {s.symbol: s.payload for s in cached if s.payload}
-
-    # Build sector performances from cached data
-    sector_map: dict[str, list[StockPerformance]] = {}
-    for sector_name, stock_list in SP500_STOCKS.items():
-        for symbol, name in stock_list:
-            quote = cached_map.get(symbol)
-            if not quote or quote.get("unavailable"):
-                continue
-            price = float(quote.get("price", 0) or 0)
-            if price <= 0:
-                continue
-            perf = StockPerformance(
-                symbol=symbol,
-                name=name,
-                price=round(price, 2),
-                change=round(float(quote.get("change", 0) or 0), 2),
-                change_percent=round(float(quote.get("change_percent", 0) or 0), 2),
-                volume=int(quote.get("volume", 0) or 0),
-                market_cap=quote.get("market_cap"),
-                sector=sector_name,
-            )
-            sector_map.setdefault(sector_name, []).append(perf)
-
-    total_cached = sum(len(v) for v in sector_map.values())
-
-    # Fallback: if cache is cold (< 50 stocks), fetch a fast subset live
-    if total_cached < 50:
-        try:
-            fast_rows = _fast_mover_symbol_rows(140)
-            live_stocks = await asyncio.wait_for(
-                fetch_bulk_quotes(fast_rows, db, force_refresh=True),
-                timeout=20.0,
-            )
-            for stock in live_stocks:
-                sec = stock.sector or "Unknown"
-                sector_map.setdefault(sec, []).append(stock)
-        except (asyncio.TimeoutError, Exception) as e:
-            logger.warning(f"Sector fallback fetch failed: {e}")
-
-    sectors = []
-    for sector_name, stocks in sector_map.items():
-        if not stocks:
-            continue
-        avg_change = sum(s.change_percent for s in stocks) / len(stocks)
-        sectors.append(SectorPerformance(
-            sector=sector_name,
-            change_percent=round(avg_change, 2),
-            stocks=stocks,
-        ))
-
+    snap = await _snapshot()
+    sectors = _sector_performances(snap)
     sectors.sort(key=lambda x: x.change_percent, reverse=True)
     return sectors
 
 
 @router.get("/market/heatmap")
 async def get_heatmap_data(
-    force_refresh: bool = Query(False, description="Force fresh data from yfinance"),
-    db: Session = Depends(get_db),
+    force_refresh: bool = Query(False, description="Refresh quotes before answering (bounded wait)"),
+    db: Session = Depends(get_db),  # unused; kept for direct callers
 ) -> HeatmapData:
-    """
-    Get market heatmap data with real quotes.
-    NO FAKE DATA - only includes stocks with available quotes.
-    """
-    sectors = []
-    total_gainers = 0
-    total_losers = 0
-    total_unchanged = 0
-
-    # First pass (use cache unless force_refresh requested)
-    sector_data: list = []
-    for sector_name, stock_list in SP500_STOCKS.items():
-        symbols_info = [(symbol, name, sector_name) for symbol, name in stock_list]
-        stocks = await fetch_bulk_quotes(symbols_info, db, force_refresh=force_refresh)
-        sector_data.append((sector_name, stocks))
-
-    # Detect stale cache: if >60% of stocks have exactly 0% change, auto force-refresh
-    all_stocks_flat = [s for _, stocks in sector_data for s in stocks]
-    nonzero_count = sum(1 for s in all_stocks_flat if abs(s.change_percent) > 0.01)
-    if not force_refresh and all_stocks_flat and nonzero_count / len(all_stocks_flat) < 0.4:
-        sector_data = []
-        for sector_name, stock_list in SP500_STOCKS.items():
-            symbols_info = [(symbol, name, sector_name) for symbol, name in stock_list]
-            stocks = await fetch_bulk_quotes(symbols_info, db, force_refresh=True)
-            sector_data.append((sector_name, stocks))
-
-    for sector_name, stocks in sector_data:
-        for perf in stocks:
-            if perf.change_percent > 0.1:
-                total_gainers += 1
-            elif perf.change_percent < -0.1:
-                total_losers += 1
-            else:
-                total_unchanged += 1
-
-        if stocks:
-            avg_change = sum(s.change_percent for s in stocks) / len(stocks)
-            sectors.append(SectorPerformance(
-                sector=sector_name,
-                change_percent=round(avg_change, 2),
-                stocks=stocks
-            ))
-
+    """Market heatmap from the shared snapshot; breadth via market_breadth.breadth_counts."""
+    snap = await _snapshot(force_refresh)
     return HeatmapData(
-        sectors=sectors,
-        total_stocks=total_gainers + total_losers + total_unchanged,
-        gainers=total_gainers,
-        losers=total_losers,
-        unchanged=total_unchanged
+        sectors=_sector_performances(snap),
+        total_stocks=snap.breadth["total"],
+        gainers=snap.breadth["up"],
+        losers=snap.breadth["down"],
+        unchanged=snap.breadth["flat"],
     )
 
 
@@ -964,48 +617,22 @@ async def get_heatmap_data(
 async def get_top_gainers(
     limit: int = Query(10, ge=1, le=50),
     force_refresh: bool = Query(False, description="Force refresh quotes"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),  # unused; kept for direct callers
 ) -> List[StockPerformance]:
-    """
-    Get top gaining stocks with real data.
-    NO FAKE DATA - returns only stocks with available quotes.
-    """
-    if not force_refresh:
-        cached = _load_cached_mover_rows(db)
-        if cached:
-            cached.sort(key=lambda x: x.change_percent, reverse=True)
-            gainers = [s for s in cached if s.change_percent > 0]
-            if gainers:
-                return gainers[:limit]
-
-    all_stocks = await _load_movers_universe(db, force_refresh=force_refresh)
-    all_stocks.sort(key=lambda x: x.change_percent, reverse=True)
-    gainers = [s for s in all_stocks if s.change_percent > 0]
-    return gainers[:limit]
+    """Top gainers from the shared snapshot. NO FAKE DATA."""
+    snap = await _snapshot(force_refresh)
+    return [_perf(r) for r in snap.gainers(limit)]
 
 
 @router.get("/market/losers")
 async def get_top_losers(
     limit: int = Query(10, ge=1, le=50),
     force_refresh: bool = Query(False, description="Force refresh quotes"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),  # unused; kept for direct callers
 ) -> List[StockPerformance]:
-    """
-    Get top losing stocks with real data.
-    NO FAKE DATA - returns only stocks with available quotes.
-    """
-    if not force_refresh:
-        cached = _load_cached_mover_rows(db)
-        if cached:
-            cached.sort(key=lambda x: x.change_percent)
-            losers = [s for s in cached if s.change_percent < 0]
-            if losers:
-                return losers[:limit]
-
-    all_stocks = await _load_movers_universe(db, force_refresh=force_refresh)
-    all_stocks.sort(key=lambda x: x.change_percent)
-    losers = [s for s in all_stocks if s.change_percent < 0]
-    return losers[:limit]
+    """Top losers from the shared snapshot. NO FAKE DATA."""
+    snap = await _snapshot(force_refresh)
+    return [_perf(r) for r in snap.losers(limit)]
 
 
 @router.get("/market/yahoo-screener")
@@ -1097,33 +724,20 @@ async def get_market_movers(
         le=500,
         description="Max gainers and max losers to return (each list is capped separately)",
     ),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db),  # unused; kept for direct callers
 ) -> dict:
+    """Gainers + losers + breadth, all from ONE snapshot (same one as heatmap/sectors).
+
+    Gainers are strictly > 0% and losers strictly < 0% (never abs()-padded:
+    that turned the heatmap all-green). `breadth` uses the ±0.1% flat band.
     """
-    Get market movers (gainers and losers combined) with real data.
-    Uses a single quote pass over the universe (fast); do not call gainers+losers endpoints twice.
-    """
-    # First try cached snapshots only (fast, no provider calls).
-    all_stocks = _load_cached_mover_rows(db)
-
-    # Force refresh if: cache thin, forced by caller, or >60% stocks have 0% change (stale cache).
-    nonzero = sum(1 for s in all_stocks if abs(s.change_percent) > 0.01)
-    stale = len(all_stocks) > 0 and nonzero / len(all_stocks) < 0.4
-    if len(all_stocks) < 12 or force_refresh or stale:
-        all_stocks = await _load_movers_universe(db, force_refresh=True)
-
-    sorted_up = sorted(all_stocks, key=lambda x: x.change_percent, reverse=True)
-    gainers = [s for s in sorted_up if s.change_percent > 0][:limit]
-    # Do NOT fall back to abs() for gainers — returning negatives as "gainers" breaks the heatmap color logic
-
-    sorted_down = sorted(all_stocks, key=lambda x: x.change_percent)
-    losers = [s for s in sorted_down if s.change_percent < 0][:limit]
-    # Do NOT fall back to abs() for losers — returning positive-change stocks as "losers" causes all-green heatmap
-
+    snap = await _snapshot(force_refresh)
     return {
-        "gainers": gainers,
-        "losers": losers,
-        "updated_at": datetime.utcnow().isoformat()
+        "gainers": [_perf(r) for r in snap.gainers(limit)],
+        "losers": [_perf(r) for r in snap.losers(limit)],
+        "breadth": snap.breadth,
+        "updated_at": snap.built_at.isoformat(),
+        **snap.meta(),
     }
 
 
@@ -1134,7 +748,8 @@ _VALID_EXCHANGE_KEYS = {
 }
 
 @router.get("/market/universe")
-async def get_exchange_universe(
+def get_exchange_universe(  # sync: DB + blocking FMP sync run in the threadpool
+    
     exchange: str = Query("us", description="Exchange key: us | india | uk | canada | germany | france | japan | hongkong | china | korea | australia | brazil"),
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
@@ -1178,6 +793,11 @@ async def get_exchange_universe(
         except Exception as e:
             logger.warning(f"Live sync fallback failed for {exchange}: {e}")
 
+    # Retired tickers (renamed / acquired / delisted) and reused ones (the
+    # ranked row describes the former large-cap) never appear in the list.
+    from app.services.ticker_lifecycle import drop_inactive, excluded_from_curated
+    rows = [r for r in drop_inactive(rows, key=lambda r: r.symbol, db=db) if not excluded_from_curated(r.symbol)]
+
     return {
         "exchange": exchange,
         "count": len(rows),
@@ -1200,3 +820,63 @@ async def get_exchange_universe(
             for r in rows
         ],
     }
+
+
+# ─── Yahoo quoteSummary proxy (Research profile fallback) ──────────────────
+#
+# frontend/src/app/api/quotes/ticker/route.ts falls back to this route when
+# FMP fails. It did not exist (404), and the frontend's direct quoteSummary
+# call gets 401 "Invalid Crumb": Yahoo requires a cookie + crumb pair that
+# yfinance negotiates itself. So both Yahoo fallbacks were dead and the
+# Research profile 404'd whenever FMP ran out of quota (NVDA, 2026-11-27).
+# yfinance's Ticker.info is the flattened quoteSummary; it is re-wrapped in
+# the module shape the frontend parser reads (it accepts plain numbers).
+
+import re as _re
+import time as _time
+
+_QS_SYMBOL = _re.compile(r"^[A-Z0-9^][A-Z0-9.\-=^]{0,14}$")
+_QS_TTL_S = 900
+_qs_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_QS_MODULES = ("price", "summaryDetail", "financialData", "defaultKeyStatistics",
+               "assetProfile", "summaryProfile")
+
+
+def _yahoo_quote_summary(symbol: str) -> Optional[Dict[str, Any]]:
+    import yfinance as yf
+
+    info = yf.Ticker(symbol).info or {}
+    if not (info.get("regularMarketPrice") or info.get("currentPrice") or info.get("longName")):
+        return None
+    info = dict(info)
+    info.setdefault("symbol", symbol)
+    result: Dict[str, Any] = {m: info for m in _QS_MODULES}
+    ts = info.get("earningsTimestamp") or info.get("earningsTimestampStart")
+    if isinstance(ts, (int, float)) and ts > 0:
+        day = datetime.utcfromtimestamp(ts).strftime("%Y-%m-%d")
+        result["calendarEvents"] = {"earnings": {"earningsDate": [{"raw": int(ts), "fmt": day}]}}
+    return {"quoteSummary": {"result": [result], "error": None}}
+
+
+@router.get("/market/yahoo-quote-summary/{symbol}")
+async def yahoo_quote_summary(symbol: str):
+    """Yahoo quoteSummary-shaped profile for one symbol (cached 15 min)."""
+    import asyncio
+
+    sym = symbol.strip().upper()
+    if not _QS_SYMBOL.match(sym):
+        raise HTTPException(status_code=400, detail="Invalid symbol")
+    hit = _qs_cache.get(sym)
+    if hit and _time.time() - hit[0] < _QS_TTL_S:
+        return hit[1]
+    try:
+        data = await asyncio.wait_for(asyncio.to_thread(_yahoo_quote_summary, sym), timeout=15)
+    except Exception as exc:
+        logger.warning("yahoo quoteSummary via yfinance failed for %s: %s", sym, exc)
+        data = None
+    if not data:
+        raise HTTPException(status_code=404, detail=f"No Yahoo profile for {sym}")
+    if len(_qs_cache) > 2000:
+        _qs_cache.clear()
+    _qs_cache[sym] = (_time.time(), data)
+    return data

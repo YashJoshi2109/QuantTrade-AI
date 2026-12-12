@@ -1,6 +1,7 @@
 'use client'
 
 import { useTheme } from 'next-themes'
+import { chooseTheme } from '@/lib/themeChoice'
 import { useEffect, useState } from 'react'
 
 export function BB8ThemeToggle() {
@@ -20,7 +21,7 @@ export function BB8ThemeToggle() {
         className="bb8-toggle__checkbox"
         type="checkbox"
         checked={isDark}
-        onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
+        onChange={(e) => chooseTheme(setTheme, e.target.checked ? 'dark' : 'light')}
         aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
       />
       <label className="bb8-toggle__container" htmlFor="bb8-theme-toggle">

@@ -9,46 +9,65 @@ interface SwitchProps {
   label?: string
   disabled?: boolean
   size?: 'sm' | 'md'
+  /** id of the element that names this switch (row label). */
+  labelledBy?: string
+  /** id of the element that describes it (row description). */
+  describedBy?: string
 }
 
-export function Switch({ checked, onChange, label, disabled = false, size = 'md' }: SwitchProps) {
-  const sizes = {
-    sm: { track: 'w-9 h-5', thumb: 'w-3.5 h-3.5', translate: 16, padding: 'mt-[3px] ml-[3px]' },
-    md: { track: 'w-11 h-6', thumb: 'w-4.5 h-4.5 w-[18px] h-[18px]', translate: 20, padding: 'mt-[3px] ml-[3px]' },
-  }
-  const s = sizes[size]
+// Exact geometry: thumb inset INSET px on every side, travel = track - thumb - 2*inset.
+const GEOM = {
+  sm: { w: 36, h: 22, thumb: 18 },
+  md: { w: 46, h: 28, thumb: 24 },
+} as const
+const INSET = 2
 
+/**
+ * Glass toggle switch. The <button> is the tap target (the global mobile rule
+ * makes buttons at least 44x44); the visible track is a fixed-size span centred
+ * inside it, so the thumb is always perfectly centred on every screen.
+ */
+export function Switch({ checked, onChange, label, disabled = false, size = 'md', labelledBy, describedBy }: SwitchProps) {
+  const g = GEOM[size]
+  const travel = g.w - g.thumb - INSET * 2
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={label}
+      aria-label={labelledBy ? undefined : label}
+      aria-labelledby={labelledBy}
+      aria-describedby={describedBy}
       disabled={disabled}
       onClick={() => !disabled && onChange(!checked)}
       className={cn(
-        'relative inline-flex shrink-0 cursor-pointer rounded-full transition-colors duration-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-base',
-        s.track,
-        checked
-          ? 'bg-gradient-to-r from-cyan-500 to-blue-500 shadow-[0_0_12px_rgba(6,182,212,0.3)]'
-          : 'bg-surface-raised hover:bg-surface-hover',
-        disabled && 'opacity-40 cursor-not-allowed',
+        'group relative inline-flex shrink-0 items-center justify-center rounded-full outline-none',
+        // invisible 8px hit area around the track: >= 44px tall tap target on touch
+        "before:absolute before:-inset-2 before:content-['']",
+        'focus-visible:ring-2 focus-visible:ring-sky-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-transparent',
+        disabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer',
       )}
+      style={{ minWidth: g.w, minHeight: g.h }}
     >
-      <motion.span
+      <span
+        aria-hidden
         className={cn(
-          'inline-block rounded-full shadow-lg',
-          s.thumb,
-          s.padding,
-          checked ? 'bg-white' : 'bg-surface-overlay',
+          'relative block rounded-full border transition-[background-color,border-color,box-shadow] duration-200',
+          checked
+            ? 'border-sky-400/60 bg-gradient-to-r from-sky-500 to-blue-500 shadow-[inset_0_1px_0_rgba(255,255,255,0.25),0_0_14px_-2px_rgba(14,165,233,0.55)]'
+            : 'border-slate-400/35 bg-slate-500/20 shadow-[inset_0_1px_2px_rgba(0,0,0,0.18)] backdrop-blur-sm dark:border-white/15 dark:bg-white/10',
+          !disabled && !checked && 'group-hover:bg-slate-500/30 dark:group-hover:bg-white/15',
         )}
-        animate={{ x: checked ? s.translate : 0 }}
-        transition={{ type: 'spring', stiffness: 700, damping: 30 }}
-      />
-      {/* Glow effect when active */}
-      {checked && (
-        <span className="absolute inset-0 rounded-full bg-cyan-400/20 animate-pulse pointer-events-none" />
-      )}
+        style={{ width: g.w, height: g.h }}
+      >
+        <motion.span
+          className="absolute rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.3),0_0_0_0.5px_rgba(0,0,0,0.06)]"
+          style={{ width: g.thumb, height: g.thumb, top: INSET - 1, left: INSET - 1 }}
+          initial={false}
+          animate={{ x: checked ? travel : 0 }}
+          transition={{ type: 'spring', stiffness: 650, damping: 34, mass: 0.7 }}
+        />
+      </span>
     </button>
   )
 }

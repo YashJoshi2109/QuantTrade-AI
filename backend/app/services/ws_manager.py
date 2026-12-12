@@ -27,7 +27,7 @@ class ConnectionManager:
             if channel not in self._channels:
                 self._channels[channel] = set()
             self._channels[channel].add(websocket)
-        logger.info(f"WS connected: {channel} (total: {len(self._channels.get(channel, set()))})")
+        logger.debug(f"WS connected: {channel} (total: {len(self._channels.get(channel, set()))})")
 
     async def disconnect(self, websocket: WebSocket, channel: str) -> None:
         async with self._lock:
@@ -35,7 +35,7 @@ class ConnectionManager:
                 self._channels[channel].discard(websocket)
                 if not self._channels[channel]:
                     del self._channels[channel]
-        logger.info(f"WS disconnected: {channel}")
+        logger.debug(f"WS disconnected: {channel}")
 
     async def broadcast(self, channel: str, data: Any) -> None:
         """Send data to all connections on a channel."""

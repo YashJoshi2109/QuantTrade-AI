@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { motion } from 'framer-motion'
 import {
@@ -13,7 +13,9 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import MoreMenu from './MoreMenu'
+import { prefetchOnce } from '@/lib/intentPrefetch'
 import ThemeToggle from '@/components/ui/theme-toggle'
+import { POP_TIMES, SCALE, spring, tapFeedback, tween, useMotionPrefs } from '@/lib/motion'
 
 interface NavItem {
   label: string
@@ -26,12 +28,17 @@ interface NavItem {
 
 const MORE_PATHS = [
   '/watchlist',
+  '/portfolio',
+  '/screener',
+  '/earnings',
+  '/dividends',
+  '/outlook',
   '/ideas-lab',
   '/community',
   '/backtest',
-  '/monitor',
   '/mlops',
   '/notifications',
+  '/alerts',
   '/game',
   '/pricing',
   '/about',
@@ -77,54 +84,50 @@ const navItems: NavItem[] = [
   },
 ]
 
+/** Active tab color: #0369a1 on white (5.9:1), #22d3ee on dark chrome (10:1). */
+const ACTIVE_TEXT = 'text-sky-700 dark:text-cyan-400'
+
 export default function BottomNav() {
   const pathname = usePathname()
   const router = useRouter()
   const [isMoreOpen, setIsMoreOpen] = useState(false)
+  const { reduced } = useMotionPrefs()
+  // A More item navigates; close the sheet once the route changes.
+  useEffect(() => setIsMoreOpen(false), [pathname])
 
   return (
     <>
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe">
+      <nav aria-label="Primary" className="md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe">
         <div className="mx-auto max-w-md px-4 mb-2">
-          {/* Glass nav bar */}
+          {/* Opaque bar: the old glass (surface-glass + blur) let heatmap and
+              table colors bleed through and made labels unreadable. */}
           <div
             className={cn(
-              'relative grid grid-cols-5 items-center rounded-[2rem] py-2 overflow-visible',
-              'border border-line-subtle',
-              'bg-surface-glass',
-              'shadow-[0_8px_32px_rgba(0,217,255,0.05),0_10px_40px_rgba(0,0,0,0.5)]'
+              'relative grid grid-cols-5 items-center rounded-[2rem] py-1.5 overflow-visible',
+              'border border-line-default',
+              'bg-chrome/95 backdrop-blur-xl',
+              'shadow-[0_6px_24px_rgba(15,23,42,0.18)] dark:shadow-[0_6px_24px_rgba(0,0,0,0.5)]'
             )}
-            style={{
-              backdropFilter: 'blur(32px) saturate(2)',
-              WebkitBackdropFilter: 'blur(32px) saturate(2)',
-            }}
           >
-            {/* Glass shine layers */}
-            <div
-              className="absolute inset-0 z-0 rounded-[2rem] pointer-events-none"
-              style={{
-                boxShadow:
-                  'inset 0 1px 0 rgba(255,255,255,0.15), inset 1px 0 0 rgba(255,255,255,0.08)',
-              }}
-            />
-            <div
-              className="absolute inset-0 z-0 rounded-[2rem] pointer-events-none"
-              style={{
-                background:
-                  'linear-gradient(180deg, rgba(255,255,255,0.08) 0%, transparent 50%)',
-              }}
-            />
-
             {navItems.map((item) => {
               const isActive = item.match(pathname)
 
               const handleClick = () => {
+                tapFeedback()
                 if (item.isMore) {
                   setIsMoreOpen(true)
                   return
                 }
                 router.push(item.href)
               }
+
+              // Prefetch on intent only (once per session) so a tap feels instant
+              // without prefetching every tab on page load.
+              const prefetchIntent = item.isMore
+                ? undefined
+                : () => {
+                    prefetchOnce(router, item.href)
+                  }
 
               // Copilot center button — elevated design
               if (item.isCopilot) {
@@ -133,33 +136,41 @@ export default function BottomNav() {
                     <button
                       type="button"
                       onClick={handleClick}
-                      className="absolute -top-7 flex flex-col items-center justify-center outline-none"
+                      onMouseEnter={prefetchIntent}
+                      onFocus={prefetchIntent}
+                      onTouchStart={prefetchIntent}
+                      aria-current={isActive ? 'page' : undefined}
+                      className="absolute -top-7 flex flex-col items-center justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                     >
                       <motion.div
-                        whileTap={{ scale: 0.85 }}
+                        whileTap={{ scale: SCALE.pressIcon }}
+                        transition={spring('press', reduced)}
                         className={cn(
-                          'w-14 h-14 rounded-full flex items-center justify-center border-2 transition-all duration-300',
+                          'w-14 h-14 rounded-full flex items-center justify-center border-2 transition-[background-color,border-color,box-shadow] duration-base',
                           isActive
                             ? 'bg-gradient-to-br from-[#007AFF] to-[#00D9FF] border-transparent shadow-[0_0_24px_rgba(0,217,255,0.5),0_4px_16px_rgba(0,122,255,0.4)]'
-                            : 'bg-surface-raised border-line-subtle shadow-[0_4px_20px_rgba(0,0,0,0.6)]'
+                            : 'bg-surface-raised border-line-subtle shadow-[0_4px_14px_rgba(0,0,0,0.22)]'
                         )}
                         style={{
                           backdropFilter: 'blur(20px)',
                         }}
                       >
                         <img 
-                          src="/logo.png" 
+                          src="/logo-sm.webp"
+                          width={48}
+                          height={48}
+                          decoding="async"
                           alt="Copilot" 
                           className={cn(
-                            'w-12 h-12 object-contain scale-[1.2] transition-all duration-300',
-                            isActive ? 'brightness-[0] invert drop-shadow-[0_0_12px_rgba(255,255,255,0.8)]' : 'opacity-100 drop-shadow-md'
+                            'w-12 h-12 object-contain scale-[1.2] transition-[filter,opacity] duration-base',
+                            isActive ? 'brightness-[0] invert drop-shadow-[0_0_12px_rgba(255,255,255,0.8)]' : 'brand-logo opacity-100'
                           )}
                         />
                       </motion.div>
                       <span
                         className={cn(
-                          'text-[9px] mt-1 font-semibold transition-colors',
-                          isActive ? 'text-[#00D9FF]' : 'text-fg-secondary'
+                          'text-[11px] leading-none mt-1 font-semibold transition-colors',
+                          isActive ? ACTIVE_TEXT : 'text-fg-secondary'
                         )}
                       >
                         {item.label}
@@ -174,24 +185,37 @@ export default function BottomNav() {
                   key={item.label}
                   type="button"
                   onClick={handleClick}
-                  className="relative flex flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium transition-all z-10 w-full outline-none"
+                  onMouseEnter={prefetchIntent}
+                  onFocus={prefetchIntent}
+                  onTouchStart={prefetchIntent}
+                  aria-current={isActive && !item.isMore ? 'page' : undefined}
+                  aria-haspopup={item.isMore ? 'dialog' : undefined}
+                  className="relative flex min-h-[3.25rem] flex-col items-center justify-center gap-0.5 py-1 text-[11px] leading-none font-medium transition-all z-10 w-full rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
                 >
                   <motion.div
-                    whileTap={{ scale: 0.9 }}
-                    className="relative flex h-8 w-8 items-center justify-center rounded-2xl"
+                    whileTap={{ scale: SCALE.pressIcon }}
+                    transition={spring('press', reduced)}
+                    className="relative flex h-8 w-12 items-center justify-center rounded-2xl"
                   >
                     {isActive && (
                       <motion.div
                         layoutId="active-nav-indicator"
-                        className="absolute inset-0 bg-[#00D9FF]/15 rounded-2xl shadow-[0_0_18px_rgba(0,217,255,0.35)]"
-                        transition={{ type: 'spring', bounce: 0.25, duration: 0.5 }}
+                        className="absolute inset-0 bg-sky-600/10 dark:bg-cyan-400/15 rounded-2xl"
+                        transition={spring('indicator', reduced)}
                       />
                     )}
-                    <span className={cn('relative z-10 transition-colors', isActive ? 'text-[#00D9FF]' : 'text-fg-secondary')}>
+                    {/* Keyed on isActive: the icon that just became active winds up, overshoots, settles. */}
+                    <motion.span
+                      key={isActive ? 'on' : 'off'}
+                      initial={isActive && !reduced ? { scale: SCALE.pop[0] } : false}
+                      animate={isActive && !reduced ? { scale: [...SCALE.pop] } : { scale: 1 }}
+                      transition={{ ...tween('slow', 'standard', reduced), times: [...POP_TIMES] }}
+                      className={cn('relative z-10 transition-colors', isActive ? ACTIVE_TEXT : 'text-fg-secondary')}
+                    >
                       {item.icon}
-                    </span>
+                    </motion.span>
                   </motion.div>
-                  <span className={cn('mt-0.5 transition-colors', isActive ? 'text-[#00D9FF] font-semibold' : 'text-fg-secondary')}>
+                  <span className={cn('mt-0.5 transition-colors', isActive ? cn(ACTIVE_TEXT, 'font-semibold') : 'text-fg-secondary')}>
                     {item.label}
                   </span>
                 </button>

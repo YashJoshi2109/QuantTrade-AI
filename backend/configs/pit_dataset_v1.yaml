@@ -1,0 +1,41 @@
+# Canonical point-in-time ML dataset - versioned config.
+#
+# Loaded by ml.pit_dataset.config.load_dataset_config(). Every dataset manifest
+# embeds this config. Bump the version strings on any change of meaning.
+#
+# Execution, cost and calendar conventions are not set here: the label reads
+# them from configs/research_backtest_v1.yaml and from the pipeline's trading
+# calendar, so a label and a backtest fill cannot disagree.
+config_version: "pit-dataset/1.0.0"
+
+universe:
+  version: "pit-universe/1.0.0"
+  name: pit_identified_tradable
+  membership:
+    # A security is a member on a signal date when it has a VALIDATED mapping of
+    # one of these identifier types that is valid on the date and was known on
+    # or before the date. Only cusip and figi are allowed: a CIK identifies an
+    # issuer and a ticker is reused across securities.
+    identifier_types: [cusip, figi]
+    # Optional list of mapping sources (for example [sec_13f_list]). null = any.
+    identifier_sources: null
+    require_validated: true
+    knowledge_cutoff: signal_date
+  eligibility:
+    require_bar_on_signal_date: true
+    min_history_sessions: 60
+    min_price: null
+    min_median_dollar_volume: null
+    dollar_volume_lookback_sessions: 20
+    # The security master stores no security class. A filter here needs a
+    # point-in-time classifier passed to the builder; null = no class filter.
+    security_classes: null
+
+label:
+  version: "pit-label/1.0.0"
+  horizon_sessions: 20
+
+features:
+  # null = every registered price/volume feature.
+  price_volume: null
+  require_feature_window_coverage: true

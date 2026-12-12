@@ -1,6 +1,7 @@
 'use client'
 
 import { useTheme } from 'next-themes'
+import { chooseTheme } from '@/lib/themeChoice'
 import { Sun, Moon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
@@ -19,7 +20,7 @@ export function ThemeToggle() {
 
   return (
     <button
-      onClick={() => setTheme(isDark ? 'light' : 'dark')}
+      onClick={() => chooseTheme(setTheme, isDark ? 'light' : 'dark')}
       aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
       className="p-2 rounded-md text-fg-secondary hover:text-fg-primary hover:bg-surface-hover transition-colors"
     >

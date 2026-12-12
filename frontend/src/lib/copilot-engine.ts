@@ -5,6 +5,8 @@
  * Handles: intent detection → structured data → LLM token streaming → meta
  */
 
+import { parseCopilotAction, type CopilotAction } from '@/lib/copilot-actions'
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface CopilotQuote {
@@ -94,11 +96,15 @@ export interface RiskData {
   level?: string
   factors?: Record<string, number>
   enhanced?: {
-    sharpe_ratio: number
-    annualized_volatility: number
-    var_95: number
-    beta: number
-    max_drawdown_pct: number
+    sharpe_ratio: number | null
+    sharpe_unavailable_reason?: string | null
+    sharpe_window_days?: number | null
+    sharpe_risk_free_rate?: number | null
+    annualized_volatility: number | null
+    var_95: number | null
+    beta: number | null
+    beta_unavailable_reason?: string | null
+    max_drawdown_pct: number | null
   }
 }
 
@@ -168,7 +174,19 @@ export interface StockAnalysisData {
   prediction?: { summary: string }
 }
 
-export type CopilotIntent = 'stock_analysis' | 'comparison' | 'screener' | 'sector' | 'text'
+export type CopilotIntent =
+  | 'stock_analysis' | 'comparison' | 'screener' | 'sector' | 'text'
+  // router lanes answered by the site assistant
+  | 'site_help' | 'site_action' | 'account'
+
+/** SSE `route`: which lane / model tier the router picked (transparency). */
+export interface CopilotRoute {
+  lane: string
+  tier: 'fast' | 'standard' | 'deep' | null
+  model_label: string | null
+  reason?: string
+  adjustments?: string[]
+}
 
 export interface CopilotStructuredData extends StockAnalysisData {
   // Comparison intent
@@ -193,43 +211,213 @@ export interface CopilotMeta {
 
 // ─── Citation ───────────────────────────────────────────────────────────────
 
+/** A cited fact. `id` is what the answer cites as `[id]` (quote:AAPL, fs:AAPL:2026-Q3,
+ *  news:123, filing:abc…, fc:AAPL, macro:FED_RATE …); `n` is display order. */
 export interface CitationData {
+  id: string
+  n: number
+  kind: 'quote' | 'fundamentals' | 'statement' | 'forecast' | 'technicals' | 'news' | 'filing' | 'macro' | 'movers' | string
+  source: string
   label: string
-  ticker: string
-  filing_type: string
-  fiscal_year: number
-  section: string
-  filed_date: string
-  score: number
-  source_n: number
+  as_of?: string | null
+  ticker?: string | null
+  // filing
+  filing_type?: string
+  fiscal_year?: number
+  section?: string
+  /** statement period label, e.g. "Q3 FY2026" */
+  period?: string
+  filed_date?: string
+  accession?: string
+  url?: string | null
   snippet?: string
+  score?: number
+  // news
+  title?: string
+  publisher?: string
+  published_at?: string
+  sentiment?: string | null
+  category?: string | null
+  suspicious?: boolean
+  // computed tool output (kind 'computed'): provenance for the source drawer
+  tool?: string
+  formulas?: Record<string, string> | null
+  assumptions?: Record<string, unknown> | null
+  /** legacy alias of n */
+  source_n?: number
+}
+
+// ─── Ticker context (SSE `context` event / GET /copilot/context/{symbol}) ────
+
+export interface TickerContextQuote {
+  id: string
+  price: number | null
+  change: number | null
+  change_percent: number | null
+  as_of?: string | null
+  source: string
+  market_session?: string | null
+  volume?: number | null
+  previous_close?: number | null
+  day_high?: number | null
+  day_low?: number | null
+}
+
+export interface TickerContextNews {
+  id: string
+  title: string
+  publisher?: string | null
+  url?: string | null
+  published_at?: string | null
+  sentiment?: string | null
+  category?: string | null
+  suspicious?: boolean
+}
+
+export interface TickerContext {
+  ticker: string
+  name?: string | null
+  asset_type: string
+  identity: { status: 'ok' | 'mismatch' | 'changed' | 'unknown'; note?: string | null; successor_symbol?: string | null }
+  built_at?: string
+  quote: TickerContextQuote | null
+  key_stats: Record<string, number | string | null>
+  key_stats_id?: string | null
+  /** 20-day statistical forecast (backend app/services/forecasting/summary.py). p50 / prob_up_pct
+   *  are null unless the horizon beat ARIMA(0,1,0) in walk-forward tests. */
+  forecast: {
+    id: string; as_of?: string | null; horizon_days: number; p10: number | null; p50: number | null; p90: number | null
+    p025?: number | null; p975?: number | null; prob_up_pct?: number | null
+    reliability?: 'edge_in_backtest' | 'no_edge'; edge_vs_benchmark?: string
+    hit_rate_80?: number | null; hit_rate_tests?: number | null; calibration?: string | null
+    label?: string; ml_gate?: string | null
+  } | null
+  latest_statement: { id: string; period_label: string; form?: string | null; revenue?: number | null; net_income?: number | null; gross_margin_pct?: number | null; revenue_yoy_pct?: number | null; filed?: string | null } | null
+  news: TickerContextNews[]
+  filings: CitationData[]
+  errors: Record<string, string>
+  timings_ms?: Record<string, number>
+  cached?: boolean
+}
+
+export interface CopilotToolEvent {
+  id?: string
+  name: string
+  args: Record<string, unknown>
+  status: 'running' | 'done' | 'error'
+  facts?: number
+  error?: string | null
+  /** Human progress label ("Running 10,000 simulations for AMZN"). */
+  label?: string
+}
+
+/** Deep (multi-part) questions: planned computations and the tools found for each. */
+export interface CopilotPlanStep {
+  id: string
+  label: string
+  capability?: string
+  status: 'planned' | 'in_context' | 'done' | 'partial' | 'failed' | 'unavailable' | string
+  tools: string[]
+  computation?: boolean
+}
+
+export interface CopilotPlan {
+  deep: boolean
+  tickers: string[]
+  steps: CopilotPlanStep[]
+  budget?: Record<string, unknown>
+}
+
+/** SSE `progress`: one long-running step ("Fetching 5y statements for NVDA"). */
+export interface CopilotProgress {
+  id?: string
+  step_id?: string
+  label: string
+  status: 'running' | 'done' | 'error' | string
+  tool?: string
+  facts?: number
+  error?: string | null
+}
+
+export interface CopilotDone {
+  request_id: string
+  conversation_id: string
+  model?: string | null
+  provider?: string | null
+  final_text?: string | null
+  refusal?: string | null
+  route?: CopilotRoute | null
+  actions?: unknown[]
+  citations: CitationData[]
+  latency_ms?: Record<string, number>
+  postcheck?: {
+    unverified_numbers?: string[]
+    invalid_citations?: string[]
+    policy_flags?: string[]
+    /** deep answers: figures replaced by "n/a (unverified)" */
+    removed_numbers?: string[]
+    not_executed?: string[]
+    missing_sections?: string[]
+    mode?: string
+  } | null
+  deep?: boolean
+  plan?: CopilotPlan | null
 }
 
 // ─── SSE Event Handlers ─────────────────────────────────────────────────────
 
 export interface CopilotStreamCallbacks {
   onIntent?: (intent: CopilotIntent, symbol: string | null, symbols: string[]) => void
+  onContext?: (ctx: TickerContext) => void
   onStructuredData?: (data: CopilotStructuredData) => void
   onToken?: (text: string) => void
   onMeta?: (meta: CopilotMeta) => void
   onError?: (error: string) => void
-  onDone?: () => void
+  onDone?: (done?: CopilotDone) => void
+  onFinalText?: (text: string) => void
   onCitation?: (citation: CitationData) => void
+  onTool?: (tool: CopilotToolEvent) => void
+  /** Deep questions: the plan (sent before and after the parallel prefetch). */
+  onPlan?: (plan: CopilotPlan) => void
+  /** Deep questions: progress of long-running steps. */
+  onProgress?: (progress: CopilotProgress) => void
   onToolCall?: (message: string) => void
   onToolResult?: (message: string) => void
   onNoFilings?: (symbol: string) => void
+  /** Router decision (lane, model tier, model label). */
+  onRoute?: (route: CopilotRoute) => void
+  /** Allowlisted UI action (validated; unknown actions never reach this). */
+  onAction?: (action: CopilotAction) => void
+  /** Non-2xx response (429 limits, 503 budget pause, 401/403/413). When set,
+   *  it is called instead of onError so the UI can show a calm inline notice. */
+  onHttpError?: (status: number, detail: string, retryAfter: string | null) => void
 }
 
 export interface CopilotStreamRequest {
   message: string
-  symbol?: string
+  symbol?: string | null
   conversation_id?: string
-  include_news?: boolean
-  include_filings?: boolean
-  top_k?: number
 }
 
 // ─── Stream Client ──────────────────────────────────────────────────────────
+
+/** Human-readable message for a failed copilot request (quota / budget aware). */
+export async function copilotErrorMessage(response: Response): Promise<string> {
+  const text = await response.text().catch(() => '')
+  let detail = ''
+  try {
+    const parsed = JSON.parse(text) as { detail?: unknown; error?: unknown }
+    if (typeof parsed.detail === 'string') detail = parsed.detail
+    else if (typeof parsed.error === 'string') detail = parsed.error
+  } catch {
+    detail = text
+  }
+  if (response.status === 401) return detail || 'Sign in to use the AI copilot.'
+  if (response.status === 403 || response.status === 413 || response.status === 429 || response.status === 503) {
+    return detail || 'AI is temporarily unavailable. Please try again later.'
+  }
+  return `API error: ${response.status}${detail ? ` — ${detail}` : ''}`
+}
 
 export async function streamCopilotAnalysis(
   request: CopilotStreamRequest,
@@ -247,16 +435,25 @@ export async function streamCopilotAnalysis(
       message: request.message,
       symbol: request.symbol || null,
       conversation_id: request.conversation_id || null,
-      include_news: request.include_news ?? true,
-      include_filings: request.include_filings ?? true,
-      top_k: request.top_k ?? 5,
     }),
     signal,
   })
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => response.statusText)
-    callbacks.onError?.(`API error: ${response.status} — ${errText}`)
+    if (callbacks.onHttpError) {
+      const retryAfter = response.headers.get('Retry-After')
+      const raw = await response.text().catch(() => '')
+      let detail = raw
+      try {
+        const parsed = JSON.parse(raw) as { detail?: unknown; error?: unknown }
+        detail = typeof parsed.detail === 'string' ? parsed.detail : typeof parsed.error === 'string' ? parsed.error : ''
+      } catch {
+        /* non-JSON body: keep the text */
+      }
+      callbacks.onHttpError(response.status, detail, retryAfter)
+    } else {
+      callbacks.onError?.(await copilotErrorMessage(response))
+    }
     callbacks.onDone?.()
     return
   }
@@ -272,6 +469,9 @@ export async function streamCopilotAnalysis(
   let buffer = ''
   let detectedIntent: CopilotIntent = 'text'
   let doneCalled = false
+  // Outside the read loop: an `event:` line and its `data:` line can arrive in
+  // different network chunks.
+  let currentEvent = ''
 
   while (true) {
     const { done, value } = await reader.read()
@@ -280,8 +480,6 @@ export async function streamCopilotAnalysis(
     buffer += decoder.decode(value, { stream: true })
     const lines = buffer.split('\n')
     buffer = lines.pop() ?? ''
-
-    let currentEvent = ''
 
     for (const line of lines) {
       if (line.startsWith('event: ')) {
@@ -301,6 +499,26 @@ export async function streamCopilotAnalysis(
               )
               break
 
+            case 'context':
+              callbacks.onContext?.(data as TickerContext)
+              break
+
+            case 'tool': {
+              const t = data as CopilotToolEvent
+              callbacks.onTool?.(t)
+              if (t.status === 'running') callbacks.onToolCall?.(t.name)
+              else callbacks.onToolResult?.(t.name)
+              break
+            }
+
+            case 'plan':
+              callbacks.onPlan?.(data as CopilotPlan)
+              break
+
+            case 'progress':
+              callbacks.onProgress?.(data as CopilotProgress)
+              break
+
             case 'structured_data':
               callbacks.onStructuredData?.(data as CopilotStructuredData)
               break
@@ -317,8 +535,18 @@ export async function streamCopilotAnalysis(
               callbacks.onNoFilings?.(data.symbol as string)
               break
 
+            case 'route':
+              callbacks.onRoute?.(data as CopilotRoute)
+              break
+
+            case 'action': {
+              const action = parseCopilotAction(data)
+              if (action) callbacks.onAction?.(action)
+              break
+            }
+
             case 'citation':
-              callbacks.onCitation?.(data as CitationData)
+              callbacks.onCitation?.({ ...(data as CitationData), source_n: (data as CitationData).n })
               break
 
             case 'token':
@@ -333,18 +561,20 @@ export async function streamCopilotAnalysis(
               callbacks.onError?.(data.message || 'Unknown error')
               break
 
-            case 'done':
-              // Bridge done payload → onMeta for backward compat (conversation_id tracking)
+            case 'done': {
+              const done = data as CopilotDone
+              if (done.final_text) callbacks.onFinalText?.(done.final_text)
               callbacks.onMeta?.({
-                request_id: data.request_id || '',
-                conversation_id: data.conversation_id || '',
-                sources: (data.citations || []).map((c: CitationData) => c.label),
+                request_id: done.request_id || '',
+                conversation_id: done.conversation_id || '',
+                sources: (done.citations || []).map((c) => c.label),
                 intent: detectedIntent,
-                model: data.model || 'claude-sonnet-4-6',
+                model: done.model || undefined,
               })
-              callbacks.onDone?.()
+              callbacks.onDone?.(done)
               doneCalled = true
               break
+            }
           }
         } catch {
           // Non-JSON data line, skip

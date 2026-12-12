@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import importlib.util
 import sys
 import time
 from pathlib import Path
@@ -15,14 +16,21 @@ os.environ.setdefault("SUBNET_ID", "subnet-test12345")
 os.environ.setdefault("INSTANCE_PROFILE_ARN", "arn:aws:iam::123456789012:instance-profile/MLRunnerInstanceProfile")
 os.environ.setdefault("SNS_TOPIC_ARN", "arn:aws:sns:us-east-2:123456789012:ml-runner-alerts")
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "ml_runner_launcher"))
-import handler
+# Every Lambda here is a file called handler.py. A plain ``import handler`` gives
+# whichever one another test module imported first (sys.modules["handler"]), so
+# running the test directory as a whole tested the wrong Lambda. Load this one
+# under its own module name.
+_spec = importlib.util.spec_from_file_location(
+    "ml_runner_launcher_handler", Path(__file__).parent.parent / "ml_runner_launcher" / "handler.py")
+handler = importlib.util.module_from_spec(_spec)
+sys.modules["ml_runner_launcher_handler"] = handler
+_spec.loader.exec_module(handler)
 
 
 # ── get_registration_token ────────────────────────────────────────────────────
 
 def test_get_registration_token_success():
-    with patch("handler.requests.post") as mock_post:
+    with patch("ml_runner_launcher_handler.requests.post") as mock_post:
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"token": "AABBCC", "expires_at": "2026-05-10T04:00:00Z"}
         mock_resp.raise_for_status = MagicMock()
@@ -39,7 +47,7 @@ def test_get_registration_token_success():
 
 def test_get_registration_token_raises_on_401():
     import requests as req
-    with patch("handler.requests.post") as mock_post:
+    with patch("ml_runner_launcher_handler.requests.post") as mock_post:
         mock_resp = MagicMock()
         mock_resp.raise_for_status.side_effect = req.exceptions.HTTPError("401 Unauthorized")
         mock_post.return_value = mock_resp
@@ -90,7 +98,7 @@ def _mock_ec2_client(instance_id="i-0abc123"):
 
 def test_launch_spot_success_first_type():
     mock_ec2 = _mock_ec2_client("i-0first")
-    with patch("handler.boto3.client", return_value=mock_ec2):
+    with patch("ml_runner_launcher_handler.boto3.client", return_value=mock_ec2):
         result = handler.launch_spot("userdata_b64", 0, ["c5.2xlarge", "c5.4xlarge"])
     assert result["Instances"][0]["InstanceId"] == "i-0first"
     assert mock_ec2.run_instances.call_count == 1
@@ -107,7 +115,7 @@ def test_launch_spot_falls_back_on_insufficient_capacity():
         insufficient,
         {"Instances": [{"InstanceId": "i-0fallback"}]},
     ]
-    with patch("handler.boto3.client", return_value=mock_ec2):
+    with patch("ml_runner_launcher_handler.boto3.client", return_value=mock_ec2):
         result = handler.launch_spot("ud", 0, ["c5.2xlarge", "c5.4xlarge"])
     assert result["Instances"][0]["InstanceId"] == "i-0fallback"
     assert mock_ec2.run_instances.call_count == 2
@@ -121,7 +129,7 @@ def test_launch_spot_raises_when_all_types_exhausted():
         "RunInstances",
     )
     mock_ec2.run_instances.side_effect = insufficient
-    with patch("handler.boto3.client", return_value=mock_ec2):
+    with patch("ml_runner_launcher_handler.boto3.client", return_value=mock_ec2):
         with pytest.raises(RuntimeError, match="All instance types exhausted"):
             handler.launch_spot("ud", 0, ["c5.2xlarge", "c5.4xlarge"])
 
@@ -150,8 +158,8 @@ def _make_full_mocks(pat="ghp_test", token="JITTOKEN"):
 
 def test_handler_weekday_launches_one_runner():
     mock_sm, mock_ec2, mock_gh = _make_full_mocks()
-    with patch("handler.boto3.client") as mock_boto, \
-         patch("handler.requests.post", mock_gh):
+    with patch("ml_runner_launcher_handler.boto3.client") as mock_boto, \
+         patch("ml_runner_launcher_handler.requests.post", mock_gh):
         mock_boto.side_effect = lambda svc, **kw: mock_sm if svc == "secretsmanager" else mock_ec2
         result = handler.handler({"n_runners": 1}, None)
     assert len(result["launched"]) == 1
@@ -161,8 +169,8 @@ def test_handler_weekday_launches_one_runner():
 
 def test_handler_sunday_launches_five_runners():
     mock_sm, mock_ec2, mock_gh = _make_full_mocks()
-    with patch("handler.boto3.client") as mock_boto, \
-         patch("handler.requests.post", mock_gh):
+    with patch("ml_runner_launcher_handler.boto3.client") as mock_boto, \
+         patch("ml_runner_launcher_handler.requests.post", mock_gh):
         mock_boto.side_effect = lambda svc, **kw: mock_sm if svc == "secretsmanager" else mock_ec2
         result = handler.handler({"n_runners": 5}, None)
     assert len(result["launched"]) == 5
@@ -174,8 +182,8 @@ def test_handler_notifies_sns_on_pat_failure():
     mock_sm = MagicMock()
     mock_sm.get_secret_value.side_effect = Exception("secret not found")
     mock_sns = MagicMock()
-    with patch("handler.boto3.client") as mock_boto, \
-         patch("handler.SNS_TOPIC_ARN", "arn:aws:sns:us-east-2:123:ml-runner-alerts"):
+    with patch("ml_runner_launcher_handler.boto3.client") as mock_boto, \
+         patch("ml_runner_launcher_handler.SNS_TOPIC_ARN", "arn:aws:sns:us-east-2:123:ml-runner-alerts"):
         mock_boto.side_effect = lambda svc, **kw: (
             mock_sm if svc == "secretsmanager" else mock_sns
         )
@@ -198,8 +206,8 @@ def test_handler_continues_on_single_runner_failure():
         m.raise_for_status = MagicMock()
         return m
 
-    with patch("handler.boto3.client") as mock_boto, \
-         patch("handler.requests.post", side_effect=mock_gh_post):
+    with patch("ml_runner_launcher_handler.boto3.client") as mock_boto, \
+         patch("ml_runner_launcher_handler.requests.post", side_effect=mock_gh_post):
         mock_boto.side_effect = lambda svc, **kw: mock_sm if svc == "secretsmanager" else mock_ec2
         result = handler.handler({"n_runners": 2}, None)
 

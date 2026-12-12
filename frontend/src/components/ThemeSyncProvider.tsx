@@ -1,6 +1,7 @@
 'use client'
 import { useEffect, useRef } from 'react'
 import { useTheme } from 'next-themes'
+import { MOBILE_QUERY, shouldApplyServerTheme, themeWasChosen } from '@/lib/themeChoice'
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? ''
 
@@ -37,8 +38,10 @@ export function ThemeSyncProvider({ children }: { children: React.ReactNode }) {
     const token = localStorage.getItem('access_token')
     if (!token) return
     fetchThemePreference(token).then((serverTheme) => {
-      // Only override if server has a preference different from current
-      if (serverTheme !== resolvedTheme) {
+      // The account column defaults to "light", so on a phone a server "light"
+      // only wins over the dark default after an explicit choice (lib/themeChoice).
+      const isMobile = window.matchMedia(MOBILE_QUERY).matches
+      if (shouldApplyServerTheme(serverTheme, resolvedTheme, { isMobile, chosen: themeWasChosen() })) {
         setTheme(serverTheme)
       }
     })

@@ -9,8 +9,25 @@ import {
   getExchangeById,
   type Continent,
 } from '@/lib/world-exchanges'
+import type { TickerContext } from '@/lib/copilot-engine'
+import { HttpError, isRateLimited, throwIfRateLimited } from '@/lib/httpError'
+import type { CanonicalExtended, CanonicalRegular } from '@/lib/canonicalQuote'
+import type { BasketDataCoverage } from '@/lib/basketCoverage'
+import type { BotPayload, CommunityBotInfo } from '@/lib/communityBots'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
+
+/**
+ * Absolute URL for a backend path. API_URL is '' when the API is same-origin
+ * (the documented default); `new URL('/api/v1/...')` throws "Invalid URL" without
+ * a base, which silently broke movers, breaking news and alerts in that setup.
+ */
+export function apiUrl(path: string): URL {
+  // Concatenate first so an API_URL with a path prefix keeps it; the base only
+  // matters when API_URL is empty.
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'
+  return new URL(`${API_URL}${path}`, origin)
+}
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
@@ -65,6 +82,10 @@ function normalizeQuoteData(data: Record<string, unknown>, symbol: string): Quot
     market_status: data.market_status as string | undefined,
     data_source: data.data_source as string | undefined,
     latency_ms: data.latency_ms as number | undefined,
+    regular: (data.regular as CanonicalRegular | null | undefined) ?? null,
+    extended: (data.extended as CanonicalExtended | null | undefined) ?? null,
+    as_of: (data.as_of as string | null | undefined) ?? null,
+    stale: data.stale === true,
   }
 }
 
@@ -121,7 +142,7 @@ export interface Indicators {
 }
 
 export async function fetchSymbols(search?: string): Promise<Symbol[]> {
-  const url = new URL(`${API_URL}/api/v1/symbols`)
+  const url = apiUrl(`/api/v1/symbols`)
   if (search) {
     url.searchParams.append('search', search)
   }
@@ -146,7 +167,7 @@ export async function searchSymbols(
 ): Promise<SearchResult[]> {
   if (!query.trim()) return []
   
-  const url = new URL(`${API_URL}/api/v1/symbols/search`)
+  const url = apiUrl(`/api/v1/symbols/search`)
   url.searchParams.append('q', query.trim())
   url.searchParams.append('limit', limit.toString())
   
@@ -163,7 +184,7 @@ export async function fetchPrices(
   end?: string,
   limit: number = 500
 ): Promise<PriceBar[]> {
-  const url = new URL(`${API_URL}/api/v1/prices/${symbol}`)
+  const url = apiUrl(`/api/v1/prices/${symbol}`)
   
   // If no date range provided, default to last 3 months for chart display
   if (!start && !end) {
@@ -231,7 +252,7 @@ export async function fetchRealtimeNews(
   sources?: string
 ): Promise<NewsArticle[]> {
   try {
-    const url = new URL(`${API_URL}/api/v1/enhanced/news/${symbol}/realtime`)
+    const url = apiUrl(`/api/v1/enhanced/news/${symbol}/realtime`)
     url.searchParams.append('limit', limit.toString())
     if (sources) {
       url.searchParams.append('sources', sources)
@@ -256,7 +277,7 @@ export async function fetchYFinanceNews(
   limit: number = 20
 ): Promise<NewsArticle[]> {
   try {
-    const url = new URL(`${API_URL}/api/v1/enhanced/news/${symbol}/yfinance`)
+    const url = apiUrl(`/api/v1/enhanced/news/${symbol}/yfinance`)
     url.searchParams.append('limit', limit.toString())
     
     const response = await fetchWithTimeout(url.toString(), 12_000)
@@ -277,7 +298,7 @@ export async function fetchBreakingMarketNews(
   limit: number = 10
 ): Promise<NewsArticle[]> {
   try {
-    const url = new URL(`${API_URL}/api/v1/enhanced/news/market/breaking`)
+    const url = apiUrl(`/api/v1/enhanced/news/market/breaking`)
     url.searchParams.append('limit', limit.toString())
     
     const response = await fetchWithTimeout(url.toString(), 14_000)
@@ -348,8 +369,17 @@ export interface PredictionAlert {
   symbol: string
   timeframe: string
   direction: string
-  expected_return: number
-  confidence: number
+  /** 'model' = forecast from a promoted model; 'session_move' = a move that already happened today. */
+  kind?: 'model' | 'session_move'
+  /** Forecast fields: only present for kind 'model'. */
+  expected_return?: number | null
+  confidence?: number | null
+  /** Realised session move in percent: only present for kind 'session_move'. */
+  change_percent?: number | null
+  /** US-market trading day (YYYY-MM-DD) of a session move. */
+  session_date?: string | null
+  /** True only while that session is in progress. */
+  session_live?: boolean | null
   severity: 'high' | 'medium' | 'low'
   message: string
   name?: string | null
@@ -360,7 +390,7 @@ export async function fetchPredictionAlerts(
   minAbsReturn: number = 2.0
 ): Promise<PredictionAlert[]> {
   try {
-    const url = new URL(`${API_URL}/api/v1/enhanced/alerts/predictions`)
+    const url = apiUrl(`/api/v1/enhanced/alerts/predictions`)
     url.searchParams.append('min_confidence', String(minConfidence))
     url.searchParams.append('min_abs_return', String(minAbsReturn))
     const headers: HeadersInit = { Accept: 'application/json' }
@@ -380,7 +410,7 @@ export async function fetchNews(
   limit?: number,
   sentiment?: string
 ): Promise<NewsArticle[]> {
-  const url = new URL(`${API_URL}/api/v1/news/${symbol}`)
+  const url = apiUrl(`/api/v1/news/${symbol}`)
   if (limit) url.searchParams.append('limit', limit.toString())
   if (sentiment) url.searchParams.append('sentiment', sentiment)
   
@@ -401,46 +431,7 @@ export async function syncNews(symbol: string): Promise<any> {
   return response.json()
 }
 
-// Phase 2: Chat
-export interface ChatMessage {
-  message: string
-  symbol?: string
-  include_news?: boolean
-  include_filings?: boolean
-  top_k?: number
-  session_id?: string
-  conversation_id?: string
-}
-
-export interface ResponseMeta {
-  symbol?: string
-  as_of?: string
-  ttl_expires_at?: string
-  data_freshness?: {
-    quote?: string
-    technicals?: string
-    news?: string
-    fundamentals?: string
-  }
-}
-
-export interface ChatResponse {
-  version?: string
-  request_id?: string
-  conversation_id?: string
-  message_id?: number
-  intent?: string
-  response: string
-  sources: string[]
-  context_docs: number
-  symbol?: string
-  session_id?: string
-  analysis_summary?: string
-  response_type?: string
-  structured_data?: Record<string, any>
-  meta?: ResponseMeta
-}
-
+// Phase 2: Chat (copilot answers stream via lib/copilot-engine.ts)
 export interface ConversationSummary {
   id: string
   title: string | null
@@ -488,17 +479,11 @@ async function apiFetchWithTimeout(
   return fetchWithTimeout(url, timeoutMs, { ...init, credentials: 'include' })
 }
 
-export async function sendChatMessage(message: ChatMessage): Promise<ChatResponse> {
+/** Ticker context card for the copilot (no LLM call). null when unknown / signed out. */
+export async function fetchCopilotContext(symbol: string): Promise<TickerContext | null> {
   const headers = await getAuthHeadersClient()
-  const response = await apiFetch(`${API_URL}/api/v1/chat`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(message),
-  })
-  if (!response.ok) {
-    if (response.status === 401) throw new Error('AUTH_REQUIRED')
-    throw new Error('Failed to send chat message')
-  }
+  const response = await apiFetch(`${API_URL}/api/v1/copilot/context/${encodeURIComponent(symbol)}`, { headers })
+  if (!response.ok) return null
   return response.json()
 }
 
@@ -557,13 +542,19 @@ export async function refreshChatMessage(
 // Phase 3: Risk & Watchlist
 export interface RiskMetrics {
   symbol: string
-  risk_score: number
+  /** null (with risk_level 'unavailable') when any component could not be measured. */
+  risk_score: number | null
   risk_level: string
+  unavailable_components?: { component: string; reason: string }[]
   factors: {
-    volatility: number
-    max_drawdown: number
-    beta: number
+    volatility: number | null
+    max_drawdown: number | null
+    beta: number | null
+    beta_unavailable_reason?: string | null
     rsi: number | null
+    /** Window the volatility (returns) and drawdown (bars) were measured over. */
+    volatility_window_returns?: number
+    max_drawdown_window_bars?: number
   }
 }
 
@@ -715,6 +706,9 @@ export interface BacktestRequest {
 }
 
 export interface BacktestTrade {
+  symbol?: string
+  side?: 'LONG' | 'SHORT'
+  signal_date?: string
   entry_date: string
   exit_date: string | null
   entry_price: number
@@ -780,6 +774,8 @@ export interface BacktestResult {
   benchmark_ticker: string
   data_source: string
   equity_curve: number[]
+  /** Every daily equity mark (equity_curve is down-sampled to ~300 points). */
+  equity_curve_raw?: number[]
   drawdown_curve: number[]
   monthly_returns: { month: number; return_pct: number }[]
   rolling_sharpe: number[]
@@ -957,7 +953,7 @@ export async function fetchLiveMarketNews(
   topics: string = 'technology,earnings',
   limit: number = 20
 ): Promise<LiveNewsResponse> {
-  const url = new URL(`${API_URL}/api/v1/news/live/market`)
+  const url = apiUrl(`/api/v1/news/live/market`)
   url.searchParams.append('topics', topics)
   url.searchParams.append('limit', limit.toString())
   
@@ -972,7 +968,7 @@ export async function fetchLiveSymbolNews(
   symbol: string,
   limit: number = 10
 ): Promise<LiveNewsResponse> {
-  const url = new URL(`${API_URL}/api/v1/news/live/${symbol}`)
+  const url = apiUrl(`/api/v1/news/live/${symbol}`)
   url.searchParams.append('limit', limit.toString())
   
   const response = await fetch(url.toString())
@@ -999,41 +995,36 @@ export interface QuoteData {
   market_status?: string
   data_source?: string
   latency_ms?: number
+  /** Canonical quote (lib/canonicalQuote): price/change are the regular session. */
+  regular?: CanonicalRegular | null
+  /** Pre-market / after-hours / overnight print, shown separately. */
+  extended?: CanonicalExtended | null
+  as_of?: string | null
+  stale?: boolean
 }
 
 // Use enhanced endpoint with Finviz for sub-second real-time data
 export async function fetchQuote(symbol: string, priority: 'high' | 'normal' = 'normal'): Promise<QuoteData> {
-  try {
-    const response = await fetch(`${API_URL}/api/v1/enhanced/quote/${symbol}?priority=${priority}`)
-    const data = await parseJsonSafe<Record<string, unknown>>(response)
-    if (data) {
-      return normalizeQuoteData(data, symbol)
-    }
-
-    // Fallback to legacy endpoint before throwing
-    const fallbackResponse = await fetch(`${API_URL}/api/v1/prices/${symbol}/quote`)
-    if (fallbackResponse.ok) {
-      return fallbackResponse.json()
-    }
-
-    throw new Error(`Failed to fetch quote: ${response.status}`)
-  } catch (error) {
-    console.error('Error fetching enhanced quote:', error)
-    
-    // Return mock data if all fails
-    return {
-      symbol: symbol.toUpperCase(),
-      price: 0,
-      change: 0,
-      change_percent: 0,
-      volume: 0,
-      high: 0,
-      low: 0,
-      open: 0,
-      previous_close: 0,
-      timestamp: new Date().toISOString()
-    }
+  const url = `${API_URL}/api/v1/enhanced/quote/${symbol}?priority=${priority}`
+  const response = await fetch(url)
+  // 429: same limiter bucket for every endpoint, so no fallback call; let
+  // React Query back off (lib/queryPolicy).
+  throwIfRateLimited(response, url)
+  const data = response.ok ? await parseJsonSafe<Record<string, unknown>>(response) : null
+  if (data) {
+    return normalizeQuoteData(data, symbol)
   }
+
+  // Fallback to legacy endpoint before throwing
+  const fallbackUrl = `${API_URL}/api/v1/prices/${symbol}/quote`
+  const fallbackResponse = await fetch(fallbackUrl)
+  throwIfRateLimited(fallbackResponse, fallbackUrl)
+  if (fallbackResponse.ok) {
+    return fallbackResponse.json()
+  }
+
+  // No mock zeros: callers show "unavailable" / last close, never a fake quote.
+  throw new HttpError(response.ok ? fallbackResponse.status : response.status, url)
 }
 
 // Fetch fundamentals from enhanced endpoint
@@ -1065,13 +1056,21 @@ export interface FundamentalsData {
   earnings_date?: string
   target_price?: number
   recommendation?: string
+  /** Per-field provenance from the backend sanity layer (implausible / derived / n/m / n/a). */
+  field_notes?: import('./fundamentalSanity').FieldNotes
+  data_quality?: 'ok' | 'limited' | 'none'
+  dividend_yield?: number
 }
 
 // Fetch quote from Finnhub with priority parameter
 export async function fetchFinnhubQuote(symbol: string, priority: 'high' | 'normal' = 'high'): Promise<QuoteData> {
+  const url = `${API_URL}/api/v1/enhanced/quote/${symbol}/finnhub?priority=${priority}`
   try {
-    const response = await fetch(`${API_URL}/api/v1/enhanced/quote/${symbol}/finnhub?priority=${priority}`)
-    const data = await parseJsonSafe<Record<string, unknown>>(response)
+    const response = await fetch(url)
+    // A 429 is the shared limiter: falling back to fetchQuote would double the
+    // load on the same bucket. Surface it so React Query backs off.
+    throwIfRateLimited(response, url)
+    const data = response.ok ? await parseJsonSafe<Record<string, unknown>>(response) : null
     if (data) {
       return {
         ...normalizeQuoteData(data, symbol),
@@ -1081,6 +1080,7 @@ export async function fetchFinnhubQuote(symbol: string, priority: 'high' | 'norm
     }
     return fetchQuote(symbol, priority)
   } catch (error) {
+    if (isRateLimited(error)) throw error
     const message = error instanceof Error ? error.message : String(error)
     if (!message.includes('Failed to fetch Finnhub quote')) {
       console.error('Error fetching Finnhub quote:', error)
@@ -1133,6 +1133,14 @@ export interface MarketMovers {
   gainers: StockPerformance[]
   losers: StockPerformance[]
   updated_at: string
+  /** Coverage of the universe by usable quotes this session (see lib/moversCoverage). */
+  partial?: boolean
+  usable_quotes?: number
+  universe_size?: number
+  restored?: boolean
+  /** The lists describe the previous trading session (today's is not covered well enough yet). */
+  previous_session?: boolean
+  session_date?: string | null
 }
 
 export interface IpoCalendarEntry {
@@ -1165,7 +1173,12 @@ export async function fetchIpoCalendar(): Promise<IpoCalendarEntry[]> {
       exchange: row.exchange != null ? String(row.exchange) : null,
       status: row.status != null ? String(row.status) : null,
       price: row.price != null ? String(row.price) : null,
-      shares: typeof row.numberOfShares === 'number' ? row.numberOfShares : null,
+      shares:
+        typeof row.shares === 'number'
+          ? row.shares
+          : typeof row.numberOfShares === 'number'
+            ? row.numberOfShares
+            : null,
     }))
   } catch {
     return []
@@ -1179,6 +1192,11 @@ export interface MarketIndex {
   change: number
   change_percent: number
   timestamp: string
+  /** Price is an ETF standing in for the index (name/proxy_symbol describe the ETF). */
+  is_proxy?: boolean
+  proxy_symbol?: string
+  /** Price is an index level in points (render without a currency symbol). */
+  is_index_level?: boolean
 }
 
 const MARKETS_OVERVIEW_INDEX_SYMBOLS =
@@ -1199,6 +1217,9 @@ async function fetchMarketIndicesFromNextProxy(): Promise<MarketIndex[] | null> 
         price: number
         change: number
         change_percent: number
+        is_proxy?: boolean
+        proxy_symbol?: string
+        is_index_level?: boolean
       }>
     >(res)) ?? []
     if (!Array.isArray(rows) || rows.length === 0) return null
@@ -1211,6 +1232,9 @@ async function fetchMarketIndicesFromNextProxy(): Promise<MarketIndex[] | null> 
       change: Number(r.change) || 0,
       change_percent: Number(r.change_percent) || 0,
       timestamp: ts,
+      is_proxy: Boolean(r.is_proxy),
+      proxy_symbol: r.proxy_symbol,
+      is_index_level: r.is_index_level ?? r.symbol.startsWith('^'),
     }))
   } catch {
     return null
@@ -1225,85 +1249,16 @@ export async function fetchMarketIndices(): Promise<MarketIndex[]> {
     const response = await fetch(`${API_URL}/api/v1/enhanced/market-indices`)
     const data = await parseJsonSafe<MarketIndex[]>(response)
     if (data && Array.isArray(data) && data.length > 0) {
-      // If upstream returns zeros (common when yfinance blocks), fallback to liquid ETFs via quote endpoint
+      // The backend serves its DB-cached level when yfinance is blocked; all zeros = unavailable.
       const allZero = data.every((i) => !isFiniteNumber(i.price) || i.price === 0)
       if (!allZero) return data
     }
     console.error('Failed to fetch market indices:', response.status)
-    // Fallback to ETFs that track indices (uses enhanced quote endpoint)
-    try {
-      const [spy, qqq, dia] = await Promise.all([
-        fetchQuote('SPY', 'normal'),
-        fetchQuote('QQQ', 'normal'),
-        fetchQuote('DIA', 'normal'),
-      ])
-      return [
-        {
-          symbol: '^GSPC',
-          name: 'S&P 500',
-          price: spy.price,
-          change: spy.change,
-          change_percent: spy.change_percent,
-          timestamp: spy.timestamp,
-        },
-        {
-          symbol: '^IXIC',
-          name: 'NASDAQ',
-          price: qqq.price,
-          change: qqq.change,
-          change_percent: qqq.change_percent,
-          timestamp: qqq.timestamp,
-        },
-        {
-          symbol: '^DJI',
-          name: 'Dow Jones',
-          price: dia.price,
-          change: dia.change,
-          change_percent: dia.change_percent,
-          timestamp: dia.timestamp,
-        },
-      ]
-    } catch {
-      return []
-    }
+    // No ETF substitutes (SPY/QQQ/DIA) for index levels: empty renders as "—".
+    return []
   } catch (error) {
     console.error('Error fetching market indices:', error)
-    // Fallback to ETFs that track indices (uses enhanced quote endpoint)
-    try {
-      const [spy, qqq, dia] = await Promise.all([
-        fetchQuote('SPY', 'normal'),
-        fetchQuote('QQQ', 'normal'),
-        fetchQuote('DIA', 'normal'),
-      ])
-      return [
-        {
-          symbol: '^GSPC',
-          name: 'S&P 500',
-          price: spy.price,
-          change: spy.change,
-          change_percent: spy.change_percent,
-          timestamp: spy.timestamp,
-        },
-        {
-          symbol: '^IXIC',
-          name: 'NASDAQ',
-          price: qqq.price,
-          change: qqq.change,
-          change_percent: qqq.change_percent,
-          timestamp: qqq.timestamp,
-        },
-        {
-          symbol: '^DJI',
-          name: 'Dow Jones',
-          price: dia.price,
-          change: dia.change,
-          change_percent: dia.change_percent,
-          timestamp: dia.timestamp,
-        },
-      ]
-    } catch {
-      return []
-    }
+    return []
   }
 }
 
@@ -1311,7 +1266,7 @@ export async function fetchMarketStocks(
   sector?: string,
   limit: number = 100
 ): Promise<StockPerformance[]> {
-  const url = new URL(`${API_URL}/api/v1/market/stocks`)
+  const url = apiUrl(`/api/v1/market/stocks`)
   if (sector) url.searchParams.append('sector', sector)
   url.searchParams.append('limit', limit.toString())
   
@@ -1325,6 +1280,7 @@ export async function fetchMarketStocks(
 export async function fetchSectorPerformance(): Promise<SectorPerformance[]> {
   try {
     const response = await fetchWithTimeout(`${API_URL}/api/v1/market/sectors`, 60_000)
+    throwIfRateLimited(response, '/api/v1/market/sectors')
     const data = await parseJsonSafe<SectorPerformance[]>(response)
     if (Array.isArray(data)) return data
     if (!response.ok) {
@@ -1333,6 +1289,7 @@ export async function fetchSectorPerformance(): Promise<SectorPerformance[]> {
     }
     return []
   } catch (error) {
+    if (isRateLimited(error)) throw error
     console.error('Error fetching sector performance:', error)
     return []
   }
@@ -1379,12 +1336,13 @@ export async function fetchHeatmapData(): Promise<HeatmapData> {
 export async function fetchMarketMovers(forceRefresh: boolean = false): Promise<MarketMovers> {
   const updatedAt = () => new Date().toISOString()
   try {
-    const url = new URL(`${API_URL}/api/v1/market/movers`)
+    const url = apiUrl(`/api/v1/market/movers`)
     if (forceRefresh) {
       url.searchParams.append('force_refresh', 'true')
     }
     const response = await fetchWithTimeout(url.toString(), 15_000)
-    const data = await parseJsonSafe<MarketMovers>(response)
+    throwIfRateLimited(response, '/api/v1/market/movers')
+    const data = response.ok ? await parseJsonSafe<MarketMovers>(response) : null
     if (data && (data.gainers?.length > 0 || data.losers?.length > 0)) {
       return { ...data, updated_at: data.updated_at || updatedAt() }
     }
@@ -1399,6 +1357,7 @@ export async function fetchMarketMovers(forceRefresh: boolean = false): Promise<
       updated_at: updatedAt(),
     }
   } catch (error) {
+    if (isRateLimited(error)) throw error
     console.error('Error fetching market movers:', error)
     return { gainers: [], losers: [], updated_at: updatedAt() }
   }
@@ -1410,8 +1369,8 @@ export async function fetchBatchQuotes(
   priority: 'high' | 'normal' = 'normal'
 ): Promise<QuoteData[]> {
   try {
-    const promises = symbols.map(symbol => fetchQuote(symbol, priority))
-    return await Promise.all(promises)
+    const settled = await Promise.allSettled(symbols.map((symbol) => fetchQuote(symbol, priority)))
+    return settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
   } catch (error) {
     console.error('Error fetching batch quotes:', error)
     return []
@@ -1419,7 +1378,7 @@ export async function fetchBatchQuotes(
 }
 
 export async function fetchTopGainers(limit: number = 10, forceRefresh: boolean = false): Promise<StockPerformance[]> {
-  const url = new URL(`${API_URL}/api/v1/market/gainers`)
+  const url = apiUrl(`/api/v1/market/gainers`)
   url.searchParams.append('limit', limit.toString())
   if (forceRefresh) {
     url.searchParams.append('force_refresh', 'true')
@@ -1439,7 +1398,7 @@ export async function fetchTopGainers(limit: number = 10, forceRefresh: boolean 
 }
 
 export async function fetchTopLosers(limit: number = 10, forceRefresh: boolean = false): Promise<StockPerformance[]> {
-  const url = new URL(`${API_URL}/api/v1/market/losers`)
+  const url = apiUrl(`/api/v1/market/losers`)
   url.searchParams.append('limit', limit.toString())
   if (forceRefresh) {
     url.searchParams.append('force_refresh', 'true')
@@ -1473,8 +1432,10 @@ export interface MarketStatus {
 }
 
 export async function fetchMarketStatus(): Promise<MarketStatus> {
-  const response = await fetch(`${API_URL}/api/v1/market/status`)
-  const data = await parseJsonSafe<MarketStatus>(response)
+  const url = `${API_URL}/api/v1/market/status`
+  const response = await fetch(url)
+  throwIfRateLimited(response, url)
+  const data = response.ok ? await parseJsonSafe<MarketStatus>(response) : null
   if (data) return data
   if (!response.ok) {
     return {
@@ -1535,6 +1496,7 @@ export interface UserPreferences {
   data_sources?: { sec?: boolean; social?: boolean; technical?: boolean }
   notifications?: Record<string, boolean>
   pro_alerts?: { watchlist_price?: boolean; watchlist_news?: boolean }
+  community?: { show_bot_posts?: boolean }
 }
 
 async function getAuthJsonHeaders() {
@@ -1592,7 +1554,7 @@ export async function createBillingPortalSession(): Promise<BillingPortalRespons
 export async function getBillingSessionStatus(
   sessionId: string
 ): Promise<BillingSessionStatus> {
-  const url = new URL(`${API_URL}/api/v1/billing/session-status`)
+  const url = apiUrl(`/api/v1/billing/session-status`)
   url.searchParams.append('session_id', sessionId)
 
   const response = await fetch(url.toString())
@@ -1778,8 +1740,29 @@ export interface CopilotUsage {
   budget_remaining_usd: number
   budget_ok: boolean
   is_pro: boolean
+  /** Daily AI request limit for the caller's tier (free / pro / admin). */
   free_limit: number
   free_remaining: number
+  tier?: 'free' | 'pro' | 'admin'
+  /** True when the global AI budget is exhausted for today. */
+  paused?: boolean
+  paused_message?: string | null
+  tokens_limit?: number
+  tokens_remaining?: number
+}
+
+/** `/api/v1/me/ai-usage`: the guard's own view, incl. tokens and resets_in_seconds.
+ *  null on any failure; read every field defensively (see lib/copilot-usage). */
+export async function getMyAiUsage(): Promise<import('./copilot-usage').MyAiUsage | null> {
+  try {
+    const headers = await getAuthHeadersClient()
+    const response = await apiFetch(`${API_URL}/api/v1/me/ai-usage`, { headers })
+    if (!response.ok) return null
+    const data = await response.json()
+    return data && typeof data === 'object' ? data : null
+  } catch {
+    return null
+  }
 }
 
 export async function getCopilotUsage(): Promise<CopilotUsage> {
@@ -1787,8 +1770,8 @@ export async function getCopilotUsage(): Promise<CopilotUsage> {
   const response = await apiFetch(`${API_URL}/api/v1/copilot/usage`, { headers })
   if (!response.ok) return {
     today_requests: 0, today_input_tokens: 0, today_output_tokens: 0,
-    today_cost_usd: 0, daily_budget_usd: 2.0, budget_remaining_usd: 2.0, budget_ok: true,
-    is_pro: false, free_limit: 50, free_remaining: 50,
+    today_cost_usd: 0, daily_budget_usd: 0, budget_remaining_usd: 0, budget_ok: true,
+    is_pro: false, free_limit: 0, free_remaining: 0,
   }
   return response.json()
 }
@@ -1886,6 +1869,8 @@ export interface IndexSnapshot {
   }
   model_version: string
   generated_at: string
+  /** How much of the universe had enough data to score (partial baskets are valid). */
+  data_coverage?: BasketDataCoverage
 }
 
 export interface IndexDefinition {
@@ -2038,6 +2023,8 @@ export interface OptionChainData {
   puts: OptionContract[]
   source: string
   fetched_at: string
+  /** Underlying spot used for computed Greeks (null when no quote was available). */
+  underlying_price?: number | null
 }
 
 export interface OptionExpirationsData {
@@ -2087,6 +2074,27 @@ export async function fetchOptionChain(symbol: string, expiration: string): Prom
 
 // ── Community API ──────────────────────────────────────────────────────
 
+export type { BotPayload, CommunityBotInfo } from './communityBots'
+
+/** `include_bots=false` only when bot posts are hidden (server default: shown). */
+function withBots(params: URLSearchParams, includeBots: boolean) {
+  if (!includeBots) params.set('include_bots', 'false')
+  return params
+}
+
+export async function fetchCommunityBots(): Promise<{ bots: CommunityBotInfo[]; rules: string[] }> {
+  const res = await apiFetch(`${API_URL}/api/v1/community-bots`)
+  if (!res.ok) return { bots: [], rules: [] }
+  return res.json()
+}
+
+export async function fetchCommunityBot(slug: string): Promise<(CommunityBotInfo & { recent_posts: CommunityPost[] }) | null> {
+  const res = await apiFetch(`${API_URL}/api/v1/community-bots/${encodeURIComponent(slug)}`)
+  if (!res.ok) return null
+  const data = await res.json()
+  return { ...data, recent_posts: normalizePosts(data.recent_posts || []) }
+}
+
 export interface CommunityPost {
   id: number
   title: string
@@ -2105,8 +2113,11 @@ export interface CommunityPost {
   is_locked?: boolean
   created_at: string
   updated_at?: string
-  author: { id: number; username: string; full_name?: string; avatar_url?: string | null }
+  author: { id: number; username: string; full_name?: string; avatar_url?: string | null; is_bot?: boolean }
   community: { slug: string; name: string; icon?: string }
+  /** Automated community-bot post (labelled; see lib/communityBots). */
+  is_bot?: boolean
+  bot?: BotPayload | null
   // Flat fields from backend (before normalization)
   community_slug?: string
   community_name?: string
@@ -2161,8 +2172,8 @@ export interface Notification {
   created_at: string
 }
 
-export async function fetchFeed(sort: string = 'hot', cursor?: number, limit: number = 20, time?: string) {
-  const params = new URLSearchParams({ sort, limit: String(limit) })
+export async function fetchFeed(sort: string = 'hot', cursor?: number, limit: number = 20, time?: string, includeBots: boolean = true) {
+  const params = withBots(new URLSearchParams({ sort, limit: String(limit) }), includeBots)
   if (cursor) params.set('cursor', String(cursor))
   if (time && sort === 'top') params.set('time', time)
   const res = await apiFetch(`${API_URL}/api/v1/feed?${params}`)
@@ -2174,8 +2185,8 @@ export async function fetchFeed(sort: string = 'hot', cursor?: number, limit: nu
   }
 }
 
-export async function fetchPopularFeed(cursor?: number, limit: number = 20, sort: string = 'hot', time?: string) {
-  const params = new URLSearchParams({ sort, limit: String(limit) })
+export async function fetchPopularFeed(cursor?: number, limit: number = 20, sort: string = 'hot', time?: string, includeBots: boolean = true) {
+  const params = withBots(new URLSearchParams({ sort, limit: String(limit) }), includeBots)
   if (cursor) params.set('cursor', String(cursor))
   if (time && sort === 'top') params.set('time', time)
   const res = await apiFetch(`${API_URL}/api/v1/feed/popular?${params}`)
@@ -2594,7 +2605,7 @@ export interface CommunitySearchResult {
 }
 
 export async function searchCommunity(q: string, type?: string): Promise<{ posts: CommunityPost[], communities: Community[] }> {
-  const url = new URL(`${API_URL}/api/v1/search`)
+  const url = apiUrl(`/api/v1/search`)
   url.searchParams.append('q', q)
   if (type) url.searchParams.append('type', type)
   

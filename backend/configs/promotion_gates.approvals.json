@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "approvals": [
+    {
+      "status": "proposed",
+      "config_sha256": "e75d144a2b70c23ea78680baf06f1eeeaf005bced5b33510e425267c35141bae",
+      "framework_version": "1.0.0",
+      "proposed_at": "2026-12-03",
+      "summary": "Baseline 11-gate framework 1.0.0, awaiting owner approval. Not approved by anyone yet: gates can be evaluated under it, nothing can be promoted. Retains the production minimums DA >= 0.54 and IC >= 0.05 unchanged. To approve, the reviewer runs `python -m ml.governance approve-config`.",
+      "previous_config_sha256": null,
+      "thresholds": {
+        "G01_walk_forward_validation.min_folds": 3,
+        "G01_walk_forward_validation.min_gap_horizon_multiple": 1.0,
+        "G02_leakage_prevention.max_feature_timing_violations": 0,
+        "G02_leakage_prevention.max_label_timing_violations": 0,
+        "G02_leakage_prevention.max_abs_placebo_ic": 0.02,
+        "G03_survivorship_bias_control.require_point_in_time": true,
+        "G03_survivorship_bias_control.min_delisted_securities": 1,
+        "G04_directional_accuracy.min_directional_accuracy": 0.54,
+        "G05_information_coefficient.min_information_coefficient": 0.05,
+        "G06_ic_consistency.min_ic_hit_rate": 0.55,
+        "G07_cost_adjusted_performance.required_execution": "next_close",
+        "G07_cost_adjusted_performance.min_base_cost_bps_per_side": 10,
+        "G07_cost_adjusted_performance.min_net_cumulative_return": 0.0,
+        "G07_cost_adjusted_performance.min_net_sharpe": 0.0,
+        "G07_cost_adjusted_performance.required_sensitivity_bps": [5, 25, 50],
+        "G08_benchmark_comparison.require_beats_cumulative_return": true,
+        "G08_benchmark_comparison.require_beats_sharpe": true,
+        "G08_benchmark_comparison.require_drawdown_not_deeper": true,
+        "G08_benchmark_comparison.require_naive_benchmark_edge": true,
+        "G09_concentration_limits.max_symbol_frequency": 0.4,
+        "G09_concentration_limits.max_symbol_return_contribution": 0.2,
+        "G09_concentration_limits.max_sector_return_contribution": 0.35,
+        "G10_regime_robustness.min_correction_ic": -0.05,
+        "G10_regime_robustness.min_regime_positive_fraction": 0.6,
+        "G11_robustness_reruns.min_runs": 9,
+        "G11_robustness_reruns.min_run_net_sharpe": 0.0
+      }
+    }
+  ]
+}

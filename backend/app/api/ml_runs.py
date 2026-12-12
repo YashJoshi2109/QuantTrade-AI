@@ -16,12 +16,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
-from app.api.auth import require_auth
+from app.api.auth import require_admin, require_auth
+from app.api.mlops import no_store
 from app.models.user import User
 from app.services import ml_metadata_service as mds
 
 logger = logging.getLogger(__name__)
-router = APIRouter(dependencies=[Depends(require_auth)])
+# no_store: per-user, auth-gated responses stay out of the nginx microcache.
+router = APIRouter(dependencies=[Depends(require_auth), Depends(no_store)])
 # Separate router for internal machine-to-machine endpoints (no user JWT required)
 internal_router = APIRouter()
 
@@ -37,7 +39,7 @@ def _get_callback_secret() -> str:
         try:
             import json as _json
             client = boto3.client("secretsmanager", region_name=os.environ.get("AWS_REGION", "us-east-2"))
-            resp = client.get_secret_value(SecretId="quanttrade/ml-pipeline-hzDIpH")
+            resp = client.get_secret_value(SecretId=os.environ.get("ML_PIPELINE_SECRET_ID", "quanttrade/ml-pipeline-production"))
             val = _json.loads(resp["SecretString"]).get("ML_CALLBACK_SECRET", "")
             if val:
                 logger.info("ML_CALLBACK_SECRET loaded from Secrets Manager")
@@ -104,8 +106,8 @@ class BatchCallbackRequest(BaseModel):
 
 # ── Training Run Management ───────────────────────────────────────────
 
-@router.post("/internal/ml/runs/nightly/trigger")
-async def trigger_nightly_run(
+@router.post("/internal/ml/runs/nightly/trigger", dependencies=[Depends(require_admin)])
+def trigger_nightly_run(
     req: TriggerNightlyRequest,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -164,8 +166,8 @@ async def trigger_nightly_run(
     }
 
 
-@router.post("/internal/ml/runs/backfill")
-async def trigger_backfill(
+@router.post("/internal/ml/runs/backfill", dependencies=[Depends(require_admin)])
+def trigger_backfill(
     req: BackfillRequest,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -211,7 +213,7 @@ async def trigger_backfill(
 
 
 @router.get("/internal/ml/runs")
-async def list_runs(
+def list_runs(
     status: Optional[str] = Query(None),
     run_type: Optional[str] = Query(None),
     limit: int = Query(20, ge=1, le=100),
@@ -254,7 +256,7 @@ async def list_runs(
 
 
 @router.get("/internal/ml/runs/{run_id}")
-async def get_run(run_id: str, db: Session = Depends(get_db)):
+def get_run(run_id: str, db: Session = Depends(get_db)):
     """Get detailed run summary with shard breakdown."""
     try:
         uid = uuid.UUID(run_id)
@@ -268,7 +270,7 @@ async def get_run(run_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/internal/ml/runs/{run_id}/shards")
-async def get_run_shards(run_id: str, db: Session = Depends(get_db)):
+def get_run_shards(run_id: str, db: Session = Depends(get_db)):
     """List shard status for a run."""
     try:
         uid = uuid.UUID(run_id)
@@ -299,7 +301,7 @@ async def get_run_shards(run_id: str, db: Session = Depends(get_db)):
 
 
 @internal_router.get("/internal/ml/runs/{run_id}/artifacts")
-async def get_run_artifacts(run_id: str, request: Request, db: Session = Depends(get_db)):
+def get_run_artifacts(run_id: str, request: Request, db: Session = Depends(get_db)):
     """List artifacts produced by a run."""
     expected_secret = _get_callback_secret()
     provided_secret = request.headers.get("X-ML-Callback-Secret", "")
@@ -336,8 +338,8 @@ async def get_run_artifacts(run_id: str, request: Request, db: Session = Depends
     }
 
 
-@router.post("/internal/ml/runs/{run_id}/retry-failed-shards")
-async def retry_failed_shards(
+@router.post("/internal/ml/runs/{run_id}/retry-failed-shards", dependencies=[Depends(require_admin)])
+def retry_failed_shards(
     run_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -371,7 +373,7 @@ async def retry_failed_shards(
 # ── Model Versions ───────────────────────────────────────────────────
 
 @router.get("/internal/ml/models/versions")
-async def list_model_versions(
+def list_model_versions(
     status: Optional[str] = Query(None),
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -397,7 +399,7 @@ async def list_model_versions(
 
 
 @router.get("/internal/ml/models/versions/{version}")
-async def get_model_version(version: str, db: Session = Depends(get_db)):
+def get_model_version(version: str, db: Session = Depends(get_db)):
     """Get detailed model version info."""
     from app.models.ml_training import ModelVersion as MV
     mv = db.query(MV).filter(MV.model_version == version).first()
@@ -422,27 +424,38 @@ async def get_model_version(version: str, db: Session = Depends(get_db)):
 
 # ── Model Version Lifecycle ──────────────────────────────────────────
 
-@router.post("/internal/ml/models/versions/{version}/promote")
-async def promote_db_model_version(
+@router.post("/internal/ml/models/versions/{version}/promote", dependencies=[Depends(require_admin)])
+def promote_db_model_version(
     version: str,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
 ):
-    """Promote a model version to production (archives current prod)."""
-    promoted_by = getattr(user, "username", None) or getattr(user, "email", "api")
-    mv = mds.promote_model_version(db, version, promoted_by=promoted_by)
-    if not mv:
-        raise HTTPException(404, f"Model version '{version}' not found")
+    """Promote a model version to production.
+
+    Goes through ml.governance: refused (409) unless the version has a
+    governance record whose 11-gate report passes under the current approved
+    gate configuration. Every attempt is written to the audit log."""
+    from ml.governance import edge, registry
+    promoted_by = getattr(user, "username", None) or getattr(user, "email", None) or "api"
+    try:
+        rec, edge_sync = edge.governed_promote(db, version_id=version, actor=promoted_by, trigger="admin_api",
+                                               kv=edge.default_kv())
+    except registry.PromotionBlocked as e:
+        raise HTTPException(409, str(e))
+    except registry.GovernanceError as e:
+        raise HTTPException(400, str(e))
     return {
         "message": f"Version {version} promoted to production",
-        "model_version": mv.model_version,
-        "promotion_status": mv.promotion_status,
-        "promoted_by": mv.promoted_by,
+        "model_version": rec.version_id,
+        "model_name": rec.model_name,
+        "promotion_status": "production",
+        "promoted_by": promoted_by,
+        "edge_sync": edge_sync,
     }
 
 
-@router.post("/internal/ml/models/versions/{version}/archive")
-async def archive_db_model_version(
+@router.post("/internal/ml/models/versions/{version}/archive", dependencies=[Depends(require_admin)])
+def archive_db_model_version(
     version: str,
     db: Session = Depends(get_db),
 ):
@@ -464,7 +477,7 @@ async def archive_db_model_version(
 # ── Symbol History ───────────────────────────────────────────────────
 
 @router.get("/internal/ml/symbols/{symbol}/history")
-async def get_symbol_training_history(
+def get_symbol_training_history(
     symbol: str,
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -501,8 +514,8 @@ async def get_symbol_training_history(
 
 # ── Shard Planning ───────────────────────────────────────────────────
 
-@router.post("/internal/ml/shards/plan")
-async def plan_shards_dryrun(req: ShardPlanRequest):
+@router.post("/internal/ml/shards/plan", dependencies=[Depends(require_admin)])
+def plan_shards_dryrun(req: ShardPlanRequest):
     """Dry-run shard planner — inspect generated shard assignments."""
     from ml.shard_planner import plan_shards_by_tier
 
@@ -550,12 +563,12 @@ def _emit_cloudwatch_metric(metric_name: str, value: float = 1.0, unit: str = "C
 
 
 @internal_router.post("/internal/ml/batch-start")
-async def batch_job_start(
+def batch_job_start(
     req: BatchStartRequest,
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Called by Batch container at startup. Upserts run/shard records in Neon for live dashboard."""
+    """Called by Batch container at startup. Upserts run/shard records in PostgreSQL for live dashboard."""
     from app.models.ml_training import TrainingShard
     expected_secret = _get_callback_secret()
     provided_secret = request.headers.get("X-ML-Callback-Secret", "")
@@ -607,12 +620,12 @@ async def batch_job_start(
 
 
 @internal_router.post("/internal/ml/batch-callback")
-async def batch_job_callback(
+def batch_job_callback(
     req: BatchCallbackRequest,
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Called by Batch container after training. Updates Neon + emits CloudWatch metric."""
+    """Called by Batch container after training. Updates PostgreSQL + emits CloudWatch metric."""
     expected_secret = _get_callback_secret()
     provided_secret = request.headers.get("X-ML-Callback-Secret", "")
     if not expected_secret:
@@ -695,7 +708,7 @@ class FinalizeRunRequest(BaseModel):
 
 
 @internal_router.post("/internal/ml/runs/{run_id}/finalize")
-async def finalize_run(
+def finalize_run(
     run_id: str,
     req: FinalizeRunRequest,
     request: Request,
@@ -733,17 +746,65 @@ class PromoteRunRequest(BaseModel):
     model_version: str
     avg_da: float
     avg_ic: float
-    promotion_status: str = "production"  # "production" | "staging"
+    promotion_status: str = "production"  # what the caller ASKS for; the server decides
+    # Evidence for the 11-gate framework (ml/governance/gates.py). Without it only
+    # avg_da / avg_ic are known, most gates are not evaluated and nothing is promoted.
+    gate_inputs: Optional[dict] = None
+    # Version record fields (all required before a version can be promoted).
+    model_name: str = "lstm"
+    artifact_uri: Optional[str] = None
+    artifact_sha256: Optional[str] = None
+    code_commit: Optional[str] = None
+    data_snapshots: Optional[List[dict]] = None
+    config: Optional[dict] = None
+    feature_list: Optional[List[str]] = None
+
+
+def _decide_promotion(db: Session, req: PromoteRunRequest, actor: str) -> dict:
+    """Evaluate the 11 gates server-side and promote only on a PASS.
+    Returns {"promoted", "reason", "gate", "edge_sync"}; never raises for a refusal.
+    On a promotion the edge key is written here (ml.governance.edge), not by the caller."""
+    from ml.governance import adapters, edge, gates as gov_gates, registry
+    from ml.governance.config import GateConfigError
+
+    bundle = adapters.merge(adapters.from_metric_averages(req.avg_da, req.avg_ic), req.gate_inputs or {})
+    try:
+        rec = registry.register_version(
+            db, model_name=req.model_name, version_id=req.model_version, artifact_uri=req.artifact_uri,
+            artifact_sha256=req.artifact_sha256, code_commit=req.code_commit, data_snapshots=req.data_snapshots,
+            config=req.config, feature_list=req.feature_list, gate_inputs=bundle, actor=actor,
+            trigger="auto_promote")
+    except GateConfigError as e:
+        logger.error("PROMOTION BLOCKED: gate configuration is not usable: %s", e)
+        return {"promoted": False, "reason": f"gate configuration error: {type(e).__name__}", "gate": None}
+    except registry.GovernanceError as e:
+        registry.log_rejection(db, model_name=req.model_name, version_id=req.model_version, actor=actor,
+                               trigger="auto_promote", reason=str(e),
+                               inputs={"avg_da": req.avg_da, "avg_ic": req.avg_ic})
+        return {"promoted": False, "reason": str(e), "gate": None}
+    gate = gov_gates.summary(rec.gate_report)
+    try:
+        _, edge_sync = edge.governed_promote(db, version_id=rec.version_id, actor=actor, trigger="auto_promote",
+                                             reason="automatic promotion request", kv=edge.default_kv())
+    except registry.GovernanceError as e:      # PromotionBlocked already wrote its rejection entry
+        return {"promoted": False, "reason": str(e), "gate": gate}
+    return {"promoted": True, "reason": "all 11 gates pass", "gate": gate, "edge_sync": edge_sync}
 
 
 @internal_router.post("/internal/ml/runs/{run_id}/promote")
-async def promote_run_model(
+def promote_run_model(
     run_id: str,
     req: PromoteRunRequest,
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Called by ml-auto-promote Lambda to register new model version (staging or production)."""
+    """Register a trained model version; promote it only if ml.governance allows.
+
+    Called by the ml-auto-promote Lambda and the training workflow. The
+    caller's ``promotion_status`` is a request, not a decision: the version is
+    registered as staging, and becomes production only when the 11-gate
+    framework passes on the submitted evidence (evaluated here, server-side).
+    The response says what happened; callers must read it."""
     expected_secret = _get_callback_secret()
     provided_secret = request.headers.get("X-ML-Callback-Secret", "")
     if not expected_secret:
@@ -757,6 +818,8 @@ async def promote_run_model(
         uid = uuid.UUID(run_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid run_id")
+    if req.promotion_status not in ("production", "staging"):
+        raise HTTPException(status_code=400, detail="promotion_status must be 'production' or 'staging'")
 
     from app.models.ml_training import ModelVersion as MV, TrainingRun
     from datetime import datetime, timezone
@@ -765,36 +828,38 @@ async def promote_run_model(
     run = db.query(TrainingRun).filter(TrainingRun.run_id == uid).first()
     symbol_count = (run.total_symbols or 0) if run else 0
 
-    # Only demote current production when promoting a new production version
-    if req.promotion_status == "production":
-        current_prod = db.query(MV).filter(MV.promotion_status == "production").first()
-        if current_prod:
-            current_prod.promotion_status = "archived"
-            db.commit()
-
+    actor = "auto-promote"
     new_mv = MV(
         model_version=req.model_version,
         run_id=uid,
-        promotion_status=req.promotion_status,
+        promotion_status="staging",
         avg_directional_accuracy=req.avg_da,
         avg_information_coefficient=req.avg_ic,
         horizons=[7],
         symbol_count=symbol_count,
         promoted_at=datetime.now(timezone.utc),
-        promoted_by="auto-promote-lambda",
+        promoted_by=actor,
     )
     db.add(new_mv)
     db.commit()
 
+    decision = {"promoted": False, "reason": "staging requested", "gate": None}
+    if req.promotion_status == "production":
+        decision = _decide_promotion(db, req, actor)
+    final_status = "production" if decision["promoted"] else "staging"
+
     logger.info(
-        "Registered model %s as %s (DA=%.3f IC=%.3f symbols=%d)",
-        req.model_version, req.promotion_status, req.avg_da, req.avg_ic, symbol_count,
+        "Registered model %s: requested=%s final=%s (DA=%.3f IC=%.3f symbols=%d) %s",
+        req.model_version, req.promotion_status, final_status, req.avg_da, req.avg_ic, symbol_count,
+        decision["reason"],
     )
-    return {"status": "accepted", "model_version": req.model_version, "promotion_status": req.promotion_status}
+    return {"status": "accepted", "model_version": req.model_version, "requested_status": req.promotion_status,
+            "promotion_status": final_status, "promoted": decision["promoted"], "reason": decision["reason"],
+            "gate": decision["gate"], "edge_sync": decision.get("edge_sync")}
 
 
-@router.post("/internal/ml/runs/{run_id}/register-staging")
-async def register_staging_for_run(
+@router.post("/internal/ml/runs/{run_id}/register-staging", dependencies=[Depends(require_admin)])
+def register_staging_for_run(
     run_id: str,
     db: Session = Depends(get_db),
     user=Depends(require_auth),
@@ -858,7 +923,7 @@ async def register_staging_for_run(
 # ── Health & Metrics ─────────────────────────────────────────────────
 
 @router.get("/internal/ml/health")
-async def ml_health(db: Session = Depends(get_db)):
+def ml_health(db: Session = Depends(get_db)):
     """Pipeline health summary."""
     from ml.constants import ALL_SYMBOLS, SYMBOL_TIERS
 
@@ -894,7 +959,7 @@ async def ml_health(db: Session = Depends(get_db)):
 
 
 @router.get("/internal/ml/metrics/summary")
-async def ml_metrics_summary(
+def ml_metrics_summary(
     days: int = Query(7, ge=1, le=90),
     db: Session = Depends(get_db),
 ):
@@ -913,8 +978,8 @@ async def ml_metrics_summary(
 
 
 @router.get("/internal/ml/dashboard")
-async def ml_dashboard(db: Session = Depends(get_db)):
-    """Unified dashboard snapshot: model counts, run stats, latest run — all from Neon DB."""
+def ml_dashboard(db: Session = Depends(get_db)):
+    """Unified dashboard snapshot: model counts, run stats, latest run — all from PostgreSQL."""
     import asyncio
     from datetime import datetime, timezone
 
@@ -972,7 +1037,7 @@ async def ml_dashboard(db: Session = Depends(get_db)):
 
 @router.get("/internal/ml/stream")
 async def ml_stream(request: Request):
-    """Server-Sent Events stream: Neon DB + AWS Batch + Step Functions + CloudWatch logs."""
+    """Server-Sent Events stream: PostgreSQL + AWS Batch + Step Functions + CloudWatch logs."""
     import asyncio
     import json
     from datetime import datetime, timezone
@@ -1067,82 +1132,88 @@ async def ml_stream(request: Request):
             if await request.is_disconnected():
                 break
 
-            # Open a fresh DB session per tick
-            db = SessionLocal()
-            try:
-                # Neon DB queries
-                runs = mds.list_runs(db, status="running", limit=1)
-                latest_run = runs[0] if runs else None
+            # Open a fresh DB session per tick. The queries are blocking, so
+            # they run in a worker thread instead of on the event loop.
+            def _read_db_tick():
+                db = SessionLocal()
+                try:
+                    # PostgreSQL queries
+                    runs = mds.list_runs(db, status="running", limit=1)
+                    latest_run = runs[0] if runs else None
 
-                if not latest_run:
-                    # Fall back to most recent run of any status
-                    all_runs = mds.list_runs(db, limit=1)
-                    latest_run = all_runs[0] if all_runs else None
+                    if not latest_run:
+                        # Fall back to most recent run of any status
+                        all_runs = mds.list_runs(db, limit=1)
+                        latest_run = all_runs[0] if all_runs else None
 
-                run_payload = None
-                shards_payload = []
-                running_shard_job_id = None
+                    run_payload = None
+                    shards_payload = []
+                    running_shard_job_id = None
 
-                if latest_run:
-                    run_payload = {
-                        "run_id": str(latest_run.run_id),
-                        "status": latest_run.status,
-                        "total_symbols": latest_run.total_symbols or 0,
-                        "total_shards": latest_run.total_shards or 0,
-                        "success_shards": latest_run.success_shards or 0,
-                        "failed_shards": latest_run.failed_shards or 0,
-                        "started_at": latest_run.started_at.isoformat() if latest_run.started_at else None,
-                    }
-                    shards = mds.get_shards_for_run(db, latest_run.run_id)
-                    shards_payload = [
-                        {
-                            "shard_id": str(s.shard_id),
-                            "shard_name": s.shard_name,
-                            "status": s.status,
-                            "batch_job_id": s.batch_job_id if hasattr(s, "batch_job_id") else None,
-                            "runtime_seconds": s.runtime_seconds,
+                    if latest_run:
+                        run_payload = {
+                            "run_id": str(latest_run.run_id),
+                            "status": latest_run.status,
+                            "total_symbols": latest_run.total_symbols or 0,
+                            "total_shards": latest_run.total_shards or 0,
+                            "success_shards": latest_run.success_shards or 0,
+                            "failed_shards": latest_run.failed_shards or 0,
+                            "started_at": latest_run.started_at.isoformat() if latest_run.started_at else None,
                         }
-                        for s in shards
-                    ]
-                    # Find a running shard with a batch_job_id for log tailing
-                    for s in shards:
-                        job_id = s.batch_job_id if hasattr(s, "batch_job_id") else None
-                        if s.status == "running" and job_id:
-                            running_shard_job_id = job_id
-                            break
+                        shards = mds.get_shards_for_run(db, latest_run.run_id)
+                        shards_payload = [
+                            {
+                                "shard_id": str(s.shard_id),
+                                "shard_name": s.shard_name,
+                                "status": s.status,
+                                "batch_job_id": s.batch_job_id if hasattr(s, "batch_job_id") else None,
+                                "runtime_seconds": s.runtime_seconds,
+                            }
+                            for s in shards
+                        ]
+                        # Find a running shard with a batch_job_id for log tailing
+                        for s in shards:
+                            job_id = s.batch_job_id if hasattr(s, "batch_job_id") else None
+                            if s.status == "running" and job_id:
+                                running_shard_job_id = job_id
+                                break
 
-                # Production models
-                prod_versions = mds.list_model_versions(db, status="production", limit=5)
-                models_payload = [
-                    {
-                        "model_version": v.model_version,
-                        "avg_da": v.avg_directional_accuracy,
-                        "avg_ic": v.avg_information_coefficient,
-                        "promoted_at": v.promoted_at.isoformat() if v.promoted_at else None,
-                    }
-                    for v in prod_versions
-                ]
-                # Staging models (for pipeline flow Lambda status)
-                staging_versions = mds.list_model_versions(db, status="staging", limit=5)
-                staging_payload = [
-                    {
-                        "model_version": v.model_version,
-                        "avg_da": v.avg_directional_accuracy,
-                        "avg_ic": v.avg_information_coefficient,
-                        "promoted_at": v.promoted_at.isoformat() if v.promoted_at else None,
-                        "symbol_count": v.symbol_count,
-                    }
-                    for v in staging_versions
-                ]
-            except Exception as e:
-                logger.warning("DB query in SSE tick failed (non-fatal): %s", e)
-                run_payload = None
-                shards_payload = []
-                running_shard_job_id = None
-                models_payload = []
-                staging_payload = []
-            finally:
-                db.close()
+                    # Production models
+                    prod_versions = mds.list_model_versions(db, status="production", limit=5)
+                    models_payload = [
+                        {
+                            "model_version": v.model_version,
+                            "avg_da": v.avg_directional_accuracy,
+                            "avg_ic": v.avg_information_coefficient,
+                            "promoted_at": v.promoted_at.isoformat() if v.promoted_at else None,
+                        }
+                        for v in prod_versions
+                    ]
+                    # Staging models (for pipeline flow Lambda status)
+                    staging_versions = mds.list_model_versions(db, status="staging", limit=5)
+                    staging_payload = [
+                        {
+                            "model_version": v.model_version,
+                            "avg_da": v.avg_directional_accuracy,
+                            "avg_ic": v.avg_information_coefficient,
+                            "promoted_at": v.promoted_at.isoformat() if v.promoted_at else None,
+                            "symbol_count": v.symbol_count,
+                        }
+                        for v in staging_versions
+                    ]
+                except Exception as e:
+                    logger.warning("DB query in SSE tick failed (non-fatal): %s", e)
+                    run_payload = None
+                    shards_payload = []
+                    running_shard_job_id = None
+                    models_payload = []
+                    staging_payload = []
+                finally:
+                    db.close()
+                return run_payload, shards_payload, running_shard_job_id, models_payload, staging_payload
+
+            (run_payload, shards_payload, running_shard_job_id,
+             models_payload, staging_payload) = await asyncio.to_thread(_read_db_tick)
 
             # AWS calls (parallel)
             batch_task = asyncio.create_task(_fetch_batch())
@@ -1189,7 +1260,7 @@ async def ml_stream(request: Request):
 
 
 @router.get("/internal/ml/config/effective")
-async def get_effective_config():
+def get_effective_config():
     """Return current effective training config."""
     from ml.config import TrainConfig
     from ml.constants import DEFAULT_CONFIG_PATH
@@ -1207,3 +1278,73 @@ async def get_effective_config():
         "config_hash": config.config_hash(),
         "source": str(config_path) if config_path.exists() else "defaults",
     }
+
+
+# ── Research tracking (gate-pipeline experiments, shadow scorer) ───────────────
+# Machine-to-machine, callback-secret auth (CI posts here). Research metadata only:
+# nothing written here changes what /api/v1/predictions or /forecasts serve.
+
+def _require_callback_secret(request: Request) -> None:
+    expected = _get_callback_secret()
+    provided = request.headers.get("X-ML-Callback-Secret", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Callback secret not configured on server")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Invalid callback secret")
+
+
+class ExperimentRecord(BaseModel):
+    model_config = {"extra": "allow"}
+
+    id: str = Field(..., min_length=8, max_length=64)
+    kind: str = "gate_run"
+    source: str = "local"
+
+
+@internal_router.post("/internal/ml/experiments")
+def record_experiment(rec: ExperimentRecord, request: Request, db: Session = Depends(get_db)):
+    """Upsert one gate-pipeline run into ml_experiments (idempotent by id)."""
+    _require_callback_secret(request)
+    from app.models.ml_experiment import MLExperiment
+    data = rec.model_dump()
+    cols = {c.name for c in MLExperiment.__table__.columns} - {"created_at"}
+    row = db.get(MLExperiment, data["id"]) or MLExperiment(id=data["id"])
+    for k, v in data.items():
+        if k in cols:
+            setattr(row, k, v)
+    db.add(row)
+    db.commit()
+    return {"status": "accepted", "id": data["id"]}
+
+
+class ShadowPayload(BaseModel):
+    model_id: str = Field(..., min_length=3, max_length=80)
+    scores: List[dict] = Field(default_factory=list)   # {score_date, symbol, score, rank_pct}
+    ic: List[dict] = Field(default_factory=list)       # {score_date, horizon, ic, n_names}
+
+
+@internal_router.post("/internal/ml/shadow")
+def record_shadow(p: ShadowPayload, request: Request, db: Session = Depends(get_db)):
+    """Store shadow-scorer output: daily scores and realized IC (never served)."""
+    _require_callback_secret(request)
+    from datetime import date as _date
+    from app.models.ml_experiment import MLShadowIC, MLShadowScore
+    n_s = n_i = 0
+    for s in p.scores[:5000]:
+        d = _date.fromisoformat(str(s["score_date"])[:10])
+        sym = str(s["symbol"])[:16]
+        row = (db.query(MLShadowScore).filter_by(model_id=p.model_id, score_date=d, symbol=sym).one_or_none()
+               or MLShadowScore(model_id=p.model_id, score_date=d, symbol=sym))
+        row.score, row.rank_pct = float(s["score"]), s.get("rank_pct")
+        db.add(row)
+        n_s += 1
+    for r in p.ic[:2000]:
+        d = _date.fromisoformat(str(r["score_date"])[:10])
+        h = int(r.get("horizon", 20))
+        row = (db.query(MLShadowIC).filter_by(model_id=p.model_id, score_date=d, horizon=h).one_or_none()
+               or MLShadowIC(model_id=p.model_id, score_date=d, horizon=h))
+        row.ic, row.n_names = r.get("ic"), r.get("n_names")
+        db.add(row)
+        n_i += 1
+    db.commit()
+    return {"status": "accepted", "scores": n_s, "ic": n_i}

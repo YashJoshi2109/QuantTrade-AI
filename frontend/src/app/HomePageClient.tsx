@@ -6,8 +6,12 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import AppLayout from '@/components/AppLayout'
 import MobileLayout from '@/components/layout/MobileLayout'
 import MobileDashboard from '@/components/layout/MobileDashboard'
-import { useBreakingNews } from '@/hooks/useRealtimeNews'
+import { useNewsFeed } from '@/hooks/useNewsFeed'
+import { feedItemToNewsArticle } from '@/lib/newsFeed'
+import { useClientNow } from '@/lib/use-client-now'
+import PredictionAlertsWidget from '@/components/PredictionAlertsWidget'
 import { useAuth } from '@/contexts/AuthContext'
+import { HOME_HEADING } from '@/lib/seo'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   TrendingUp,
@@ -19,7 +23,6 @@ import {
   BarChart3,
   RefreshCw,
   Globe,
-  Target,
   ShieldAlert,
   Minus,
   Eye,
@@ -31,7 +34,7 @@ import {
 } from 'lucide-react'
 import {
   fetchSectorPerformance,
-  fetchPredictionAlerts,
+  fetchMarketMovers,
   fetchQuote,
   fetchFinnhubQuote,
   getWatchlist,
@@ -49,9 +52,13 @@ import DashboardMagicNewsPanel from '@/components/dashboard/DashboardMagicNewsPa
 import { useExchangeHeatmap } from '@/hooks/useExchangeHeatmap'
 import type { ExchangeSector } from '@/app/api/exchange/heatmap/route'
 import MarketNewsGrid from '@/components/MarketNewsGrid'
-import MiniWorldMonitorSnapshot from '@/components/MiniWorldMonitorSnapshot'
+import MarketIntelligence from '@/components/dashboard/intel/MarketIntelligence'
 import TickerLogo from '@/components/TickerLogo'
 import { formatNumber, formatPercent, isNumber } from '@/lib/format'
+import { computeBreadth, classifyChange } from '@/lib/marketBreadth'
+import { isIndexLevel, formatLevelOrPrice, displaySymbol } from '@/lib/quoteDisplay'
+import { normalizeMoverRows } from '@/lib/movers'
+import { MoversCoverageNote } from '@/components/MoversCoverageNote'
 import { SkeletonMoversSection, SkeletonSectorPerformance } from '@/components/Skeleton'
 import IndicesBarSkeleton from '@/components/loading/IndicesBarSkeleton'
 import { ProCard } from '@/components/ui/pro'
@@ -72,6 +79,9 @@ import type { IndexQuote } from '@/app/api/quotes/indices/route'
 import { buildMarketTape, type MarketTapeItem } from '@/lib/market-tape'
 import { QuoteActivityFlash, moversActivityFingerprint } from '@/components/QuoteActivityFlash'
 import { GlassMoversPanel } from '@/components/continent-dashboard'
+import { useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
+import { LivePrice } from '@/components/motion/PriceFlash'
+import { TabGroup, TabIndicator } from '@/components/motion/TabIndicator'
 
 /** Local clock: morning 5–11, afternoon 12–16, evening otherwise. */
 function getTimeBasedGreeting(d = new Date()): string {
@@ -217,7 +227,7 @@ function WorldIndicesBar({
     role === 'volume' ? 'VOL' : role === 'gainer' ? '↑' : '↓'
 
   return (
-    <div className="relative w-full min-h-[3.25rem] bg-surface-base/80 border-b border-[rgba(0,122,255,0.12)] overflow-hidden">
+    <div className="relative w-full min-h-[3.25rem] bg-chrome/95 border-b border-[rgba(0,122,255,0.12)] overflow-hidden">
       <div className="pointer-events-none absolute left-0 top-0 bottom-0 w-16 z-10 bg-gradient-to-r from-[#0D1117] via-[#0D1117]/90 to-transparent" />
       <div className="pointer-events-none absolute right-0 top-0 bottom-0 w-16 z-10 bg-gradient-to-l from-[#0D1117] via-[#0D1117]/90 to-transparent" />
 
@@ -240,7 +250,7 @@ function WorldIndicesBar({
                   const up = m.change_percent >= 0
                   const displayPrice = convertPrice(m.price, m.currency || 'USD')
                   return (
-                    <Link
+                    <Link prefetch={false}
                       key={`${m.symbol}-${it.role}-${i}`}
                       href={`/research?symbol=${encodeURIComponent(m.symbol)}`}
                       className="shrink-0 flex items-center gap-2 px-3 py-2 border-r border-line-subtle text-left transition-colors hover:bg-emerald-500/5 group"
@@ -278,7 +288,8 @@ function WorldIndicesBar({
 
                 const q = it.q
                 const up = q.change_percent >= 0
-                const displayPrice = convertPrice(q.price, q.currency)
+                const level = isIndexLevel(q)
+                const displayPrice = level ? q.price : convertPrice(q.price, q.currency)
                 const active = selectedExchangeId === q.exchangeId
                 return (
                   <button
@@ -295,16 +306,16 @@ function WorldIndicesBar({
                         <span className="text-[10px] font-bold text-fg-primary font-mono group-hover:text-[#007AFF] transition-colors">
                           {q.shortName}
                         </span>
-                        <span className="text-[8px] font-bold text-cyan-500/80 uppercase hidden sm:inline">IDX</span>
+                        <span className="text-[8px] font-bold text-cyan-500/80 uppercase hidden sm:inline">
+                          {level ? 'IDX' : q.is_proxy ? 'ETF' : ''}
+                        </span>
                         <span className="text-[9px] text-fg-muted hidden sm:block max-w-[56px] truncate">
                           {q.exchangeName}
                         </span>
                       </div>
                       <div className="flex items-center gap-1 mt-0.5">
                         <span className="text-[11px] font-mono font-bold text-fg-primary">
-                          {displayPrice > 0
-                            ? `${currSymbol}${formatNumber(displayPrice, displayPrice > 100 ? 0 : 2)}`
-                            : '—'}
+                          {formatLevelOrPrice(displayPrice, level, currSymbol, displayPrice > 100 ? 0 : 2)}
                         </span>
                         <span
                           className={`text-[9px] font-mono font-bold flex items-center gap-0.5 ${
@@ -339,30 +350,33 @@ function ContinentTabBar({
   active: Continent
   onChange: (c: Continent) => void
 }) {
-  const tabs = CONTINENTS.map((c) => (
-    <button
-      key={c.id}
-      type="button"
-      onClick={() => onChange(c.id)}
-      className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-all ${
-        active === c.id
-          ? 'bg-[#007AFF] text-white shadow-lg shadow-[rgba(0,122,255,0.25)]'
-          : 'text-fg-muted hover:text-fg-primary hover:bg-surface-hover'
-      }`}
-    >
-      <span>{c.emoji}</span>
-      <span>{c.label}</span>
-    </button>
-  ))
+  // Rendered twice (desktop / phone rows); each copy gets its own TabGroup so
+  // the indicators never try to glide between the two.
+  const tabs = () =>
+    CONTINENTS.map((c) => (
+      <button
+        key={c.id}
+        type="button"
+        onClick={() => onChange(c.id)}
+        aria-pressed={active === c.id}
+        className={`relative shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors ${
+          active === c.id ? 'text-[#fff]' : 'text-fg-muted hover:text-fg-primary hover:bg-surface-hover'
+        }`}
+      >
+        {active === c.id && <TabIndicator className="rounded-md bg-[#007AFF] shadow-lg shadow-[rgba(0,122,255,0.25)]" />}
+        <span className="relative">{c.emoji}</span>
+        <span className="relative">{c.label}</span>
+      </button>
+    ))
 
   return (
-    <div className="border-b border-line-subtle bg-surface-base/60">
-      <div className="hidden md:flex flex-wrap items-center justify-center gap-1.5 py-2.5 px-4">
-        {tabs}
-      </div>
-      <div className="flex md:hidden items-center gap-1 overflow-x-auto scrollbar-none px-4 py-2 justify-center">
-        {tabs}
-      </div>
+    <div className="border-b border-line-subtle">
+      <TabGroup>
+        <div className="hidden md:flex flex-wrap items-center justify-center gap-1.5 py-2.5 px-4">{tabs()}</div>
+      </TabGroup>
+      <TabGroup>
+        <div className="flex md:hidden items-center gap-1 overflow-x-auto scrollbar-none px-4 py-2 justify-center">{tabs()}</div>
+      </TabGroup>
     </div>
   )
 }
@@ -394,7 +408,7 @@ function CurrencySelector({
             initial={{ opacity: 0, y: -4, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.95 }}
-            className="absolute right-0 top-full mt-1 z-50 w-44 rounded-xl border border-line-subtle bg-surface-raised shadow-2xl overflow-hidden"
+            className="qt-popover-glass absolute right-0 top-full mt-1 z-50 w-44 rounded-xl overflow-hidden"
           >
             <div className="max-h-64 overflow-y-auto py-1">
               {DISPLAY_CURRENCIES.map((c) => (
@@ -421,10 +435,9 @@ function CurrencySelector({
   )
 }
 
-function sessionLabelForExchange(ex: Exchange): { open: boolean; line: string } {
+function sessionLabelForExchange(ex: Exchange, now: Date): { open: boolean; line: string } {
   try {
     const tz = ex.timezone
-    const now = new Date()
     const tStr = now.toLocaleTimeString('en-GB', {
       timeZone: tz,
       hour: '2-digit',
@@ -459,7 +472,12 @@ function ExchangeSessionsPopover({ continent }: { continent: Continent }) {
     if (continent === 'global') return getExchangesByContinent('americas').slice(0, 6)
     return getExchangesByContinent(continent)
   }, [continent])
-  const openCount = useMemo(() => list.filter((ex) => sessionLabelForExchange(ex).open).length, [list])
+  // Client-only clock: SSR time/zone differs from the browser's (hydration #418).
+  const now = useClientNow(60_000)
+  const openCount = useMemo(
+    () => (now ? list.filter((ex) => sessionLabelForExchange(ex, now).open).length : null),
+    [list, now]
+  )
 
   useEffect(() => {
     if (!open) return
@@ -476,26 +494,26 @@ function ExchangeSessionsPopover({ continent }: { continent: Continent }) {
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-cyan-500/25 bg-gradient-to-r from-slate-900/90 to-slate-900/60 text-[10px] font-mono text-cyan-100 shadow-lg shadow-cyan-500/10 hover:border-cyan-400/50 transition-all"
+        className="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-line-default bg-surface-raised text-[10px] font-mono text-fg-primary hover:border-cyan-500/40 transition-colors"
       >
         <Clock className="w-3.5 h-3.5 text-cyan-500 dark:text-cyan-400" />
         <span className="hidden sm:inline font-bold tracking-wide">Sessions</span>
         <span
           className={`px-1.5 py-0.5 rounded-md text-[9px] font-black ${
-            openCount > 0 ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300' : 'bg-line-default text-fg-muted'
+            (openCount ?? 0) > 0 ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300' : 'bg-line-default text-fg-muted'
           }`}
         >
-          {openCount}/{list.length} OPEN
+          {openCount ?? '–'}/{list.length} OPEN
         </span>
       </button>
       {open && (
-      <div className="absolute right-0 top-full mt-2 w-[min(100vw-2rem,22rem)] max-h-[min(70vh,420px)] overflow-y-auto rounded-2xl border border-line-default bg-surface-overlay backdrop-blur-xl px-3 py-3 text-[10px] shadow-theme-lg z-[60]">
+      <div className="qt-popover-glass absolute right-0 top-full mt-2 w-[min(100vw-2rem,22rem)] max-h-[min(70vh,420px)] overflow-y-auto rounded-2xl px-3 py-3 text-[10px] z-[60]">
         <div className="text-[9px] font-black uppercase tracking-[0.2em] text-cyan-600 dark:text-cyan-400 mb-2 px-1">
           Exchange local time
         </div>
         <div className="space-y-1.5">
           {list.map((ex) => {
-            const s = sessionLabelForExchange(ex)
+            const s = sessionLabelForExchange(ex, now ?? new Date())
             return (
               <div
                 key={ex.id}
@@ -521,115 +539,6 @@ function ExchangeSessionsPopover({ continent }: { continent: Continent }) {
         </div>
       </div>
       )}
-    </div>
-  )
-}
-
-// ─── Prediction Alerts Widget ─────────────────────────────────────────────────
-function PredictionAlertsWidget({ contextSymbols }: { contextSymbols?: Set<string> }) {
-  const alertDirectionUp = (d: string | undefined) =>
-    String(d ?? '')
-      .trim()
-      .toLowerCase() === 'up'
-
-  const { data: alerts = [], isLoading } = useQuery({
-    queryKey: ['predictionAlerts'],
-    queryFn: () => fetchPredictionAlerts(0.65, 2.0),
-    refetchInterval: 90_000,
-    staleTime: 45_000,
-    placeholderData: keepPreviousData,
-  })
-
-  const severityColor = (s: string) =>
-    s === 'high' ? 'text-red-400 bg-red-500/10 border-red-500/20' :
-    s === 'medium' ? 'text-yellow-400 bg-yellow-500/10 border-yellow-500/20' :
-    'text-fg-muted bg-line-default border-line-subtle'
-
-  return (
-    <div className="hud-panel h-full flex flex-col">
-      <div className="p-4 border-b border-line-subtle flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2">
-          <Target className="w-4 h-4 text-violet-400" />
-          <h3 className="font-bold text-fg-primary text-sm">AI Alerts</h3>
-          <span className="px-1.5 py-0.5 text-[9px] bg-violet-500/20 text-violet-400 rounded font-bold">
-            LIVE
-          </span>
-        </div>
-        <Link
-          href="/research"
-          className="text-[10px] text-violet-400 hover:text-fg-primary font-medium transition-colors"
-        >
-          Research →
-        </Link>
-      </div>
-
-      <div className="flex-1 overflow-y-auto divide-y divide-line-subtle">
-        {isLoading ? (
-          <div className="p-4 space-y-3">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-10 rounded bg-surface-hover animate-pulse" />
-            ))}
-          </div>
-        ) : (() => {
-            const scoped =
-              contextSymbols?.size && contextSymbols.size > 0
-                ? alerts.filter((a) => contextSymbols.has(a.symbol))
-                : alerts
-            const display =
-              contextSymbols?.size && contextSymbols.size > 0 && scoped.length === 0 ? alerts : scoped
-            if (display.length === 0) {
-              return (
-                <div className="flex flex-col items-center justify-center h-full py-8 text-center px-4">
-                  <Target className="w-8 h-8 text-fg-muted mb-2" />
-                  <p className="text-fg-muted text-xs">No active alerts above threshold</p>
-                </div>
-              )
-            }
-            return display.slice(0, 6).map((alert, idx) => (
-            <Link
-              key={`${alert.symbol}-${idx}`}
-              href={`/research?symbol=${alert.symbol}`}
-              className="flex items-start gap-2.5 p-3 hover:bg-surface-hover transition-colors group"
-            >
-              <TickerLogo
-                symbol={alert.symbol}
-                companyName={alert.name}
-                size={24}
-                className="mt-0.5 shrink-0"
-              />
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-bold text-fg-primary text-xs group-hover:text-violet-400 transition-colors font-mono">
-                    {alert.symbol}
-                  </span>
-                  <span
-                    className={`px-1 py-0.5 text-[8px] font-bold rounded border ${severityColor(
-                      alert.severity
-                    )}`}
-                  >
-                    {alert.severity.toUpperCase()}
-                  </span>
-                  <span
-                    className={`text-[9px] font-bold ${
-                      alertDirectionUp(alert.direction) ? 'text-emerald-400' : 'text-red-400'
-                    }`}
-                  >
-                    {alertDirectionUp(alert.direction) ? '▲' : '▼'}{' '}
-                    {formatPercent(alert.expected_return, 1)}
-                  </span>
-                </div>
-                <p className="text-[10px] text-fg-muted line-clamp-1 mt-0.5">{alert.message}</p>
-              </div>
-              <div className="text-right shrink-0">
-                <div className="text-xs font-bold font-mono text-violet-400">
-                  {Math.round(alert.confidence * 100)}%
-                </div>
-                <div className="text-[9px] text-fg-muted">conf</div>
-              </div>
-            </Link>
-          ))
-          })()}
-      </div>
     </div>
   )
 }
@@ -744,7 +653,7 @@ function WatchlistSnapshot({ toolbarClassName }: { toolbarClassName?: string }) 
               const q = quoteMap[item.symbol]
               const up = q ? q.change_percent >= 0 : null
               return (
-                <Link
+                <Link prefetch={false}
                   key={item.symbol}
                   href={`/research?symbol=${item.symbol}`}
                   className="flex items-center justify-between p-3 hover:bg-cyan-500/5 transition-colors group"
@@ -912,7 +821,8 @@ function ContinentIndicesGrid({
     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2">
       {indices.filter((q) => q.price > 0).map((q) => {
         const up = q.change_percent >= 0
-        const displayPrice = convertPrice(q.price, q.currency)
+        const level = isIndexLevel(q)
+        const displayPrice = level ? q.price : convertPrice(q.price, q.currency)
         const active = selectedExchangeId === q.exchangeId
         return (
           <div key={q.symbol} className="relative">
@@ -942,13 +852,11 @@ function ContinentIndicesGrid({
                 </span>
               </div>
               <div className="text-sm font-bold font-mono text-fg-primary group-hover:text-[#007AFF] transition-colors">
-                {displayPrice > 0
-                  ? `${currSymbol}${formatNumber(displayPrice, displayPrice > 1000 ? 0 : 2)}`
-                  : '—'}
+                {formatLevelOrPrice(displayPrice, level, currSymbol, displayPrice > 1000 ? 0 : 2)}
               </div>
               <div className="text-[10px] text-fg-muted truncate mt-0.5">{q.shortName}</div>
             </button>
-            <Link
+            <Link prefetch={false}
               href={`/research?symbol=${encodeURIComponent(q.symbol)}`}
               className="absolute top-2 right-2 p-1 rounded-md text-[9px] text-fg-muted hover:text-[#007AFF] hover:bg-surface-raised/80"
               title="Open in Research"
@@ -1017,12 +925,14 @@ function MajorIndicesMacroGrid({
           })
           .map((q) => {
             const up = q.change_percent >= 0
-            const displayPrice = convertPrice(q.price, q.currency)
+            const level = isIndexLevel(q)
+            const displayPrice = level ? q.price : convertPrice(q.price, q.currency)
             const isMacro = q.exchangeId === 'macro'
             return (
-              <Link
+              <Link prefetch={false}
                 key={q.symbol}
-                href={`/research?symbol=${encodeURIComponent(q.symbol)}`}
+                href={`/research?symbol=${encodeURIComponent(displaySymbol(q))}`}
+                title={q.name}
                 className={`group hud-panel p-3 sm:p-4 rounded-xl border transition-all hover:border-[rgba(0,122,255,0.35)] ${
                   isMacro ? 'border-amber-500/20 bg-amber-500/[0.04]' : 'border-line-subtle/50'
                 }`}
@@ -1041,11 +951,14 @@ function MajorIndicesMacroGrid({
                   </span>
                 </div>
                 <div className="text-lg sm:text-xl font-bold font-mono text-fg-primary group-hover:text-[#007AFF] transition-colors">
-                  {displayPrice > 0
-                    ? `${currSymbol}${formatNumber(displayPrice, displayPrice > 10_000 ? 0 : 2)}`
-                    : '—'}
+                  <LivePrice
+                    value={displayPrice}
+                    format={(v) => formatLevelOrPrice(v, level, currSymbol, v > 10_000 ? 0 : 2)}
+                  />
                 </div>
-                <div className="text-[10px] text-fg-muted truncate mt-0.5">{q.exchangeName}</div>
+                <div className="text-[10px] text-fg-muted truncate mt-0.5">
+                  {q.is_proxy ? q.name : q.exchangeName}
+                </div>
               </Link>
             )
           })}
@@ -1105,7 +1018,7 @@ function ContinentMoversPanel({
             <div className="flex items-center justify-center h-20 text-fg-muted text-xs">No data</div>
           ) : (
             gainers.map((s, i) => (
-              <Link
+              <Link prefetch={false}
                 key={s.symbol}
                 href={`/research?symbol=${s.symbol}`}
                 className="flex items-center justify-between px-4 py-2.5 hover:bg-emerald-500/5 transition-all group"
@@ -1144,7 +1057,7 @@ function ContinentMoversPanel({
             <div className="flex items-center justify-center h-20 text-fg-muted text-xs">No data</div>
           ) : (
             losers.map((s, i) => (
-              <Link
+              <Link prefetch={false}
                 key={s.symbol}
                 href={`/research?symbol=${s.symbol}`}
                 className="flex items-center justify-between px-4 py-2.5 hover:bg-red-500/5 transition-all group"
@@ -1173,6 +1086,7 @@ function ContinentMoversPanel({
 // ─── Desktop Dashboard ────────────────────────────────────────────────────────
 function DesktopHome() {
   const { user, isAuthenticated } = useAuth()
+  const clientNow = useClientNow(60_000)
   const [activeContinent, setActiveContinent] = useState<Continent>('global')
   const [displayCurrency, setDisplayCurrency] = useState('USD')
   const [selectedExchangeId, setSelectedExchangeId] = useState<string | null>(null)
@@ -1191,14 +1105,8 @@ function DesktopHome() {
     refetch: refetchRegionMovers,
   } = useDashboardRegionMovers(activeContinent, selectedExchangeId)
 
-  const { data: sectors = [], isLoading: sectorsLoading } = useQuery({
-    queryKey: ['sectorPerformance'],
-    queryFn: () => fetchSectorPerformance(),
-    refetchInterval: 60_000,
-    staleTime: 30_000,
-    gcTime: 300_000,
-    placeholderData: keepPreviousData,
-  })
+  // Shared app-wide sector query (one poll interval for every observer).
+  const { data: sectors = [], isLoading: sectorsLoading } = useSectorPerformance()
 
   const {
     data: exchangeHeatmapData,
@@ -1210,18 +1118,15 @@ function DesktopHome() {
     [exchangeHeatmapData]
   )
 
-  const newsContext = useMemo(
-    () => ({ continent: activeContinent, exchangeId: selectedExchangeId }),
-    [activeContinent, selectedExchangeId]
-  )
-
+  // Unified model-classified feed: same cache entry as MarketNewsGrid / mobile home (limit 50, latest).
   const {
-    data: liveNews = [],
-    isPending: newsPending,
+    items: newsFeedItems,
+    isLoading: newsPending,
     isError: newsError,
     isFetching: newsFetching,
     refetch: refetchNews,
-  } = useBreakingNews(20, 45_000, newsContext)
+  } = useNewsFeed({ limit: 50 })
+  const liveNews = useMemo(() => newsFeedItems.slice(0, 20).map(feedItemToNewsArticle), [newsFeedItems])
   const { data: continentNewsData, isLoading: continentNewsLoading } = useQuery<ContinentNewsData>({
     queryKey: ['monitor-continent-news'],
     queryFn: fetchContinentNews,
@@ -1233,8 +1138,13 @@ function DesktopHome() {
   const { data: worldIndices = [], isLoading: indicesLoading } = useWorldIndices(activeContinent)
   const { data: currencyRates = {} } = useCurrencyRates()
 
-  const topGainers = regionMovers?.gainers?.slice(0, 10) || []
-  const topLosers = regionMovers?.losers?.slice(0, 10) || []
+  /** Global + no venue: same backend movers query (and cache key) as mobile home and /markets. */
+  const useSharedUsMovers = activeContinent === 'global' && !selectedExchangeId
+  const { data: usMovers, isLoading: usMoversLoading } = useMarketMovers({ enabled: useSharedUsMovers })
+  const moverSource = useSharedUsMovers ? usMovers : regionMovers
+  const moverCardsLoading = useSharedUsMovers ? usMoversLoading : regionMoversLoading
+  const topGainers = normalizeMoverRows(moverSource?.gainers).slice(0, 10)
+  const topLosers = normalizeMoverRows(moverSource?.losers).slice(0, 10)
   const alertContextSymbols = useMemo(() => {
     const s = new Set<string>()
     if (selectedExchangeId) {
@@ -1256,16 +1166,12 @@ function DesktopHome() {
     }
     return s
   }, [regionMovers, sectors, selectedExchangeId, activeContinent])
-  /** Full-universe breadth from sector heatmap (covers all tracked stocks, not just top movers) */
-  const sectorAdvancers = useMemo(
-    () => sectors.reduce((sum, s) => sum + s.stocks.filter((st) => st.change_percent > 0).length, 0),
-    [sectors],
-  )
-  const sectorDecliners = useMemo(
-    () => sectors.reduce((sum, s) => sum + s.stocks.filter((st) => st.change_percent < 0).length, 0),
-    [sectors],
-  )
-  const sectorTotal = sectorAdvancers + sectorDecliners
+  /** Full-universe breadth from the sector heatmap — same data, classifier and ±0.1% flat band as /markets. */
+  const sectorBreadth = useMemo(() => computeBreadth(sectors), [sectors])
+  const sectorAdvancers = sectorBreadth.gainers
+  const sectorDecliners = sectorBreadth.losers
+  const sectorFlat = sectorBreadth.flat
+  const sectorTotal = sectorBreadth.total
   /** US heatmap sectors are global-only; avoid mixing US breadth with regional mover tabs */
   const useSectorBreadth = activeContinent === 'global' && sectorTotal > 0
 
@@ -1285,8 +1191,9 @@ function DesktopHome() {
     let up = 0
     let down = 0
     for (const m of rows) {
-      if (m.change_percent > 0) up++
-      else if (m.change_percent < 0) down++
+      const dir = classifyChange(m.change_percent)
+      if (dir === 'up') up++
+      else if (dir === 'down') down++
     }
     return { up, down, total: rows.length }
   }, [regionMovers, useSectorBreadth])
@@ -1325,7 +1232,7 @@ function DesktopHome() {
   const topRowTripleHeight =
     'h-full w-full flex flex-col min-h-[min(380px,62vh)] lg:h-[520px] lg:max-h-[min(520px,78vh)]'
 
-  /** Globe · Watchlist · Heatmap — same width (4+4+4) and height on large screens */
+  /** Watchlist · Heatmap: same width (6+6) and height on large screens */
   const midRowTripleHeight =
     'flex h-full w-full min-h-[280px] flex-col lg:h-[550px] lg:max-h-[min(550px,82vh)]'
 
@@ -1405,11 +1312,12 @@ function DesktopHome() {
         {/* Dashboard header */}
         <div className="px-4 pt-4 pb-2 flex items-center justify-between">
           <div>
-            <h1 className="text-lg font-bold text-fg-primary flex items-center gap-2">
-              <Layers className="w-4 h-4 text-[#007AFF]" />
+            <h1 className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#007AFF] mb-0.5">{HOME_HEADING}</h1>
+            <div className="text-lg font-bold text-fg-primary flex items-center gap-2">
+              <Layers className="w-4 h-4 text-[#007AFF]" aria-hidden />
               {isAuthenticated && user ? (
                 <>
-                  {getTimeBasedGreeting()},{' '}
+                  {clientNow ? getTimeBasedGreeting(clientNow) : 'Welcome back'},{' '}
                   <span className="text-[#007AFF] font-semibold text-sm capitalize">
                     {(user as { full_name?: string; username?: string; email?: string }).full_name?.split(' ')[0] ||
                      (user as { full_name?: string; username?: string; email?: string }).username ||
@@ -1426,9 +1334,11 @@ function DesktopHome() {
                   {continentInfo?.label}
                 </span>
               )}
-            </h1>
+            </div>
             <p className="text-[11px] text-fg-muted mt-0.5 font-mono">
-              {new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}
+              {clientNow
+                ? clientNow.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })
+                : '\u00a0'}
               {(activeContinent === 'global' || selectedExchangeId) && (
                 <>
                   {' · '}
@@ -1439,7 +1349,7 @@ function DesktopHome() {
                       <span className="text-emerald-400">{pulseBreadthUp}↑</span>{' '}
                       <span className="text-red-400">{pulseBreadthDown}↓</span>
                       {useSectorBreadth && (
-                        <span className="text-fg-muted"> /{sectorTotal}</span>
+                        <span className="text-fg-muted"> {sectorFlat} flat /{sectorTotal}</span>
                       )}
                     </>
                   )}
@@ -1538,6 +1448,7 @@ function DesktopHome() {
                     <div className="flex items-center gap-2 min-w-0">
                       <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
                       <h3 className="font-bold text-fg-primary text-sm truncate">Top Gainers</h3>
+                      {useSharedUsMovers && <MoversCoverageNote movers={usMovers} className="hidden sm:inline" />}
                       {selectedExchangeId && (
                         <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono shrink-0 truncate max-w-[72px]">
                           {getExchangeById(selectedExchangeId)?.shortName ?? selectedExchangeId}
@@ -1559,11 +1470,11 @@ function DesktopHome() {
                     </div>
                   </div>
                   <div className="flex-1 min-h-0 overflow-y-auto">
-                    {regionMoversLoading ? (
+                    {moverCardsLoading ? (
                       <SkeletonMoversSection count={8} />
                     ) : topGainers.length > 0 ? (
-                      topGainers.map((stock: GlobalMover, idx: number) => (
-                        <Link
+                      topGainers.map((stock, idx: number) => (
+                        <Link prefetch={false}
                           key={stock.symbol || `gainer-${idx}`}
                           href={`/research?symbol=${stock.symbol}`}
                           className="flex items-center justify-between px-4 py-2.5 hover:bg-emerald-500/5 border-b border-line-subtle/30 transition-all group"
@@ -1647,11 +1558,11 @@ function DesktopHome() {
                     </div>
                   </div>
                   <div className="flex-1 min-h-0 overflow-y-auto">
-                    {regionMoversLoading ? (
+                    {moverCardsLoading ? (
                       <SkeletonMoversSection count={8} />
                     ) : topLosers.length > 0 ? (
-                      topLosers.map((stock: GlobalMover, idx: number) => (
-                        <Link
+                      topLosers.map((stock, idx: number) => (
+                        <Link prefetch={false}
                           key={stock.symbol || `loser-${idx}`}
                           href={`/research?symbol=${stock.symbol}`}
                           className="flex items-center justify-between px-4 py-2.5 hover:bg-red-500/5 border-b border-line-subtle/30 transition-all group"
@@ -1712,20 +1623,13 @@ function DesktopHome() {
 
             {/* ── Row 2 supplement (fills row next to live news) ── */}
 
-            {/* Mini World Monitor */}
-            <div className="col-span-12 sm:col-span-6 lg:col-span-4 flex min-h-0">
-              <motion.div
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3, delay: 0.1 }}
-                className={midRowTripleHeight}
-              >
-                <MiniWorldMonitorSnapshot continent={activeContinent} />
-              </motion.div>
+            {/* Market intelligence: the six live panels from the retired Global Monitor */}
+            <div className="col-span-12 min-w-0">
+              <MarketIntelligence />
             </div>
 
             {/* Watchlist Snapshot */}
-            <div className="col-span-12 sm:col-span-6 lg:col-span-4 flex min-h-0">
+            <div className="col-span-12 sm:col-span-6 flex min-h-0">
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1737,7 +1641,7 @@ function DesktopHome() {
             </div>
 
             {/* Sector heatmap (US) or regional 1D movers map */}
-            <div className="col-span-12 sm:col-span-6 lg:col-span-4 flex min-h-0">
+            <div className="col-span-12 sm:col-span-6 flex min-h-0">
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1808,7 +1712,7 @@ function DesktopHome() {
               </motion.div>
             </div>
 
-            {/* AI Prediction Alerts */}
+            {/* Alerts: big moves today (model signals only when a model is promoted) */}
             <div className="col-span-12 sm:col-span-6 md:col-span-6 lg:col-span-4 flex">
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
@@ -1941,7 +1845,7 @@ function DesktopHome() {
                           regionMoversLoading ? (
                             <div className="h-4 w-24 bg-surface-hover rounded animate-pulse" />
                           ) : topGainers[0] ? (
-                            <Link
+                            <Link prefetch={false}
                               href={`/research?symbol=${encodeURIComponent(topGainers[0].symbol)}`}
                               className="flex items-center justify-between gap-2 group"
                             >
@@ -1975,14 +1879,14 @@ function DesktopHome() {
                       <div className="grid grid-cols-2 gap-1.5 mt-auto pt-1">
                         {[
                           { label: 'Ideas Lab', href: '/ideas-lab', icon: Sparkles, color: 'text-violet-400' },
-                          { label: 'Global Monitor', href: '/monitor', icon: Globe, color: 'text-sky-400' },
+                          { label: 'Outlook', href: '/outlook', icon: Globe, color: 'text-sky-400' },
                           { label: 'Backtesting', href: '/backtest', icon: ShieldAlert, color: 'text-amber-400' },
                           { label: 'Markets', href: '/markets', icon: Zap, color: 'text-yellow-400' },
                         ].map(({ label, href, icon: Icon, color }) => (
                           <Link
                             key={href}
                             href={href}
-                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-md border border-line-default/50 bg-surface-base/50 hover:border-line-default hover:bg-surface-raised/50 transition-all group"
+                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-md border border-line-default/50 hover:border-line-default hover:bg-surface-raised/50 transition-all group"
                           >
                             <Icon className={`w-3 h-3 shrink-0 ${color}`} />
                             <span className="text-[10px] text-fg-muted group-hover:text-fg-primary transition-colors font-medium truncate">

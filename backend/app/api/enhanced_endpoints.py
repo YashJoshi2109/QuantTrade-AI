@@ -1,12 +1,15 @@
 """
 Enhanced API endpoints for real-time quotes, fundamentals, and portfolio management
 """
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime
 from pydantic import BaseModel
 import asyncio
+import math
+import time
 from functools import partial
 
 from app.db.database import get_db
@@ -18,13 +21,19 @@ from app.services.enhanced_data_fetcher import EnhancedDataFetcher
 from app.services.portfolio_service import PortfolioService
 from app.services.realtime_news_fetcher import RealtimeNewsFetcher, _is_likely_ticker_symbol
 from app.services.finnhub_fetcher import FinnhubFetcher
+from app.services.finviz_fetcher import meaningful_peg, normalize_earnings_date
+from app.services.ticker_validation import normalize_ticker, UnknownTickerError, classify_asset_type
 from app.services.rate_limiter import get_api_stats
-from app.api.auth import get_current_user
+from app.api.auth import get_current_user, require_admin
 from app.models.user import User
 from app.models.watchlist import Watchlist
+from app.services.model_status import ml_model_promoted
 from app.services.stock_analysis_client import fetch_stock_prediction_payload
 from app.services.quote_cache import QuoteCacheService
 from app.config import settings
+from app.logging_setup import exc_summary
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -49,13 +58,121 @@ class QuoteResponse(BaseModel):
     data_source: str
     latency_ms: int
     timestamp: datetime
-    
+    previous_close: Optional[float] = None
+    # True when the only price available is an older daily bar than the
+    # latest completed session (the live providers all failed).
+    stale: bool = False
+    # Canonical quote contract (app.services.canonical_quote). last_price /
+    # change / change_percent / previous_close are the REGULAR session;
+    # an extended-hours print is only ever in `extended`.
+    regular: Optional[dict] = None
+    extended: Optional[dict] = None
+    as_of: Optional[str] = None           # trade time of the regular price
+    session: Optional[str] = None         # session of last_price: "regular"
+    source: Optional[str] = None
+    quote_version: Optional[int] = None
+    # Ticker lifecycle (app.services.ticker_lifecycle): "active" | "reused".
+    # Retired tickers never get here: the endpoint answers 410 status=inactive.
+    lifecycle_status: Optional[str] = None
+    data_quality: Optional[str] = None
+
     class Config:
         from_attributes = True
 
 
+def canonical_quote_response(symbol: str, q: dict, start_time: Optional[datetime] = None) -> "QuoteResponse":
+    """QuoteResponse from a QuoteCacheService payload (canonicalised if it is
+    not already)."""
+    from app.services.canonical_quote import canonicalize
+
+    from app.services.ticker_lifecycle import lifecycle_payload
+
+    c = canonicalize(q) or {}
+    start_time = start_time or datetime.utcnow()
+    life = lifecycle_payload(symbol)
+    return QuoteResponse(
+        lifecycle_status=life["lifecycle_status"],
+        data_quality=life["data_quality"],
+        symbol=symbol,
+        last_price=float(c["price"]),
+        change=c.get("change"),
+        change_percent=c.get("change_percent"),
+        volume=int(c.get("volume") or 0),
+        high=c.get("high") or None,
+        low=c.get("low") or None,
+        open=c.get("open") or None,
+        previous_close=c.get("previous_close") or None,
+        data_source=c.get("data_source") or "live",
+        latency_ms=int((datetime.utcnow() - start_time).total_seconds() * 1000),
+        timestamp=_parse_dt(c.get("as_of") or c.get("market_time") or c.get("timestamp")),
+        stale=bool(c.get("stale")),
+        regular=c.get("regular"),
+        extended=c.get("extended"),
+        as_of=c.get("as_of"),
+        session=c.get("session"),
+        source=c.get("source"),
+        quote_version=c.get("quote_version"),
+    )
+
+
+def _bar_session_date(ts: datetime):
+    """ET trading date of a daily bar timestamp (bars are stamped at
+    midnight ET, i.e. 04:00/05:00 UTC)."""
+    from datetime import timezone as _tz
+    from app.services import market_calendar as mc
+
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=_tz.utc)
+    return ts.astimezone(mc.ET).date()
+
+
+def db_bar_is_current(bar_ts: datetime, now: Optional[datetime] = None) -> bool:
+    """Can the latest stored daily bar stand in for a quote right now?
+
+    Only when it is the bar of the latest completed session AND the regular
+    session is not running (during the session a daily bar is never live).
+    The old endpoint served the newest DB bar unconditionally: on
+    Thanksgiving 2026 it showed AAPL 354.07 (+1.43%), the Nov 24 bar, while
+    the Nov 25 close was 355.58 (+0.43%).
+    """
+    from app.services import market_calendar as mc
+
+    if mc.session_at(now) == mc.REGULAR:
+        return False
+    return _bar_session_date(bar_ts) >= mc.last_completed_session(now)
+
+
+def _run_async(fn, *args):
+    """Run a coroutine function from this sync (threadpool) endpoint."""
+    from app.services.async_bridge import run_async
+
+    return run_async(fn, *args)
+
+
+def _live_quote(symbol: str, db: Session) -> Optional[dict]:
+    try:
+        q = _run_async(QuoteCacheService(db).get_quote, symbol)
+    except Exception as e:  # provider/network failure: caller falls back
+        logger.info("live quote failed for %s: %s", symbol, exc_summary(e))
+        return None
+    if not q or q.get("unavailable") or not q.get("price") or float(q["price"]) <= 0:
+        return None
+    return q
+
+
+def _parse_dt(value) -> datetime:
+    from datetime import timezone as _tz
+
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return datetime.now(_tz.utc)
+
+
 @router.get("/quote/{symbol}", response_model=QuoteResponse)
-async def get_realtime_quote(symbol: str, db: Session = Depends(get_db)):
+def get_realtime_quote(symbol: str, db: Session = Depends(get_db)):
     """Get real-time quote with millisecond-level latency tracking"""
     from datetime import datetime
     from app.models.price import PriceBar
@@ -72,12 +189,26 @@ async def get_realtime_quote(symbol: str, db: Session = Depends(get_db)):
         except Exception:
             return default
     
+    from app.services.ticker_lifecycle import inactive_quote_error
+
+    gone = inactive_quote_error(symbol)
+    if gone is not None:
+        raise gone
+
     try:
+        # The canonical quote (QuoteCacheService, the same quote_snapshots row
+        # the copilot / watchlist / portfolio / alerts read) comes first. A DB
+        # daily bar is only a fallback when every live provider failed, and is
+        # flagged stale when it predates the latest completed session.
+        live = _live_quote(symbol.upper(), db)
+        if live:
+            return canonical_quote_response(symbol.upper(), live, start_time)
+
         # Get symbol from database
         db_symbol = db.query(Symbol).filter(Symbol.symbol == symbol.upper()).first()
         if not db_symbol:
             fallback_data = EnhancedDataFetcher.fetch_realtime_quote(symbol.upper(), db)
-            if fallback_data.get("error"):
+            if fallback_data.get("error") or _to_float(fallback_data.get("last_price")) <= 0:
                 raise HTTPException(status_code=404, detail=f"Symbol {symbol} not found")
 
             return QuoteResponse(
@@ -95,14 +226,20 @@ async def get_realtime_quote(symbol: str, db: Session = Depends(get_db)):
             )
         
         # Get latest price from database
-        latest_price = db.query(PriceBar).filter(
-            PriceBar.symbol_id == db_symbol.id
-        ).order_by(PriceBar.timestamp.desc()).first()
+        # Bars with a NULL close (partial ingests, delisted tickers) must not be
+        # served as a quote: PARA returned last_price=null with a volume.
+        # Postgres stores provider NaN as NaN (not NULL), so filter in Python too.
+        from app.services.bar_hygiene import is_valid_bar
+        recent_bars = [b for b in db.query(PriceBar).filter(
+            PriceBar.symbol_id == db_symbol.id,
+            PriceBar.close.isnot(None),
+        ).order_by(PriceBar.timestamp.desc()).limit(10).all() if is_valid_bar(b)]
+        latest_price = recent_bars[0] if recent_bars else None
         
         if not latest_price:
             fallback_data = EnhancedDataFetcher.fetch_realtime_quote(symbol.upper(), db)
-            if fallback_data.get("error"):
-                raise HTTPException(status_code=404, detail=f"No price data for {symbol}")
+            if fallback_data.get("error") or _to_float(fallback_data.get("last_price")) <= 0:
+                raise HTTPException(status_code=404, detail=f"No current price for {symbol} (ticker may be delisted)")
 
             return QuoteResponse(
                 symbol=symbol.upper(),
@@ -118,29 +255,31 @@ async def get_realtime_quote(symbol: str, db: Session = Depends(get_db)):
                 timestamp=fallback_data.get("timestamp") or datetime.utcnow()
             )
         
+        stale = not db_bar_is_current(latest_price.timestamp)
+
         # Get previous price for change calculation
-        prev_price = db.query(PriceBar).filter(
-            PriceBar.symbol_id == db_symbol.id,
-            PriceBar.timestamp < latest_price.timestamp
-        ).order_by(PriceBar.timestamp.desc()).first()
+        prev_price = recent_bars[1] if len(recent_bars) > 1 else None
         
-        change = latest_price.close - (prev_price.close if prev_price else latest_price.open)
-        change_percent = (change / (prev_price.close if prev_price else latest_price.open)) * 100
+        base = prev_price.close if prev_price else latest_price.open
+        change = (latest_price.close - base) if base else None
+        change_percent = (change / base) * 100 if base and change is not None else None
         
         latency_ms = int((datetime.utcnow() - start_time).total_seconds() * 1000)
         
         quote_data = {
             "symbol": symbol.upper(),
             "last_price": float(latest_price.close),
-            "change": float(change),
-            "change_percent": float(change_percent),
+            "change": float(change) if change is not None else None,
+            "change_percent": float(change_percent) if change_percent is not None else None,
             "volume": int(latest_price.volume) if latest_price.volume else 0,
-            "high": float(latest_price.high),
-            "low": float(latest_price.low),
-            "open": float(latest_price.open),
+            "high": float(latest_price.high) if latest_price.high is not None else None,
+            "low": float(latest_price.low) if latest_price.low is not None else None,
+            "open": float(latest_price.open) if latest_price.open is not None else None,
             "data_source": "database",
             "latency_ms": latency_ms,
-            "timestamp": latest_price.timestamp
+            "timestamp": latest_price.timestamp,
+            "previous_close": float(base) if base else None,
+            "stale": stale,
         }
         
         return QuoteResponse(**quote_data)
@@ -149,7 +288,8 @@ async def get_realtime_quote(symbol: str, db: Session = Depends(get_db)):
         raise
     except Exception as e:
         print(f"Quote error for {symbol}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch quote: {str(e)}")
+        logger.exception("Failed to fetch quote")
+        raise HTTPException(status_code=500, detail="Failed to fetch quote")
 
 
 @router.get("/market-indices", response_model=List[dict])
@@ -166,8 +306,8 @@ async def get_market_indices(db: Session = Depends(get_db)):
         {"symbol": "^DJI", "name": "Dow Jones"},
         {"symbol": "^RUT", "name": "Russell 2000"},
         {"symbol": "^VIX", "name": "VIX (Volatility)"},
-        {"symbol": "GLD", "name": "Gold (GLD)"},
-        {"symbol": "USO", "name": "Crude Oil (USO)"},
+        {"symbol": "GLD", "name": "GLD (Gold ETF)"},
+        {"symbol": "USO", "name": "USO (Oil ETF)"},
         {"symbol": "TLT", "name": "20+ Yr Treasuries"},
         {"symbol": "XLF", "name": "Financials (XLF)"},
         {"symbol": "XLE", "name": "Energy (XLE)"},
@@ -177,7 +317,7 @@ async def get_market_indices(db: Session = Depends(get_db)):
         """Synchronous index fetch for thread pool"""
         try:
             ticker = yf.Ticker(config["symbol"])
-            hist = ticker.history(period="2d")
+            hist = ticker.history(period="2d", timeout=10)
             
             if not hist.empty and len(hist) >= 2:
                 current_price = float(hist['Close'].iloc[-1])
@@ -211,7 +351,15 @@ async def get_market_indices(db: Session = Depends(get_db)):
         futures = [loop.run_in_executor(executor, fetch_index_sync, config) for config in indices_config]
         fetched = await asyncio.gather(*futures)
     
-    # Process results and handle fallbacks
+    # DB cache write / fallback read is blocking: run it in a worker thread,
+    # not on the event loop (it froze every request when the pool was busy).
+    return await asyncio.to_thread(_merge_indices_with_db_cache, db, fetched)
+
+
+def _merge_indices_with_db_cache(db: Session, fetched: list) -> list:
+    from app.models.realtime_quote import MarketIndex
+
+    results = []
     for result in fetched:
         if result.get("success"):
             # Cache to database (async-safe)
@@ -326,15 +474,38 @@ class PredictionAlertResponse(BaseModel):
     symbol: str
     timeframe: str
     direction: str
-    expected_return: float
-    confidence: float
+    # "model": a forecast from a promoted ML model (expected_return/confidence set).
+    # "session_move": a move that already happened today (only change_percent set).
+    # Older clients that ignore `kind` still read the factual `message`.
+    kind: str = "model"
+    expected_return: Optional[float] = None
+    confidence: Optional[float] = None
+    change_percent: Optional[float] = None
+    # US-market trading day (YYYY-MM-DD) a session_move belongs to.
+    session_date: Optional[str] = None
+    # True only while that session is in progress (quotes are live); False after the close.
+    session_live: Optional[bool] = None
     severity: str
     message: str
     name: Optional[str] = None
 
 
+def _apply_shared_sentiment(articles: list) -> None:
+    """Set 'sentiment' (Bullish/Bearish/Neutral) without loading a model in the API:
+    FinBERT label from news_items (scored by the news-worker) when the article is
+    known by URL/title hash, else the deterministic keyword rule."""
+    if not articles:
+        return
+    from app.services.news_intel.legacy import apply_legacy_sentiment
+
+    try:
+        apply_legacy_sentiment(articles, score_key=None)
+    except Exception as e:  # never fail the page over sentiment
+        logger.warning("legacy sentiment failed: %s", e)
+
+
 @router.get("/news/{symbol}/realtime", response_model=List[NewsArticleResponse])
-async def get_realtime_news(
+def get_realtime_news(
     symbol: str,
     limit: int = Query(20, ge=1, le=100),
     sources: Optional[str] = Query(
@@ -383,12 +554,14 @@ async def get_realtime_news(
         
         # Limit total results
         articles = articles[:limit]
+        _apply_shared_sentiment(articles)
         
         return [NewsArticleResponse(**article) for article in articles]
         
     except Exception as e:
         print(f"Error fetching real-time news: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch news: {str(e)}")
+        logger.exception("Failed to fetch news")
+        raise HTTPException(status_code=500, detail="Failed to fetch news")
 
 
 @router.get("/news/{symbol}/yfinance", response_model=List[NewsArticleResponse])
@@ -399,7 +572,8 @@ def get_yfinance_news(symbol: str, limit: int = Query(20, ge=1, le=50)):
         return [NewsArticleResponse(**article) for article in articles]
     except Exception as e:
         print(f"Error fetching yfinance news: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.get("/news/market/breaking")
@@ -411,32 +585,6 @@ def get_breaking_market_news(limit: int = Query(10, ge=1, le=50)):
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     import re
-
-    BULLISH_KEYWORDS = [
-        'surge', 'surges', 'soar', 'soars', 'rally', 'rallies', 'gain', 'gains',
-        'jump', 'jumps', 'rise', 'rises', 'climb', 'climbs', 'record high',
-        'all-time high', 'bull', 'bullish', 'upgrade', 'upgrades', 'beat',
-        'beats', 'outperform', 'boom', 'recover', 'recovery', 'breakout',
-        'positive', 'strong', 'growth', 'profit', 'profits', 'up %',
-    ]
-    BEARISH_KEYWORDS = [
-        'crash', 'crashes', 'plunge', 'plunges', 'tumble', 'tumbles', 'drop',
-        'drops', 'fall', 'falls', 'decline', 'declines', 'slump', 'slumps',
-        'sell-off', 'selloff', 'bear', 'bearish', 'downgrade', 'downgrades',
-        'miss', 'misses', 'underperform', 'recession', 'fear', 'fears',
-        'warning', 'risk', 'loss', 'losses', 'negative', 'weak', 'cut',
-        'layoff', 'layoffs', 'down %', 'inflation',
-    ]
-
-    def classify_sentiment(title: str, content: str = "") -> str:
-        text = (title + " " + (content or "")).lower()
-        bull_score = sum(1 for kw in BULLISH_KEYWORDS if kw in text)
-        bear_score = sum(1 for kw in BEARISH_KEYWORDS if kw in text)
-        if bull_score > bear_score and bull_score >= 1:
-            return "Bullish"
-        if bear_score > bull_score and bear_score >= 1:
-            return "Bearish"
-        return "Neutral"
 
     def extract_tickers(title: str) -> list:
         """Extract stock tickers from title (uppercase 1-5 letter words preceded by $ or in parentheses)."""
@@ -591,13 +739,6 @@ def get_breaking_market_news(limit: int = Query(10, ge=1, le=50)):
             if url:
                 seen_urls.add(url)
 
-            # Apply sentiment classification if not already set
-            if article.get('sentiment') in (None, 'Neutral', ''):
-                article['sentiment'] = classify_sentiment(
-                    article.get('title', ''),
-                    article.get('content', ''),
-                )
-
             # Extract tickers from title if not provided
             if not article.get('related_tickers'):
                 tickers = extract_tickers(article.get('title', ''))
@@ -616,23 +757,29 @@ def get_breaking_market_news(limit: int = Query(10, ge=1, le=50)):
         )
 
         final = unique[:limit]
+        # Shared FinBERT classifier (one batch for the page) replaces the old
+        # per-endpoint keyword lists; provider labels are not trusted (most
+        # sources hard-code "Neutral").
+        _apply_shared_sentiment(final)
         print(f"✓ Breaking news: {len(final)} articles (from {len(all_articles)} raw, {len(unique)} unique)")
         return [NewsArticleResponse(**a) for a in final]
 
     except Exception as e:
         print(f"Error fetching breaking news: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.get("/fundamentals/{symbol}")
-async def get_fundamentals(symbol: str, db: Session = Depends(get_db)):
-    """Get fundamental data for a symbol"""
-    db_symbol = db.query(Symbol).filter(Symbol.symbol == symbol.upper()).first()
+def get_fundamentals(symbol: str, db: Session = Depends(get_db)):
+    """Get fundamental data for a symbol (sync handler: runs in threadpool)."""
+    symbol = normalize_ticker(symbol)
+    db_symbol = db.query(Symbol).filter(Symbol.symbol == symbol).first()
     
     if not db_symbol:
-        # Create symbol
+        # Validates upstream first; unknown tickers raise 404, no row created
         from app.services.data_fetcher import DataFetcher
-        db_symbol = DataFetcher.sync_symbol_to_db(db, symbol.upper())
+        db_symbol = DataFetcher.sync_symbol_to_db(db, symbol)
     
     # Get cached fundamentals
     fundamentals = db.query(Fundamentals).filter(
@@ -641,21 +788,32 @@ async def get_fundamentals(symbol: str, db: Session = Depends(get_db)):
     
     # Refresh if older than 1 hour or doesn't exist
     needs_refresh = False
-    if fundamentals is None or fundamentals.fetched_at is None:
+    if fundamentals is None or fundamentals.fetched_at is None or fundamentals.market_cap is None:
+        # Empty rows were cached while Finviz returned 403 — don't serve them for an hour.
         needs_refresh = True
     else:
         # Handle timezone-aware vs naive datetimes safely
         from datetime import timezone
-        now = datetime.now(tz=fundamentals.fetched_at.tzinfo or timezone.utc)
-        age_seconds = (now - fundamentals.fetched_at).total_seconds()
+        fetched = fundamentals.fetched_at
+        if fetched.tzinfo is None:  # naive timestamps are stored as UTC
+            fetched = fetched.replace(tzinfo=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - fetched).total_seconds()
         needs_refresh = age_seconds > 3600
 
     if needs_refresh:
         fundamentals = EnhancedDataFetcher.sync_fundamentals(symbol.upper(), db)
-    
-    return {
+
+    # Rows come from finviz (percents) or yfinance (ratios); serve one unit.
+    from app.services.fundamental_units import normalize_fundamental_units
+    units = normalize_fundamental_units({
+        k: getattr(fundamentals, k, None) for k in (
+            "profit_margin", "operating_margin", "gross_margin", "roe", "roa", "roi",
+            "dividend_yield", "debt_to_equity")})
+
+    payload = {
         "symbol": db_symbol.symbol,
-        "company_name": fundamentals.company_name,
+        "asset_type": classify_asset_type(db_symbol.symbol, db_symbol.asset_type),
+        "company_name": fundamentals.company_name or db_symbol.name,
         "sector": fundamentals.sector,
         "industry": fundamentals.industry,
         "country": fundamentals.country,
@@ -664,20 +822,23 @@ async def get_fundamentals(symbol: str, db: Session = Depends(get_db)):
         "market_cap": fundamentals.market_cap,
         "pe_ratio": fundamentals.pe_ratio,
         "forward_pe": fundamentals.forward_pe,
-        "peg_ratio": fundamentals.peg_ratio,
+        "peg_ratio": meaningful_peg(fundamentals.peg_ratio),
         "price_to_sales": fundamentals.price_to_sales,
         "price_to_book": fundamentals.price_to_book,
         
-        # Profitability
-        "profit_margin": fundamentals.profit_margin,
-        "operating_margin": fundamentals.operating_margin,
-        "gross_margin": fundamentals.gross_margin,
-        "roe": fundamentals.roe,
-        "roa": fundamentals.roa,
-        "roi": fundamentals.roi,
+        # Profitability (percentage points: 27.6 == 27.6 %)
+        "profit_margin": units["profit_margin"],
+        "operating_margin": units["operating_margin"],
+        "gross_margin": units["gross_margin"],
+        "roe": units["roe"],
+        "roa": units["roa"],
+        "roi": units["roi"],
         
-        # Financial health
-        "debt_to_equity": fundamentals.debt_to_equity,
+        # Dividends (percent number, 0.45 = 0.45%)
+        "dividend_yield": units["dividend_yield"],
+
+        # Financial health — debt_to_equity is a plain ratio (0.84), never percent
+        "debt_to_equity": units["debt_to_equity"],
         "current_ratio": fundamentals.current_ratio,
         "quick_ratio": fundamentals.quick_ratio,
         
@@ -691,7 +852,8 @@ async def get_fundamentals(symbol: str, db: Session = Depends(get_db)):
         # Earnings
         "eps": fundamentals.eps,
         "eps_next_quarter": fundamentals.eps_next_quarter,
-        "earnings_date": fundamentals.earnings_date,
+        # ISO date (YYYY-MM-DD); rows cached before normalisation held "Nov 02"
+        "earnings_date": normalize_earnings_date(fundamentals.earnings_date),
         
         # Analyst
         "target_price": fundamentals.target_price,
@@ -699,11 +861,104 @@ async def get_fundamentals(symbol: str, db: Session = Depends(get_db)):
         
         "fetched_at": fundamentals.fetched_at
     }
+    return _complete_and_sanitize(db, db_symbol, payload)
 
 
-@router.post("/fundamentals/{symbol}/sync")
-async def sync_fundamentals(symbol: str, db: Session = Depends(get_db)):
-    """Force refresh fundamentals from Finviz"""
+def _reference_price(db: Session, db_symbol) -> Optional[float]:
+    """Canonical cached quote (no provider call), else the last valid daily close."""
+    from app.models.price import PriceBar
+    from app.services.bar_hygiene import finite_pos
+
+    try:
+        q = QuoteCacheService(db).get_cached_quote(db_symbol.symbol)
+        p = finite_pos((q or {}).get("price"))
+        if p:
+            return p
+    except Exception:
+        pass
+    bar = (db.query(PriceBar.close).filter(PriceBar.symbol_id == db_symbol.id, PriceBar.close > 0)
+           .order_by(PriceBar.timestamp.desc()).first())
+    return finite_pos(bar[0]) if bar else None
+
+
+def _yf_shares_outstanding(symbol: str) -> Optional[float]:
+    try:
+        import yfinance as yf
+        from app.services.bar_hygiene import finite_pos
+        from app.services.ticker_validation import yahoo_symbol
+
+        return finite_pos(yf.Ticker(yahoo_symbol(symbol)).fast_info.get("shares"))
+    except Exception:
+        return None
+
+
+def _bar_range_52w(db: Session, symbol_id: int):
+    """(low, high, sessions) over the last 252 clean daily bars after any split break."""
+    from app.models.price import PriceBar
+    from app.services.bar_hygiene import clean_bar_dicts, clean_tail_start
+
+    rows = (db.query(PriceBar).filter(PriceBar.symbol_id == symbol_id)
+            .order_by(PriceBar.timestamp.desc()).limit(260).all())
+    bars = clean_bar_dicts(reversed(rows))
+    if not bars:
+        return None
+    bars = bars[clean_tail_start([b["close"] for b in bars]):][-252:]
+    return min(b["low"] for b in bars), max(b["high"] for b in bars), len(bars)
+
+
+def _complete_and_sanitize(db: Session, db_symbol, payload: dict) -> dict:
+    """Fill omitted market cap / P/E / 52w range from data we hold, then drop
+    implausible values (app.services.fundamental_sanity). Notes per field."""
+    from app.models.edgar import FinancialStatement
+    from app.services.fundamental_sanity import fill_missing, sanitize, sec_ttm_eps_and_shares
+    from app.services.ticker_lifecycle import lifecycle_payload
+
+    try:
+        price = _reference_price(db, db_symbol)
+        is_fund = payload.get("asset_type") in ("etf", "fund", "index")
+        ttm_eps = shares = None
+        eps_source = ""
+        if not is_fund and (payload.get("market_cap") is None or payload.get("pe_ratio") is None):
+            stmts = (db.query(FinancialStatement).filter(FinancialStatement.symbol_id == db_symbol.id)
+                     .order_by(FinancialStatement.period_end_date.desc()).limit(12).all())
+            ttm_eps, shares, eps_source = sec_ttm_eps_and_shares(stmts)
+        shares_source = "SEC XBRL diluted shares"
+        if shares is None and payload.get("market_cap") is None and not is_fund:
+            shares = _yf_shares_outstanding(db_symbol.symbol)
+            shares_source = "yfinance shares outstanding"
+        payload = sanitize(payload, price)
+        payload = fill_missing(payload, price, ttm_eps=ttm_eps, shares=shares, eps_source=eps_source,
+                               shares_source=shares_source, is_fund=is_fund)
+        notes = payload["field_notes"]
+        if payload.get("week_52_high") is None or payload.get("week_52_low") is None:
+            rng = _bar_range_52w(db, db_symbol.id)
+            if rng and price:
+                lo, hi, n = rng
+                ok = lo <= price * 1.03 and hi >= price * 0.97
+                if ok:
+                    payload["week_52_low"], payload["week_52_high"] = lo, hi
+                    src = f"high/low of the last {n} daily bars"
+                    if n < 250:
+                        src += f" (only {n} sessions of clean history)"
+                    for k in ("week_52_low", "week_52_high"):
+                        notes[k] = {"status": "derived", "source": src}
+        life = lifecycle_payload(db_symbol.symbol, db_symbol)
+        if life["data_quality"] != "ok":
+            payload["data_quality"] = life["data_quality"]
+        elif any(v.get("status") == "implausible" for v in notes.values()):
+            payload["data_quality"] = "limited"
+        else:
+            payload["data_quality"] = "ok"
+        payload["reference_price"] = price
+    except Exception as e:  # completeness is best effort; never fail the endpoint
+        logger.warning("fundamentals completeness failed for %s: %s", db_symbol.symbol, e)
+        payload.setdefault("field_notes", {})
+    return payload
+
+
+@router.post("/fundamentals/{symbol}/sync", dependencies=[Depends(require_admin)])
+def sync_fundamentals(symbol: str, db: Session = Depends(get_db)):
+    """Force refresh fundamentals from Finviz (admin only; not called by the UI)"""
     try:
         fundamentals = EnhancedDataFetcher.sync_fundamentals(symbol.upper(), db)
         return {
@@ -712,13 +967,14 @@ async def sync_fundamentals(symbol: str, db: Session = Depends(get_db)):
             "fetched_at": fundamentals.fetched_at
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # ============= BULK SYNC =============
 
-@router.post("/sync/sp500")
-async def sync_sp500_stocks(
+@router.post("/sync/sp500", dependencies=[Depends(require_admin)])
+def sync_sp500_stocks(
     limit: Optional[int] = Query(None, description="Limit number of stocks to sync"),
     db: Session = Depends(get_db)
 ):
@@ -727,11 +983,12 @@ async def sync_sp500_stocks(
         EnhancedDataFetcher.bulk_sync_sp500(db, limit)
         return {"message": f"S&P 500 sync initiated (limit: {limit or 'all'})"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@router.post("/sync/nasdaq")
-async def sync_nasdaq_stocks(
+@router.post("/sync/nasdaq", dependencies=[Depends(require_admin)])
+def sync_nasdaq_stocks(
     limit: Optional[int] = Query(None, description="Limit number of stocks to sync"),
     db: Session = Depends(get_db)
 ):
@@ -740,7 +997,8 @@ async def sync_nasdaq_stocks(
         EnhancedDataFetcher.bulk_sync_nasdaq(db, limit)
         return {"message": f"NASDAQ sync initiated (limit: {limit or 'all'})"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # ============= PORTFOLIO MANAGEMENT =============
@@ -760,7 +1018,7 @@ class TradeRequest(BaseModel):
 
 
 @router.post("/portfolio/create")
-async def create_portfolio(
+def create_portfolio(
     request: CreatePortfolioRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -778,7 +1036,7 @@ async def create_portfolio(
 
 
 @router.get("/portfolio/{portfolio_id}/summary")
-async def get_portfolio_summary(
+def get_portfolio_summary(
     portfolio_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -794,7 +1052,7 @@ async def get_portfolio_summary(
 
 
 @router.post("/portfolio/{portfolio_id}/trade")
-async def execute_trade(
+def execute_trade(
     portfolio_id: int,
     request: TradeRequest,
     db: Session = Depends(get_db),
@@ -835,11 +1093,12 @@ async def execute_trade(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @router.get("/portfolio/{portfolio_id}/positions")
-async def get_positions(
+def get_positions(
     portfolio_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -869,7 +1128,7 @@ async def get_positions(
 
 
 @router.get("/portfolio/{portfolio_id}/transactions")
-async def get_transaction_history(
+def get_transaction_history(
     portfolio_id: int,
     limit: int = Query(50, ge=1, le=500),
     db: Session = Depends(get_db),
@@ -909,63 +1168,24 @@ async def get_transaction_history(
 @router.get("/quote/{symbol}/finnhub", response_model=QuoteResponse)
 async def get_finnhub_quote(symbol: str, priority: str = Query('high', pattern='^(high|normal)$'), db: Session = Depends(get_db)):
     """
-    Get real-time quote, Finnhub-first with multi-source fallback.
-    Priority: 'high' for research/markets pages (default), 'normal' for others
+    Kept for old clients: answers with the SAME canonical quote as
+    /quote/{symbol} (QuoteCacheService, one cache row per symbol). It used to
+    read Finnhub directly, a separate provider chain that disagreed with the
+    rest of the app. `priority` is accepted and ignored.
     """
     start_time = datetime.utcnow()
-    source = "finnhub"
-
     try:
-        quote_data = FinnhubFetcher.get_quote(symbol.upper(), priority=priority)
-
-        if not quote_data or 'c' not in quote_data or not quote_data.get('c'):
-            # Finnhub failed/rate-limited — fall back to multi-source quote cache
-            from app.services.quote_cache import QuoteCacheService
-            qcs = QuoteCacheService(db)
-            fallback = await qcs.get_quote(symbol.upper())
-            if fallback and not fallback.get('unavailable') and fallback.get('price'):
-                source = fallback.get('data_source', 'fallback')
-                latency_ms = int((datetime.utcnow() - start_time).total_seconds() * 1000)
-                return QuoteResponse(
-                    symbol=symbol.upper(),
-                    last_price=fallback['price'],
-                    change=fallback.get('change', 0),
-                    change_percent=fallback.get('change_percent', 0),
-                    volume=fallback.get('volume'),
-                    high=fallback.get('high'),
-                    low=fallback.get('low'),
-                    open=fallback.get('open'),
-                    data_source=source,
-                    latency_ms=latency_ms,
-                    timestamp=datetime.utcnow()
-                )
-            raise HTTPException(status_code=404, detail=f"Quote not found for {symbol}")
-
-        change = quote_data.get('c', 0) - quote_data.get('pc', 0)
-        change_percent = (change / quote_data.get('pc', 1)) * 100 if quote_data.get('pc') else 0
-        latency_ms = int((datetime.utcnow() - start_time).total_seconds() * 1000)
-
-        return QuoteResponse(
-            symbol=symbol.upper(),
-            last_price=quote_data.get('c', 0),
-            change=change,
-            change_percent=change_percent,
-            volume=None,
-            high=quote_data.get('h'),
-            low=quote_data.get('l'),
-            open=quote_data.get('o'),
-            data_source="finnhub",
-            latency_ms=latency_ms,
-            timestamp=datetime.utcnow()
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Finnhub error: {str(e)}")
+        q = await QuoteCacheService(db).get_quote(symbol.upper())
+    except Exception:
+        logger.exception("canonical quote failed")
+        raise HTTPException(status_code=500, detail="Quote error")
+    if not q or q.get('unavailable') or not q.get('price'):
+        raise HTTPException(status_code=404, detail=f"Quote not found for {symbol}")
+    return canonical_quote_response(symbol.upper(), q, start_time)
 
 
 @router.get("/news/{symbol}/finnhub")
-async def get_finnhub_company_news(symbol: str, limit: int = Query(20, le=50), priority: str = Query('high', regex='^(high|normal)$')):
+def get_finnhub_company_news(symbol: str, limit: int = Query(20, le=50), priority: str = Query('high', pattern='^(high|normal)$')):
     """Get company news from Finnhub with rate limiting"""
     try:
         news_data = FinnhubFetcher.get_company_news(symbol.upper(), priority=priority)
@@ -985,11 +1205,12 @@ async def get_finnhub_company_news(symbol: str, limit: int = Query(20, le=50), p
         
         return articles
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Finnhub news error: {str(e)}")
+        logger.exception("Finnhub news error")
+        raise HTTPException(status_code=500, detail="Finnhub news error")
 
 
 @router.get("/news/market/finnhub")
-async def get_finnhub_market_news(category: str = "general", limit: int = Query(20, le=50), priority: str = Query('high', regex='^(high|normal)$')):
+def get_finnhub_market_news(category: str = "general", limit: int = Query(20, le=50), priority: str = Query('high', pattern='^(high|normal)$')):
     """Get market news from Finnhub with rate limiting"""
     try:
         news_data = FinnhubFetcher.get_market_news(category, limit, priority=priority)
@@ -1009,18 +1230,36 @@ async def get_finnhub_market_news(category: str = "general", limit: int = Query(
         
         return articles
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Finnhub market news error: {str(e)}")
+        logger.exception("Finnhub market news error")
+        raise HTTPException(status_code=500, detail="Finnhub market news error")
+
+
+def _millions_to_units(value):
+    """Finnhub profile2 values are in millions; convert to absolute units."""
+    if value is None:
+        return None
+    try:
+        return float(value) * 1_000_000
+    except (TypeError, ValueError):
+        return None
 
 
 @router.get("/company/{symbol}/profile")
-async def get_company_profile(symbol: str, priority: str = Query('normal', regex='^(high|normal)$')):
+def get_company_profile(symbol: str, priority: str = Query('normal', pattern='^(high|normal)$')):
     """Get company profile from Finnhub with rate limiting"""
+    sym = normalize_ticker(symbol)
     try:
-        profile = FinnhubFetcher.get_company_profile(symbol.upper(), priority=priority)
-        financials = FinnhubFetcher.get_basic_financials(symbol.upper())
-        
+        profile = FinnhubFetcher.get_company_profile(sym, priority=priority) or {}
+        if not (profile.get('name') or profile.get('ticker')):
+            # Finnhub returns {} for unknown tickers (also when rate-limited at
+            # normal priority); confirm before answering 404.
+            from app.services.ticker_validation import ticker_exists_upstream
+            if not ticker_exists_upstream(sym):
+                raise UnknownTickerError(sym)
+        financials = FinnhubFetcher.get_basic_financials(sym) or {}
+
         return {
-            "symbol": symbol.upper(),
+            "symbol": sym,
             "name": profile.get('name'),
             "logo": profile.get('logo'),
             "country": profile.get('country'),
@@ -1028,27 +1267,32 @@ async def get_company_profile(symbol: str, priority: str = Query('normal', regex
             "exchange": profile.get('exchange'),
             "industry": profile.get('finnhubIndustry'),
             "ipo_date": profile.get('ipo'),
-            "market_cap": profile.get('marketCapitalization'),
-            "shares_outstanding": profile.get('shareOutstanding'),
+            # Finnhub reports both in millions; return absolute USD / shares.
+            "market_cap": _millions_to_units(profile.get('marketCapitalization')),
+            "shares_outstanding": _millions_to_units(profile.get('shareOutstanding')),
             "website": profile.get('weburl'),
             "metrics": financials.get('metric', {})
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Company profile error: {str(e)}")
+        logger.exception("Company profile error")
+        raise HTTPException(status_code=500, detail="Company profile error")
 
 
 @router.get("/sentiment/{symbol}")
-async def get_market_sentiment(symbol: str):
+def get_market_sentiment(symbol: str):
     """Get social sentiment for a symbol from Finnhub"""
     try:
         sentiment_data = FinnhubFetcher.get_sentiment(symbol.upper())
         return sentiment_data
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Sentiment error: {str(e)}")
+        logger.exception("Sentiment error")
+        raise HTTPException(status_code=500, detail="Sentiment error")
 
 
 @router.get("/recommendations/{symbol}")
-async def get_recommendations(symbol: str, priority: str = Query('normal', regex='^(high|normal)$')):
+def get_recommendations(symbol: str, priority: str = Query('normal', pattern='^(high|normal)$')):
     """Get analyst recommendations from Finnhub with rate limiting"""
     try:
         recs = FinnhubFetcher.get_recommendation_trends(symbol.upper(), priority=priority)
@@ -1059,11 +1303,12 @@ async def get_recommendations(symbol: str, priority: str = Query('normal', regex
             "price_target": target
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Recommendations error: {str(e)}")
+        logger.exception("Recommendations error")
+        raise HTTPException(status_code=500, detail="Recommendations error")
 
 
 @router.get("/api-stats")
-async def get_finnhub_api_stats():
+def get_finnhub_api_stats():
     """Get Finnhub API usage statistics and rate limit info"""
     stats = get_api_stats()
     hit_pct = stats.get("hit_ratio_pct")
@@ -1090,28 +1335,15 @@ async def get_finnhub_api_stats():
     }
 
 
-@router.get("/alerts/predictions", response_model=List[PredictionAlertResponse])
-async def get_prediction_alerts(
-    min_confidence: float = Query(0.65, ge=0.0, le=1.0),
-    min_abs_return: float = Query(2.0, ge=0.0, le=100.0),
-    max_symbols: int = Query(12, ge=1, le=30),
-    current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Hybrid alerts: ML predictions when the prediction service is up, otherwise (or in addition
-    for symbols without ML) live quote “session pulse” from QuoteCacheService.
-
-    Works without authentication by scanning a default liquid universe; signed-in users with
-    a watchlist get those symbols first.
-    """
+def _alert_symbols_and_names(db: Session, user_id: Optional[int], max_symbols: int):
+    """Blocking part of get_prediction_alerts: watchlist symbols (or defaults) + display names."""
     symbols: List[str] = []
-    if current_user:
+    if user_id is not None:
         try:
             watch_items = (
                 db.query(Watchlist, Symbol)
                 .join(Symbol, Symbol.id == Watchlist.symbol_id)
-                .filter(Watchlist.user_id == current_user.id)
+                .filter(Watchlist.user_id == user_id)
                 .order_by(Watchlist.created_at.desc())
                 .limit(max_symbols)
                 .all()
@@ -1132,19 +1364,127 @@ async def get_prediction_alerts(
                 name_map[row.symbol.upper()] = nm or None
         except Exception:
             pass
+    return symbols, name_map
+
+
+def _session_move_checked(q: dict, now: Optional[datetime] = None):
+    """((change_percent, session_date, session_live) | None, reason, source).
+
+    reason is None when a move is returned, else "unavailable", "undated" (no trade time, so its
+    date would only be the wall clock), "older_session" or "non_finite". source is the quote's
+    provider, for the skip log.
+
+    Uses the app's own contract (canonical_quote.canonicalize: parses market_time, derives the
+    quote's own regular session) and calendar (expected_session). A quote is only a move "today"
+    when its session is the one in progress or the last completed one.
+    """
+    from datetime import date
+    from app.services import canonical_quote as cq
+
+    now = now or cq._now()
+    c = cq.canonicalize(q, now)
+    if not c or c.get("unavailable"):
+        return None, "unavailable", None
+    source = str(c.get("data_source") or q.get("data_source") or "unknown")
+    regular = c.get("regular")
+    if not isinstance(regular, dict) or c.get("session_source") == "fetch_time":
+        return None, "undated", source
+    try:
+        session_date = date.fromisoformat(str(regular.get("session_date")))
+        pct = float(c.get("change_percent"))
+    except (TypeError, ValueError):
+        return None, "non_finite", source
+    if not math.isfinite(pct):
+        return None, "non_finite", source
+    expected, live = cq.expected_session(now)
+    if session_date != expected:
+        return None, "older_session", source
+    return (pct, session_date.isoformat(), bool(live)), None, source
+
+
+def _session_move(q: dict, now: Optional[datetime] = None):
+    """(change_percent, session_date, session_live) or None; see _session_move_checked."""
+    return _session_move_checked(q, now)[0]
+
+
+_ALERT_SKIP_LOG_INTERVAL = 300.0
+_alert_skip_last_log: Optional[float] = None
+
+
+def _alert_skip_clock() -> float:  # patched in tests
+    return time.monotonic()
+
+
+def _log_undated_skips(undated: dict, older: int) -> None:
+    """One INFO line (at most one per 5 minutes per process) when quotes were dropped because
+    they cannot be dated to the current session. Counts only: no symbols, no values."""
+    global _alert_skip_last_log
+    total = sum(undated.values()) + older
+    if total == 0:
+        return
+    now = _alert_skip_clock()
+    if _alert_skip_last_log is not None and now - _alert_skip_last_log < _ALERT_SKIP_LOG_INTERVAL:
+        return
+    _alert_skip_last_log = now
+    by_src = ", ".join(f"{k} {v}" for k, v in sorted(undated.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"
+    logger.info(
+        "alerts: skipped %d quote(s) that cannot be dated to the current session (undated: %s; older_session: %d)",
+        total, by_src, older,
+    )
+
+
+def _session_move_message(sym: str, pct: float, session_date: str, live: bool, now: Optional[datetime] = None) -> str:
+    """"NVDA up 3.10% today (live quote)", or "... on Fri, Dec 4 (at the close)" when the
+    session is over. True on its own: older clients show only this text."""
+    from datetime import date
+    from app.services import canonical_quote as cq, market_calendar as mc
+
+    d = date.fromisoformat(session_date)
+    today = mc._to_et(now or cq._now()).date()
+    when = "today" if d == today else f"on {d.strftime('%a, %b')} {d.day}"
+    tail = "(live quote)" if live else "(at the close)"
+    return f"{sym} {'up' if pct > 0 else 'down'} {abs(pct):.2f}% {when} {tail}"
+
+
+@router.get("/alerts/predictions", response_model=List[PredictionAlertResponse])
+async def get_prediction_alerts(
+    min_confidence: float = Query(0.65, ge=0.0, le=1.0),
+    min_abs_return: float = Query(2.0, ge=0.0, le=100.0),
+    max_symbols: int = Query(12, ge=1, le=30),
+    current_user: Optional[User] = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Alerts: ML predictions (kind="model") only when the model is promoted; otherwise the
+    realised session move from QuoteCacheService (kind="session_move"). A session move is a
+    fact, not a forecast: it carries change_percent and never a confidence or expected_return.
+
+    Works without authentication by scanning a default liquid universe; signed-in users with
+    a watchlist get those symbols first.
+    """
+    # Watchlist + symbol-name lookups are blocking: run them in a worker thread.
+    symbols, name_map = await asyncio.to_thread(
+        _alert_symbols_and_names, db, current_user.id if current_user else None, max_symbols
+    )
 
     cache = QuoteCacheService(db)
     alerts: List[PredictionAlertResponse] = []
     min_pulse_pct = 0.55
+    undated_by_source: dict = {}
+    older_session = 0
 
     for sym in symbols:
         sym_u = sym.upper().strip()
         had_ml = False
 
-        # Run blocking HTTP call in thread pool to avoid blocking the event loop
-        payload = await asyncio.get_running_loop().run_in_executor(
-            None, partial(fetch_stock_prediction_payload, sym_u, horizons=[1, 7, 30])
-        )
+        # ML alerts only from a model that passed its promotion gates; an
+        # unvalidated model must not be presented as a "high severity" signal.
+        payload = None
+        if ml_model_promoted():
+            # Run blocking HTTP call in thread pool to avoid blocking the event loop
+            payload = await asyncio.get_running_loop().run_in_executor(
+                None, partial(fetch_stock_prediction_payload, sym_u, horizons=[1, 7, 30])
+            )
         if payload:
             for p in payload.get("predictions", []) or []:
                 try:
@@ -1173,6 +1513,7 @@ async def get_prediction_alerts(
                         symbol=sym_u,
                         timeframe=tf,
                         direction=direction,
+                        kind="model",
                         expected_return=expected_return,
                         confidence=confidence,
                         severity=severity,
@@ -1189,7 +1530,14 @@ async def get_prediction_alerts(
             q = await cache.get_quote(sym_u, force_refresh=False)
             if q.get("unavailable"):
                 continue
-            pct = float(q.get("change_percent") or 0.0)
+            move, reason, source = _session_move_checked(q)
+            if move is None:
+                if reason == "undated":
+                    undated_by_source[source] = undated_by_source.get(source, 0) + 1
+                elif reason == "older_session":
+                    older_session += 1
+                continue
+            pct, session_date, session_live = move
             if abs(pct) < min_pulse_pct:
                 continue
             direction = "UP" if pct > 0 else "DOWN"
@@ -1199,23 +1547,30 @@ async def get_prediction_alerts(
                 severity = "medium"
             else:
                 severity = "low"
-            conf = min(0.92, 0.52 + min(abs(pct) / 8.0, 0.38))
             alerts.append(
                 PredictionAlertResponse(
                     symbol=sym_u,
                     timeframe="1d",
                     direction=direction,
-                    expected_return=round(pct, 2),
-                    confidence=round(conf, 2),
+                    kind="session_move",
+                    change_percent=round(pct, 2),
+                    session_date=session_date,
+                    session_live=session_live,
                     severity=severity,
-                    message=f"{sym_u} session {pct:+.2f}% (live quote)",
+                    message=_session_move_message(sym_u, pct, session_date, session_live),
                     name=name_map.get(sym_u),
                 )
             )
         except Exception:
             continue
 
+    _log_undated_skips(undated_by_source, older_session)
     alerts.sort(
-        key=lambda a: (a.severity == "high", a.confidence, abs(a.expected_return)), reverse=True
+        key=lambda a: (
+            a.severity == "high",
+            a.confidence or 0.0,
+            abs(a.expected_return if a.expected_return is not None else (a.change_percent or 0.0)),
+        ),
+        reverse=True,
     )
     return alerts[:20]

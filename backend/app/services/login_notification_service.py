@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from app.config import settings
+from app.logging_setup import mask_email
 
 logger = logging.getLogger(__name__)
 
@@ -175,9 +176,9 @@ async def send_login_notification(
         from app.services.email_service import send_email
         result = await send_email(email, subject, html_content)
         if result:
-            logger.info("Login notification sent to %s", email)
+            logger.info("Login notification sent to %s", mask_email(email))
         else:
-            logger.warning("Login notification failed for %s", email)
+            logger.warning("Login notification failed for %s", mask_email(email))
         return result
     except Exception as exc:
         # OWASP A10: never let email failure block the user login

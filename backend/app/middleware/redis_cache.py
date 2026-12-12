@@ -34,10 +34,33 @@ CACHE_PATHS: dict[str, int] = {
     "/api/v1/enhanced/news/": 120,
     "/api/v1/enhanced/api-stats": 30,
     "/api/v1/enhanced/prediction-alerts": 60,
+    # Dashboard intelligence feeds: TTL matched to how often each source moves.
+    # More specific prefixes must come before "/api/v1/monitor/" (first match wins).
+    "/api/v1/monitor/commodities": 30,          # VIX, metals, energy, FX, crypto
+    "/api/v1/monitor/polymarket-finance": 60,
+    "/api/v1/monitor/market-radar": 120,        # FRED + Fear & Greed
+    "/api/v1/monitor/internet-outages": 120,
+    "/api/v1/monitor/trade-policy": 300,
+    "/api/v1/monitor/economic-indicators": 600, # FRED: daily/weekly/monthly series
+    "/api/v1/monitor/energy-data": 600,
     "/api/v1/monitor/": 120,
     "/api/v1/ideas/trending": 60,
-    "/api/v1/ideas/generate": 60,
+    # NOTE: never list auth-required/personalised endpoints here (e.g.
+    # /api/v1/ideas/generate requires auth) — the cache key is not per-user.
 }
+
+# Sources that trade or change around the clock: the closed-market multiplier
+# below would otherwise freeze crypto, prediction markets, trade news and outage
+# data for 10 minutes every weekend and night.
+ALWAYS_LIVE_PREFIXES = (
+    "/api/v1/monitor/commodities",
+    "/api/v1/monitor/polymarket-finance",
+    "/api/v1/monitor/trade-policy",
+    "/api/v1/monitor/internet-outages",
+)
+
+# Cookie that carries the session JWT (see app.auth.jwt.COOKIE_NAME).
+AUTH_COOKIE_NAME = "qt_access_token"
 
 # Never cache these
 SKIP_PREFIXES = (
@@ -78,6 +101,8 @@ def _get_ttl(path: str) -> Optional[int]:
 
     if base_ttl is None:
         return None
+    if path.startswith(ALWAYS_LIVE_PREFIXES):
+        return base_ttl
 
     status = _get_market_status()
     if status == "open":
@@ -86,6 +111,15 @@ def _get_ttl(path: str) -> Optional[int]:
         return min(base_ttl * 3, 600)
     else:  # closed
         return min(base_ttl * 5, 1800)
+
+
+def _with_cache_control(headers: dict, ttl: int) -> dict:
+    """Copy of `headers` with exactly one Cache-Control (ours). Header names are
+    case-insensitive: copying the inner response's lowercase `cache-control` and
+    adding `Cache-Control` used to send two conflicting headers."""
+    out = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
+    out["Cache-Control"] = f"public, max-age={ttl}, stale-while-revalidate={ttl * 2}"
+    return out
 
 
 def _cache_key(path: str, query: str) -> str:
@@ -101,8 +135,11 @@ def _cache_key(path: str, query: str) -> str:
 class RedisCacheMiddleware(BaseHTTPMiddleware):
     """Cache GET API responses in Redis."""
 
-    def __init__(self, app, redis_client: aioredis.Redis):
+    def __init__(self, app, redis_client: Optional[aioredis.Redis] = None):
         super().__init__(app)
+        # Normally None: the client is created in the app lifespan and read from
+        # request.app.state.redis per request (middleware must be registered at
+        # import time — Starlette forbids add_middleware after startup).
         self.redis = redis_client
 
     async def dispatch(self, request: Request, call_next):
@@ -116,8 +153,9 @@ class RedisCacheMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(p) for p in SKIP_PREFIXES):
             return await call_next(request)
 
-        # Skip authenticated requests
-        if request.headers.get("authorization"):
+        # Skip authenticated requests (Bearer header OR session cookie) so a
+        # user-specific response is never stored and replayed to others.
+        if request.headers.get("authorization") or request.cookies.get(AUTH_COOKIE_NAME):
             return await call_next(request)
 
         # Check if path is cacheable
@@ -125,11 +163,15 @@ class RedisCacheMiddleware(BaseHTTPMiddleware):
         if ttl is None:
             return await call_next(request)
 
+        redis = self.redis or getattr(request.app.state, "redis", None)
+        if redis is None:
+            return await call_next(request)
+
         key = _cache_key(path, request.url.query or "")
 
         # Try cache
         try:
-            cached = await self.redis.get(key)
+            cached = await redis.get(key)
             if cached:
                 data = json.loads(cached)
                 return JSONResponse(
@@ -157,17 +199,13 @@ class RedisCacheMiddleware(BaseHTTPMiddleware):
                         body += chunk
 
                     # Store in Redis
-                    await self.redis.setex(key, ttl, body)
+                    await redis.setex(key, ttl, body)
 
                     # Return new response with cache headers
                     return Response(
                         content=body,
                         status_code=200,
-                        headers={
-                            **dict(response.headers),
-                            "X-Cache": "MISS",
-                            "Cache-Control": f"public, max-age={ttl}, stale-while-revalidate={ttl * 2}",
-                        },
+                        headers={**_with_cache_control(dict(response.headers), ttl), "X-Cache": "MISS"},
                         media_type="application/json",
                     )
                 except Exception as e:

@@ -37,7 +37,7 @@ router = APIRouter()
 # ── User Search ───────────────────────────────────────────────────────────────
 
 @router.get("/users/search")
-async def search_users(
+def search_users(
     q: str = Query(..., min_length=1, max_length=200),
     limit: int = Query(10, ge=1, le=20),
     db: Session = Depends(get_db),
@@ -83,6 +83,8 @@ class UserProfileResponse(BaseModel):
     created_at: Optional[datetime] = None
     is_following: bool = False  # Whether the requesting user follows this user
     badges: List[str] = []
+    is_bot: bool = False          # automated community bot account
+    bot_slug: Optional[str] = None  # -> /community/bots/{bot_slug} (methodology page)
 
     class Config:
         from_attributes = True
@@ -137,6 +139,22 @@ def _get_user_or_404(db: Session, user_id: int) -> User:
     return user
 
 
+def _bot_slug(db: Session, user: User) -> Optional[str]:
+    """Slug of the community bot this account belongs to, or None (cached per request on the user)."""
+    cached = getattr(user, "_qt_bot_slug", False)
+    if cached is not False:
+        return cached
+    slug = None
+    try:
+        from app.models.community_bot import CommunityBot
+        row = db.query(CommunityBot.slug).filter(CommunityBot.user_id == user.id).first()
+        slug = row[0] if row else None
+    except Exception:  # table missing on an un-migrated DB
+        db.rollback()
+    user._qt_bot_slug = slug
+    return slug
+
+
 def _is_following(db: Session, follower_id: int, following_id: int) -> bool:
     return (
         db.query(UserFollow)
@@ -180,7 +198,7 @@ def _compute_badges(user) -> list:
 # ── Endpoints ────────────────────────────────────────────────────────────────
 
 @router.patch("/users/me/profile")
-async def update_profile(
+def update_profile(
     body: ProfileUpdate,
     db: Session = Depends(get_db),
     user: User = Depends(require_auth),
@@ -204,7 +222,7 @@ async def update_profile(
 
 
 @router.get("/users/by-username/{username}", response_model=UserProfileResponse)
-async def get_user_profile_by_username(
+def get_user_profile_by_username(
     username: str,
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user),
@@ -235,12 +253,14 @@ async def get_user_profile_by_username(
         following_count=getattr(user, "following_count", 0) or 0,
         created_at=user.created_at,
         is_following=following,
-        badges=_compute_badges(user),
+        badges=_compute_badges(user) + (["bot"] if _bot_slug(db, user) else []),
+        is_bot=_bot_slug(db, user) is not None,
+        bot_slug=_bot_slug(db, user),
     )
 
 
 @router.get("/users/by-username/{username}/posts", response_model=PaginatedUserPosts)
-async def get_user_posts_by_username(
+def get_user_posts_by_username(
     username: str,
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
@@ -285,7 +305,7 @@ async def get_user_posts_by_username(
 
 
 @router.get("/users/{user_id}", response_model=UserProfileResponse)
-async def get_user_profile(
+def get_user_profile(
     user_id: int,
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user),
@@ -311,12 +331,14 @@ async def get_user_profile(
         following_count=getattr(user, "following_count", 0) or 0,
         created_at=user.created_at,
         is_following=following,
-        badges=_compute_badges(user),
+        badges=_compute_badges(user) + (["bot"] if _bot_slug(db, user) else []),
+        is_bot=_bot_slug(db, user) is not None,
+        bot_slug=_bot_slug(db, user),
     )
 
 
 @router.get("/users/{user_id}/posts", response_model=PaginatedUserPosts)
-async def get_user_posts(
+def get_user_posts(
     user_id: int,
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
@@ -356,7 +378,7 @@ async def get_user_posts(
 
 
 @router.post("/users/{user_id}/follow", status_code=status.HTTP_201_CREATED)
-async def follow_user(
+def follow_user(
     user_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_auth),
@@ -392,7 +414,7 @@ async def follow_user(
 
 
 @router.delete("/users/{user_id}/follow", status_code=status.HTTP_200_OK)
-async def unfollow_user(
+def unfollow_user(
     user_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_auth),
@@ -435,7 +457,7 @@ async def unfollow_user(
 
 
 @router.get("/users/{user_id}/followers", response_model=PaginatedUsers)
-async def get_followers(
+def get_followers(
     user_id: int,
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
@@ -479,7 +501,7 @@ async def get_followers(
 
 
 @router.get("/users/{user_id}/following", response_model=PaginatedUsers)
-async def get_following(
+def get_following(
     user_id: int,
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),
@@ -523,7 +545,7 @@ async def get_following(
 
 
 @router.get("/users/{user_id}/comments")
-async def get_user_comments(
+def get_user_comments(
     user_id: int,
     cursor: Optional[int] = Query(None, ge=0),
     limit: int = Query(20, ge=1, le=100),

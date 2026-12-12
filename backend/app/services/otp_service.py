@@ -1,9 +1,10 @@
 """
 OTP (One-Time Password) service for email verification.
 Uses Redis when available, with an in-memory fallback for local dev.
-Email delivery via Brevo with optional Resend fallback / dual send for account deletion.
+Email delivery via Brevo.
 """
-import random
+import os
+import secrets
 import string
 import time
 from datetime import timedelta
@@ -14,6 +15,7 @@ import logging
 import redis
 
 from app.config import settings
+from app.logging_setup import mask_email
 
 # OTP config
 OTP_LENGTH = 6
@@ -21,6 +23,9 @@ OTP_EXPIRY_MINUTES = 10
 OTP_REDIS_PREFIX = "otp:"
 OTP_RATE_LIMIT_PREFIX = "otp_limit:"
 OTP_RATE_LIMIT_SECONDS = 30  # 1 OTP per 30 seconds per email
+OTP_MAX_ATTEMPTS = 5  # wrong guesses before the OTP is burned
+OTP_ATTEMPTS_PREFIX = "otp_attempts:"
+_memory_attempts: Dict[str, int] = {}
 
 _redis_client: Optional[redis.Redis] = None
 
@@ -33,6 +38,30 @@ DELETE_OTP_REDIS_PREFIX = "acct_del_otp:"
 DELETE_OTP_EXPIRY_MINUTES = 15
 
 logger = logging.getLogger("otp_service")
+
+
+_DEV_ENVS = {"development", "dev", "local", "test"}
+
+
+def _is_production() -> bool:
+    """APP_ENV is the app environment (see app/db/database.py, config_aws.py): anything that is not an
+    explicit development / local / test value is production, so an unset variable fails closed."""
+    return (os.environ.get("APP_ENV") or "").strip().lower() not in _DEV_ENVS
+
+
+def _dev_otp_logging_allowed() -> bool:
+    """The one-time code may be written to the log only in local development, with both flags on."""
+    return (bool(getattr(settings, "DEBUG", False)) and bool(getattr(settings, "EMAIL_DEV_LOG_OTP", False))
+            and not _is_production())
+
+
+def check_dev_otp_config() -> bool:
+    """Startup check: True (and one WARNING) when EMAIL_DEV_LOG_OTP is on in production, where it is ignored."""
+    if getattr(settings, "EMAIL_DEV_LOG_OTP", False) and _is_production():
+        logger.warning("EMAIL_DEV_LOG_OTP is enabled but APP_ENV is not a development value: it is ignored and "
+                       "one-time codes are never logged")
+        return True
+    return False
 
 
 def _get_redis() -> Optional[redis.Redis]:
@@ -48,7 +77,7 @@ def _get_redis() -> Optional[redis.Redis]:
 
 def generate_otp() -> str:
     """Generate a 6-digit numeric OTP."""
-    return "".join(random.choices(string.digits, k=OTP_LENGTH))
+    return "".join(secrets.choice(string.digits) for _ in range(OTP_LENGTH))
 
 
 def store_otp(email: str, otp: str) -> bool:
@@ -75,16 +104,48 @@ def store_otp(email: str, otp: str) -> bool:
     return True
 
 
+def _register_failed_attempt(key: str, r) -> None:
+    """Count wrong guesses; burn the OTP after OTP_MAX_ATTEMPTS (brute-force guard)."""
+    attempts = None
+    if r:
+        try:
+            akey = f"{OTP_ATTEMPTS_PREFIX}{key}"
+            attempts = r.incr(akey)
+            r.expire(akey, OTP_EXPIRY_MINUTES * 60)
+            if attempts >= OTP_MAX_ATTEMPTS:
+                r.delete(f"{OTP_REDIS_PREFIX}{key}", akey)
+        except Exception:
+            attempts = None
+    if attempts is None:
+        _memory_attempts[key] = _memory_attempts.get(key, 0) + 1
+        if _memory_attempts[key] >= OTP_MAX_ATTEMPTS:
+            _memory_otp_store.pop(key, None)
+            _memory_attempts.pop(key, None)
+
+
 def verify_otp(email: str, otp: str) -> bool:
-    """Verify OTP and delete from store if valid."""
+    """Verify OTP and delete from store if valid. Wrong guesses are counted."""
     key = email.lower()
     r = _get_redis()
+    if _verify_otp_inner(key, otp, r):
+        _memory_attempts.pop(key, None)
+        if r:
+            try:
+                r.delete(f"{OTP_ATTEMPTS_PREFIX}{key}")
+            except Exception:
+                pass
+        return True
+    _register_failed_attempt(key, r)
+    return False
+
+
+def _verify_otp_inner(key: str, otp: str, r) -> bool:
 
     if r:
         try:
             redis_key = f"{OTP_REDIS_PREFIX}{key}"
             stored = r.get(redis_key)
-            if stored and stored == otp:
+            if stored and secrets.compare_digest(str(stored), str(otp)):
                 r.delete(redis_key)
                 return True
         except Exception:
@@ -102,7 +163,7 @@ def verify_otp(email: str, otp: str) -> bool:
         _memory_otp_store.pop(key, None)
         return False
 
-    if stored_otp == otp:
+    if secrets.compare_digest(str(stored_otp), str(otp)):
         _memory_otp_store.pop(key, None)
         return True
 
@@ -214,10 +275,10 @@ def send_otp_email(email: str, otp: str) -> tuple[bool, str]:
     if ok:
         return True, ""
     # Local dev: Brevo not configured or failing — log OTP to terminal and allow flow to continue
-    if getattr(settings, "DEBUG", False) and getattr(settings, "EMAIL_DEV_LOG_OTP", False):
+    if _dev_otp_logging_allowed():
         logger.warning(
             "[EMAIL_DEV_LOG_OTP] OTP for %s: %s (mail error was: %s)",
-            email,
+            mask_email(email),
             otp,
             err[:200] if err else "unknown",
         )
@@ -248,7 +309,7 @@ def verify_delete_account_otp(user_id: int, otp: str) -> bool:
         try:
             redis_key = f"{DELETE_OTP_REDIS_PREFIX}{key}"
             stored = r.get(redis_key)
-            if stored and stored == otp:
+            if stored and secrets.compare_digest(str(stored), str(otp)):
                 r.delete(redis_key)
                 return True
             return False
@@ -261,15 +322,15 @@ def verify_delete_account_otp(user_id: int, otp: str) -> bool:
     if time.time() > expiry:
         _memory_delete_otp_store.pop(key, None)
         return False
-    if stored_otp == otp:
+    if secrets.compare_digest(str(stored_otp), str(otp)):
         _memory_delete_otp_store.pop(key, None)
         return True
     return False
 
 
 def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
-    """Email for account deletion confirmation (Brevo + optional Resend redundancy)."""
-    from app.services.email_service import send_redundant_transactional_email_sync
+    """Email for account deletion confirmation (via Brevo)."""
+    from app.services.email_service import send_email_sync
 
     html = f"""
     <div style="font-family: -apple-system, 'Segoe UI', sans-serif; max-width: 440px; margin: 0 auto; background: #060B12; padding: 40px 20px;">
@@ -297,7 +358,7 @@ def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
         f"Your confirmation code is {otp}. It expires in {DELETE_OTP_EXPIRY_MINUTES} minutes. "
         f"If you did not request this, secure your account."
     )
-    ok, err = send_redundant_transactional_email_sync(
+    ok, err = send_email_sync(
         email,
         "QuantTrade AI - Confirm account deletion",
         html,
@@ -305,7 +366,8 @@ def send_delete_account_otp_email(email: str, otp: str) -> tuple[bool, str]:
     )
     if ok:
         return True, ""
-    if getattr(settings, "DEBUG", False) and getattr(settings, "EMAIL_DEV_LOG_OTP", False):
-        logger.warning("[EMAIL_DEV_LOG_OTP] Delete-account OTP for %s: %s", email, otp)
+    if _dev_otp_logging_allowed():
+        logger.warning("[EMAIL_DEV_LOG_OTP] Delete-account OTP for %s: %s", mask_email(email), otp)
         return True, ""
     return False, err
+

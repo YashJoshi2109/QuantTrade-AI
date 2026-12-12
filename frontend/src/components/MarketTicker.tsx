@@ -10,8 +10,10 @@ import {
   fetchSectorPerformance,
   StockPerformance,
 } from '@/lib/api'
-import { formatNumber, formatPercent, isNumber } from '@/lib/format'
+import { formatPercent, isNumber } from '@/lib/format'
+import { displaySymbol, formatLevelOrPrice, isIndexLevel } from '@/lib/quoteDisplay'
 import { useMarketRefreshInterval } from '@/hooks/useMarketRefresh'
+import { useMarketIndices, useMarketMovers, useSectorPerformance } from '@/lib/marketQueries'
 
 interface TickerItem {
   symbol: string
@@ -19,6 +21,8 @@ interface TickerItem {
   price?: number
   change_percent?: number
   isIndex?: boolean
+  /** Index level in points: no "$" prefix. */
+  isLevel?: boolean
 }
 
 function TickerChip({ item }: { item: TickerItem }) {
@@ -40,7 +44,7 @@ function TickerChip({ item }: { item: TickerItem }) {
       </span>
       {isNumber(item.price) && (
         <span className="text-[10px] font-mono text-fg-secondary">
-          ${formatNumber(item.price, 2)}
+          {formatLevelOrPrice(item.price, Boolean(item.isLevel))}
         </span>
       )}
       {hasData && (
@@ -62,37 +66,15 @@ function TickerChip({ item }: { item: TickerItem }) {
   if (item.isIndex) return content
 
   return (
-    <Link href={`/research?symbol=${encodeURIComponent(item.symbol)}`}>{content}</Link>
+    <Link prefetch={false} href={`/research?symbol=${encodeURIComponent(item.symbol)}`}>{content}</Link>
   )
 }
 
 export default function MarketTicker() {
-  const refreshInterval = useMarketRefreshInterval({
-    liveInterval: 30_000,
-    extendedInterval: 120_000,
-    closedInterval: 300_000,
-  })
-
-  const { data: indices } = useQuery({
-    queryKey: ['marketIndices'],
-    queryFn: () => fetchMarketIndices(),
-    refetchInterval: refreshInterval,
-    staleTime: 15_000,
-  })
-
-  const { data: movers } = useQuery({
-    queryKey: ['marketMovers'],
-    queryFn: () => fetchMarketMovers(),
-    refetchInterval: refreshInterval,
-    staleTime: 15_000,
-  })
-
-  const { data: sectors } = useQuery({
-    queryKey: ['sectorPerformance'],
-    queryFn: () => fetchSectorPerformance(),
-    refetchInterval: refreshInterval * 2,
-    staleTime: 30_000,
-  })
+  // Shared app-wide queries (lib/marketQueries): market-phase intervals + 429 backoff.
+  const { data: indices } = useMarketIndices()
+  const { data: movers } = useMarketMovers()
+  const { data: sectors } = useSectorPerformance()
 
   const tickerItems = useMemo(() => {
     const items: TickerItem[] = []
@@ -100,11 +82,12 @@ export default function MarketTicker() {
     for (const idx of indices || []) {
       if (!idx?.symbol) continue
       items.push({
-        symbol: idx.symbol,
+        symbol: displaySymbol(idx),
         name: idx.name || idx.symbol,
         price: idx.price,
         change_percent: idx.change_percent,
         isIndex: true,
+        isLevel: isIndexLevel(idx),
       })
     }
 
@@ -144,9 +127,9 @@ export default function MarketTicker() {
   const duplicated = [...tickerItems, ...tickerItems]
 
   return (
-    <div className="w-full min-h-[2.75rem] py-1 bg-surface-base/80 backdrop-blur-xl border-b border-line-subtle overflow-hidden relative">
-      <div className="absolute left-0 top-0 bottom-0 w-8 sm:w-12 lg:w-16 bg-gradient-to-r from-[#070a12] to-transparent z-10 pointer-events-none" />
-      <div className="absolute right-0 top-0 bottom-0 w-8 sm:w-12 lg:w-16 bg-gradient-to-l from-[#070a12] to-transparent z-10 pointer-events-none" />
+    <div className="w-full min-h-[2.75rem] py-1 bg-chrome/95 backdrop-blur-xl border-b border-line-subtle overflow-hidden relative">
+      <div className="absolute left-0 top-0 bottom-0 w-8 sm:w-12 lg:w-16 bg-gradient-to-r from-surface-base to-transparent z-10 pointer-events-none" />
+      <div className="absolute right-0 top-0 bottom-0 w-8 sm:w-12 lg:w-16 bg-gradient-to-l from-surface-base to-transparent z-10 pointer-events-none" />
 
       <div className="flex items-center h-full animate-marquee hover:[animation-play-state:paused]">
         <div className="flex items-center gap-1.5 sm:gap-2 px-2">

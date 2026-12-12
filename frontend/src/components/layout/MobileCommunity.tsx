@@ -1,5 +1,6 @@
 'use client'
 
+import CollapsingHeader from './CollapsingHeader'
 import { useState, useCallback, useEffect, useRef, useMemo, Suspense } from 'react'
 import Link from 'next/link'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -26,15 +27,19 @@ import {
   type Community,
 } from '@/lib/api'
 import { useAuth } from '@/contexts/AuthContext'
+import { useRouter } from 'next/navigation'
+import { COMMUNITY_COMPOSE_SIGN_IN } from '@/lib/authRedirect'
+import ShowBotsToggle from '@/components/community/ShowBotsToggle'
+import { useShowBotPosts } from '@/lib/communityBots'
 
 type SortTab = 'hot' | 'new' | 'top' | 'rising' | 'following'
 
 const SORT_TABS: { key: SortTab; label: string; Icon: typeof Flame }[] = [
-  { key: 'hot', label: '🔥 Hot', Icon: Flame },
-  { key: 'new', label: '⚡ New', Icon: Clock },
-  { key: 'top', label: '📈 Top', Icon: TrendingUp },
-  { key: 'rising', label: '🚀 Rising', Icon: Zap },
-  { key: 'following', label: '👥 Following', Icon: Users },
+  { key: 'hot', label: 'Hot', Icon: Flame },
+  { key: 'new', label: 'New', Icon: Clock },
+  { key: 'top', label: 'Top', Icon: TrendingUp },
+  { key: 'rising', label: 'Rising', Icon: Zap },
+  { key: 'following', label: 'Following', Icon: Users },
 ]
 
 const MAX_BODY = 10_000
@@ -57,7 +62,28 @@ function renderMarkdownPreview(text: string): string {
 
 export default function MobileCommunity() {
   const { success: toastSuccess, error: toastError } = useToast()
-  const { user } = useAuth()
+  const { user, isAuthenticated } = useAuth()
+  const router = useRouter()
+  const [loadError, setLoadError] = useState(false)
+  const [showBots, setShowBots, botsReady] = useShowBotPosts(isAuthenticated)
+
+  // Same rule as desktop: posting needs an account, so signed-out visitors
+  // go to sign-in and come back with the composer open.
+  const openComposer = useCallback(() => {
+    if (!isAuthenticated) {
+      router.push(COMMUNITY_COMPOSE_SIGN_IN)
+      return
+    }
+    setShowCreate(true)
+  }, [isAuthenticated, router])
+
+  // Arriving from sign-in (/community?create=true) opens the composer.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (new URLSearchParams(window.location.search).get('create') === 'true' && isAuthenticated) {
+      setShowCreate(true)
+    }
+  }, [isAuthenticated])
 
   // Feed state
   const [sort, setSort] = useState<SortTab>('hot')
@@ -128,22 +154,28 @@ export default function MobileCommunity() {
     try {
       const c = reset ? undefined : (cursorRef.current ?? undefined)
       const data = sortKey === 'following'
-        ? await fetchFeed('hot', c, 15, time)
-        : await fetchPopularFeed(c, 15, sortKey, time)
+        ? await fetchFeed('hot', c, 15, time, showBots)
+        : await fetchPopularFeed(c, 15, sortKey, time, showBots)
       const newPosts = data.posts || []
       if (reset) setPosts(newPosts)
       else setPosts((prev) => [...prev, ...newPosts])
       cursorRef.current = data.next_cursor
       setCursor(data.next_cursor)
       setHasMore(!!data.next_cursor)
+      setLoadError(false)
     } catch {
       toastError('Failed to load posts')
+      if (reset) setLoadError(true)
+      setHasMore(false)
     } finally {
       setLoading(false); setLoadingMore(false)
     }
-  }, [toastError])
+  }, [toastError, showBots])
 
-  useEffect(() => { loadFeed(sort, true, timeFilter) }, [sort, timeFilter])
+  useEffect(() => {
+    if (botsReady) loadFeed(sort, true, timeFilter)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sort, timeFilter, showBots, botsReady])
 
   // Infinite scroll
   useEffect(() => {
@@ -225,52 +257,62 @@ export default function MobileCommunity() {
 
   return (
     <div className="space-y-0 pb-4">
-      {/* ── Sticky Header ── */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe">
-        <div className="flex items-center justify-between px-4 py-2.5">
+      {/* Header: title row pinned; sort tabs and filters collapse on scroll-down */}
+      <CollapsingHeader
+        titleClassName="pb-1"
+        secondaryClassName="px-0"
+        title={
+        <div className="flex items-center justify-between py-1.5">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500/20 to-purple-500/20 border border-blue-500/20 flex items-center justify-center">
-              <MessageCircle className="w-4 h-4 text-blue-400" />
+              <MessageCircle className="w-4 h-4 text-blue-600 dark:text-blue-400" />
             </div>
             <div>
               <h1 className="text-[16px] font-bold text-fg-primary leading-tight">Community</h1>
-              <p className="text-[10px] text-fg-muted leading-none">Financial discussions & ideas</p>
+              <p className="text-[11px] text-fg-muted leading-none">Financial discussions & ideas</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
             <Link
               href="/community/search"
-              className="w-8 h-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
+              aria-label="Search community"
+              className="w-11 h-11 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
             >
               <Search className="w-4 h-4" />
             </Link>
             <Link
               href="/community/messages"
-              className="w-8 h-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
+              aria-label="Messages"
+              className="w-11 h-11 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center text-fg-secondary active:scale-90"
             >
               <MessageCircle className="w-4 h-4" />
             </Link>
             <button
-              onClick={() => setShowCreate(true)}
-              className="w-8 h-8 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-500/25 active:scale-90"
+              onClick={() => openComposer()}
+              aria-label={isAuthenticated ? 'Create a post' : 'Sign in to post'}
+              className="w-11 h-11 rounded-full bg-blue-600 flex items-center justify-center text-[#fff] active:scale-90"
             >
               <PenSquare className="w-4 h-4" />
             </button>
           </div>
         </div>
-
+        }
+      >
         {/* Sort Tabs */}
-        <div className="flex gap-2 px-4 pb-2.5 overflow-x-auto scrollbar-hide">
-          {SORT_TABS.map(({ key, label }) => (
+        <div className="flex gap-2 px-4 pb-2.5 overflow-x-auto scrollbar-hide" role="tablist" aria-label="Sort posts">
+          {SORT_TABS.map(({ key, label, Icon }) => (
             <button
               key={key}
+              role="tab"
+              aria-selected={sort === key}
               onClick={() => { setSort(key); if (key !== 'top') setTimeFilter('all') }}
-              className={`flex-shrink-0 px-3 py-1.5 rounded-full text-[11px] font-medium border transition-all active:scale-95 ${
+              className={`flex-shrink-0 inline-flex min-h-[2.25rem] items-center gap-1 px-3 py-1.5 rounded-full text-[12px] font-medium border transition-all active:scale-95 ${
                 sort === key
-                  ? 'bg-blue-500 text-white border-blue-500 shadow-sm shadow-blue-500/30'
+                  ? 'bg-blue-600 text-[#fff] border-blue-600'
                   : 'bg-surface-raised text-fg-secondary border-line-subtle'
               }`}
             >
+              <Icon className="w-3 h-3" aria-hidden />
               {label}
             </button>
           ))}
@@ -287,7 +329,7 @@ export default function MobileCommunity() {
                 key={opt.value}
                 onClick={() => setTimeFilter(opt.value)}
                 className={`flex-shrink-0 px-2.5 py-1 rounded-md text-[10px] font-medium transition-colors ${
-                  timeFilter === opt.value ? 'bg-blue-500/15 text-blue-400' : 'text-fg-muted'
+                  timeFilter === opt.value ? 'bg-blue-500/15 text-blue-700 dark:text-blue-400' : 'text-fg-muted'
                 }`}
               >
                 {opt.label}
@@ -295,14 +337,17 @@ export default function MobileCommunity() {
             ))}
           </div>
         )}
-      </header>
+        <ShowBotsToggle checked={showBots} onChange={setShowBots} className="px-4 pb-2" />
+      </CollapsingHeader>
 
       {/* ── Feed ── */}
       <section className="px-2 pt-3 space-y-2">
         {loading ? (
           <FeedSkeleton count={4} />
+        ) : loadError && posts.length === 0 ? (
+          <EmptyState variant="error" ctaLabel="Retry" onCta={() => loadFeed(sort, true, timeFilter)} />
         ) : posts.length === 0 ? (
-          <EmptyState variant="no-posts" ctaLabel="Create the first post" onCta={() => setShowCreate(true)} />
+          <EmptyState variant="no-posts" ctaLabel="Create the first post" onCta={() => openComposer()} />
         ) : (
           <>
             {posts.map((post, i) => (
@@ -473,9 +518,9 @@ export default function MobileCommunity() {
                   <div className="grid grid-cols-4 gap-2">
                     {[
                       { value: '', label: 'None', cls: '' },
-                      { value: 'Bullish', label: '📈 Bullish', cls: 'bullish' },
-                      { value: 'Bearish', label: '📉 Bearish', cls: 'bearish' },
-                      { value: 'Neutral', label: '➡️ Neutral', cls: 'neutral' },
+                      { value: 'Bullish', label: 'Bullish', cls: 'bullish' },
+                      { value: 'Bearish', label: 'Bearish', cls: 'bearish' },
+                      { value: 'Neutral', label: 'Neutral', cls: 'neutral' },
                     ].map((s) => (
                       <button
                         key={s.value}

@@ -1,822 +1,626 @@
 'use client'
 
-import { useMemo, useState, useRef, useEffect, useCallback } from 'react'
-import Link from 'next/link'
-import { useRouter, useSearchParams } from 'next/navigation'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { BottomSheet, SheetDragZone } from '@/components/motion/BottomSheet'
+import { useMemo, useState, useRef, useEffect } from 'react'
+import IntentLink from '@/components/nav/IntentLink'
+import CollapsingHeader from '@/components/layout/CollapsingHeader'
+import { useSearchParams } from 'next/navigation'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ArrowLeft,
-  Bookmark,
-  BookmarkCheck,
-  TrendingUp,
-  TrendingDown,
-  RefreshCw,
-  BarChart3,
-  Sparkles,
-  Newspaper,
   AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  CandlestickChart,
+  GitCompareArrows,
+  Home,
+  Link2,
   Loader2,
+  Maximize2,
+  MoreHorizontal,
+  RefreshCw,
   Search,
+  Settings2,
+  Sparkles,
+  Star,
   X,
 } from 'lucide-react'
 import {
-  fetchPrices,
-  fetchIntradayPrices,
-  fetchIndicators,
   syncSymbol,
-  fetchFundamentals,
-  searchSymbols,
   addToWatchlist,
+  removeFromWatchlist,
   getWatchlist,
-  FundamentalsData,
-  PriceBar,
-  Indicators,
-  SearchResult,
   WatchlistItem,
 } from '@/lib/api'
 import { useAuth } from '@/contexts/AuthContext'
 import { useRealtimeQuote } from '@/hooks/useRealtimeQuote'
-import { formatNumber, formatPercent, isNumber } from '@/lib/format'
+import { useMacdHistory, useTechnicalInputs } from '@/hooks/useResearchTechnicals'
+import { isCompanyAsset } from '@/lib/assetType'
+import { displayCompanyName, tickerBannerState } from '@/lib/tickerIdentity'
+import { RetiredPricePlaceholder, TickerIdentityBanner, useTickerIdentity } from '@/components/research/TickerIdentityBanner'
 import Chart from '@/components/Chart'
-import LiveNews from '@/components/LiveNews'
-import KeyFactorsPanel from '@/components/KeyFactorsPanel'
-import FundamentalsPanel from '@/components/FundamentalsPanel'
-import type { TickerInfo } from '@/app/api/quotes/ticker/route'
+import TickerLogo from '@/components/TickerLogo'
+import MobileSearchSheet from '@/components/search/MobileSearchSheet'
+import type { PaneIndicatorId } from '@/lib/indicators'
+import { CardSkeleton as Skeleton } from '@/components/research/ResearchCard'
+import { keyStatsSource } from '@/lib/researchKeyStats'
+import {
+  isNotFoundError,
+  researchKeys,
+  useResearchFundamentals,
+  useResearchIndicators,
+  useResearchPrices,
+  useResearchStatus,
+  useTickerInfo,
+  type PriceRange,
+} from '@/lib/researchData'
+import { ResearchStatusBanner } from '@/components/research/ResearchStatusBanner'
+import AiBriefCard from '@/components/research/AiBriefCard'
+import UnknownTicker from '@/components/research/UnknownTicker'
+import EarningsBadge from '@/components/earnings/EarningsBadge'
+import FullscreenChartModal from '@/components/research/FullscreenChartModal'
+import { ResearchStatsCard } from '@/components/research/ResearchStatsCard'
+import { ResearchTabPanels } from '@/components/research/ResearchTabs'
+import { ExtendedPill, companyHeadline } from '@/components/research/ResearchChartHeader'
+import { BollingerCard, MacdCard, MovingAveragesCard, RsiCard, TrendSummaryCard } from '@/components/research/TechnicalCards'
+import { CompanyFolioPanel } from '@/components/research/CompanyFolioPanel'
+import { buildCopilotHref } from '@/lib/copilot-handoff'
+import { compareHref } from '@/lib/compare'
+import { stockPath } from '@/lib/stockPage/symbol'
+import { cn } from '@/lib/utils'
+import { clockMarketPhase } from '@/lib/marketPhase'
+import { isBool, objectOf, oneOf, usePersistentState } from '@/lib/persistentState'
+import {
+  MOBILE_CHART_TYPES,
+  MOBILE_TIMEFRAMES,
+  mobileRangeStart,
+  useResearchSymbol,
+  useResearchTab,
+  type MobileChartType,
+  type MobileTimeframe,
+} from '@/lib/researchPrefs'
+import { exchangeLabel, fmtChange, fmtNum, toneText } from '@/lib/researchTechnicals'
+import { ScrubPrice, ScrubSwap, useScrubStore } from '@/components/motion/ChartScrub'
+import { ChartReveal } from '@/components/motion/ChartReveal'
+import { scrubDateLabel, scrubRead } from '@/lib/chartScrub'
+import { StarPop } from '@/components/motion/PressScale'
+import { FadeSwap } from '@/components/motion/FadeSwap'
+import { VT_LOGO, VT_TICKER } from '@/lib/routeTransition'
 
-const TIMEFRAMES = ['1D', '1W', '1M', '3M', '1Y', 'All'] as const
-type Timeframe = (typeof TIMEFRAMES)[number]
+const VOLUME_PANE: PaneIndicatorId[] = ['volume']
+const NO_PANES: PaneIndicatorId[] = []
+
+interface MobileChartPrefs {
+  type: MobileChartType
+  volume: boolean
+}
+const DEFAULT_MOBILE_CHART: MobileChartPrefs = { type: 'area', volume: true }
+const parseMobileChart = objectOf<MobileChartPrefs>(DEFAULT_MOBILE_CHART, { type: oneOf(MOBILE_CHART_TYPES), volume: isBool })
+
+const roundBtn =
+  'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line-subtle text-fg-primary active:scale-95 disabled:opacity-60'
+
+/**
+ * Mobile Research (design mock): header, price + extended pill, 4-stat row with
+ * range bars, "Price performance" chart, RSI + MACD, Moving averages, trend
+ * gauge + Bollinger, then the same tab set as desktop (ResearchTabPanels) and
+ * a sticky "Ask AI Copilot" action bar. Cards and rules are shared with the
+ * desktop page (components/research/*, lib/researchTechnicals).
+ */
+/** Bars for a mobile timeframe (shared cache keys via lib/researchData). */
+function mobilePriceRange(tf: MobileTimeframe): PriceRange {
+  if (tf === '1D') return { kind: 'intraday', interval: '1m', days: 1, extendedHours: false }
+  if (tf === '5D') return { kind: 'intraday', interval: '5m', days: 5, extendedHours: false }
+  const now = new Date()
+  const days = Math.round((now.getTime() - mobileRangeStart(tf, now).getTime()) / 86_400_000)
+  return { kind: 'daily', days, limit: tf === 'ALL' ? 5000 : 500 }
+}
+
+
+const fmtPrice2 = (v: number) => '$' + fmtNum(v, 2)
 
 export default function MobileResearch() {
-  const router = useRouter()
   const searchParams = useSearchParams()
   const queryClient = useQueryClient()
-  const symbolFromUrl = (searchParams?.get('symbol') || 'NVDA').toUpperCase()
+  // Last symbol, timeframe and tab persist per user (lib/researchPrefs, shared with desktop).
+  const symbolFromUrl = useResearchSymbol(searchParams?.get('symbol'))
 
-  const [timeframe, setTimeframe] = useState<Timeframe>('3M')
-  const [activeTab, setActiveTab] = useState<
-    'overview' | 'financials' | 'news' | 'technicals'
-  >('overview')
+  const [timeframe, setTimeframe] = usePersistentState<MobileTimeframe>('research.mobile.timeframe', '3M', {
+    version: 3,
+    validate: oneOf(MOBILE_TIMEFRAMES),
+  })
+  const [chartPrefs, setChartPrefs, chartCtl] = usePersistentState<MobileChartPrefs>('research.mobile.chart', DEFAULT_MOBILE_CHART, {
+    version: 1,
+    validate: parseMobileChart,
+  })
+  const [tab, setTab] = useResearchTab()
   const [syncing, setSyncing] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
-
-  /* ── Search state ── */
-  const [showSearch, setShowSearch] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
-  const searchInputRef = useRef<HTMLInputElement>(null)
-
-  const { data: searchResults = [], isLoading: searching } = useQuery<
-    SearchResult[]
-  >({
-    queryKey: ['mobile.search', searchQuery],
-    queryFn: () => searchSymbols(searchQuery, 10),
-    enabled: showSearch && searchQuery.trim().length > 0,
-    staleTime: 0,
-  })
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (showSearch) {
-      setTimeout(() => searchInputRef.current?.focus(), 100)
-    } else {
-      setSearchQuery('')
+    if (!menuOpen) return
+    const onDoc = (e: MouseEvent | TouchEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false)
     }
-  }, [showSearch])
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('touchstart', onDoc)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('touchstart', onDoc)
+    }
+  }, [menuOpen])
 
-  const handleSearchSelect = useCallback(
-    async (symbol: string) => {
-      setShowSearch(false)
-      setSearchQuery('')
-      try {
-        await syncSymbol(symbol)
-      } catch {
-        /* ignore */
-      }
-      router.push(`/research?symbol=${symbol}`)
-    },
-    [router],
-  )
+  /* ── Search (shared full-screen sheet: components/search) ── */
+  const [showSearch, setShowSearch] = useState(false)
 
-  /* ── Watchlist state ── */
+  /* ── Watchlist ── */
   const { isAuthenticated } = useAuth()
-
   const { data: watchlistItems = [] } = useQuery<WatchlistItem[]>({
     queryKey: ['watchlist'],
     queryFn: getWatchlist,
     enabled: isAuthenticated,
     staleTime: 30000,
   })
-
   const isWatched = useMemo(
-    () => watchlistItems.some((i) => i.symbol === symbolFromUrl),
+    () => watchlistItems.some((i) => i.symbol.toUpperCase() === symbolFromUrl.toUpperCase()),
     [watchlistItems, symbolFromUrl],
   )
-
-  const watchMutation = useMutation({
-    mutationFn: async () => {
-      await syncSymbol(symbolFromUrl)
-      return addToWatchlist({ symbol: symbolFromUrl })
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['watchlist'] })
-    },
-  })
+  const [watchBusy, setWatchBusy] = useState(false)
+  const [watchError, setWatchError] = useState<string | null>(null)
+  const toggleWatch = async () => {
+    if (watchBusy) return
+    setWatchError(null)
+    if (!isAuthenticated) {
+      setWatchError('Sign in to save symbols to your watchlist.')
+      return
+    }
+    setWatchBusy(true)
+    try {
+      if (isWatched) {
+        await removeFromWatchlist(symbolFromUrl)
+      } else {
+        await syncSymbol(symbolFromUrl).catch(() => undefined)
+        await addToWatchlist({ symbol: symbolFromUrl })
+      }
+      await queryClient.invalidateQueries({ queryKey: ['watchlist'] })
+    } catch (err) {
+      setWatchError(err instanceof Error ? err.message : 'Watchlist action failed')
+    } finally {
+      setWatchBusy(false)
+    }
+  }
 
   /* ── Data fetching ── */
-  const { data: realtimeQuote, isLoading: quoteLoading } = useRealtimeQuote({
+  // Core sources: same React Query keys and status hook as desktop Research
+  // (lib/researchData), so both views share one cache and one banner.
+  const tickerQ = useTickerInfo(symbolFromUrl)
+  const { data: tickerInfo, isPending: tickerInfoLoading } = tickerQ
+  const quoteQ = useRealtimeQuote({
     symbol: symbolFromUrl,
-    refetchInterval: 5000,
     priority: 'high',
     useFinnhub: true,
+    poll: !isNotFoundError(tickerQ.error),
+  })
+  const { data: realtimeQuote, isLoading: quoteLoading } = quoteQ
+  const fundamentalsQ = useResearchFundamentals(symbolFromUrl)
+  const { data: fundamentals, isPending: fundamentalsLoading } = fundamentalsQ
+  const priceRange = useMemo(() => mobilePriceRange(timeframe), [timeframe])
+  const pricesQ = useResearchPrices(symbolFromUrl, priceRange)
+  const { data: prices, isPending: pricesLoading } = pricesQ
+  const indicatorsQ = useResearchIndicators(symbolFromUrl)
+  const { data: indicators, isPending: indicatorsLoading } = indicatorsQ
+  const researchStatus = useResearchStatus({
+    symbol: symbolFromUrl,
+    quote: quoteQ,
+    tickerInfo: tickerQ,
+    prices: pricesQ,
+    indicators: indicatorsQ,
+    fundamentals: fundamentalsQ,
   })
 
-  const { data: fundamentals, isLoading: fundamentalsLoading } =
-    useQuery<FundamentalsData>({
-      queryKey: ['mobile.fundamentals', symbolFromUrl],
-      queryFn: () => fetchFundamentals(symbolFromUrl),
-      staleTime: 5 * 60 * 1000,
-    })
+  // Index / ETF symbols hide company-only panels (same helper as desktop).
+  const showCompanyPanels = isCompanyAsset(symbolFromUrl, tickerInfo?.asset_type)
+  const { data: tickerIdentity } = useTickerIdentity(symbolFromUrl)
+  // Same rule as desktop: a retired ticker shows the banner, never null prices.
+  const hidePrice = !!tickerBannerState(tickerIdentity)?.hidePricePanels
 
-  const { startIso, endIso } = useMemo(() => {
-    const now = new Date()
-    const end = now.toISOString()
-    const start = new Date(now)
-    switch (timeframe) {
-      case '1D':
-        start.setDate(now.getDate() - 2)
-        break
-      case '1W':
-        start.setDate(now.getDate() - 7)
-        break
-      case '1M':
-        start.setDate(now.getDate() - 30)
-        break
-      case '3M':
-        start.setDate(now.getDate() - 90)
-        break
-      case '1Y':
-        start.setDate(now.getDate() - 365)
-        break
-      case 'All':
-      default:
-        return { startIso: undefined, endIso: undefined }
-    }
-    return { startIso: start.toISOString(), endIso: end }
-  }, [timeframe])
+  // Realtime -> ticker profile -> daily bars; never show a placeholder $0.00.
+  const priceInfo = researchStatus.priceInfo
+  const livePrice = priceInfo.hasPrice ? priceInfo.price : null
+  const isUp = priceInfo.percent >= 0
+  const technicals = useTechnicalInputs(indicators, livePrice)
+  const macdHist = useMacdHistory(symbolFromUrl)
 
-  const isIntraday = timeframe === '1D' || timeframe === '1W'
-  const { data: prices, isLoading: pricesLoading } = useQuery<PriceBar[]>({
-    queryKey: ['mobile.prices', symbolFromUrl, timeframe],
-    queryFn: () =>
-      isIntraday
-        ? fetchIntradayPrices(symbolFromUrl, timeframe === '1D' ? '1m' : '5m', timeframe === '1D' ? 1 : 5)
-        : fetchPrices(symbolFromUrl, startIso, endIso),
-    staleTime: isIntraday ? 30_000 : 60_000,
-  })
-
-  const { data: indicators, isLoading: indicatorsLoading } =
-    useQuery<Indicators>({
-      queryKey: ['mobile.indicators', symbolFromUrl],
-      queryFn: () => fetchIndicators(symbolFromUrl),
-      staleTime: 60 * 1000,
-    })
-
-  const price = realtimeQuote?.price ?? 0
-  const pct = realtimeQuote?.change_percent ?? 0
-  const change = realtimeQuote?.change ?? 0
-  const isUp = isNumber(pct) && pct >= 0
-
-  const marketCap = fundamentals?.market_cap
-  const pe = fundamentals?.pe_ratio
-  const eps = fundamentals?.eps
-  const high52 = fundamentals?.week_52_high
-
-  const aiReport = useMemo(() => {
-    const rsi = indicators?.indicators?.rsi
-    const sentiment = isNumber(rsi)
-      ? rsi > 50
-        ? 'Bullish'
-        : 'Neutral'
-      : 'Neutral'
-    const rsiSignal = isNumber(rsi)
-      ? rsi > 70
-        ? 'Overbought'
-        : rsi < 30
-          ? 'Oversold'
-          : 'Neutral'
-      : 'N/A'
-    const sma50 = indicators?.indicators?.sma_50
-    const trendSignal =
-      isNumber(price) && isNumber(sma50)
-        ? price > sma50
-          ? 'Above SMA50'
-          : 'Below SMA50'
-        : 'N/A'
-    return { sentiment, rsiSignal, trendSignal }
-  }, [indicators, price])
+  const companyName = companyHeadline(symbolFromUrl, displayCompanyName(tickerInfo?.name || fundamentals?.company_name, tickerIdentity))
+  const meta = [symbolFromUrl, exchangeLabel(tickerInfo?.exchange_display || tickerInfo?.exchange), tickerInfo?.industry || tickerInfo?.sector]
+    .filter(Boolean)
+    .join(' · ')
+  const keyStats = keyStatsSource(tickerInfo, priceInfo, fundamentals)
+  // Chart colour follows the range shown: green when the range closed at or above where it opened.
+  const rangeUp = prices && prices.length > 1 ? prices[prices.length - 1].close >= prices[0].close : isUp
+  // Finger on the chart: the header price rolls to that bar (lib/chartScrub).
+  const scrub = useScrubStore()
+  const live = !!priceInfo.dataSource && !priceInfo.stale && !!realtimeQuote
 
   const handleSync = async () => {
     setSyncError(null)
     setSyncing(true)
     try {
       await syncSymbol(symbolFromUrl)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['research.prices', symbolFromUrl] }),
+        queryClient.invalidateQueries({ queryKey: researchKeys.indicators(symbolFromUrl) }),
+        queryClient.invalidateQueries({ queryKey: researchKeys.fundamentals(symbolFromUrl) }),
+      ])
     } catch (err) {
-      setSyncError(
-        err instanceof Error ? err.message : 'Failed to sync data',
-      )
+      setSyncError(err instanceof Error ? err.message : 'Failed to sync data')
     } finally {
       setSyncing(false)
     }
   }
 
-  return (
-    <div className="space-y-4 pb-32 pb-safe">
-      {/* ── Header ── */}
-      <header className="sticky top-0 z-30 bg-surface-base/95 backdrop-blur-xl border-b border-line-subtle pt-safe pb-2 px-1">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Link
-              href="/"
-              className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center active:scale-95"
-            >
-              <ArrowLeft className="w-4 h-4 text-fg-primary" />
-            </Link>
-            <div>
-              <div className="flex items-center gap-1">
-                <h1 className="text-[18px] font-semibold text-fg-primary">
-                  {symbolFromUrl}
-                </h1>
-              </div>
-              <p className="text-[11px] text-fg-secondary">
-                {fundamentals?.company_name || 'Company overview'}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            {/* Search button */}
-            <button
-              type="button"
-              onClick={() => setShowSearch(true)}
-              className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center active:scale-95"
-            >
-              <Search className="w-3.5 h-3.5 text-fg-primary" />
-            </button>
-            {/* Sync button */}
-            <button
-              type="button"
-              onClick={handleSync}
-              className="h-8 px-3 rounded-full bg-surface-raised border border-line-subtle text-[11px] text-fg-primary inline-flex items-center gap-1 active:scale-95 disabled:opacity-60"
-              disabled={syncing}
-            >
-              {syncing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
-              Sync
-            </button>
-            {/* Watch button */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!isWatched && isAuthenticated) watchMutation.mutate()
-              }}
-              disabled={watchMutation.isPending || isWatched}
-              className={`h-8 px-3 rounded-full border text-[11px] inline-flex items-center gap-1 active:scale-95 disabled:opacity-60 ${
-                isWatched
-                  ? 'bg-[#00D9FF]/10 border-[#00D9FF]/30 text-[#00D9FF]'
-                  : 'bg-surface-raised border-line-subtle text-fg-primary'
-              }`}
-            >
-              {watchMutation.isPending ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : isWatched ? (
-                <BookmarkCheck className="w-3.5 h-3.5" />
-              ) : (
-                <Bookmark className="w-3.5 h-3.5" />
-              )}
-              {isWatched ? 'Saved' : 'Watch'}
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {/* ── Search Overlay ── */}
-      {showSearch && (
-        <div className="fixed inset-0 z-50 bg-surface-base/98 backdrop-blur-xl flex flex-col">
-          <div className="pt-safe px-4 pb-3 border-b border-line-subtle">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowSearch(false)}
-                className="h-8 w-8 rounded-full bg-surface-raised border border-line-subtle flex items-center justify-center"
-              >
-                <X className="w-4 h-4 text-fg-secondary" />
-              </button>
-              <div className="relative flex-1">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-fg-muted" />
-                <input
-                  ref={searchInputRef}
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search by ticker or company name..."
-                  className="w-full h-10 rounded-full bg-surface-raised border border-line-subtle pl-9 pr-3 text-[13px] text-fg-primary placeholder:text-fg-muted focus:outline-none focus:ring-1 focus:ring-[#00D9FF]/60"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto px-4 pt-3 space-y-2">
-            {searching && (
-              <div className="py-8 text-center text-[11px] text-fg-muted">
-                <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[#00D9FF]" />
-                Searching...
-              </div>
-            )}
-            {!searching &&
-              searchQuery.trim() &&
-              searchResults.length === 0 && (
-                <div className="py-8 text-center text-[11px] text-fg-muted">
-                  No matches found. Try a different query.
-                </div>
-              )}
-            {searchResults.map((r) => (
-              <button
-                key={r.symbol}
-                type="button"
-                onClick={() => handleSearchSelect(r.symbol)}
-                className="w-full rounded-2xl bg-surface-raised border border-line-subtle p-3 text-left active:scale-[0.98]"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-semibold text-fg-primary">
-                      {r.symbol}
-                    </p>
-                    <p className="text-[11px] text-fg-muted truncate">
-                      {r.name}
-                    </p>
-                  </div>
-                  {r.sector && (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-surface-raised text-fg-secondary border border-line-subtle">
-                      {r.sector}
-                    </span>
-                  )}
-                </div>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ── Price & Chart ── */}
-      <section className="px-1 space-y-3">
-        <div className="flex items-end justify-between">
-          <div>
-            <div className="text-[28px] font-bold text-fg-primary font-mono">
-              ${formatNumber(price, 2)}
-            </div>
-            <div className="mt-1 flex items-center gap-1">
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-full font-mono ${
-                  isUp
-                    ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                    : 'bg-red-500/10 text-red-400 border border-red-500/30'
-                }`}
-              >
-                {isUp ? (
-                  <TrendingUp className="w-3 h-3" />
-                ) : (
-                  <TrendingDown className="w-3 h-3" />
-                )}
-                {isUp ? '+' : ''}
-                {formatNumber(change, 2)} ({formatPercent(pct, 2)})
-              </span>
-              {quoteLoading && (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00D9FF] ml-1" />
-              )}
-            </div>
-          </div>
-          <div className="text-right text-[10px] text-fg-muted">
-            <p>Real-time quote</p>
-            <p>{realtimeQuote?.data_source || 'multi-source'}</p>
-          </div>
-        </div>
-
-        <div className="rounded-2xl bg-surface-raised border border-line-subtle overflow-hidden">
-          <div className="h-[250px] chart-grid bg-surface-base">
-            {prices && prices.length > 0 ? (
-              <Chart data={prices} symbol={symbolFromUrl} />
-            ) : (
-              <div className="h-full flex items-center justify-center text-[12px] text-fg-muted">
-                {pricesLoading
-                  ? 'Loading chart data...'
-                  : 'No chart data. Try Sync.'}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Timeframes */}
-        <div className="flex items-center justify-between">
-          <div className="flex gap-1 rounded-full bg-surface-raised p-1 border border-line-subtle">
-            {TIMEFRAMES.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => setTimeframe(tf)}
-                className={`px-2 py-1 rounded-full text-[11px] font-medium ${
-                  timeframe === tf
-                    ? 'bg-[#00D9FF]/15 text-[#00D9FF]'
-                    : 'text-fg-secondary'
-                }`}
-              >
-                {tf}
-              </button>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {syncError && (
-        <section className="px-1">
-          <div className="rounded-xl bg-red-500/10 border border-red-500/30 px-3 py-2 text-[11px] text-red-300 flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 mt-0.5" />
-            <span>{syncError}</span>
-          </div>
-        </section>
-      )}
-
-      {/* ── Key Stats ── */}
-      <section className="px-1">
-        <div className="grid grid-cols-2 gap-2">
-          <div className="rounded-xl bg-surface-raised border border-line-subtle p-3">
-            <p className="text-[10px] text-fg-secondary mb-1">Market Cap</p>
-            <p className="text-[14px] font-semibold text-fg-primary">
-              {isNumber(marketCap)
-                ? formatNumber(
-                    marketCap >= 1e12
-                      ? marketCap / 1e12
-                      : marketCap >= 1e9
-                        ? marketCap / 1e9
-                        : marketCap / 1e6,
-                    2,
-                  ) +
-                  (marketCap >= 1e12
-                    ? 'T'
-                    : marketCap >= 1e9
-                      ? 'B'
-                      : 'M')
-                : 'N/A'}
-            </p>
-          </div>
-          <div className="rounded-xl bg-surface-raised border border-line-subtle p-3">
-            <p className="text-[10px] text-fg-secondary mb-1">P/E Ratio</p>
-            <p className="text-[14px] font-semibold text-fg-primary">
-              {isNumber(pe) ? formatNumber(pe, 2) : 'N/A'}
-            </p>
-          </div>
-          {isNumber(eps) && (
-            <div className="rounded-xl bg-surface-raised border border-line-subtle p-3">
-              <p className="text-[10px] text-fg-secondary mb-1">EPS (TTM)</p>
-              <p className="text-[14px] font-semibold text-fg-primary">
-                {formatNumber(eps, 2)}
-              </p>
-            </div>
-          )}
-          {isNumber(high52) && (
-            <div className="rounded-xl bg-surface-raised border border-line-subtle p-3">
-              <p className="text-[10px] text-fg-secondary mb-1">52W High</p>
-              <p className="text-[14px] font-semibold text-fg-primary">
-                {`$${formatNumber(high52, 2)}`}
-              </p>
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* ── Tabs ── */}
-      <section className="px-1 space-y-3">
-        <div className="flex border-b border-line-subtle">
-          {['overview', 'financials', 'news', 'technicals'].map((tabKey) => {
-            const label =
-              tabKey === 'overview'
-                ? 'Overview'
-                : tabKey === 'financials'
-                  ? 'Financials'
-                  : tabKey === 'news'
-                    ? 'News'
-                    : 'Technicals'
-            const key = tabKey as typeof activeTab
-            const isActive = activeTab === key
-            return (
-              <button
-                key={tabKey}
-                type="button"
-                onClick={() => setActiveTab(key)}
-                className={`flex-1 py-2 text-[12px] font-medium border-b-2 ${
-                  isActive
-                    ? 'border-[#00D9FF] text-[#00D9FF]'
-                    : 'border-transparent text-fg-muted'
-                }`}
-              >
-                {label}
-              </button>
-            )
-          })}
-        </div>
-
-        {/* === OVERVIEW TAB === */}
-        {activeTab === 'overview' && (
-          <div className="space-y-4">
-            {/* AI Snapshot */}
-            <div className="rounded-2xl bg-surface-raised border border-line-subtle p-3 text-[12px] text-fg-primary">
-              <div className="space-y-3 pb-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-[#00D9FF]" />
-                    <span className="text-[12px] font-semibold text-fg-primary">
-                      AI Snapshot
-                    </span>
-                  </div>
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full border ${
-                      aiReport.sentiment === 'Bullish'
-                        ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                        : 'bg-surface-raised text-fg-secondary border-line-subtle'
-                    }`}
-                  >
-                    {aiReport.sentiment}
-                  </span>
-                </div>
-                <p className="text-[11px] text-fg-secondary leading-relaxed">
-                  RSI signal is{' '}
-                  <span className="text-fg-primary font-mono">
-                    {aiReport.rsiSignal}
-                  </span>{' '}
-                  and price is{' '}
-                  <span className="text-fg-primary font-mono">
-                    {aiReport.trendSignal}
-                  </span>
-                  . This view mirrors the desktop research stack (realtime
-                  quote + indicators + news), optimized for mobile.
-                </p>
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-xl bg-surface-base border border-line-subtle p-2 text-center">
-                    <p className="text-[10px] text-fg-muted mb-0.5">PRICE</p>
-                    <p className="text-[12px] font-mono text-fg-primary">
-                      ${formatNumber(price, 2)}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-surface-base border border-line-subtle p-2 text-center">
-                    <p className="text-[10px] text-fg-muted mb-0.5">RSI</p>
-                    <p className="text-[12px] font-mono text-[#00D9FF]">
-                      {formatNumber(
-                        indicators?.indicators?.rsi,
-                        0,
-                        '--',
-                      )}
-                    </p>
-                  </div>
-                  <div className="rounded-xl bg-surface-base border border-line-subtle p-2 text-center">
-                    <p className="text-[10px] text-fg-muted mb-0.5">
-                      CHANGE
-                    </p>
-                    <p
-                      className={`text-[12px] font-mono ${isUp ? 'text-emerald-400' : 'text-red-400'}`}
-                    >
-                      {isUp ? '+' : ''}
-                      {formatPercent(pct, 2)}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Key Factors Panel */}
-            <KeyFactorsPanel
-              indicators={indicators ?? null}
-              fundamentals={fundamentals ?? null}
-              price={price}
-              loading={indicatorsLoading || fundamentalsLoading}
-            />
-          </div>
-        )}
-
-        {/* === FINANCIALS TAB === */}
-        {activeTab === 'financials' && (
-          <FundamentalsPanel
-            fundamentals={fundamentals ?? null}
-            price={price}
-            loading={fundamentalsLoading}
-            onSync={handleSync}
-            syncing={syncing}
-          />
-        )}
-
-        {/* === TECHNICALS TAB === */}
-        {activeTab === 'technicals' && (
-          <div className="rounded-2xl bg-surface-raised border border-line-subtle p-3 text-[12px] text-fg-primary">
-            <div className="space-y-2 pb-4">
-              <div className="flex items-center gap-2 mb-1">
-                <BarChart3 className="w-4 h-4 text-[#00D9FF]" />
-                <span className="text-[12px] font-semibold text-fg-primary">
-                  Technical Indicators
-                </span>
-              </div>
-              {indicatorsLoading ? (
-                <p className="text-[11px] text-fg-muted">
-                  Loading indicators\u2026
-                </p>
-              ) : (
-                <div className="grid grid-cols-2 gap-2 text-[11px]">
-                  {[
-                    {
-                      label: 'SMA 20',
-                      val: indicators?.indicators?.sma_20,
-                      fmt: 'price',
-                    },
-                    {
-                      label: 'SMA 50',
-                      val: indicators?.indicators?.sma_50,
-                      fmt: 'price',
-                    },
-                    {
-                      label: 'SMA 200',
-                      val: indicators?.indicators?.sma_200,
-                      fmt: 'price',
-                    },
-                    {
-                      label: 'RSI (14)',
-                      val: indicators?.indicators?.rsi,
-                      fmt: 'num',
-                    },
-                    {
-                      label: 'MACD',
-                      val: indicators?.indicators?.macd?.macd,
-                      fmt: 'num',
-                    },
-                    {
-                      label: 'Signal',
-                      val: indicators?.indicators?.macd?.signal,
-                      fmt: 'num',
-                    },
-                  ].map((item) => (
-                    <div
-                      key={item.label}
-                      className="rounded-xl bg-surface-base border border-line-subtle p-2"
-                    >
-                      <p className="text-fg-muted">{item.label}</p>
-                      <p className="text-fg-primary font-mono">
-                        {item.fmt === 'price'
-                          ? isNumber(item.val)
-                            ? `$${formatNumber(item.val, 2)}`
-                            : '\u2014'
-                          : isNumber(item.val)
-                            ? formatNumber(item.val, 2)
-                            : '\u2014'}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* === NEWS TAB === */}
-        {activeTab === 'news' && (
-          <div className="space-y-3">
-            <MobileCompanyProfile symbol={symbolFromUrl} />
-          <div className="rounded-2xl bg-surface-raised border border-line-subtle p-3 text-[12px] text-fg-primary">
-            <div className="space-y-2">
-              <div className="flex items-center gap-2 mb-1">
-                <Newspaper className="w-4 h-4 text-amber-400" />
-                <span className="text-[12px] font-semibold text-fg-primary">
-                  Live News
-                </span>
-              </div>
-              <div className="rounded-2xl overflow-hidden">
-                <LiveNews
-                  symbol={symbolFromUrl}
-                  limit={12}
-                  showTitle={false}
-                />
-              </div>
-            </div>
-          </div>
-          </div>
-        )}
-      </section>
-    </div>
-  )
-}
-
-// ─── Mobile Company Profile ───────────────────────────────────────────────────
-
-function MobileCompanyProfile({ symbol }: { symbol: string }) {
-  const { data: info, isLoading } = useQuery<TickerInfo>({
-    queryKey: ['tickerInfo', symbol],
-    queryFn: async () => {
-      const res = await fetch(`/api/quotes/ticker?symbol=${encodeURIComponent(symbol)}`)
-      if (!res.ok) throw new Error('Not found')
-      return res.json()
-    },
-    staleTime: 300_000,
-    retry: 1,
-  })
-
-  if (isLoading) {
+  if (researchStatus.kind === 'not_found') {
     return (
-      <div className="rounded-2xl bg-surface-raised border border-line-subtle p-4 animate-pulse space-y-2">
-        <div className="h-4 bg-surface-raised rounded w-40" />
-        <div className="h-3 bg-surface-raised rounded w-64" />
-        <div className="grid grid-cols-2 gap-2 mt-3">
-          {[0,1,2,3].map(i => <div key={i} className="h-10 bg-surface-raised rounded-lg" />)}
-        </div>
+      <div className="space-y-3 pb-20 pt-3" data-testid="mobile-research">
+        <UnknownTicker symbol={symbolFromUrl} onRetry={researchStatus.retry} compact />
       </div>
     )
   }
 
-  if (!info?.name) return null
-
-  const fmtBig = (n: number) => {
-    if (!n || !isFinite(n)) return '—'
-    if (n >= 1e12) return `$${(n / 1e12).toFixed(2)}T`
-    if (n >= 1e9)  return `$${(n / 1e9).toFixed(2)}B`
-    if (n >= 1e6)  return `$${(n / 1e6).toFixed(2)}M`
-    return `$${n.toFixed(0)}`
-  }
-  const fmtN = (n: number, d = 2) => (n && isFinite(n) ? formatNumber(n, d) : '—')
-  const fmtP = (n: number) => (n && isFinite(n) ? `${n.toFixed(2)}%` : '—')
-
-  const recColor = (r: string) =>
-    r === 'buy' || r === 'strongBuy'
-      ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20'
-      : r === 'sell' || r === 'strongSell'
-        ? 'text-red-400 bg-red-500/10 border-red-500/20'
-        : 'text-amber-300 bg-amber-500/10 border-amber-500/20'
-
   return (
-    <div className="rounded-2xl bg-surface-raised border border-line-subtle p-4 space-y-3">
-      {/* Header */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h3 className="text-[14px] font-bold text-fg-primary truncate">{info.name}</h3>
-          <div className="flex flex-wrap items-center gap-1.5 mt-1">
-            {info.sector && (
-              <span className="text-[10px] text-fg-secondary bg-surface-raised/60 px-2 py-0.5 rounded-full border border-line-default/40">
-                {info.sector}
+    <div className="space-y-3 pb-4" data-testid="mobile-research">
+      {/* ── Header ── */}
+      {/* Title row pinned; the action row (Copilot, compare, chart settings,
+          refresh) is part of the header and slides away on scroll-down, so
+          nothing floats over the chart axis. */}
+      <CollapsingHeader
+        titleClassName="pb-2.5"
+        secondaryClassName="!mt-0 py-2"
+        secondaryProps={{ 'data-testid': 'mobile-action-bar' }}
+        title={
+          <>
+            <div className="flex items-center gap-2.5 pt-2" data-vt-dest>
+              <span className="shrink-0" style={{ viewTransitionName: VT_LOGO }}>
+                <TickerLogo symbol={symbolFromUrl} companyName={companyName || undefined} size={40} className="rounded-xl border border-line-subtle" />
               </span>
-            )}
-            {info.exchange_display && (
-              <span className="text-[10px] font-mono text-fg-muted bg-surface-raised/40 px-2 py-0.5 rounded-full">
-                {info.exchange_display}
-              </span>
-            )}
-            {info.recommendation && (
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${recColor(info.recommendation)}`}>
-                {info.recommendation.replace('strongBuy', 'Strong Buy').replace('strongSell', 'Strong Sell').replace('buy','Buy').replace('sell','Sell').replace('hold','Hold')}
-              </span>
-            )}
+              <div className="min-w-0 flex-1" style={{ viewTransitionName: VT_TICKER }}>
+                {companyName ? (
+                  <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary" data-testid="mobile-research-name">
+                    {companyName}
+                  </h1>
+                ) : tickerInfoLoading ? (
+                  <Skeleton className="h-5 w-36" />
+                ) : (
+                  <h1 className="truncate text-[17px] font-bold leading-tight text-fg-primary">{symbolFromUrl}</h1>
+                )}
+                <p className="truncate text-[12px] text-fg-muted" data-testid="mobile-research-venue">
+                  {meta}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={toggleWatch}
+                disabled={watchBusy}
+                aria-pressed={isWatched}
+                aria-label={isWatched ? 'Remove from watchlist' : 'Add to watchlist'}
+                className={roundBtn}
+              >
+                {watchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <StarPop on={isWatched}><Star className={cn('h-4 w-4', isWatched && 'fill-amber-400 text-amber-500')} /></StarPop>}
+              </button>
+              <div className="relative" ref={menuRef}>
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((o) => !o)}
+                  aria-expanded={menuOpen}
+                  aria-haspopup="menu"
+                  aria-label="More actions"
+                  className={roundBtn}
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+                {menuOpen && (
+                  <div role="menu" className="qt-popover-glass absolute right-0 top-11 z-40 w-48 overflow-hidden py-1 rounded-2xl">
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        setShowSearch(true)
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-fg-primary"
+                    >
+                      <Search className="h-4 w-4 text-fg-muted" /> Search symbols
+                    </button>
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        handleSync()
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[13px] text-fg-primary"
+                    >
+                      <RefreshCw className="h-4 w-4 text-fg-muted" /> Sync data
+                    </button>
+                    <IntentLink role="menuitem" href={compareHref([symbolFromUrl])} className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
+                      <GitCompareArrows className="h-4 w-4 text-fg-muted" /> Compare
+                    </IntentLink>
+                    {stockPath(symbolFromUrl) && (
+                      <IntentLink role="menuitem" href={stockPath(symbolFromUrl) as string} className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
+                        <Link2 className="h-4 w-4 text-fg-muted" /> Shareable page
+                      </IntentLink>
+                    )}
+                    <IntentLink role="menuitem" href="/" className="flex items-center gap-2 px-3 py-2.5 text-[13px] text-fg-primary">
+                      <Home className="h-4 w-4 text-fg-muted" /> Home
+                    </IntentLink>
+                  </div>
+                )}
+              </div>
+            </div>
+            <EarningsBadge symbol={symbolFromUrl} variant="mobile" className="ml-[50px] mt-1" />
+          </>
+        }
+      >
+        <div className="mx-auto flex max-w-md items-center gap-2">
+          <IntentLink
+            href={buildCopilotHref(symbolFromUrl.toUpperCase())}
+            data-testid="ask-copilot"
+            aria-label={`Ask AI Copilot about ${symbolFromUrl.toUpperCase()}`}
+            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 text-[14px] font-semibold text-white active:scale-[0.98]"
+          >
+            <Sparkles className="h-4 w-4 shrink-0" aria-hidden />
+            <span className="truncate">Ask AI Copilot</span>
+          </IntentLink>
+          <IntentLink href={compareHref([symbolFromUrl])} aria-label={`Compare ${symbolFromUrl}`} className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
+            <GitCompareArrows className="h-4 w-4" />
+          </IntentLink>
+          <button type="button" onClick={() => setSettingsOpen(true)} aria-label="Chart settings" className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
+            <Settings2 className="h-4 w-4" />
+          </button>
+          <button type="button" onClick={handleSync} disabled={syncing} aria-label="Refresh data" className={cn(roundBtn, 'h-11 w-11 rounded-xl')}>
+            {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+          </button>
+        </div>
+      </CollapsingHeader>
+      <ResearchStatusBanner status={researchStatus} compact />
+
+      <TickerIdentityBanner identity={tickerIdentity} compact />
+
+      <MobileSearchSheet open={showSearch} onClose={() => setShowSearch(false)} />
+
+      {hidePrice && <RetiredPricePlaceholder identity={tickerIdentity} compact />}
+
+      {!hidePrice && (
+      <>
+      {/* ── Price ── */}
+      <section className="space-y-2" aria-label="Quote">
+        <FadeSwap loading={!priceInfo.hasPrice} className="min-h-8" skeleton={
+          <div className="flex items-baseline gap-2" aria-busy="true" aria-label="Loading quote">
+            <Skeleton className="h-8 w-32" />
+            <Skeleton className="h-4 w-24" />
+          </div>
+        }>
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 tabular-nums">
+            <ScrubPrice store={scrub} live={priceInfo.price} format={fmtPrice2} className="text-[32px] font-semibold leading-none tracking-tight text-fg-primary" />
+            <ScrubSwap
+              store={scrub}
+              idle={
+                <span data-testid="mobile-research-change" className={cn('inline-flex items-center gap-0.5 text-[15px] font-medium', toneText(isUp ? 'up' : 'down'))}>
+                  {isUp ? <ArrowUpRight className="h-4 w-4" aria-hidden /> : <ArrowDownRight className="h-4 w-4" aria-hidden />}
+                  {fmtChange(priceInfo.change, priceInfo.percent)}
+                </span>
+              }
+              active={(pt) => {
+                // Change since the first bar on the chart, labelled (an unlabelled
+                // period change read like a one-day move), then the bar's date.
+                const r = scrubRead(pt, prices ?? [], priceRange.kind === 'intraday')
+                return (
+                  <span className="inline-flex flex-wrap items-center gap-x-1.5 text-[15px] font-medium" data-testid="mobile-research-scrub">
+                    {r.since && <span className={toneText(r.since.change >= 0 ? 'up' : 'down')}>{fmtChange(r.since.change, r.since.pct)}</span>}
+                    {r.since && <span className="text-[13px] font-normal text-fg-muted">{r.since.label} ·</span>}
+                    <span className="text-[13px] font-normal text-fg-muted">{scrubDateLabel(pt.time, priceRange.kind === 'intraday')}</span>
+                  </span>
+                )
+              }}
+            />
+          </div>
+        </FadeSwap>
+        {/* Outside regular hours the extended-hours pill (28px) usually lands with the
+            quote; reserve its row height while loading so the cards below don't shift. */}
+        <div className={cn('flex flex-wrap items-center gap-2', !priceInfo.hasPrice && clockMarketPhase() !== 'open' && 'min-h-7')}>
+          {priceInfo.hasPrice && <ExtendedPill badge={priceInfo.extended} />}
+          <span className="inline-flex items-center gap-1.5 text-[12px] text-fg-muted" title={priceInfo.dataSource ? `Source: ${priceInfo.dataSource}` : undefined}>
+            <span className={cn('h-1.5 w-1.5 rounded-full', live ? 'bg-emerald-500' : 'bg-slate-400')} aria-hidden />
+            {live ? 'Live market data' : quoteLoading ? 'Connecting…' : priceInfo.hasPrice ? `Last price · ${priceInfo.dataSource ?? 'profile'}` : 'Quote unavailable'}
+          </span>
+        </div>
+        {watchError && <p className="text-[12px] text-amber-600 dark:text-amber-400">{watchError}</p>}
+      </section>
+
+      <ResearchStatsCard source={keyStats} price={livePrice} loading={tickerInfoLoading && !tickerInfo} variant="mobile" fieldNotes={fundamentals?.field_notes} />
+
+      <AiBriefCard symbol={symbolFromUrl} compact />
+
+      {/* ── Price performance ── */}
+      <section className="rs-card overflow-hidden" data-testid="mobile-chart-card">
+        <div className="flex items-center justify-between px-3 pt-3">
+          <h2 className="text-[14px] font-semibold text-fg-primary">Price performance</h2>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setChartPrefs((p) => ({ ...p, type: p.type === 'area' ? 'candlestick' : 'area' }))}
+              aria-pressed={chartPrefs.type === 'candlestick'}
+              aria-label={chartPrefs.type === 'area' ? 'Show candles' : 'Show area chart'}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted active:scale-95"
+            >
+              <CandlestickChart className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFullscreen(true)}
+              disabled={!prices || prices.length === 0}
+              aria-label="Full screen chart"
+              className="-m-1.5 inline-flex h-11 w-11 items-center justify-center rounded-lg text-fg-muted active:scale-95 disabled:opacity-40"
+            >
+              <Maximize2 className="h-4 w-4" />
+            </button>
           </div>
         </div>
-        {info.website && (
-          <a href={info.website} target="_blank" rel="noopener noreferrer"
-            className="shrink-0 p-2 rounded-xl bg-surface-raised/60 border border-line-default/40 text-fg-secondary">
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-            </svg>
-          </a>
-        )}
-      </div>
+        <div className="flex items-center justify-between gap-0.5 px-2 pt-0.5" role="group" aria-label="Chart range">
+          {MOBILE_TIMEFRAMES.map((tf) => (
+            <button
+              key={tf}
+              type="button"
+              aria-pressed={timeframe === tf}
+              onClick={() => setTimeframe(tf)}
+              // 44px hit area, 28px visual pill
+              className="group flex h-11 min-h-0 flex-1 items-center justify-center"
+            >
+              <span
+                className={cn(
+                  'flex h-7 w-full items-center justify-center rounded-full text-[12px] font-semibold tabular-nums transition-colors',
+                  timeframe === tf ? 'bg-blue-600 text-white dark:bg-blue-500' : 'text-fg-muted group-active:bg-surface-hover',
+                )}
+              >
+                {tf}
+              </span>
+            </button>
+          ))}
+        </div>
+        <div className="mt-2 h-[240px]">
+          {prices && prices.length > 0 ? (
+            <ChartReveal revealKey={`${symbolFromUrl}:${timeframe}`}>
+              <Chart
+                data={prices}
+                symbol={symbolFromUrl}
+                seriesType={chartPrefs.type}
+                trend={rangeUp ? 'up' : 'down'}
+                activePanes={chartPrefs.volume ? VOLUME_PANE : NO_PANES}
+                showGrid={false}
+                minimal
+                onScrub={scrub.set}
+              />
+            </ChartReveal>
+          ) : pricesLoading ? (
+            <div className="flex h-full flex-col gap-2 p-3" aria-busy="true" aria-label="Loading chart">
+              <Skeleton className="w-full flex-1" />
+            </div>
+          ) : (
+            <div className="flex h-full items-center justify-center text-[12px] text-fg-muted">{pricesQ.isError ? 'Price history is temporarily unavailable. Retrying automatically.' : 'No chart data. Try Sync.'}</div>
+          )}
+        </div>
+        <div className="border-t border-line-subtle px-3 py-2 text-[11px] text-fg-muted">
+          {priceRange.kind === 'intraday' ? (timeframe === '1D' ? '1-min bars' : '5-min bars') : 'Daily bars'}
+          {priceInfo.dataSource ? ` · Quote: ${priceInfo.dataSource}` : ''}
+        </div>
+      </section>
 
-      {info.description && (
-        <p className="text-[11px] text-fg-secondary leading-relaxed line-clamp-3">{info.description}</p>
-      )}
-
-      {/* Key metrics */}
-      <div className="grid grid-cols-2 gap-2">
-        {[
-          { label: 'Market Cap', value: fmtBig(info.market_cap) },
-          { label: 'P/E Ratio',  value: fmtN(info.pe_ratio) },
-          { label: 'EPS',        value: info.eps ? `$${fmtN(info.eps)}` : '—' },
-          { label: 'Beta',       value: fmtN(info.beta) },
-          { label: '52W High',   value: info.week_52_high ? `$${fmtN(info.week_52_high)}` : '—' },
-          { label: '52W Low',    value: info.week_52_low  ? `$${fmtN(info.week_52_low)}`  : '—' },
-          { label: 'Div Yield',  value: fmtP(info.dividend_yield) },
-          { label: 'ROE',        value: fmtP(info.return_on_equity) },
-        ].map((m) => (
-          <div key={m.label} className="rounded-xl bg-surface-base border border-line-subtle px-3 py-2">
-            <div className="text-[9px] text-fg-muted uppercase tracking-wider mb-0.5">{m.label}</div>
-            <div className="text-[13px] font-mono font-semibold text-fg-primary">{m.value}</div>
-          </div>
-        ))}
-      </div>
-
-      {info.target_price && (
-        <div className="flex items-center justify-between bg-[#007AFF]/8 border border-[#007AFF]/20 rounded-xl px-3 py-2">
-          <span className="text-[11px] text-fg-secondary">Analyst target</span>
-          <span className="text-[13px] font-mono font-bold text-[#007AFF]">${fmtN(info.target_price)}</span>
+      {syncError && (
+        <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300">
+          <AlertTriangle className="mt-0.5 h-4 w-4" />
+          <span>{syncError}</span>
         </div>
       )}
+
+      {/* ── Technicals ── */}
+      <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-3">
+        <RsiCard inputs={technicals} loading={indicatorsLoading} compact className="p-3" />
+        <MacdCard inputs={technicals} loading={indicatorsLoading} history={macdHist} compact className="p-3" />
+      </div>
+      <MovingAveragesCard inputs={technicals} loading={indicatorsLoading} showTrend />
+      <TrendSummaryCard inputs={technicals} loading={indicatorsLoading} />
+      <BollingerCard inputs={technicals} loading={indicatorsLoading} />
+      </>
+      )}
+
+      {/* ── Company Folio: right after the technicals, as on desktop's rail ── */}
+      {showCompanyPanels && (
+        <section aria-label="Company folio">
+          <h2 className="pb-2 text-[15px] font-semibold text-fg-primary">Company Folio</h2>
+          <CompanyFolioPanel symbol={symbolFromUrl} info={tickerInfo} isLoading={tickerInfoLoading} compact />
+        </section>
+      )}
+
+      {/* ── Same tab set as desktop ── */}
+      <ResearchTabPanels
+        tab={tab}
+        onTabChange={setTab}
+        symbol={symbolFromUrl}
+        tickerInfo={tickerInfo}
+        tickerInfoLoading={tickerInfoLoading}
+        fundamentals={fundamentals ?? null}
+        fundamentalsLoading={fundamentalsLoading}
+        indicators={indicators ?? null}
+        indicatorsLoading={indicatorsLoading}
+        technicals={technicals}
+        price={livePrice}
+        quote={{ price: livePrice, percent: priceInfo.hasPrice ? priceInfo.percent : null, volume: priceInfo.volume }}
+        showCompanyPanels={showCompanyPanels}
+        onSync={handleSync}
+        syncing={syncing}
+        testIdPrefix="mobile-research-tab"
+        newsLimit={12}
+      />
+
+      {/* ── Chart settings sheet ── */}
+      <BottomSheet
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        label="Chart settings"
+        zClassName="z-50"
+        panelClassName="bg-white dark:bg-[#0f1520]"
+        className="rounded-t-2xl"
+      >
+          <div className="px-4 pb-4">
+            <SheetDragZone className="mb-3 flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-fg-primary">Chart settings</h2>
+              <button type="button" onClick={() => setSettingsOpen(false)} aria-label="Close" className="-mr-2 flex h-11 w-11 items-center justify-center text-fg-muted">
+                <X className="h-5 w-5" />
+              </button>
+            </SheetDragZone>
+            <div className="mb-2 text-[11px] uppercase tracking-wide text-fg-muted">Chart type</div>
+            <div className="mb-4 grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2">
+              {MOBILE_CHART_TYPES.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  aria-pressed={chartPrefs.type === t}
+                  onClick={() => setChartPrefs((p) => ({ ...p, type: t }))}
+                  className={cn(
+                    'h-10 rounded-xl border text-[13px] font-medium',
+                    chartPrefs.type === t ? 'border-blue-600 bg-blue-600 text-white' : 'border-line-default text-fg-secondary',
+                  )}
+                >
+                  {t === 'area' ? 'Area' : 'Candles'}
+                </button>
+              ))}
+            </div>
+            <label className="flex items-center justify-between py-2 text-[13px] text-fg-primary">
+              Volume
+              <input
+                type="checkbox"
+                checked={chartPrefs.volume}
+                onChange={(e) => setChartPrefs((p) => ({ ...p, volume: e.target.checked }))}
+                className="h-5 w-5 accent-blue-600"
+              />
+            </label>
+            <button type="button" onClick={() => chartCtl.reset()} className="mt-2 text-[12px] font-medium text-blue-600 dark:text-blue-400">
+              Reset chart settings
+            </button>
+          </div>
+      </BottomSheet>
+
+      <FullscreenChartModal
+        isOpen={fullscreen}
+        onClose={() => setFullscreen(false)}
+        symbol={symbolFromUrl}
+        priceData={prices ?? []}
+        chartSeriesType={chartPrefs.type}
+        chartShowMa={false}
+      />
     </div>
   )
 }

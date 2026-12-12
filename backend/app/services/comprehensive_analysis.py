@@ -223,43 +223,83 @@ def _compute_regime(indicators: Dict, risk_data: Dict, fundamentals: Optional[Fu
     }
 
 
-def _compute_enhanced_risk(risk_data: Dict, indicators: Dict, annualized_return: Optional[float] = None) -> Dict[str, Any]:
+# Annual risk-free rate used for the Sharpe ratio. A fixed assumption (about the
+# 3-month US T-bill yield, set 2026-12), not a live quote: the UI states the
+# value it was computed with (sharpe_risk_free_rate).
+RISK_FREE_RATE = 0.043
+SHARPE_MIN_RETURNS = 200
+
+
+def compute_sharpe(price_df: pd.DataFrame, risk_free_rate: float = RISK_FREE_RATE) -> Dict[str, Any]:
+    """Annualized Sharpe ratio from one window of daily simple returns.
+
+    Sharpe = mean(daily return - rf/252) / std(daily return, ddof=1) * sqrt(252),
+    with numerator and denominator taken over the same returns. price_df is the
+    dated price frame (index = bar timestamp, column "close"). Only returns
+    between consecutive sessions are used (see RiskScorer.session_returns);
+    returns across larger gaps are excluded and counted in excluded_returns.
+    Needs at least SHARPE_MIN_RETURNS kept returns, otherwise value is None.
+    """
+    out: Dict[str, Any] = {"value": None, "window_days": 0, "excluded_returns": 0,
+                           "risk_free_rate": risk_free_rate, "reason": None}
+    if not RiskScorer.has_dates(price_df):
+        out["reason"] = "price history has no dates"
+        return out
+    returns, excluded = RiskScorer.session_returns(price_df)
+    n = int(len(returns))
+    out["window_days"] = n
+    out["excluded_returns"] = excluded
+    if n < SHARPE_MIN_RETURNS:
+        out["reason"] = (f"need at least {SHARPE_MIN_RETURNS} daily returns, "
+                         f"only {n} available")
+        return out
+    std = float(returns.std(ddof=1))
+    if not np.isfinite(std) or std == 0:
+        out["reason"] = "daily returns have zero variance"
+        return out
+    excess = returns - risk_free_rate / 252
+    out["value"] = round(float(excess.mean() / std * np.sqrt(252)), 2)
+    return out
+
+
+def _compute_enhanced_risk(risk_data: Dict, indicators: Dict, sharpe: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Enhance risk data with additional metrics.
 
     Args:
         risk_data: Base risk scoring output
         indicators: Technical indicators dict
-        annualized_return: Actual annualized stock return (if available)
+        sharpe: Output of compute_sharpe (measured from the stock's own returns)
     """
     base = dict(risk_data) if risk_data else {}
+    factors = base.get("factors", {})
 
-    volatility = _sf(base.get("factors", {}).get("volatility"), 0) / 100
-    max_dd = _sf(base.get("factors", {}).get("max_drawdown"), 0) / 100
-    beta = _sf(base.get("factors", {}).get("beta"), 1.0)
+    volatility = _sf(factors.get("volatility"))
+    volatility = volatility / 100 if volatility is not None else None
+    max_dd = _sf(factors.get("max_drawdown"))
+    max_dd = max_dd / 100 if max_dd is not None else None
+    beta = _sf(factors.get("beta"))
+    beta_reason = factors.get("beta_unavailable_reason")
 
-    # Sharpe ratio: (annualized_return - risk_free_rate) / volatility
-    # Use actual return if available, otherwise estimate from beta * market premium
-    risk_free_rate = 0.043  # ~4.3% current T-bill rate
-    if annualized_return is not None and volatility > 0:
-        sharpe = round((annualized_return - risk_free_rate) / volatility, 2)
-    elif volatility > 0:
-        # Estimate return from CAPM: Rf + beta * (Rm - Rf)
-        market_premium = 0.06  # ~6% historical equity risk premium
-        estimated_return = risk_free_rate + beta * market_premium
-        sharpe = round((estimated_return - risk_free_rate) / volatility, 2)
-    else:
-        sharpe = 0.0
+    sharpe = sharpe or {"value": None, "window_days": 0, "risk_free_rate": RISK_FREE_RATE,
+                        "reason": "price history not available"}
 
     # Daily VaR at 95% confidence (parametric)
-    daily_vol = volatility / np.sqrt(252) if volatility > 0 else 0
-    var_95 = round(1.645 * daily_vol * 100, 2)  # Positive number = potential loss %
+    var_95 = None
+    if volatility is not None:
+        daily_vol = volatility / np.sqrt(252)
+        var_95 = round(1.645 * daily_vol * 100, 2)  # Positive number = potential loss %
 
     base["enhanced"] = {
-        "sharpe_ratio": sharpe,
-        "annualized_volatility": round(volatility * 100, 2),
+        "sharpe_ratio": sharpe.get("value"),
+        "sharpe_unavailable_reason": sharpe.get("reason") if sharpe.get("value") is None else None,
+        "sharpe_window_days": sharpe.get("window_days"),
+        "sharpe_excluded_returns": sharpe.get("excluded_returns"),
+        "sharpe_risk_free_rate": sharpe.get("risk_free_rate"),
+        "annualized_volatility": round(volatility * 100, 2) if volatility is not None else None,
         "var_95": var_95,
-        "beta": round(beta, 2),
-        "max_drawdown_pct": round(max_dd * 100, 2),
+        "beta": round(beta, 2) if beta is not None else None,
+        "beta_unavailable_reason": beta_reason if beta is None else None,
+        "max_drawdown_pct": round(max_dd * 100, 2) if max_dd is not None else None,
     }
 
     return base
@@ -464,25 +504,19 @@ async def build_comprehensive_analysis(
 
     # --- Risk ---
     risk_data: Dict = {}
-    annualized_return: Optional[float] = None
     if db_sym:
         try:
             risk_data = RiskScorer.calculate_risk_score(db, db_sym.id)
-            # Compute actual annualized return from price history for Sharpe ratio
+            # Sharpe from the stock's own daily returns (single window)
+            sharpe = None
             try:
-                from app.services.indicators import IndicatorService
                 price_df = IndicatorService.get_price_dataframe(db, db_sym.id, limit=252)
-                if not price_df.empty and len(price_df) >= 30:
-                    first_close = float(price_df["close"].iloc[0])
-                    last_close = float(price_df["close"].iloc[-1])
-                    trading_days = len(price_df)
-                    if first_close > 0 and trading_days > 1:
-                        total_return = (last_close - first_close) / first_close
-                        annualized_return = (1 + total_return) ** (252 / trading_days) - 1
-            except Exception:
-                pass
+                if not price_df.empty:
+                    sharpe = compute_sharpe(price_df)
+            except Exception as e:
+                logger.warning(f"Sharpe computation failed for {symbol}: {e}")
             if risk_data:
-                data["risk"] = _compute_enhanced_risk(risk_data, indicators, annualized_return)
+                data["risk"] = _compute_enhanced_risk(risk_data, indicators, sharpe)
         except Exception as e:
             logger.warning(f"Risk scoring failed for {symbol}: {e}")
 

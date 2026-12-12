@@ -49,8 +49,16 @@ logs/
 # Data files (large)
 data/raw/
 data/processed/
+# FreeDataConfig writes its raw downloads and parquet here (SEC lists carry a CUSIP redistribution notice)
+backend/data/raw/
+backend/data/processed/
 *.csv
 *.parquet
+# retrieval eval: local embedding cache (fixtures/ + cases.jsonl are tracked)
+backend/tests/copilot/retrieval_eval/.cache/
+
+# small recorded test fixtures (public datasets) are tracked
+!backend/tests/public_data/fixtures/*.csv
 
 # ML runtime artifacts (generated, not tracked)
 backend/ml/data_cache/
@@ -100,8 +108,28 @@ frontend/test-results/
 test-results/
 playwright-report/
 .rds-migration.secret
-*.neon.bak
-backend/.env.neon.bak
 .ml-secrets.local
 .gh-aws-ml-key.local
 .gh-secrets-update.local
+
+# Local scratch / tool output (never commit)
+/*.png
+/*.log
+backend_log.txt
+.playwright-mcp/
+.remember/
+.tmp*
+infra/lambdas/*/package/
+infra/lambdas/*/function.zip
+
+# copilot institutional eval scorecards (scripts/run_institutional_eval.py)
+backend/eval_results/
+
+# Locally uploaded community media (runtime data, never commit)
+backend/storage/
+
+# Generated ML run output (rag/train.py)
+rag/ml_runs/
+# Offline pipeline raw vendor responses and experiment results (never commit vendor data).
+# "data/raw/" above only matches at the repository root.
+backend/data/raw/

@@ -13,7 +13,6 @@
 #   - EC2_SSH_KEY: Private SSH key for EC2
 #   - GHCR_TOKEN: GitHub token for container registry (or use GITHUB_TOKEN)
 #   - BREVO_API_KEY + BREVO_FROM_EMAIL: transactional email (OTP, login alert, welcome promo)
-#   - RESEND_API_KEY + RESEND_FROM_EMAIL (optional): fallback + dual-path delete-account OTP when both set
 #
 # Production behavior:
 #   - Frontend image: NEXT_PUBLIC_STRIPE_* + promo code baked in at build (see build-args below).
@@ -28,6 +27,15 @@ on:
     branches:
       - main
   workflow_dispatch:  # Allow manual trigger
+
+# One production deploy at a time, in push order. Two overlapping runs used to
+# race twice: both pushed the same :latest tag (an older build could land last
+# and roll prod back) and both ran `docker compose up` on the same host.
+# A newer queued run replaces an older *pending* one (main is cumulative); a
+# run that is already deploying is never cancelled mid-way.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -93,6 +101,8 @@ jobs:
           tags: ${{ steps.meta-backend.outputs.tags }}
           labels: ${{ steps.meta-backend.outputs.labels }}
           platforms: linux/amd64
+          build-args: |
+            GIT_SHA=${{ github.sha }}
 
       - name: Extract metadata for Frontend
         id: meta-frontend
@@ -119,6 +129,7 @@ jobs:
             NEXT_PUBLIC_STRIPE_PAYMENT_LINK_MONTHLY=https://buy.stripe.com/dRmbJ2ae80Y2aw36KU7Re01
             NEXT_PUBLIC_STRIPE_PAYMENT_LINK_YEARLY=https://buy.stripe.com/4gM3cwae8bCG7jRd9i7Re02
             NEXT_PUBLIC_STRIPE_PROMO_CODE=QUANTTRADE
+            NEXT_PUBLIC_TURNSTILE_SITE_KEY=${{ secrets.NEXT_PUBLIC_TURNSTILE_SITE_KEY }}
 
   # ==========================================
   # Deploy to EC2
@@ -131,6 +142,39 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # A line break inside a value would split it across .env lines (and could
+      # inject extra settings), so the linked-account values are checked here,
+      # before anything is written on the server. Values are never printed.
+      - name: Check linked account settings
+        env:
+          LINKED_ENABLED: ${{ vars.LINKED_ENABLED || '0' }}
+          PLAID_ITEM_LIMIT: ${{ vars.PLAID_ITEM_LIMIT || '10' }}
+          PLAID_USER_ITEM_LIMIT: ${{ vars.PLAID_USER_ITEM_LIMIT || '2' }}
+          LINKED_BETA_USER_IDS: ${{ vars.LINKED_BETA_USER_IDS || '' }}
+          LINKED_TRANSACTIONS_ENABLED: ${{ vars.LINKED_TRANSACTIONS_ENABLED || '0' }}
+          LINKED_TOKEN_KEYS: ${{ secrets.LINKED_TOKEN_KEYS }}
+          PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
+          PLAID_SECRET: ${{ secrets.PLAID_SECRET }}
+          PLAID_ENV: ${{ secrets.PLAID_ENV }}
+          PLAID_WEBHOOK_URL: ${{ secrets.PLAID_WEBHOOK_URL }}
+          PLAID_REDIRECT_URI: ${{ secrets.PLAID_REDIRECT_URI }}
+          SNAPTRADE_ENABLED: ${{ secrets.SNAPTRADE_ENABLED }}
+          SNAPTRADE_CLIENT_ID: ${{ secrets.SNAPTRADE_CLIENT_ID }}
+          SNAPTRADE_CONSUMER_KEY: ${{ secrets.SNAPTRADE_CONSUMER_KEY }}
+        shell: bash
+        run: |
+          bad=0
+          for name in LINKED_ENABLED PLAID_ITEM_LIMIT PLAID_USER_ITEM_LIMIT LINKED_BETA_USER_IDS \
+                      LINKED_TRANSACTIONS_ENABLED LINKED_TOKEN_KEYS PLAID_CLIENT_ID PLAID_SECRET PLAID_ENV \
+                      PLAID_WEBHOOK_URL PLAID_REDIRECT_URI SNAPTRADE_ENABLED SNAPTRADE_CLIENT_ID SNAPTRADE_CONSUMER_KEY; do
+            value="${!name}"
+            if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+              echo "::error::$name contains a line break. Store it as a single line and deploy again. Nothing was written to .env."
+              bad=1
+            fi
+          done
+          exit "$bad"
 
       - name: Copy deployment files to EC2
         uses: appleboy/scp-action@v0.1.7
@@ -189,13 +233,8 @@ jobs:
           ELEVENLABS_VOICE_SAGE: ${{ secrets.ELEVENLABS_VOICE_SAGE }}
           BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
           BREVO_FROM_EMAIL: ${{ secrets.BREVO_FROM_EMAIL }}
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          RESEND_FROM_EMAIL: ${{ secrets.RESEND_FROM_EMAIL }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          NEON_AUTH_URL: ${{ secrets.NEON_AUTH_URL }}
-          NEON_AUTH_JWKS_URL: ${{ secrets.NEON_AUTH_JWKS_URL }}
-          NEON_AUTH_AUDIENCE: ${{ secrets.NEON_AUTH_AUDIENCE }}
           NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${{ secrets.NEXT_PUBLIC_GOOGLE_CLIENT_ID }}
           S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
           S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
@@ -211,13 +250,87 @@ jobs:
           # === Market Data ===
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          # Turnstile: the secret must pair with the site key baked into the
+          # frontend build above (both GitHub secrets). Without this, the
+          # backend fell back to a different Secrets Manager value and the
+          # frontend had no site key, so every email sign-in failed CAPTCHA.
+          TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
           ML_CALLBACK_SECRET: ${{ secrets.ML_CALLBACK_SECRET }}
+          # Background jobs: "embedded" (in the API container, default) or "separate"
+          # (dedicated `scheduler` container; needs RAM headroom, see docker-compose.prod.yml).
+          SCHEDULER_MODE: ${{ vars.SCHEDULER_MODE || 'embedded' }}
+          # Nightly AI stock briefs (app/services/stock_briefs.py). Both default
+          # to off in code, and nothing wrote them, so the feature never ran.
+          # Repository variables override; set STOCK_BRIEF_NIGHTLY_BUDGET_USD=0
+          # (or STOCK_BRIEFS_ENABLED=0) to pause without a code change.
+          STOCK_BRIEFS_ENABLED: ${{ vars.STOCK_BRIEFS_ENABLED || '1' }}
+          STOCK_BRIEF_NIGHTLY_BUDGET_USD: ${{ vars.STOCK_BRIEF_NIGHTLY_BUDGET_USD || '0.50' }}
+          # Filing-search rerank (off|haiku|cohere) and the plans that get it.
+          COPILOT_RERANK: ${{ vars.COPILOT_RERANK || 'off' }}
+          COPILOT_RERANK_TIERS: ${{ vars.COPILOT_RERANK_TIERS || 'pro,admin' }}
+          # LLM provider layer (docs/llm-provider.md). Repository variables, all optional:
+          # unset writes nothing and the code defaults apply (no secrets involved).
+          # Bedrock stays OFF until LLM_BEDROCK_ENABLED=1.
+          LLM_BEDROCK_ENABLED: ${{ vars.LLM_BEDROCK_ENABLED || '' }}
+          LLM_BEDROCK_GLOBAL_FALLBACK: ${{ vars.LLM_BEDROCK_GLOBAL_FALLBACK || '' }}
+          LLM_FAST_MODELS: ${{ vars.LLM_FAST_MODELS || '' }}
+          LLM_STANDARD_MODELS: ${{ vars.LLM_STANDARD_MODELS || '' }}
+          LLM_DEEP_MODELS: ${{ vars.LLM_DEEP_MODELS || '' }}
+          LLM_DISABLED_FEATURES: ${{ vars.LLM_DISABLED_FEATURES || '' }}
+          LLM_FEATURE_BUDGETS_USD: ${{ vars.LLM_FEATURE_BUDGETS_USD || '' }}
+          LLM_BEDROCK_REGION: ${{ vars.LLM_BEDROCK_REGION || '' }}
+          LLM_ANTHROPIC_FALLBACK: ${{ vars.LLM_ANTHROPIC_FALLBACK || '' }}
+          LLM_DEADLINE_S: ${{ vars.LLM_DEADLINE_S || '' }}
+          # Off unless set to 1: merge combined-filing facts from co-registrant CIKs (see docs/statement-freshness.md).
+          STATEMENT_COREGISTRANT_MERGE: ${{ vars.STATEMENT_COREGISTRANT_MERGE || '' }}
+          LLM_TIER_FALLBACK: ${{ vars.LLM_TIER_FALLBACK || '' }}
+          # Set to 0 to override a stale PREFER_OPENAI=1 in Secrets Manager (which disables Bedrock).
+          PREFER_OPENAI: ${{ vars.PREFER_OPENAI || '' }}
+          COPILOT_BEDROCK: ${{ vars.COPILOT_BEDROCK || '' }}
+          COPILOT_MODEL_PRIMARY: ${{ vars.COPILOT_MODEL_PRIMARY || '' }}
+          COPILOT_MODEL_FALLBACK: ${{ vars.COPILOT_MODEL_FALLBACK || '' }}
+          COPILOT_MODEL_ANTHROPIC: ${{ vars.COPILOT_MODEL_ANTHROPIC || '' }}
+          # Plan-aware Copilot model (docs/copilot-plan-tiers.md). Unset = off: free users get the paid chain.
+          COPILOT_FREE_MODEL: ${{ vars.COPILOT_FREE_MODEL || '' }}
+          COPILOT_FREE_MODEL_ROLLOUT: ${{ vars.COPILOT_FREE_MODEL_ROLLOUT || '' }}
+          COPILOT_FREE_FALLBACK: ${{ vars.COPILOT_FREE_FALLBACK || '' }}
+          COPILOT_FREE_MODEL_DEEP: ${{ vars.COPILOT_FREE_MODEL_DEEP || '' }}
+          COPILOT_FREE_MODEL_MAX_TOKENS: ${{ vars.COPILOT_FREE_MODEL_MAX_TOKENS || '' }}
+          # Database credential rotation (docs/db-credential-rotation.md). Repository
+          # variables, optional: unset writes nothing and the code defaults apply
+          # (managed secret auto-discovered from the RDS endpoint). Set
+          # DB_DYNAMIC_CREDENTIALS=0 to force the static DATABASE_URL credentials.
+          DB_DYNAMIC_CREDENTIALS: ${{ vars.DB_DYNAMIC_CREDENTIALS || '' }}
+          DB_CREDENTIALS_SECRET_ID: ${{ vars.DB_CREDENTIALS_SECRET_ID || '' }}
+          # === Linked brokerage accounts (read-only; see docs/linked-accounts.md) ===
+          # LINKED_ENABLED defaults to 0 here so a deploy changes nothing until
+          # the owner has stored the keys below and sets the repository variable to 1.
+          LINKED_ENABLED: ${{ vars.LINKED_ENABLED || '0' }}
+          PLAID_ITEM_LIMIT: ${{ vars.PLAID_ITEM_LIMIT || '10' }}
+          # Lifetime Plaid connections per user, and the production beta list
+          # (comma-separated user ids; empty = admins only).
+          PLAID_USER_ITEM_LIMIT: ${{ vars.PLAID_USER_ITEM_LIMIT || '2' }}
+          LINKED_BETA_USER_IDS: ${{ vars.LINKED_BETA_USER_IDS || '' }}
+          LINKED_TRANSACTIONS_ENABLED: ${{ vars.LINKED_TRANSACTIONS_ENABLED || '0' }}
+          LINKED_TOKEN_KEYS: ${{ secrets.LINKED_TOKEN_KEYS }}
+          PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
+          PLAID_SECRET: ${{ secrets.PLAID_SECRET }}
+          PLAID_ENV: ${{ secrets.PLAID_ENV }}
+          PLAID_WEBHOOK_URL: ${{ secrets.PLAID_WEBHOOK_URL }}
+          PLAID_REDIRECT_URI: ${{ secrets.PLAID_REDIRECT_URI }}
+          SNAPTRADE_ENABLED: ${{ secrets.SNAPTRADE_ENABLED }}
+          SNAPTRADE_CLIENT_ID: ${{ secrets.SNAPTRADE_CLIENT_ID }}
+          SNAPTRADE_CONSUMER_KEY: ${{ secrets.SNAPTRADE_CONSUMER_KEY }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          envs: SECRET_KEY,OPENAI_API_KEY,ANTHROPIC_API_KEY,NEWSAPI_KEY,ALPHA_VANTAGE_API_KEY,SEC_API_KEY,FINNHUB_API_KEY,FMP_API_KEY,EODHD_API_KEY,APILAYER_CURRENCY_KEY,MARKETSTACK_API_KEY,OPENFIGI_API_KEY,TWELVEDATA_API_KEY,PUBLIC_API_SECRET_KEY,STRIPE_SECRET_KEY,STRIPE_PUBLISHABLE_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_CONNECT_THIN_WEBHOOK_SECRET,STRIPE_CONNECT_SUBSCRIPTION_PRICE_ID,STRIPE_PRICE_PLUS_MONTHLY,STRIPE_PRICE_PLUS_YEARLY,GUARDIAN_API_KEY,ACLED_API_KEY,ACLED_EMAIL,ACLED_PASSWORD,FRED_API_KEY,EIA_API_KEY,CLOUDFLARE_RADAR_TOKEN,GROQ_API_KEY,OPENROUTER_API_KEY,NEXT_PUBLIC_OPENROUTER_API_KEY,NASA_API_KEY,NASA_FIRMS_API_KEY,USGS_API_KEY,ELEVENLABS_API_KEY,ELEVENLABS_MODEL_ID,ELEVENLABS_VOICE_NARRATOR,ELEVENLABS_VOICE_KNIGHT,ELEVENLABS_VOICE_SCHOLAR,ELEVENLABS_VOICE_MERCHANT,ELEVENLABS_VOICE_NOBLE,ELEVENLABS_VOICE_SAGE,BREVO_API_KEY,BREVO_FROM_EMAIL,RESEND_API_KEY,RESEND_FROM_EMAIL,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET,NEON_AUTH_URL,NEON_AUTH_JWKS_URL,NEON_AUTH_AUDIENCE,NEXT_PUBLIC_GOOGLE_CLIENT_ID,S3_ENDPOINT,S3_ACCESS_KEY,S3_SECRET_KEY,S3_BUCKET,S3_PUBLIC_URL,USE_LOCAL_STORAGE,COHERE_API_KEY,QDRANT_URL,QDRANT_API_KEY,ADMIN_EMAILS,ALPACA_API_KEY,ALPACA_SECRET_KEY,ML_CALLBACK_SECRET
-          script_stop: true
+          envs: SECRET_KEY,OPENAI_API_KEY,ANTHROPIC_API_KEY,NEWSAPI_KEY,ALPHA_VANTAGE_API_KEY,SEC_API_KEY,FINNHUB_API_KEY,FMP_API_KEY,EODHD_API_KEY,APILAYER_CURRENCY_KEY,MARKETSTACK_API_KEY,OPENFIGI_API_KEY,TWELVEDATA_API_KEY,PUBLIC_API_SECRET_KEY,STRIPE_SECRET_KEY,STRIPE_PUBLISHABLE_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_CONNECT_THIN_WEBHOOK_SECRET,STRIPE_CONNECT_SUBSCRIPTION_PRICE_ID,STRIPE_PRICE_PLUS_MONTHLY,STRIPE_PRICE_PLUS_YEARLY,GUARDIAN_API_KEY,ACLED_API_KEY,ACLED_EMAIL,ACLED_PASSWORD,FRED_API_KEY,EIA_API_KEY,CLOUDFLARE_RADAR_TOKEN,GROQ_API_KEY,OPENROUTER_API_KEY,NEXT_PUBLIC_OPENROUTER_API_KEY,NASA_API_KEY,NASA_FIRMS_API_KEY,USGS_API_KEY,ELEVENLABS_API_KEY,ELEVENLABS_MODEL_ID,ELEVENLABS_VOICE_NARRATOR,ELEVENLABS_VOICE_KNIGHT,ELEVENLABS_VOICE_SCHOLAR,ELEVENLABS_VOICE_MERCHANT,ELEVENLABS_VOICE_NOBLE,ELEVENLABS_VOICE_SAGE,BREVO_API_KEY,BREVO_FROM_EMAIL,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET,NEXT_PUBLIC_GOOGLE_CLIENT_ID,S3_ENDPOINT,S3_ACCESS_KEY,S3_SECRET_KEY,S3_BUCKET,S3_PUBLIC_URL,USE_LOCAL_STORAGE,COHERE_API_KEY,QDRANT_URL,QDRANT_API_KEY,ADMIN_EMAILS,ALPACA_API_KEY,ALPACA_SECRET_KEY,ML_CALLBACK_SECRET,TURNSTILE_SECRET_KEY,SCHEDULER_MODE,STATEMENT_COREGISTRANT_MERGE,STOCK_BRIEFS_ENABLED,STOCK_BRIEF_NIGHTLY_BUDGET_USD,COPILOT_RERANK,COPILOT_RERANK_TIERS,LINKED_ENABLED,PLAID_ITEM_LIMIT,PLAID_USER_ITEM_LIMIT,LINKED_BETA_USER_IDS,LINKED_TRANSACTIONS_ENABLED,LINKED_TOKEN_KEYS,PLAID_CLIENT_ID,PLAID_SECRET,PLAID_ENV,PLAID_WEBHOOK_URL,PLAID_REDIRECT_URI,SNAPTRADE_ENABLED,SNAPTRADE_CLIENT_ID,SNAPTRADE_CONSUMER_KEY,LLM_BEDROCK_ENABLED,LLM_BEDROCK_GLOBAL_FALLBACK,LLM_FAST_MODELS,LLM_STANDARD_MODELS,LLM_DEEP_MODELS,LLM_DISABLED_FEATURES,LLM_FEATURE_BUDGETS_USD,LLM_BEDROCK_REGION,LLM_ANTHROPIC_FALLBACK,LLM_DEADLINE_S,LLM_TIER_FALLBACK,PREFER_OPENAI,COPILOT_BEDROCK,COPILOT_MODEL_PRIMARY,COPILOT_MODEL_FALLBACK,COPILOT_MODEL_ANTHROPIC,DB_DYNAMIC_CREDENTIALS,DB_CREDENTIALS_SECRET_ID,COPILOT_FREE_MODEL,COPILOT_FREE_MODEL_ROLLOUT,COPILOT_FREE_FALLBACK,COPILOT_FREE_MODEL_DEEP,COPILOT_FREE_MODEL_MAX_TOKENS
+          # No script_stop: it appends an exit-code check after every line, and the
+          # check placed after `else` sees the failed `if` test ($?=1) and exits.
+          # Every deploy where nginx.conf was unchanged died silently right after
+          # the container swap (skipping the nginx reload and all migrations).
+          # `set -e` below stops on real failures and handles if/else correctly.
           script: |
             set -e
             
@@ -245,7 +358,7 @@ jobs:
             # DATABASE_URL is intentionally NOT written here. It is sourced at runtime
             # from AWS Secrets Manager (quanttrade/backend) via inject_aws_secrets()
             # in app/main.py and app/tasks/celery_app.py. EC2 role QuantTradeEC2Role
-            # has SecretsManagerReadWrite. (Migrated Neon → RDS, 2026-06-23.)
+            # has SecretsManagerReadWrite. (Migrated PostgreSQL → RDS, 2026-06-23.)
             echo "# === Security ===" >> .env
             write_env "SECRET_KEY" "$SECRET_KEY"
             echo "# === API Keys ===" >> .env
@@ -295,18 +408,12 @@ jobs:
             write_env "ELEVENLABS_VOICE_MERCHANT" "$ELEVENLABS_VOICE_MERCHANT"
             write_env "ELEVENLABS_VOICE_NOBLE" "$ELEVENLABS_VOICE_NOBLE"
             write_env "ELEVENLABS_VOICE_SAGE" "$ELEVENLABS_VOICE_SAGE"
-            echo "# === Email / Auth (Brevo + optional Resend) ===" >> .env
+            echo "# === Email / Auth (Brevo) ===" >> .env
             write_env "BREVO_API_KEY" "$BREVO_API_KEY"
             write_env "BREVO_FROM_EMAIL" "$BREVO_FROM_EMAIL"
-            write_env "RESEND_API_KEY" "$RESEND_API_KEY"
-            write_env "RESEND_FROM_EMAIL" "$RESEND_FROM_EMAIL"
             write_env "GOOGLE_CLIENT_ID" "$GOOGLE_CLIENT_ID"
             write_env "GOOGLE_CLIENT_SECRET" "$GOOGLE_CLIENT_SECRET"
             write_env "NEXT_PUBLIC_GOOGLE_CLIENT_ID" "$NEXT_PUBLIC_GOOGLE_CLIENT_ID"
-            echo "# === Neon Auth ===" >> .env
-            write_env "NEON_AUTH_URL" "$NEON_AUTH_URL"
-            write_env "NEON_AUTH_JWKS_URL" "$NEON_AUTH_JWKS_URL"
-            write_env "NEON_AUTH_AUDIENCE" "$NEON_AUTH_AUDIENCE"
             echo "# === Cloudflare R2 Storage ===" >> .env
             write_env "S3_ENDPOINT" "$S3_ENDPOINT"
             write_env "S3_ACCESS_KEY" "$S3_ACCESS_KEY"
@@ -322,14 +429,70 @@ jobs:
             echo "# === Market Data (Alpaca) ===" >> .env
             write_env "ALPACA_API_KEY" "$ALPACA_API_KEY"
             write_env "ALPACA_SECRET_KEY" "$ALPACA_SECRET_KEY"
+            write_env "TURNSTILE_SECRET_KEY" "$TURNSTILE_SECRET_KEY"
             echo "# === ML Pipeline ===" >> .env
             write_env "ML_CALLBACK_SECRET" "$ML_CALLBACK_SECRET"
+            echo "# === Background jobs (SCHEDULER_MODE=${SCHEDULER_MODE:-embedded}) ===" >> .env
+            if [ "${SCHEDULER_MODE:-embedded}" = "separate" ]; then
+              echo "COMPOSE_PROFILES=scheduler" >> .env
+              echo "API_RUN_BACKGROUND_JOBS=0" >> .env
+            else
+              echo "API_RUN_BACKGROUND_JOBS=1" >> .env
+            fi
+            echo "# === AI stock briefs ===" >> .env
+            write_env "STOCK_BRIEFS_ENABLED" "$STOCK_BRIEFS_ENABLED"
+            write_env "STOCK_BRIEF_NIGHTLY_BUDGET_USD" "$STOCK_BRIEF_NIGHTLY_BUDGET_USD"
+            write_env "COPILOT_RERANK" "$COPILOT_RERANK"
+            write_env "COPILOT_RERANK_TIERS" "$COPILOT_RERANK_TIERS"
+            write_env "LLM_BEDROCK_ENABLED" "$LLM_BEDROCK_ENABLED"
+            write_env "LLM_BEDROCK_GLOBAL_FALLBACK" "$LLM_BEDROCK_GLOBAL_FALLBACK"
+            write_env "LLM_FAST_MODELS" "$LLM_FAST_MODELS"
+            write_env "LLM_STANDARD_MODELS" "$LLM_STANDARD_MODELS"
+            write_env "LLM_DEEP_MODELS" "$LLM_DEEP_MODELS"
+            write_env "LLM_DISABLED_FEATURES" "$LLM_DISABLED_FEATURES"
+            write_env "LLM_FEATURE_BUDGETS_USD" "$LLM_FEATURE_BUDGETS_USD"
+            write_env "LLM_BEDROCK_REGION" "$LLM_BEDROCK_REGION"
+            write_env "LLM_ANTHROPIC_FALLBACK" "$LLM_ANTHROPIC_FALLBACK"
+            write_env "LLM_DEADLINE_S" "$LLM_DEADLINE_S"
+            write_env "STATEMENT_COREGISTRANT_MERGE" "$STATEMENT_COREGISTRANT_MERGE"
+            write_env "LLM_TIER_FALLBACK" "$LLM_TIER_FALLBACK"
+            write_env "PREFER_OPENAI" "$PREFER_OPENAI"
+            write_env "COPILOT_BEDROCK" "$COPILOT_BEDROCK"
+            write_env "COPILOT_MODEL_PRIMARY" "$COPILOT_MODEL_PRIMARY"
+            write_env "COPILOT_MODEL_FALLBACK" "$COPILOT_MODEL_FALLBACK"
+            write_env "COPILOT_MODEL_ANTHROPIC" "$COPILOT_MODEL_ANTHROPIC"
+            write_env "COPILOT_FREE_MODEL" "$COPILOT_FREE_MODEL"
+            write_env "COPILOT_FREE_MODEL_ROLLOUT" "$COPILOT_FREE_MODEL_ROLLOUT"
+            write_env "COPILOT_FREE_FALLBACK" "$COPILOT_FREE_FALLBACK"
+            write_env "COPILOT_FREE_MODEL_DEEP" "$COPILOT_FREE_MODEL_DEEP"
+            write_env "COPILOT_FREE_MODEL_MAX_TOKENS" "$COPILOT_FREE_MODEL_MAX_TOKENS"
+            write_env "DB_DYNAMIC_CREDENTIALS" "$DB_DYNAMIC_CREDENTIALS"
+            write_env "DB_CREDENTIALS_SECRET_ID" "$DB_CREDENTIALS_SECRET_ID"
+            echo "# === Linked brokerage accounts ===" >> .env
+            write_env "LINKED_ENABLED" "$LINKED_ENABLED"
+            write_env "PLAID_ITEM_LIMIT" "$PLAID_ITEM_LIMIT"
+            write_env "PLAID_USER_ITEM_LIMIT" "$PLAID_USER_ITEM_LIMIT"
+            write_env "LINKED_BETA_USER_IDS" "$LINKED_BETA_USER_IDS"
+            write_env "LINKED_TRANSACTIONS_ENABLED" "$LINKED_TRANSACTIONS_ENABLED"
+            write_env "LINKED_TOKEN_KEYS" "$LINKED_TOKEN_KEYS"
+            write_env "PLAID_CLIENT_ID" "$PLAID_CLIENT_ID"
+            write_env "PLAID_SECRET" "$PLAID_SECRET"
+            write_env "PLAID_ENV" "$PLAID_ENV"
+            write_env "PLAID_WEBHOOK_URL" "$PLAID_WEBHOOK_URL"
+            write_env "PLAID_REDIRECT_URI" "$PLAID_REDIRECT_URI"
+            write_env "SNAPTRADE_ENABLED" "$SNAPTRADE_ENABLED"
+            write_env "SNAPTRADE_CLIENT_ID" "$SNAPTRADE_CLIENT_ID"
+            write_env "SNAPTRADE_CONSUMER_KEY" "$SNAPTRADE_CONSUMER_KEY"
             echo "FASTAPI_INTERNAL_URL=https://www.quanttrade.us" >> .env
             echo "# === App Settings ===" >> .env
             echo "DEBUG=false" >> .env
             echo "LOG_LEVEL=INFO" >> .env
-            echo "PREFER_OPENAI=1" >> .env
-            echo "AWS_REGION=us-east-1" >> .env
+            # Bedrock now uses cross-region inference profiles (us.anthropic.*), so the
+            # hard PREFER_OPENAI=1 is gone. A PREFER_OPENAI value in Secrets Manager still applies (and disables
+            # Bedrock) unless the repository variable PREFER_OPENAI overrides it (e.g. 0); an unset variable writes nothing.
+            # Embeddings stay pinned to one model regardless of LLM provider.
+            echo "EMBED_MODEL=openai:text-embedding-3-small:1536" >> .env
+            echo "AWS_REGION=us-east-2" >> .env
             echo "# === WebAuthn / Passkey (required for production verification) ===" >> .env
             echo "WEBAUTHN_RP_ID=quanttrade.us" >> .env
             echo "WEBAUTHN_ORIGIN=https://www.quanttrade.us" >> .env
@@ -343,11 +506,9 @@ jobs:
             echo "✅ .env written with $(wc -l < .env) lines"
             
             # Debug: verify critical secrets arrived
-            if grep -q "^DATABASE_URL=" .env; then
-              echo "✅ DATABASE_URL is present in .env"
-            else
-              echo "❌ DATABASE_URL is MISSING from .env — check GitHub Secrets!"
-            fi
+            # DATABASE_URL is NOT expected in .env — backend/celery load it from AWS Secrets Manager.
+            # Single line that always exits 0 (set -e aborts on any non-zero command).
+            echo "ℹ️ DATABASE_URL source: AWS Secrets Manager (quanttrade/backend); in .env: $(grep -c '^DATABASE_URL=' .env || true)"
             
             # ===== STOP SYSTEM SERVICES THAT MAY USE PORT 80/443 =====
             echo "🛑 Stopping any system nginx/apache..."
@@ -356,71 +517,60 @@ jobs:
             sudo systemctl stop apache2 2>/dev/null || true
             sudo systemctl disable apache2 2>/dev/null || true
             
-            # ===== CLEANUP DISK SPACE =====
-            echo "🧹 Cleaning up disk space..."
-            docker system prune -af --volumes || true
-            sudo rm -rf /var/lib/containerd/io.containerd.content.v1.content/ingest/* || true
-            echo "Disk space available:"
-            df -h /
-            
-            # ===== STOP EXISTING DOCKER STACK =====
-            echo "🔻 Stopping existing containers..."
-            docker compose -f docker-compose.prod.yml down --remove-orphans --timeout 30 || true
-            # Force-remove any leftover containers from partial deploys
-            docker rm -f quanttrade-backend quanttrade-frontend quanttrade-nginx quanttrade-celery-worker 2>/dev/null || true
-            
-            # ===== KILL ANY CONTAINER USING PORT 80/443 =====
-            echo "🔍 Checking for containers using port 80/443..."
-            docker ps -q --filter "publish=80" | xargs -r docker stop || true
-            docker ps -q --filter "publish=443" | xargs -r docker stop || true
-            
-            # ===== FORCE-KILL ANY PROCESS ON PORT 80/443/6379 =====
-            echo "🔫 Force-killing any process on ports 80, 443, 6379..."
-            sudo fuser -k 80/tcp 2>/dev/null || true
-            sudo fuser -k 443/tcp 2>/dev/null || true
-            sudo fuser -k 6379/tcp 2>/dev/null || true
-            docker ps -q --filter "publish=6379" | xargs -r docker stop || true
-            sleep 2
-            
-            # ===== VERIFY PORTS ARE FREE =====
-            echo "✅ Verifying ports 80/443 are free..."
-            if sudo ss -lntp | grep -E ':80\s|:443\s'; then
-              echo "⚠️ Ports still occupied — showing what's there:"
-              sudo ss -lntp | grep -E ':80\s|:443\s'
-              echo "Attempting second kill..."
-              sudo fuser -k 80/tcp 2>/dev/null || true
-              sudo fuser -k 443/tcp 2>/dev/null || true
-              sleep 3
-            fi
-            echo "Ports 80/443 should be free now."
-            
-            # ===== LOGIN TO GHCR =====
+            # ===== PULL WHILE THE OLD STACK KEEPS SERVING =====
+            # Deploys used to `down` the stack first and pull ~1.5 GB of images
+            # while the site returned Cloudflare 521. Pull first, then swap
+            # containers in place; only fall back to a full reset if that fails.
             echo "🔐 Logging into GitHub Container Registry..."
             echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            
-            # ===== PULL LATEST IMAGES =====
-            echo "📥 Pulling latest images..."
+            # Free space BEFORE pulling. Pruning unused images/build cache is safe
+            # while the stack runs (images used by running containers are kept).
+            # Without this, failed deploys never reach the post-deploy prune and
+            # images pile up: 2026-11-26 the disk hit 89% (3.2 GB free) and the
+            # pull died with "failed to extract layer", taking prod down.
+            echo "Disk space before cleanup:"
+            df -h /
+            docker image prune -af --filter "until=24h" || true
+            docker builder prune -af || true
+            avail_kb=$(df --output=avail / | tail -1 | tr -d ' ')
+            if [ "${avail_kb:-0}" -lt 6000000 ]; then
+              echo "⚠️ <6 GB free after age-filtered prune — pruning all unused images"
+              docker image prune -af || true
+            fi
+            echo "Disk space available:"
+            df -h /
+            avail_kb=$(df --output=avail / | tail -1 | tr -d ' ')
+            if [ "${avail_kb:-0}" -lt 4000000 ]; then
+              echo "❌ Less than 4 GB free; refusing to pull (the old stack keeps serving)"
+              exit 1
+            fi
+            # nginx resolves the backend/frontend upstream names once, at
+            # (re)load. If a container is recreated it can get a new IP (on
+            # 2026-11-26 backend and frontend swapped .2/.4) and nginx keeps
+            # proxying to the stale address -> 502 everywhere, even though every
+            # container reports healthy. Always re-resolve on exit, including
+            # when a later step fails and the script exits early.
+            refresh_nginx() {
+              docker exec quanttrade-nginx nginx -s reload >/dev/null 2>&1 \
+                && echo "🔄 nginx reloaded (upstreams re-resolved)" \
+                || echo "⚠️ nginx reload on exit failed"
+            }
+            trap refresh_nginx EXIT
+
+            echo "📥 Pulling latest images (old stack still serving)..."
             docker compose -f docker-compose.prod.yml pull
-            
-            # ===== CHECK MEMORY BEFORE START =====
-            echo "💾 Memory before container start:"
+
+            echo "💾 Memory before swap:"
             free -m || true
 
-            # ===== START CONTAINERS + WAIT FOR HEALTH =====
-            # --wait blocks until all services with healthchecks are healthy.
-            # --wait-timeout 600 = 10 min ceiling; prevents infinite hang if a
-            # service never becomes healthy (e.g. Redis unreachable for Celery).
-            # All 5 services now have healthchecks so --wait tracks them all.
-            echo "🚀 Starting containers (waiting for healthy, timeout 600s)..."
-            if ! docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 600 --remove-orphans; then
-              echo "❌ docker compose up --wait failed! Dumping diagnostics..."
+            dump_diagnostics() {
               docker compose -f docker-compose.prod.yml ps || true
               echo "=== Backend logs (last 150) ==="
               docker compose -f docker-compose.prod.yml logs --tail=150 backend || true
               echo "=== Frontend logs (last 50) ==="
               docker compose -f docker-compose.prod.yml logs --tail=50 frontend || true
-              echo "=== Celery worker+beat logs (last 50) ==="
-              docker compose -f docker-compose.prod.yml logs --tail=50 celery-worker || true
+              echo "=== News worker logs (last 80) ==="
+              docker compose -f docker-compose.prod.yml logs --tail=80 news-worker || true
               echo "=== Nginx logs (last 30) ==="
               docker compose -f docker-compose.prod.yml logs --tail=30 nginx || true
               echo "=== Memory ==="
@@ -428,21 +578,109 @@ jobs:
               docker stats --no-stream || true
               echo "=== dmesg OOM ==="
               sudo dmesg | grep -i "oom\|killed process\|out of memory" | tail -20 || true
-              exit 1
+            }
+
+            # ===== IN-PLACE SWAP (only changed services are recreated) =====
+            # --wait blocks until every service with a healthcheck is healthy
+            # (backend uses /health/ready, so it is warm before it counts).
+            echo "🚀 Swapping containers in place (timeout 600s)..."
+            if docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 600 --remove-orphans; then
+              echo "✅ In-place swap healthy"
+            else
+              echo "⚠️ In-place swap failed — diagnostics, then full reset"
+              dump_diagnostics
+              docker compose -f docker-compose.prod.yml down --remove-orphans --timeout 30 || true
+              docker rm -f quanttrade-backend quanttrade-frontend quanttrade-nginx quanttrade-celery-worker quanttrade-news-worker quanttrade-scheduler 2>/dev/null || true
+              sudo systemctl stop nginx apache2 2>/dev/null || true
+              sudo fuser -k 80/tcp 443/tcp 2>/dev/null || true
+              sleep 2
+              if ! docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 600 --remove-orphans; then
+                echo "❌ docker compose up --wait failed after full reset"
+                dump_diagnostics
+                exit 1
+              fi
+            fi
+
+            # Embedded mode: a scheduler container left over from SCHEDULER_MODE=separate
+            # is not an orphan (its profile is just inactive), so remove it explicitly.
+            if [ "${SCHEDULER_MODE:-embedded}" != "separate" ]; then
+              docker rm -f quanttrade-scheduler 2>/dev/null || true
+            fi
+
+            # nginx.conf is a single-file bind mount. The deploy replaces the host
+            # file (new inode), but a running container keeps the OLD inode, so
+            # `nginx -s reload` would re-read stale config (#93's WebSocket block
+            # never went live this way). Recreate nginx when the file changed;
+            # otherwise reload, since nginx resolves backend/frontend once at
+            # startup and recreated containers get new IPs.
+            host_sum=$(sha256sum nginx/nginx.conf | cut -d' ' -f1)
+            live_sum=$(docker exec quanttrade-nginx sha256sum /etc/nginx/nginx.conf 2>/dev/null | cut -d' ' -f1)
+            if [ "$host_sum" != "$live_sum" ]; then
+              echo "🔁 nginx.conf changed — recreating nginx"
+              docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate nginx || true
+            else
+              docker exec quanttrade-nginx nginx -s reload \
+                || docker compose -f docker-compose.prod.yml restart nginx || true
             fi
             echo "✅ All services healthy!"
 
+            # Migration scripts import app.db.database directly; prod's DATABASE_URL
+            # comes from AWS Secrets Manager, which only the app loads at startup,
+            # so load it first and then run the script as __main__.
             # ===== DB: welcome promo dedupe column (idempotent; required for welcome email) =====
             echo "🧱 Applying DB migration welcome_promo_email_sent_at (if missing)..."
             docker compose -f docker-compose.prod.yml exec -T backend \
-              python scripts/add_welcome_promo_email_column.py \
-              || echo "⚠️ Migration script failed — run on Neon: ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_promo_email_sent_at TIMESTAMP;"
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/add_welcome_promo_email_column.py', run_name='__main__')" \
+              || echo "⚠️ Migration script failed — run on PostgreSQL: ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_promo_email_sent_at TIMESTAMP;"
 
             echo "🧱 Applying DB migration preferences_json (if missing)..."
             docker compose -f docker-compose.prod.yml exec -T backend \
-              python scripts/add_user_preferences_column.py \
-              || echo "⚠️ preferences_json migration failed — run on Neon: ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences_json TEXT;"
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/add_user_preferences_column.py', run_name='__main__')" \
+              || echo "⚠️ preferences_json migration failed — run on PostgreSQL: ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences_json TEXT;"
+
+            echo "🧱 Applying DB migration portfolio_snapshots history columns (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/add_portfolio_snapshot_columns.py', run_name='__main__')" \
+              || echo "⚠️ portfolio_snapshots migration failed — run scripts/add_portfolio_snapshot_columns.py manually"
+
+            echo "🧱 Applying DB migration price_alerts.last_event_key (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/add_price_alert_event_key_column.py', run_name='__main__')" \
+              || echo "⚠️ last_event_key migration failed — run on PostgreSQL: ALTER TABLE price_alerts ADD COLUMN IF NOT EXISTS last_event_key VARCHAR(32);"
             
+            echo "🧱 Applying DB migration marketwatch_lists / marketwatch_items (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/create_marketwatch_tables.py', run_name='__main__')" \
+              || echo "⚠️ marketwatch migration failed — run scripts/create_marketwatch_tables.py manually"
+
+            echo "🧱 Applying DB migration price_bars unique (symbol_id, timestamp) (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/add_price_bars_unique_index.py', run_name='__main__')" \
+              || echo "⚠️ price_bars unique-index migration failed — run scripts/add_price_bars_unique_index.py manually"
+
+            echo "🧱 Applying DB migration report_results table (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/create_report_results_table.py', run_name='__main__')" \
+              || echo "⚠️ report_results migration failed — run scripts/create_report_results_table.py manually"
+
+            echo "🧱 Applying DB migration symbols lifecycle columns + retired tickers (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/add_symbol_lifecycle_columns.py', run_name='__main__')" \
+              || echo "⚠️ symbols lifecycle migration failed — run scripts/add_symbol_lifecycle_columns.py manually"
+
+            echo "🧱 Applying DB migration community bot tables + bot accounts (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/seed_community_bots.py', run_name='__main__')" \
+              || echo "⚠️ community bots migration failed — run scripts/seed_community_bots.py manually"
+            echo "🧱 Applying DB migration admin console tables + audit-log guard (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/create_admin_console_tables.py', run_name='__main__')" \
+              || echo "⚠️ admin console migration failed — run scripts/create_admin_console_tables.py manually"
+            echo "🧱 Applying DB migration public-dataset tables (if missing)..."
+            docker compose -f docker-compose.prod.yml exec -T backend \
+              python -c "from app.config_aws import inject_aws_secrets; inject_aws_secrets(); import runpy; runpy.run_path('scripts/create_public_data_tables.py', run_name='__main__')" \
+              || echo "⚠️ public-dataset tables migration failed — run scripts/create_public_data_tables.py manually"
+
             # ===== POST-DEPLOY CLEANUP =====
             echo "🧹 Post-deploy cleanup..."
             docker image prune -af || true
@@ -466,12 +704,26 @@ jobs:
       - name: Wait for services to stabilize
         run: sleep 30
 
-      - name: Check Backend Health
+      - name: Verify prod runs this commit
+        # /health reports the git SHA baked into the backend image. Fail the
+        # run if prod does not serve exactly this commit within 5 minutes:
+        # catches out-of-order image pushes and half-applied deploys.
         run: |
-          curl -L -f https://quanttrade.us/health || \
-          curl -L -f http://quanttrade.us/health || \
-          curl -L -f http://${{ secrets.EC2_HOST }}:8000/health || \
-          echo "::warning::Backend health check inconclusive"
+          want="${{ github.sha }}"
+          for i in $(seq 1 30); do
+            got=$(curl -sL -m 10 https://quanttrade.us/health | python3 -c "import json,sys; print(json.load(sys.stdin).get('version',''))" 2>/dev/null || true)
+            echo "attempt $i: prod=${got:-unreachable} want=${want:0:12}"
+            if [ "$got" = "$want" ]; then
+              echo "✅ prod is serving ${want:0:12}"
+              # Non-fatal: flag rejected email keys (signup OTP / password reset break silently).
+              email=$(curl -sL -m 15 https://quanttrade.us/health | python3 -c "import json,sys; print(json.load(sys.stdin).get('checks',{}).get('email',''))" 2>/dev/null || true)
+              if [ "$email" = "degraded" ]; then echo "::warning::Brevo key rejected - rotate the BREVO_API_KEY GitHub secret"; fi
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::prod is not serving ${want:0:12} (last seen: ${got:-unreachable})"
+          exit 1
 
       - name: Check Frontend Health
         run: |
