@@ -1,8 +1,13 @@
 """Phase 9 — IC research on the free-data panel (OHLCV + SEC filing recency).
 
+RESEARCH ONLY. This module reports metrics and a 10-condition research
+scorecard; it never promotes, registers or serves a model and its output is
+never a promotion decision. Promotion is decided only by the 11-gate framework
+in ``ml.governance`` (docs/ML_MODEL_GOVERNANCE.md).
+
 Goal: attack the information-coefficient (IC) blocker that stopped Phases 3-8,
-and evaluate every idea against the *unchanged* 10-condition promotion gate
-(Phase 7 definition, 8/10 required, same thresholds).
+and score every idea on the *unchanged* 10-condition research scorecard
+(Phase 7 definition, 8/10 research bar, same thresholds).
 
 What is new versus earlier phases
 ---------------------------------
@@ -605,7 +610,9 @@ def evaluate_gate(m: dict, th: dict = GATE_THRESHOLDS) -> dict:
     }
     n = sum(checks.values())
     return {"checks": checks, "n_passed": n, "n_total": len(checks),
-            "production_candidate": n >= th["promote_threshold"],
+            "research_candidate": n >= th["promote_threshold"],
+            # Never True: a research scorecard is not a promotion (ml.governance decides).
+            "production_candidate": False,
             "regime_positive_fraction": frac, "correction_ic": corr_ic}
 
 
@@ -686,8 +693,9 @@ def render_report(summaries: list[dict], best: dict, meta: dict) -> str:
           "| # | Condition | Pass |", "|---|---|---|"]
     for i, (k, lab) in enumerate(GATE_LABELS.items(), 1):
         L.append(f"| {i} | {lab} | {'PASS' if best['gate']['checks'].get(k) else 'FAIL'} |")
-    verdict = "PRODUCTION CANDIDATE" if best["gate"]["production_candidate"] else "NOT READY"
-    L += ["", f"**{best['gate']['n_passed']}/10 — {verdict}** (8/10 required)", "",
+    verdict = ("RESEARCH CANDIDATE (not a promotion: only ml.governance's 11 gates promote)"
+               if best["gate"].get("research_candidate") else "NOT READY")
+    L += ["", f"**{best['gate']['n_passed']}/10 — {verdict}** (8/10 research bar)", "",
           "## Regime IC (best variant)", "", "| Regime | Days | Mean IC | Hit rate |", "|---|---|---|---|"]
     for r, v in sorted(best["regime_ic"].items()):
         L.append(f"| {r} | {v['n_days']} | {v['mean_ic']:+.4f} | {_pct(v['ic_hit_rate'])} |")
@@ -698,9 +706,12 @@ def render_report(summaries: list[dict], best: dict, meta: dict) -> str:
     return "\n".join(L)
 
 
-def promotion_status(best: dict, summaries: list[dict], meta: dict) -> dict:
-    """Small machine-readable status the API reads to label ML output honestly."""
+def research_status(best: dict, summaries: list[dict], meta: dict) -> dict:
+    """Small machine-readable research summary (``research_status.json``).
+    Research only: it never promotes and nothing serves from it."""
     return {
+        "research_only": True,
+        "promotion_authority": "ml.governance (11-gate framework)",
         "model_family": "h20_lightgbm_cross_sectional_ranker",
         "evaluated_at": meta["generated_at"],
         "phase": "phase9_ic",
@@ -711,7 +722,7 @@ def promotion_status(best: dict, summaries: list[dict], meta: dict) -> dict:
         # Never READY from here: READY is the 11-gate framework's verdict (ml.gate_pipeline
         # runs it). "research_candidate" keeps the old 8-of-10 result as a diagnostic.
         "verdict": "NOT_READY",
-        "research_candidate_8_of_10": bool(best["gate"]["production_candidate"]),
+        "research_candidate_8_of_10": bool(best["gate"].get("research_candidate")),
         "mean_ic": round(best["mean_ic"], 4),
         "ic_hit_rate": round(best["ic_hit_rate"], 4),
         "failed_gates": [GATE_LABELS[k] for k, v in best["gate"]["checks"].items() if not v],
@@ -758,11 +769,11 @@ def run_all(panel_path: str, spy_path: str, sectors_path: str, out_dir: str,
         if progress:
             progress(f"{spec.name}: IC={s['mean_ic']:+.4f} gate={s['gate']['n_passed']}/10")
     best = choose_best(summaries)
-    status = promotion_status(best, summaries, meta)
+    status = research_status(best, summaries, meta)
     (out / "phase9_report.md").write_text(render_report(summaries, best, meta))
     (out / "phase9_variants.json").write_text(json.dumps(_jsonable(
         {"meta": meta, "best": best["variant"], "variants": summaries}), indent=2))
-    (out / "promotion_status.json").write_text(json.dumps(_jsonable(status), indent=2))
+    (out / "research_status.json").write_text(json.dumps(_jsonable(status), indent=2))
     logger.info("phase9 done in %.0fs", time.time() - t0)
     return {"meta": meta, "summaries": summaries, "best": best, "status": status}
 

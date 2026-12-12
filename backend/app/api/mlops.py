@@ -40,10 +40,11 @@ def list_models():
         for name in models:
             try:
                 versions = model_registry.list_versions(name)
-                prod = model_registry.get_production_model(name)
                 result[name] = {
                     "total_versions": len(versions),
-                    "production_version": prod.version if prod else None,
+                    # The file registry never holds a production model: the live
+                    # version is the governance pointer (/mlops/governance/summary).
+                    "production_version": None,
                     "latest_version": versions[-1].version if versions else None,
                 }
             except Exception as e:
@@ -71,8 +72,8 @@ def get_model_card(model_name: str, version: int = Query(None)):
     from ml.model_registry import model_registry
     from dataclasses import asdict
     if version is None:
-        prod = model_registry.get_production_model(model_name)
-        version = prod.version if prod else 1
+        versions = model_registry.list_versions(model_name)
+        version = versions[-1].version if versions else 1
     card = model_registry.generate_model_card(model_name, version)
     if not card:
         raise HTTPException(status_code=404, detail="Model version not found")
@@ -418,15 +419,9 @@ def mlops_overview(db: Session = Depends(get_db)):
     try:
         from ml.model_registry import model_registry
         models = model_registry.list_models()
-        prod_models = {}
-        for name in models:
-            try:
-                prod = model_registry.get_production_model(name)
-                if prod:
-                    prod_models[name] = {"version": prod.version, "stage": prod.stage, "metrics": prod.metrics}
-            except Exception:
-                pass
-        result["models"] = {"registered": len(models), "production": prod_models}
+        # Production is never read from the file registry (it cannot hold one);
+        # it comes from the Postgres mirror of the governance pointer below.
+        result["models"] = {"registered": len(models), "production": {}}
     except Exception as e:
         logger.warning("model_registry unavailable: %s", e)
         result["service_errors"].append("model_registry")
@@ -468,16 +463,17 @@ def mlops_overview(db: Session = Depends(get_db)):
         from app.services import mlops_status
         reg = mlops_status.model_registry(db)
         result["registry_source"] = "file"
+        # model_versions.promotion_status == "production" is written only by
+        # ml.governance.registry (it mirrors the production pointer).
+        prod = reg.get("production")
+        production = ({prod["model_version"]: {
+            "version": prod["model_version"], "stage": "production",
+            "metrics": {"avg_da": prod.get("avg_da"), "avg_ic": prod.get("avg_ic"),
+                        "symbols": prod.get("symbol_count")},
+        }} if prod else {})
+        result["models"]["production"] = production
         if not result["models"]["registered"] and reg.get("versions"):
-            prod = reg.get("production")
-            result["models"] = {
-                "registered": len(reg["versions"]),
-                "production": ({prod["model_version"]: {
-                    "version": prod["model_version"], "stage": "production",
-                    "metrics": {"avg_da": prod.get("avg_da"), "avg_ic": prod.get("avg_ic"),
-                                "symbols": prod.get("symbol_count")},
-                }} if prod else {}),
-            }
+            result["models"] = {"registered": len(reg["versions"]), "production": production}
             result["registry_source"] = "postgres"
         if not result["experiments"]["total_runs"] and reg.get("runs_total"):
             result["experiments"] = {"total_runs": reg["runs_total"], "source": "postgres"}

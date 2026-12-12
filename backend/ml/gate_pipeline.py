@@ -474,7 +474,7 @@ def summarize_v2(run: p9.VariantRun, spec: V2Spec, spy: pd.Series, sector_map: d
         "backtest": bt,
     }
     m["gate"] = p9.evaluate_gate(m) if "error" not in bt else {"n_passed": 0, "checks": {}, "n_total": 10,
-                                                                "production_candidate": False}
+                                                                "research_candidate": False, "production_candidate": False}
     m["scorecard"] = scorecard(m)
     return m
 
