@@ -237,7 +237,8 @@ def ingestion(tmp_path):
 def test_ingest_stores_lists_and_is_resumable(ingestion):
     ing, fake, _ = ingestion
     summary = ing.ingest_13f_lists(start="2019q4")
-    assert summary == {"stored": ["2019q4", "2020q1"], "skipped": [], "failed": {}, "parked": {}, "redone": []}
+    assert summary == {"stored": ["2019q4", "2020q1"], "skipped": [], "failed": {}, "parked": {}, "redone": [],
+                       "resolved": {}}
     stored = ing.load_13f_lists()
     assert list(stored.columns) == L.LIST_COLUMNS and len(stored) == len(fk.Q1_ROWS) + len(fk.Q2_ROWS)
     manifest = ing._manifest()
@@ -248,7 +249,7 @@ def test_ingest_stores_lists_and_is_resumable(ingestion):
     assert manifest["2020q1"]["deleted"] == 1 and manifest["2020q1"]["added"] == 1
     n = len(fake.calls)
     assert ing.ingest_13f_lists(start="2019q4") == {"stored": [], "skipped": ["2019q4", "2020q1"], "failed": {},
-                                                       "parked": {}, "redone": []}
+                                                       "parked": {}, "redone": [], "resolved": {}}
     assert len(fake.calls) == n                                  # nothing fetched again
 
 

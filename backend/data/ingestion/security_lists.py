@@ -42,7 +42,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -56,6 +56,7 @@ from data.providers.identifiers.validation import cusip_history, validate_mappin
 log = logging.getLogger(__name__)
 
 TXT_DUPLICATE = "txt_duplicates_other_quarter"
+TXT_RESOLVED = "txt_shared_resolved_by_other_quarter_pdf"
 PDF_ROWS_MIN_SHARE = 0.5          # a fallback PDF with fewer rows than this share of the median stored list is refused
 
 
@@ -233,7 +234,12 @@ class SecurityListIngestion:
         (strict: the PDF must name its Year/Qtr and yield rows, and its content must not match
         another quarter's). A quarter whose PDF is missing, unparseable, of another quarter, a
         duplicate itself, or implausibly short is PARKED with reason
-        ``txt_duplicates_other_quarter``: its stored file is removed and nothing is stored.
+        ``txt_duplicates_other_quarter``: its stored file is removed and nothing is stored, unless the
+        resolution rule (``_resolve_shared``) attributes the shared TXT to it: its own TXT URL names it,
+        every other quarter sharing the file is settled from its OWN PDF listing different CUSIPs, and
+        the TXT is no copy of a neighbouring quarter. Then it is stored from the TXT with reason
+        ``txt_shared_resolved_by_other_quarter_pdf`` (the real case: 2025q1 has no PDF, 2025q3's PDF
+        differs). A parked quarter is decided again whenever its partner runs.
         The check runs on stored quarters too, so the order of quarters does not matter and a
         re-run (``reopen --stage sec_13f_lists``) repairs a list stored from a duplicate TXT
         before this check existed. Summary keys: stored, skipped, failed, parked (quarter ->
@@ -241,7 +247,8 @@ class SecurityListIngestion:
         lo = parse_quarter(start) if start else (0, 0)
         hi = parse_quarter(end) if end else (9999, 4)
         manifest = self._manifest()
-        summary: Dict[str, Any] = {"stored": [], "skipped": [], "failed": {}, "parked": {}, "redone": []}
+        summary: Dict[str, Any] = {"stored": [], "skipped": [], "failed": {}, "parked": {}, "redone": [],
+                                   "resolved": {}}
         done: set = set()
         redone: set = set()
 
@@ -257,7 +264,8 @@ class SecurityListIngestion:
             try:
                 if path.exists() and not force and not redo:
                     # a list read from its PDF, or a TXT no other quarter shares, stays as stored
-                    if self._stored_format(quarter) != "txt" or not self._txt_duplicates(quarter, manifest):
+                    if (self._stored_format(quarter) != "txt" or not self._txt_duplicates(quarter, manifest)
+                            or self._resolution_holds(quarter, manifest)):
                         if quarter in manifest and "content_sha256" not in manifest[quarter]:
                             manifest[quarter].update(self._fingerprint_of_stored(quarter))
                         summary["skipped"].append(quarter)
@@ -270,7 +278,7 @@ class SecurityListIngestion:
                 summary["parked"][quarter] = {"reason": e.reason, "detail": e.detail, "evidence": e.evidence}
                 manifest[quarter] = {"status": "parked", "reason": e.reason, "detail": e.detail, **e.evidence}
                 for other in e.evidence.get("duplicate_of", {}):
-                    if self._stored_format(other) == "txt" and other not in redone:
+                    if self._needs_redo(other, manifest) and other not in redone:
                         summary["redone"].append(other)
                         process(other, True)
                 return
@@ -288,16 +296,27 @@ class SecurityListIngestion:
                 "added": int((df["status"] == "ADDED").sum()), "deleted": int((df["status"] == "DELETED").sum()),
                 **info}
             summary["stored"].append(quarter)
+            summary["parked"].pop(quarter, None)          # parked earlier in this run, settled since
+            if "txt_resolution" in info:
+                summary["resolved"][quarter] = info["txt_resolution"]
             log.info("security lists %s: %d rows, available %s", quarter, len(df), manifest[quarter]["available_at"])
-            # the other side of a duplicate: a quarter stored from the shared TXT is re-read from its PDF
+            # the other side of a duplicate: a quarter stored from the shared TXT, or parked for it, is
+            # decided again now that this quarter is settled
             for other in dups:
-                if self._stored_format(other) == "txt" and other not in redone:
+                if self._needs_redo(other, manifest) and other not in redone:
                     summary["redone"].append(other)
                     process(other, True)
 
         for quarter in self.list_provider.supported_periods():
             if lo <= parse_quarter(quarter) <= hi:
                 process(quarter, False)
+        # a quarter parked for a TXT it shares with a quarter of this run is decided again: the partner
+        # may be settled now (reopening the stage re-runs the partner's unit, not the parked one)
+        for other, m in sorted(manifest.items()):
+            if (other not in redone and m.get("status") == "parked" and m.get("reason") == TXT_DUPLICATE
+                    and set(m.get("duplicate_of") or {}) & done):
+                summary["redone"].append(other)
+                process(other, True)
         for key in ("stored", "redone"):
             summary[key] = list(dict.fromkeys(summary[key]))
         summary["skipped"] = [q for q in dict.fromkeys(summary["skipped"]) if q not in summary["stored"]]
@@ -305,6 +324,66 @@ class SecurityListIngestion:
         return summary
 
     # -- duplicate detection --------------------------------------------------
+    def _needs_redo(self, quarter: str, manifest: Dict[str, Any]) -> bool:
+        if self._stored_format(quarter) == "txt":
+            return True
+        m = manifest.get(quarter) or {}
+        return m.get("status") == "parked" and m.get("reason") == TXT_DUPLICATE
+
+    def _cusips(self, quarter: str) -> Optional[frozenset]:
+        path = self._list_path(quarter)
+        return frozenset(pd.read_parquet(path, columns=["cusip"])["cusip"]) if path.exists() else None
+
+    def _resolution_holds(self, quarter: str, manifest: Dict[str, Any]) -> bool:
+        """A TXT stored by the resolution rule stays while every quarter that resolved it is still the
+        list read from its own PDF that was compared."""
+        res = (manifest.get(quarter) or {}).get("txt_resolution") or {}
+        by = res.get("resolved_by") or {}
+        return bool(by) and all(self._stored_format(b) == "pdf"
+                                and (manifest.get(b) or {}).get("content_sha256") == v.get("pdf_content_sha256")
+                                for b, v in by.items())
+
+    def _resolve_shared(self, quarter: str, df_txt: pd.DataFrame, dups: Dict[str, str],
+                        manifest: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Who owns a TXT two quarters share, when this quarter has no usable PDF of its own.
+
+        The TXT is attributed to this quarter only when (1) SEC served it at a URL whose file name
+        names this quarter, (2) every other quarter sharing it is settled from its OWN PDF and that
+        PDF lists a different set of CUSIPs than the TXT (so the TXT is not that quarter's list), and
+        (3) the TXT's CUSIPs differ from both neighbouring quarters' stored lists (it is not another
+        copy). CUSIP sets are compared, not the formatted content: a PDF and a TXT of the same list
+        format names differently. Returns (manifest evidence, "") or (None, why not)."""
+        from data.providers.identifiers.sec_13f_list import _FILE_RE, quarter_key
+
+        prov = self.list_provider
+        ref = prov.ref(quarter)
+        m = _FILE_RE.search((ref.txt_url or "").split("?", 1)[0])
+        if not m or quarter_key(int(m.group(1)), int(m.group(2))) != quarter:
+            return None, f"the TXT URL {ref.txt_url} does not name {quarter}"
+        txt = frozenset(df_txt["cusip"])
+        by: Dict[str, Any] = {}
+        for b in sorted(dups):
+            if self._stored_format(b) != "pdf":
+                return None, f"{b} is not settled from its own PDF"
+            theirs = self._cusips(b)
+            if theirs == txt:
+                return None, f"the shared TXT lists the same CUSIPs as {b}'s own PDF: it is {b}'s list"
+            mb = manifest.get(b) or {}
+            pdf_sha = (mb.get("txt_rejected") or {}).get("pdf_sha256")
+            if not pdf_sha and prov.ref(b).pdf_url:
+                pdf_sha = raw_sha256(prov._raw(prov.ref(b), "pdf"))
+            by[b] = {"pdf_url": prov.ref(b).pdf_url, "pdf_sha256": pdf_sha,
+                     "pdf_content_sha256": mb.get("content_sha256"), "pdf_cusips": len(theirs or ()),
+                     "txt_cusips_only_in_txt": len(txt - (theirs or frozenset()))}
+        y, q = parse_quarter(quarter)
+        prev = quarter_key(y - 1, 4) if q == 1 else quarter_key(y, q - 1)
+        nxt = quarter_key(y + 1, 1) if q == 4 else quarter_key(y, q + 1)
+        for n in (prev, nxt):
+            if n not in dups and self._cusips(n) == txt:
+                return None, f"the TXT lists the same CUSIPs as the stored {n} list: another copy"
+        return {"reason": TXT_RESOLVED, "txt_url": ref.txt_url, "shared_with": dups, "resolved_by": by,
+                "neighbours_checked": [prev, nxt]}, ""
+
     def _stored_format(self, quarter: str) -> Optional[str]:
         path = self._list_path(quarter)
         if not path.exists():
@@ -388,9 +467,14 @@ class SecurityListIngestion:
         try:
             df_pdf = prov.fetch_list(quarter, source_format="pdf")
         except Exception as e:  # noqa: BLE001 - missing, scanned, of another quarter, unrecognised layout
+            resolution, why = self._resolve_shared(quarter, df_txt, dups, manifest)
+            if resolution is not None:
+                resolution["pdf_error"] = f"{type(e).__name__}: {e}"[:500]
+                return df_txt, {"txt_sha256": tsha, "content_sha256": csha, "txt_resolution": resolution}, dups
             raise ListParked(TXT_DUPLICATE, f"the TXT of {quarter} is the file of {', '.join(sorted(dups))} and "
-                             f"its PDF cannot replace it: {type(e).__name__}: {e}"[:1000],
-                             dict(evidence, pdf_error=f"{type(e).__name__}: {e}"[:500])) from None
+                             f"its PDF cannot replace it: {type(e).__name__}: {e}; not attributed to "
+                             f"{quarter}: {why}"[:1000],
+                             dict(evidence, pdf_error=f"{type(e).__name__}: {e}"[:500], unresolved=why)) from None
         psha = content_sha256(df_pdf)
         evidence.update(pdf_rows=int(len(df_pdf)), pdf_content_sha256=psha,
                         pdf_sha256=raw_sha256(prov._raw(ref, "pdf")))

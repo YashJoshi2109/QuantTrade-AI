@@ -256,6 +256,10 @@ class SecListsStage(Stage):
             if parked:
                 res = Result(PARKED, parked["reason"], parked["detail"], {"evidence": parked["evidence"],
                                                                           "found_by": f"13f:{quarter}"})
+            elif other in (summary.get("resolved") or {}):
+                res = Result(DONE, summary["resolved"][other]["reason"], f"list {other} stored from its TXT: the "
+                             f"other quarter sharing it ({quarter}) is settled from its own, different PDF",
+                             {"found_by": f"13f:{quarter}", "resolution": summary["resolved"][other]})
             elif other in summary.get("stored", []):
                 res = Result(DONE, "stored_from_pdf", f"list {other} re-read from its PDF: its TXT is the file "
                              f"of {quarter}", {"found_by": f"13f:{quarter}"})
@@ -277,6 +281,10 @@ class SecListsStage(Stage):
                 # its TXT is another quarter's file and no usable PDF replaces it: never stored, a person looks
                 yield unit, Result(PARKED, parked["reason"], parked["detail"],
                                    {"evidence": parked["evidence"], "redone": summary.get("redone", [])}, calls)
+            elif quarter in (summary.get("resolved") or {}):
+                yield unit, Result(DONE, summary["resolved"][quarter]["reason"],
+                                   f"list {quarter} stored from its TXT, which another quarter shares; that "
+                                   "quarter is settled from its own, different PDF", {"summary": summary}, calls)
             elif quarter in summary["stored"]:
                 yield unit, Result(DONE, "stored", f"list {quarter} stored", {"summary": summary}, calls)
             elif quarter in summary["skipped"]:
