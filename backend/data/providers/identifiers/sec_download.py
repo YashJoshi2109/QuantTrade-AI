@@ -44,6 +44,26 @@ def resolve_sec_user_agent(configured: str) -> str:
     return (os.getenv("EDGAR_USER_AGENT") or configured or "").strip()
 
 
+_CONTACT_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
+_PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net")
+
+
+def sec_user_agent_problem(user_agent: str) -> Optional[str]:
+    """Why SEC will refuse this User-Agent, or None. SEC's fair-access policy asks for a
+    name and a contact e-mail address; a User-Agent without one is answered with HTTP 403,
+    which also trips the process-wide SEC circuit breaker for ten minutes. The reserved
+    ``example.*`` domains (RFC 2606) are placeholders, never a real contact."""
+    ua = (user_agent or "").strip()
+    if not ua:
+        return "no User-Agent is declared (set EDGAR_USER_AGENT)"
+    m = _CONTACT_RE.search(ua)
+    if m is None:
+        return "the User-Agent has no contact e-mail address (EDGAR_USER_AGENT=\"Name contact@yourdomain\")"
+    if m.group(0).lower().split("@", 1)[1] in _PLACEHOLDER_DOMAINS:
+        return f"the User-Agent's contact address is a placeholder ({m.group(0)}); declare a real one"
+    return None
+
+
 def cache_name_for(url: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", Path(urlsplit(url).path).name) or "index"
 

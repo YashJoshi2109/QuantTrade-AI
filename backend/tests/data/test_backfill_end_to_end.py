@@ -50,7 +50,8 @@ class World:
         free = FreeDataConfig(raw_sec_13f_lists=str(tmp_path / "raw/13f"), raw_openfigi=str(tmp_path / "raw/figi"),
                               security_lists_dir=str(tmp_path / "out"))
         self.sec = fk.FakeSEC(fk.sec_routes())
-        lists_provider = L.SEC13FListProvider(downloader=SECDownloader("agent", free.raw_sec_13f_lists, fetch=self.sec))
+        lists_provider = L.SEC13FListProvider(downloader=SECDownloader("Backfill Tests tests@quanttrade.test", free.raw_sec_13f_lists,
+                                                                           fetch=self.sec))
         self.figi_session = FakeSession({fk.ALPHA: {"data": [row("BBG000000001", "ALPH")]},
                                          fk.BETA: {"data": [row("BBG000000002", "BETA", name="BETA HOLDINGS CORP")]}})
         figi = of.OpenFIGIProvider(cache_dir=free.raw_openfigi, api_key="", session=self.figi_session,

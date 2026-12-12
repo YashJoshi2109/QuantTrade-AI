@@ -26,13 +26,29 @@ from data.research_db.config import ResearchDatabaseConfigError
 from data.research_db.guard import CrossDatabaseError
 
 
+def free_data_config(cfg):
+    """The file locations of the job. ``RESEARCH_BACKFILL_DATA_DIR`` moves every worker-disk
+    file the stages write (13(f) lists, OpenFIGI answers, raw SEC downloads) under one
+    directory, so vendor files can be kept outside the checkout."""
+    from data.config import FreeDataConfig
+
+    if not cfg.data_dir:
+        return FreeDataConfig()
+    from pathlib import Path
+
+    root = Path(cfg.data_dir).expanduser().resolve()
+    return FreeDataConfig(
+        raw_sec_13f_lists=str(root / "raw/sec/13f_lists"), raw_sec_ftd=str(root / "raw/sec/fails_to_deliver"),
+        raw_sec_form_index=str(root / "raw/sec/form_index"), raw_openfigi=str(root / "raw/openfigi"),
+        raw_ohlcv_alpaca=str(root / "raw/ohlcv/alpaca"), security_lists_dir=str(root / "processed/security_lists"))
+
+
 def build_context(cfg, *, with_vendors: bool):
     """The pipeline objects of one job. Vendor clients are built once so their limiters are job-wide."""
     from data.backfill.stages import BackfillContext
-    from data.config import FreeDataConfig
     from data.ingestion.security_lists import SecurityListIngestion
 
-    free = FreeDataConfig()
+    free = free_data_config(cfg)
     ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(free))
     if with_vendors:
         from data.providers.identifiers.sec_download import SECDownloader

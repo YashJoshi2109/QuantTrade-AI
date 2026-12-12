@@ -11,6 +11,19 @@ Scope
     RESEARCH_BACKFILL_SEC_LAST_QUARTER        (unset)   last 13(f) list. Unset: the last quarter that
                                                         ended 45 days ago, pinned in the plan on the
                                                         first run. Set a later quarter to extend.
+    RESEARCH_BACKFILL_ONLY_CUSIPS             (unset)   restrict the plan to these CUSIPs: a comma- or
+                                                        space-separated list, or @path to a file with
+                                                        one per line. For a pilot or a dress rehearsal
+                                                        on a handful of securities. Unset: every
+                                                        mappable CUSIP of the stored 13(f) lists.
+
+Worker disk
+    RESEARCH_BACKFILL_DATA_DIR                (unset)   directory for the files the job keeps on the
+                                                        worker (13(f) lists, OpenFIGI answers, raw SEC
+                                                        downloads). Unset: backend/data/raw and
+                                                        backend/data/processed inside the checkout
+                                                        (git-ignored). Set it to keep vendor files
+                                                        outside the repository.
 
 Vendor limits (global to the job, see data/backfill/limits.py)
     RESEARCH_BACKFILL_ALPACA_CALLS_PER_MINUTE 200       the plan's documented limit (Basic: 200)
@@ -48,6 +61,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 from typing import Mapping, Optional, Tuple
 
 # The same default as the provider (kept literal here so the config imports nothing heavy).
@@ -87,6 +101,8 @@ class BackfillConfig:
     actions_policy: str = "observed"
     sector_forms: Tuple[str, ...] = DEFAULT_SECTOR_FORMS
     sector_lookback_days: int = 400
+    only_cusips: Tuple[str, ...] = ()
+    data_dir: str = ""
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.alpaca_safety <= 1.0:
@@ -112,6 +128,7 @@ class BackfillConfig:
         d = dict(self.__dict__)
         d["start_date"] = self.start_date.isoformat()
         d["end_date"] = self.end_date.isoformat() if self.end_date else None
+        d["only_cusips"] = list(self.only_cusips)
         d["alpaca_effective_calls_per_minute"] = self.alpaca_effective_calls_per_minute
         d["sector_forms"] = list(self.sector_forms)
         return d
@@ -142,6 +159,20 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         except ValueError:
             raise BackfillConfigError(f"{PREFIX}{name} must be YYYY-MM-DD") from None
 
+    def cusips(name: str) -> Tuple[str, ...]:
+        value = raw(name)
+        if value.startswith("@"):
+            try:
+                value = Path(value[1:]).expanduser().read_text()
+            except OSError as e:
+                raise BackfillConfigError(f"{PREFIX}{name}: cannot read {value[1:]}: {e.strerror}") from None
+        lines = [line.split("#", 1)[0] for line in value.splitlines()] or [value]
+        items = [c.strip().upper() for line in lines for c in line.replace(",", " ").split()]
+        bad = [c for c in items if len(c) != 9 or not c.isalnum()]
+        if bad:
+            raise BackfillConfigError(f"{PREFIX}{name}: not 9-character CUSIPs: {', '.join(bad[:5])}")
+        return tuple(sorted(set(items)))
+
     return BackfillConfig(
         plan_id=raw("PLAN_ID") or defaults.plan_id,
         start_date=day("START_DATE", defaults.start_date),
@@ -167,4 +198,6 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         sector_forms=tuple(f.strip().upper() for f in raw("SECTOR_FORMS").split(",") if f.strip())
         or defaults.sector_forms,
         sector_lookback_days=num("SECTOR_LOOKBACK_DAYS", defaults.sector_lookback_days, int),
+        only_cusips=cusips("ONLY_CUSIPS"),
+        data_dir=raw("DATA_DIR"),
     )

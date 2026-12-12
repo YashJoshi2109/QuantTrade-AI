@@ -24,11 +24,19 @@ accepted under either and the method that matched is recorded.
 
 Tolerance, and why
 ------------------
-Both series are published rounded. With rounding units ``u_adj`` and ``u_raw``
-(the smallest decimal step actually seen in each series, between 1e-6 and one cent), the
-factor ratio of two exact-equal factors can differ from 1 by at most about::
+Both series are published rounded. With the rounding unit ``u(x)`` of each of
+the four prices, the factor ratio of two exact-equal factors can differ from 1
+by at most about::
 
-    tol(p, t) = u_adj * (1/adj(p) + 1/adj(t)) + u_raw * (1/raw(p) + 1/raw(t))
+    tol(p, t) = u(adj(p))/adj(p) + u(adj(t))/adj(t) + u(raw(p))/raw(p) + u(raw(t))/raw(t)
+
+``u(x)`` is per price (``price_rounding_unit``): the step of the decimals the price
+itself shows, or the series' majority step when that is finer (a round number in a
+series published to four decimals), never coarser than a cent. One unit per series,
+taken from the finest value anywhere in it, is wrong for real vendor data: Alpaca's
+adjusted closes are cents above about $10 and carry more decimals below, and raw
+closes include a few sub-penny prints, so a handful of values would set a unit ten
+times too fine for the rest and turn rounding noise into hundreds of false steps.
 
 That is twice the worst case of half-unit rounding on the four prices, so
 rounding alone cannot produce a step and a real step smaller than ``tol``
@@ -250,8 +258,37 @@ def rounding_unit(values: Sequence[float]) -> float:
     return max(MIN_ROUNDING_UNIT, 10.0 ** -places)
 
 
+def _decimal_places(v: float) -> int:
+    text = f"{abs(v):.6f}".rstrip("0")
+    return len(text.split(".")[1]) if "." in text else 0
+
+
+def majority_places(values: Sequence[float]) -> int:
+    """The decimal places that at least half of the series' values fit in (at least 2)."""
+    counts = sorted(max(2, _decimal_places(v)) for v in values)
+    return counts[(len(counts) - 1) // 2] if counts else 2
+
+
+def price_rounding_unit(v: float, series_places: int) -> float:
+    """Rounding unit of one published price: the finer of the step its own decimals show and
+    the series' majority step (``majority_places``), between 1e-6 and one cent.
+
+    A price that shows more decimals than the series' majority was published to (at least)
+    that precision. A price that shows fewer is taken at the series' majority precision
+    (a round number in a finely published series). A price is never given a unit finer
+    than both, which is what a single per-series unit taken from the finest value did."""
+    return max(MIN_ROUNDING_UNIT, 10.0 ** -max(2, _decimal_places(v), series_places))
+
+
 def step_tolerance(adj_p: float, adj_t: float, raw_p: float, raw_t: float, u_adj: float, u_raw: float) -> float:
     return u_adj * (1.0 / adj_p + 1.0 / adj_t) + u_raw * (1.0 / raw_p + 1.0 / raw_t)
+
+
+def price_step_tolerance(adj_p: float, adj_t: float, raw_p: float, raw_t: float, adj_places: int,
+                         raw_places: int) -> float:
+    """``step_tolerance`` with the unit of each of the four prices (``price_rounding_unit``)."""
+    return (price_rounding_unit(adj_p, adj_places) / adj_p + price_rounding_unit(adj_t, adj_places) / adj_t
+            + price_rounding_unit(raw_p, raw_places) / raw_p + price_rounding_unit(raw_t, raw_places) / raw_t)
 
 
 def _describe(a: CorporateActionRecord) -> Dict[str, Any]:
@@ -342,8 +379,8 @@ def compare_actions(security_id: str, source: str, start: date, end: date,
     union = sorted(d for d in set(adj) | set(raw) if common[0] <= d <= common[-1])
     position = {d: i for i, d in enumerate(union)}
     result.evaluated = (common[0], common[-1])
-    u_adj, u_raw = rounding_unit([adj[d] for d in common]), rounding_unit([raw[d] for d in common])
-    result.rounding_units = {"adjusted": u_adj, "raw": u_raw}
+    adj_places, raw_places = majority_places([adj[d] for d in common]), majority_places([raw[d] for d in common])
+    result.rounding_units = {"adjusted": 10.0 ** -adj_places, "raw": 10.0 ** -raw_places}
 
     for a in candidates:
         if not (common[0] < a.effective_date <= common[-1]):
@@ -377,7 +414,7 @@ def compare_actions(security_id: str, source: str, start: date, end: date,
                 {"raw": [raw[p], raw[t]], "adjusted": [adj[p], adj[t]]}, tuple(here)))
             continue
         g = (adj[p] / raw[p]) / (adj[t] / raw[t])
-        tol = step_tolerance(adj[p], adj[t], raw[p], raw[t], u_adj, u_raw)
+        tol = price_step_tolerance(adj[p], adj[t], raw[p], raw[t], adj_places, raw_places)
         stepped = abs(g - 1.0) > tol
         ev: Dict[str, Any] = {"interval": [p.isoformat(), t.isoformat()], "raw_close": [raw[p], raw[t]],
                               "adjusted_close": [adj[p], adj[t]], "observed_factor": g, "tolerance": tol,
@@ -644,4 +681,4 @@ class ActionReconciler:
 __all__ = ["ActionReconciler", "PersistReport", "ReconciliationResult", "STATUS_REVOKED",
            "STATUS_UNCONFIRMABLE", "STATUS_VERIFIED", "UnconfirmedFact", "UnresolvedItem", "UnresolvedKind",
            "VERIFICATION_METHOD", "VerifiedFact", "compare_actions", "latest_attestations", "rounding_unit",
-           "step_tolerance"]
+           "step_tolerance", "price_rounding_unit", "price_step_tolerance", "majority_places"]

@@ -150,6 +150,20 @@ class Stage:
 class SecListsStage(Stage):
     name = SEC_LISTS
 
+    def prerequisite(self, session, plan):
+        """Refuse before any request when SEC is certain to answer 403: every unit would
+        fail, trip the SEC circuit breaker and use up its attempts. Only while the stage
+        still has (or has never planned) work: a finished stage needs no User-Agent."""
+        from data.providers.identifiers.sec_download import sec_user_agent_problem
+
+        if plan.units(self.name) and not plan.outstanding(self.name):
+            return None
+        problem = sec_user_agent_problem(self.ctx.lists.list_provider.downloader.user_agent)
+        if problem:
+            return (f"stage {self.name} cannot start: {problem}. SEC refuses such requests (HTTP 403); "
+                    "nothing was requested.")
+        return None
+
     def quarters(self, last: Optional[str] = None) -> List[str]:
         """Quarters from the first configured one to ``last`` (inclusive), or to
         the last quarter that ended ``SEC_LIST_SETTLE_DAYS`` before today."""
@@ -216,13 +230,18 @@ def _planned_ids(plan: PlanStore, stage: str, field: str = "cusips") -> set:
     return done
 
 
-def _wanted_cusips(lists: Any, classes: Sequence[str]) -> List[str]:
+def _wanted_cusips(lists: Any, classes: Sequence[str], only: Sequence[str] = ()) -> List[str]:
+    """Mappable listed CUSIPs of ``classes``; restricted to ``only`` when it is not empty
+    (``RESEARCH_BACKFILL_ONLY_CUSIPS``)."""
     from data.providers.identifiers.validation import cusip_history
 
     hist = cusip_history(lists.load_13f_lists())
     if hist.empty:
         return []
-    return sorted(hist[hist["is_mappable"] & hist["security_class"].isin(list(classes))]["cusip"].tolist())
+    want = hist[hist["is_mappable"] & hist["security_class"].isin(list(classes))]
+    if only:
+        want = want[want["cusip"].isin(set(only))]
+    return sorted(want["cusip"].tolist())
 
 
 class OpenFigiStage(Stage):
@@ -240,7 +259,8 @@ class OpenFigiStage(Stage):
         return None
 
     def plan(self, session, plan):
-        want = _wanted_cusips(self.ctx.lists, self.ctx.lists.config.identifier_map_classes)
+        want = _wanted_cusips(self.ctx.lists, self.ctx.lists.config.identifier_map_classes,
+                              self.ctx.cfg.only_cusips)
         planned = _planned_ids(plan, self.name)
         new = [c for c in want if c not in planned]
         return [UnitSpec(self.name, f"figi:{_digest(batch)}", "openfigi", {"cusips": batch})
@@ -294,7 +314,7 @@ class RegistryStage(Stage):
     def plan(self, session, plan):
         from data.providers.identifiers.cusip import MAPPABLE_CLASSES
 
-        want = _wanted_cusips(self.ctx.lists, MAPPABLE_CLASSES)
+        want = _wanted_cusips(self.ctx.lists, MAPPABLE_CLASSES, self.ctx.cfg.only_cusips)
         planned = _planned_ids(plan, self.name)
         new = [c for c in want if c not in planned]
         return [UnitSpec(self.name, f"registry:{_digest(batch)}", "registry", {"cusips": batch})
@@ -350,8 +370,31 @@ class SymbolChoice:
     reason: str = ""
 
 
-def choose_request_symbols(session: Session) -> Dict[str, SymbolChoice]:
-    """Request symbol per security ID (module docstring, rules 1-3). One query."""
+def newest_stored_list(lists: Any) -> Optional[date]:
+    """The "current as of" date of the newest 13(f) list stored on this worker, or None
+    when no list is on this machine (a worker that runs only the Alpaca stages)."""
+    if lists is None:
+        return None
+    try:
+        frame = lists.load_13f_lists()
+    except Exception:  # noqa: BLE001 - unreadable files: fall back to what the registry shows
+        return None
+    if frame.empty or "content_as_of" not in frame:
+        return None
+    import pandas as pd
+
+    newest = pd.to_datetime(frame["content_as_of"]).max()
+    return None if pd.isna(newest) else newest.date()
+
+
+def choose_request_symbols(session: Session, newest_list: Optional[date] = None) -> Dict[str, SymbolChoice]:
+    """Request symbol per security ID (module docstring, rules 1-3). One query.
+
+    ``newest_list`` is the date of the newest stored 13(f) list when the caller knows it
+    (``newest_stored_list``). The registry alone cannot always tell: a CUSIP still on the
+    newest list is stored with an open interval from its FIRST list, so when no CUSIP was
+    added recently (a pilot on long-listed securities) the registry's newest first-seen
+    date is years old and every OpenFIGI ticker would be refused as stale."""
     rows = (session.query(SecurityIdentifierMapping)
             .filter(SecurityIdentifierMapping.id_type.in_(["ticker", "cusip"])).all())
     latest: Dict[Tuple[str, str], SecurityIdentifierMapping] = {}
@@ -372,6 +415,8 @@ def choose_request_symbols(session: Session) -> Dict[str, SymbolChoice]:
     # interval means "on the newest stored list", not "listed today").
     latest_list = max((r.valid_from for r in latest.values()
                        if r.id_type == "cusip" and r.source == LIST_SOURCE and r.valid_from), default=None)
+    if newest_list is not None and (latest_list is None or newest_list > latest_list):
+        latest_list = newest_list
     seen: Counter = Counter()
     for rs in by_sid.values():
         for key in {(r.value, r.exchange or "") for r in rs if observation(r)}:
@@ -462,7 +507,7 @@ class RawBarsStage(Stage):
         return segs
 
     def plan(self, session, plan):
-        choices = choose_request_symbols(session)
+        choices = choose_request_symbols(session, newest_stored_list(self.ctx.lists))
         source = f"alpaca:{self.ctx.cfg.feed}:raw"
         specs = []
         for start, end in self.segments(plan):
@@ -476,6 +521,11 @@ class RawBarsStage(Stage):
                      "reason": ch.reason},
                     security_id=sid, group_key=f"{asof}|{start}|{end}" if ch.symbol else None,
                     start_date=start, end_date=end))
+        # The request symbol is decided here, at plan time. A unit parked for want of a
+        # defensible symbol (or not attempted yet) takes the new decision once newer evidence
+        # exists (recent 13(f) lists, a validated ticker); otherwise it would stay parked for ever.
+        plan.refresh_decisions(specs, reopen_outcomes=("no_defensible_symbol",),
+                               reopen_if=lambda s: bool(s.payload.get("symbol")))
         return specs
 
     def execute(self, session, units):

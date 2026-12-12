@@ -27,7 +27,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from sqlalchemy import func, or_, update
 from sqlalchemy.orm import Session
@@ -100,6 +100,43 @@ class PlanStore:
             added += 1
         self.session.flush()
         return added
+
+    def refresh_decisions(self, specs: Iterable[UnitSpec], reopen_outcomes: Sequence[str] = (),
+                          reopen_if: Optional[Callable[[UnitSpec], bool]] = None) -> int:
+        """Bring the payload of existing units up to date with ``specs`` where the payload is a
+        decision taken at plan time that newer evidence may change (the request symbol of a
+        raw-bars unit). Only units that have sent nothing are touched: ``pending`` ones, and
+        ``parked`` ones whose last outcome is in ``reopen_outcomes`` (those go back to pending,
+        with the change in the attempt log). A unit that ran, is in flight or is waiting to
+        retry keeps the payload it was attempted with. Returns how many units changed."""
+        by_key = {s.unit_key: s for s in specs}
+        if not by_key:
+            return 0
+        stages = {s.stage for s in by_key.values()}
+        q = self.session.query(BackfillUnit).filter(
+            BackfillUnit.plan_id == self.plan_id, BackfillUnit.stage.in_(stages),
+            or_(BackfillUnit.state == PENDING,
+                (BackfillUnit.state == PARKED) & BackfillUnit.last_outcome.in_(list(reopen_outcomes) or [""])))
+        now, n = utcnow_naive(), 0
+        for u in q.all():
+            s = by_key.get(u.unit_key)
+            if s is None or (u.state == PARKED and reopen_if is not None and not reopen_if(s)):
+                continue
+            payload = _json(s.payload)
+            if payload == (u.payload or "{}") and s.group_key == u.group_key:
+                continue
+            was = u.state
+            u.payload, u.group_key, u.updated_at = payload, s.group_key, now
+            if was == PARKED:
+                u.state, u.attempts, u.unresolved_attempts = PENDING, 0, 0
+                u.next_attempt_not_before, u.finished_at = None, None
+                self.session.add(BackfillAttempt(unit_id=u.id, plan_id=self.plan_id, stage=u.stage, finished_at=now,
+                                                 outcome="replanned", state_after=PENDING,
+                                                 detail=f"was parked as {u.last_outcome}; the plan's decision "
+                                                        "changed with newer evidence"))
+            n += 1
+        self.session.flush()
+        return n
 
     def units(self, stage: Optional[str] = None, state: Optional[str] = None) -> List[BackfillUnit]:
         q = self._q(stage)
