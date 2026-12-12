@@ -449,6 +449,7 @@ def test_the_switch_and_the_cover_filing_bound_are_read_from_the_environment():
     stages = build_stages(BackfillContext(cfg=cfg, sec=object()))
     assert not {FTD_TICKERS, FORM25_INDEX, DELISTING, TERMINAL} & set(stages)
     on = build_stages(BackfillContext(cfg=load_config({}), sec=object()))
-    assert list(on)[3:6] == [FTD_TICKERS, FORM25_INDEX, DELISTING] and list(on)[-1] == TERMINAL
+    # sector_sic (#248) runs after terminal_values: it needs delisting_evidence's strong CIK links.
+    assert list(on)[3:6] == [FTD_TICKERS, FORM25_INDEX, DELISTING] and list(on)[-2:] == [TERMINAL, "sector_sic"]
     assert TERMINAL in build_stages(BackfillContext(cfg=load_config({})))           # no SEC client: no SEC stages
     assert FTD_TICKERS not in build_stages(BackfillContext(cfg=load_config({})))

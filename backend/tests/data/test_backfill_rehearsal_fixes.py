@@ -55,7 +55,7 @@ def test_the_data_dir_moves_every_worker_file_out_of_the_checkout(tmp_path):
     moved = free_data_config(load_config({"RESEARCH_BACKFILL_DATA_DIR": str(tmp_path / "vendor")}))
     root = str((tmp_path / "vendor").resolve())
     for path in (moved.raw_sec_13f_lists, moved.raw_openfigi, moved.security_lists_dir, moved.raw_sec_form_index,
-                 moved.raw_sec_ftd, moved.raw_ohlcv_alpaca):
+                 moved.raw_sec_ftd, moved.raw_ohlcv_alpaca, moved.raw_sec_filings):   # raw_sec_filings: sector_sic (#248)
         assert path.startswith(root), path
 
 

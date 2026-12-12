@@ -50,7 +50,8 @@ def free_data_config(cfg):
     return FreeDataConfig(
         raw_sec_13f_lists=str(root / "raw/sec/13f_lists"), raw_sec_ftd=str(root / "raw/sec/fails_to_deliver"),
         raw_sec_form_index=str(root / "raw/sec/form_index"), raw_openfigi=str(root / "raw/openfigi"),
-        raw_ohlcv_alpaca=str(root / "raw/ohlcv/alpaca"), security_lists_dir=str(root / "processed/security_lists"))
+        raw_ohlcv_alpaca=str(root / "raw/ohlcv/alpaca"), security_lists_dir=str(root / "processed/security_lists"),
+        raw_sec_filings=str(root / "raw/sec/filings"))
 
 
 def build_context(cfg, *, with_vendors: bool):
@@ -69,7 +70,8 @@ def build_context(cfg, *, with_vendors: bool):
     if with_vendors:
         from data.providers.identifiers.sec_download import SECDownloader
 
-        # One downloader for the job: every request goes through app.services.sec_http.
+        # sector_sic's downloader (its own raw cache; the limiter and the 403/429 breaker in
+        # app.services.sec_http are process-wide, so it shares SEC's budget with ctx.sec).
         ctx.sec_downloader = SECDownloader(free.sec_user_agent, raw_dir=free.raw_sec_filings)
         from data.backfill.limits import ThrottledGet, alpaca_limiter
         from data.providers.alpaca_http import AlpacaCredentialsMissing, AlpacaMarketDataHttp

@@ -965,7 +965,9 @@ class SectorSicStage(Stage):
     name = SECTOR
 
     def prerequisite(self, session, plan):
-        waiting = _waiting(plan, REGISTRY, self.name)
+        # delisting_evidence records strong CIK links from cover pages; planning before it has
+        # finished would leave those issuers out of this run (no-op when that stage is not built).
+        waiting = _waiting(plan, REGISTRY, self.name) or _waiting(plan, DELISTING, self.name)
         if waiting:
             return waiting
         from sqlalchemy import inspect as sa_inspect
@@ -977,6 +979,15 @@ class SectorSicStage(Stage):
         if missing:
             return (f"stage {self.name} cannot start: the sector tables are missing ({', '.join(missing)}). "
                     "Run: python -m data.research_db create")
+        # Same fail-fast as the other SEC stages: a User-Agent SEC is certain to refuse would trip
+        # the process-wide 403 breaker and use up every unit's attempts. A finished stage needs none.
+        if self.ctx.sec_downloader is not None and not (plan.units(self.name) and not plan.outstanding(self.name)):
+            from data.providers.identifiers.sec_download import sec_user_agent_problem
+
+            problem = sec_user_agent_problem(self.ctx.sec_downloader.user_agent)
+            if problem:
+                return (f"stage {self.name} cannot start: {problem}. SEC refuses such requests (HTTP 403); "
+                        "nothing was requested.")
         return None
 
     def window(self, plan: PlanStore) -> Tuple[date, date]:

@@ -302,7 +302,7 @@ def run_sector(factory, edgar, now, tmp_path):
     from data.providers.identifiers.sec_download import SECDownloader
 
     cfg = BackfillConfig(start_date=date(2023, 1, 3), end_date=date(2023, 6, 30), write_pause_ms=0)
-    ctx = BackfillContext(cfg=cfg, sec_downloader=SECDownloader("fixture agent", str(tmp_path / "raw"), fetch=edgar),
+    ctx = BackfillContext(cfg=cfg, sec_downloader=SECDownloader("fixture agent research@quanttrade.test", str(tmp_path / "raw"), fetch=edgar),
                           today=lambda: date(2026, 12, 11))
     job = BackfillJob(factory, cfg, build_stages(ctx), now=lambda: now, sleep=lambda s: None, owner="test")
     return job.run(stages=[SECTOR])
@@ -375,6 +375,46 @@ def test_the_stage_waits_for_the_registry_and_its_tables(tmp_path):
     assert "stage registry still has 1 unit" in stage.prerequisite(s, plan)
     s.close()
     engine.dispose()
+
+
+def test_the_stage_waits_for_delisting_evidence_whose_cover_page_links_it_uses(tmp_path):
+    from sqlalchemy import create_engine
+
+    from data.backfill.config import BackfillConfig
+    from data.backfill.plan import PlanStore, UnitSpec
+    from data.backfill.stages import DELISTING, SECTOR, STAGE_ORDER, BackfillContext, build_stages
+    from data.research_db.schema import create_research_schema
+    from data.research_db.session import ResearchSessionFactory
+
+    assert STAGE_ORDER.index(SECTOR) > STAGE_ORDER.index(DELISTING)
+    engine = create_engine(f"sqlite:///{tmp_path}/r.db")
+    create_research_schema(engine, production="", out=lambda _l: None)
+    s = ResearchSessionFactory(engine)()
+    plan = PlanStore(s, "default")
+    plan.add_units([UnitSpec(DELISTING, "form25:x", "edgar_form25_body")])
+    s.commit()
+    stage = build_stages(BackfillContext(cfg=BackfillConfig()))[SECTOR]
+    assert "stage delisting_evidence still has 1 unit" in stage.prerequisite(s, plan)
+    s.close()
+    engine.dispose()
+
+
+def test_the_stage_refuses_a_user_agent_sec_would_403_before_any_request(research, tmp_path):
+    from data.backfill.config import BackfillConfig
+    from data.backfill.job import BackfillJob
+    from data.backfill.stages import SECTOR, BackfillContext, build_stages
+    from data.providers.identifiers.sec_download import SECDownloader
+
+    factory, _ = research
+    edgar = FakeEdgar(edgar_routes())
+    cfg = BackfillConfig(start_date=date(2023, 1, 3), end_date=date(2023, 6, 30), write_pause_ms=0)
+    for ua in ("fixture agent", "QuantTradeAI research@example.com"):
+        ctx = BackfillContext(cfg=cfg, sec_downloader=SECDownloader(ua, str(tmp_path / "raw"), fetch=edgar),
+                              today=lambda: date(2026, 12, 11))
+        report = BackfillJob(factory, cfg, build_stages(ctx), now=lambda: datetime(2026, 12, 11, 15),
+                             sleep=lambda s: None, owner="test").run(stages=[SECTOR])
+        assert "nothing was requested" in report.refused[SECTOR]
+    assert edgar.calls == []
 
 
 def test_select_filings_takes_amendments_and_one_row_per_accession():
