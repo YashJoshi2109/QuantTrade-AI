@@ -348,7 +348,7 @@ sequenceDiagram
 
 ## 6. Data Architecture (Hot / Warm / Cold)
 
-```graphviz
+```mermaid
 flowchart LR
     REQ["📥 Incoming\nRequest"]
 
