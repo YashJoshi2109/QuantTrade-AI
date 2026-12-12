@@ -3,17 +3,15 @@
 import PreviewBanner, { MLOPS_PREVIEW_ITEMS, MLOPS_PREVIEW_TEXT } from '@/components/status/PreviewBanner'
 import MobileAppBar from './MobileAppBar'
 import { useState, useEffect, useCallback, useMemo } from 'react'
-import { useRouter } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Brain, Activity, Database, AlertTriangle, Play,
   ChevronRight, ChevronDown, Cpu, Layers, Shield,
   Eye, Rocket, Target, SlidersHorizontal, Sparkles,
   Package, GitBranch, ArrowUpRight, ArrowDownRight,
-  Loader2, Lock,
+  Loader2,
 } from 'lucide-react'
-import { useAuth } from '@/contexts/AuthContext'
-import SignInPrompt from '@/components/ui/SignInPrompt'
+import { useRequireSignIn } from '@/lib/useRequireSignIn'
 import { Skeleton } from '@/components/Skeleton'
 import MLStatusPanels, { EmptyReason } from '@/components/mlops/MLStatusPanels'
 import GovernancePanels from '@/components/mlops/GovernancePanels'
@@ -116,8 +114,8 @@ function StatCard({ icon: Icon, label, value, sub, color = 'text-cyan-400' }: {
 }
 
 export default function MobileMLOps() {
-  const { isAuthenticated, isLoading } = useAuth()
-  const router = useRouter()
+  // Signed-in only: a signed-out visitor is sent to /auth?redirect=/mlops.
+  const gate = useRequireSignIn('/mlops')
   const [activeTab, setActiveTab] = useState<TabId>('overview')
   const [overview, setOverview] = useState<OverviewData | null>(null)
   const [runs, setRuns] = useState<TrainingRun[]>([])
@@ -164,13 +162,15 @@ export default function MobileMLOps() {
   }, [])
 
   useEffect(() => {
-    if (isLoading || !isAuthenticated) return
+    if (gate !== 'allowed') return
     fetchData()
     const int = setInterval(fetchData, 30_000)
     return () => clearInterval(int)
-  }, [fetchData, isAuthenticated, isLoading, router])
+  }, [fetchData, gate])
 
-  if (isLoading) {
+  // Checking the session or redirecting to sign-in: show a neutral skeleton,
+  // never any MLOps content.
+  if (gate !== 'allowed') {
     return (
       <div className="min-h-screen bg-surface-base px-4 pt-6 space-y-4" aria-busy="true" aria-label="Loading MLOps">
         <Skeleton className="h-8 w-40" />
@@ -179,22 +179,6 @@ export default function MobileMLOps() {
           {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-20 rounded-xl" />)}
         </div>
         <Skeleton className="h-48 rounded-xl" />
-      </div>
-    )
-  }
-
-  if (!isAuthenticated) {
-    return (
-      <div className="min-h-screen bg-surface-base px-4 pt-10">
-        <PreviewBanner feature="MLOps" detail={MLOPS_PREVIEW_TEXT} items={MLOPS_PREVIEW_ITEMS} className="mb-6" />
-        <h1 className="mb-6 text-3xl font-bold text-fg-primary">MLOps</h1>
-        <SignInPrompt
-          compact
-          icon={Lock}
-          title="Sign in to open MLOps"
-          description="Training runs, the model registry and drift monitoring are available to signed-in accounts."
-          returnTo="/mlops"
-        />
       </div>
     )
   }
