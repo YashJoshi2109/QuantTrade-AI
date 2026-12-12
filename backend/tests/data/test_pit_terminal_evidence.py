@@ -20,7 +20,7 @@ from evidence_fakes import (CIK_ONE, PRICE_SOURCE, add_bars, ev_session, form25_
                             nyse_style_notice)
 
 LAST_BAR = date(2024, 3, 22)
-FORM25_KNOWN = date(2024, 3, 16)
+FORM25_KNOWN = date(2024, 3, 15)      # the fixture notices are accepted 09:15 ET on the filing date
 CASH_SENTENCE = ("The merger between Example Holdings Limited and Sample Merger Sub Ltd. became effective before "
                  "market open on March 14, 2024. Each Common Share of Example Holdings Limited was exchanged for "
                  "USD 50.00 in cash.")
@@ -179,7 +179,7 @@ def test_cash_terms_in_the_exchange_notice_become_a_recovery_value_and_outrank_n
     assert st.status is HistoryStatus.ACQUIRED_MERGED
     assert st.terminal.basis is TerminalReturnBasis.SHAREHOLDER_RECOVERY_VALUE
     assert st.terminal.value == pytest.approx(50.0 / 49.5 - 1)
-    assert TerminalEvidenceStore(s).known_as_of(sid, date(2024, 3, 15)) == []
+    assert TerminalEvidenceStore(s).known_as_of(sid, date(2024, 3, 14)) == []
 
 
 def test_vendor_merger_actions_become_recovery_values_only_when_they_can_be_valued(ended):

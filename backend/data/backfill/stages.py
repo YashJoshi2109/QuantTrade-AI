@@ -1,15 +1,24 @@
-"""The seven backfill stages, in dependency order.
+"""The backfill stages, in dependency order.
 
     sec_13f_lists      one unit per quarter      -> official lists (parquet on the worker's disk)
     openfigi           one unit per CUSIP batch  -> OpenFIGI answers (parquet on the worker's disk)
     registry           one unit per CUSIP batch  -> security IDs and identifier mappings (research DB)
+    ftd_tickers        one unit per fails-to-deliver file -> validated tickers of ended securities
+    form25_index       one unit per EDGAR quarter  -> candidate Form 25 / 25-NSE filings
+    delisting_evidence one unit per candidate filing -> CIK links, delisted status evidence
     raw_bars           one unit per security and date segment -> raw bar versions (research DB)
     corporate_actions  one unit per symbol batch and window   -> corporate action ledger (research DB)
     action_reconcile   one unit per stored raw-bars unit      -> verified / unconfirmable actions,
                                                                  unresolved intervals (pit tables)
+    terminal_values    one unit per terminal security         -> terminal value evidence
     sector_sic         one unit per issuer CIK and window     -> the SIC each EDGAR filing header carried
                                                                  and the security-level SIC history
-                                                                 (pit_sector tables)
+                                                                 (pit_sector tables). After
+                                                                 delisting_evidence, whose strong CIK
+                                                                 links it also uses.
+
+The four evidence stages are in ``data.backfill.delisting`` (its docstring has
+the sources, the known-at and effective-date rules and the ticker validation).
 
 Every stage has the same four parts:
 
@@ -46,7 +55,16 @@ on the ``asof`` date sent with the request:
 
 1. a VALIDATED ticker mapping (for example from SEC fails-to-deliver data):
    the one valid latest; ``asof`` = the last day of the unit, or the mapping's
-   last valid day if it has ended
+   last valid day if it has ended. For a security with a terminal status (a
+   Form 25 recorded by ``delisting_evidence``) its active period ends the day
+   before the effective date: a ticker row starting after that is not used,
+   ``asof`` is capped at that day (a symbol may be reused once the security is
+   gone), the request ends there, and a date segment that starts after it is
+   done without a request (``ended_before_segment``). A security that left the
+   13(f) lists is therefore requested under its historical ticker for the
+   period that ticker is validated. The ticker is refused when another
+   security holds a validated row of the same ticker on overlapping dates
+   (parked, with both IDs in the reason)
 2. otherwise the ticker OpenFIGI returned together with the security's CUSIP,
    with ``asof`` = the day OpenFIGI was asked, and only when (a) the security's
    CUSIP was still on the 13(f) list on that day (13(f)-list mappings only, and
@@ -80,7 +98,16 @@ from data.backfill.plan import PlanStore, Result, UnitSpec
 
 SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE, SECTOR = (
     "sec_13f_lists", "openfigi", "registry", "raw_bars", "corporate_actions", "action_reconcile", "sector_sic")
-STAGE_ORDER = (SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE, SECTOR)
+# data.backfill.delisting (names repeated here so the order is in one place without an import cycle)
+FTD_TICKERS, FORM25_INDEX, DELISTING, TERMINAL = (
+    "ftd_tickers", "form25_index", "delisting_evidence", "terminal_values")
+# sector_sic is last: it needs the registry's CIK mappings AND the strong CIK links that
+# delisting_evidence records from cover pages, nothing in the backfill reads its output, and it is
+# the longest SEC crawl (one header request per periodic filing per issuer), so running it after
+# the bars keeps it from delaying the price data.
+STAGE_ORDER = (SEC_LISTS, OPENFIGI, REGISTRY, FTD_TICKERS, FORM25_INDEX, DELISTING, RAW_BARS, ACTIONS, RECONCILE,
+               TERMINAL, SECTOR)
+TERMINAL_STATUSES = ("delisted", "acquired_merged", "bankrupt")
 PAGE_BARS = 10000                    # Alpaca's documented page limit
 SESSIONS_PER_YEAR = 252
 ACTIONS_MAX_SYMBOLS = 25             # data.ingestion.alpaca_actions.MAX_SYMBOLS
@@ -120,6 +147,7 @@ class BackfillContext:
     alpaca_http: Any = None              # data.providers.alpaca_http.AlpacaMarketDataHttp
     alpaca_provider: Any = None          # data.providers.ohlcv.alpaca.AlpacaRawProvider
     sec_downloader: Any = None           # data.providers.identifiers.sec_download.SECDownloader (sector_sic)
+    sec: Any = None                      # data.providers.identifiers.sec_download.SECDownloader (evidence stages)
     today: Callable[[], date] = date.today
 
 
@@ -368,6 +396,35 @@ class SymbolChoice:
     asof: Optional[str] = None           # YYYY-MM-DD, or None = the last day of the unit
     basis: str = ""
     reason: str = ""
+    ended_on: Optional[date] = None      # effective date of the security's terminal status, when it has one
+
+
+def ended_on_dates(session: Session, as_of: Optional[date] = None) -> Dict[str, Tuple[date, str]]:
+    """security ID -> (effective date of its terminal status, evidence source), for every security
+    whose status on ``as_of`` (default today) is delisted, acquired or bankrupt. The status store's
+    own rule decides (``StatusStore.status_as_of``); a later ``active`` correction is honoured."""
+    from app.models.security_master import SecurityStatusEvidence
+    from data.security_master.status import StatusStore
+
+    on = as_of or date.today()
+    sids = [sid for (sid,) in session.query(SecurityStatusEvidence.security_id)
+            .filter(SecurityStatusEvidence.status.in_(TERMINAL_STATUSES),
+                    SecurityStatusEvidence.evidence_date <= on).distinct()]
+    out: Dict[str, Tuple[date, str]] = {}
+    store = StatusStore(session)
+    for sid in sids:
+        st = store.status_as_of(sid, on)
+        ended = st.effective_date or st.evidence_date
+        if st.is_terminal and ended is not None:
+            out[sid] = (ended, st.evidence_source or "")
+    return out
+
+
+def _request_end(unit: BackfillUnit) -> date:
+    """Last day requested for a raw-bars unit: the unit's end, or the day before the security's
+    terminal status took effect when that is earlier (``request_end`` in the payload)."""
+    end = _payload(unit).get("request_end")
+    return date.fromisoformat(end) if end else unit.end_date
 
 
 def newest_stored_list(lists: Any) -> Optional[date]:
@@ -387,7 +444,8 @@ def newest_stored_list(lists: Any) -> Optional[date]:
     return None if pd.isna(newest) else newest.date()
 
 
-def choose_request_symbols(session: Session, newest_list: Optional[date] = None) -> Dict[str, SymbolChoice]:
+def choose_request_symbols(session: Session, newest_list: Optional[date] = None,
+                           as_of: Optional[date] = None) -> Dict[str, SymbolChoice]:
     """Request symbol per security ID (module docstring, rules 1-3). One query.
 
     ``newest_list`` is the date of the newest stored 13(f) list when the caller knows it
@@ -422,14 +480,55 @@ def choose_request_symbols(session: Session, newest_list: Optional[date] = None)
         for key in {(r.value, r.exchange or "") for r in rs if observation(r)}:
             seen[key] += 1
 
+    validated_by_value: Dict[str, List[SecurityIdentifierMapping]] = {}
+    for rs in by_sid.values():
+        for r in rs:
+            if r.id_type == "ticker" and r.validation_status == "validated":
+                validated_by_value.setdefault(r.value, []).append(r)
+    terminal_on = ended_on_dates(session, as_of)
+
+    def holders(r: SecurityIdentifierMapping, last: Optional[date]) -> List[str]:
+        """Other securities with a validated row of the same ticker (exchange compatible) whose
+        dates overlap ``r``'s, from its start to ``last`` (None: open-ended). Overlapping
+        validated rows contradict each other, so neither is used to pick a vendor symbol."""
+        lo, hi = r.valid_from or date.min, last or date.max
+        found = set()
+        for o in validated_by_value.get(r.value, []):
+            if o.security_id == r.security_id or (o.exchange and r.exchange and o.exchange != r.exchange):
+                continue
+            if (o.valid_from or date.min) <= hi and lo <= (o.valid_to or date.max):
+                found.add(o.security_id)
+        return sorted(found)
+
     out: Dict[str, SymbolChoice] = {}
     for (sid,) in session.query(Security.security_id).order_by(Security.security_id):
         rs = by_sid.get(sid, [])
+        end = terminal_on.get(sid)
+        end_on = end[0] if end else None
         validated = [r for r in rs if r.id_type == "ticker" and r.validation_status == "validated"]
         if validated:
-            best = max(validated, key=lambda r: (r.valid_to is None, r.valid_to or date.min, r.valid_from or date.min))
-            out[sid] = SymbolChoice(best.value, best.valid_to.isoformat() if best.valid_to else None,
-                                    "validated_ticker")
+            # The active period ends the day before the effective date of a terminal status.
+            cap = end_on - timedelta(days=1) if end_on else None
+            usable = []
+            for r in validated:
+                if cap is not None and r.valid_from is not None and r.valid_from > cap:
+                    continue
+                last = r.valid_to if cap is None else min(r.valid_to or cap, cap)
+                usable.append((r, last))
+            if not usable:
+                out[sid] = SymbolChoice(None, reason=(
+                    f"every validated ticker of the security starts after it ended ({end[1]} effective {end_on})"),
+                    ended_on=end_on)
+                continue
+            best, last = max(usable, key=lambda x: (x[1] is None, x[1] or date.min, x[0].valid_from or date.min))
+            others = holders(best, last)
+            if others:
+                out[sid] = SymbolChoice(None, reason=(
+                    f"validated ticker {best.value} ({best.valid_from}..{last or 'open'}) is also a validated "
+                    f"ticker of {', '.join(others)} on overlapping dates: ambiguous, needs review"), ended_on=end_on)
+                continue
+            basis = "validated_ticker" if cap is None else "validated_ticker_active_period"
+            out[sid] = SymbolChoice(best.value, last.isoformat() if last else None, basis, ended_on=end_on)
             continue
         obs = [r for r in rs if observation(r)]
         if not obs:
@@ -458,7 +557,13 @@ def choose_request_symbols(session: Session, newest_list: Optional[date] = None)
             out[sid] = SymbolChoice(None, reason=(
                 f"ticker {best.value} was observed for {seen[(best.value, best.exchange or '')]} securities"))
             continue
-        out[sid] = SymbolChoice(best.value, on.isoformat(), "openfigi_observation")
+        if end_on is not None and on >= end_on:
+            out[sid] = SymbolChoice(None, reason=(
+                f"only an OpenFIGI ticker observation ({best.value} on {on}) exists and the security ended "
+                f"({end[1]} effective {end_on}) before it: today's ticker may belong to another company. "
+                "Needs a validated ticker mapping"), ended_on=end_on)
+            continue
+        out[sid] = SymbolChoice(best.value, on.isoformat(), "openfigi_observation", ended_on=end_on)
     return out
 
 
@@ -478,11 +583,13 @@ class RawBarsStage(Stage):
         return self._ingestion[1]
 
     def _quality(self, ingestion, outcome, unit) -> None:
-        """Coverage / quality record of one outcome (#240), in the unit's transaction."""
-        ingestion.record_quality(outcome, unit.start_date, unit.end_date)
+        """Coverage / quality record of one outcome (#240), in the unit's transaction. For a
+        security that ended inside the unit, over the range that was requested."""
+        ingestion.record_quality(outcome, unit.start_date, _request_end(unit))
 
     def prerequisite(self, session, plan):
-        waiting = _waiting(plan, REGISTRY, self.name)
+        waiting = (_waiting(plan, REGISTRY, self.name) or _waiting(plan, FTD_TICKERS, self.name)
+                   or _waiting(plan, FORM25_INDEX, self.name) or _waiting(plan, DELISTING, self.name))
         if waiting:
             return waiting
         if not session.query(func.count(Security.security_id)).scalar():
@@ -507,25 +614,37 @@ class RawBarsStage(Stage):
         return segs
 
     def plan(self, session, plan):
-        choices = choose_request_symbols(session, newest_stored_list(self.ctx.lists))
+        choices = choose_request_symbols(session, newest_stored_list(self.ctx.lists), as_of=self.ctx.today())
         source = f"alpaca:{self.ctx.cfg.feed}:raw"
         specs = []
         for start, end in self.segments(plan):
             if end < start:
                 continue
             for sid, ch in choices.items():
-                asof = ch.asof or end.isoformat()
+                payload = {"symbol": ch.symbol, "asof": None, "basis": ch.basis, "reason": ch.reason}
+                req_end = end
+                if ch.ended_on is not None:
+                    payload["ended_on"] = ch.ended_on.isoformat()
+                    if ch.ended_on <= start:
+                        # the security had ended before this segment: nothing to ask for
+                        payload.update(symbol=None, skip="ended_before_segment", reason=(
+                            f"the security's history ended (effective {ch.ended_on}) before {start}"))
+                    elif ch.ended_on - timedelta(days=1) < end:
+                        req_end = ch.ended_on - timedelta(days=1)
+                        payload["request_end"] = req_end.isoformat()
+                asof = ch.asof or req_end.isoformat()
+                if payload["symbol"]:
+                    payload["asof"] = asof
                 specs.append(UnitSpec(
-                    self.name, f"bars:{sid}:{start}:{end}", source,
-                    {"symbol": ch.symbol, "asof": asof if ch.symbol else None, "basis": ch.basis,
-                     "reason": ch.reason},
-                    security_id=sid, group_key=f"{asof}|{start}|{end}" if ch.symbol else None,
+                    self.name, f"bars:{sid}:{start}:{end}", source, payload,
+                    security_id=sid, group_key=f"{asof}|{start}|{req_end}" if payload["symbol"] else None,
                     start_date=start, end_date=end))
         # The request symbol is decided here, at plan time. A unit parked for want of a
         # defensible symbol (or not attempted yet) takes the new decision once newer evidence
-        # exists (recent 13(f) lists, a validated ticker); otherwise it would stay parked for ever.
+        # exists (recent 13(f) lists, a validated ticker, a delisting); otherwise it would stay
+        # parked for ever.
         plan.refresh_decisions(specs, reopen_outcomes=("no_defensible_symbol",),
-                               reopen_if=lambda s: bool(s.payload.get("symbol")))
+                               reopen_if=lambda s: bool(s.payload.get("symbol") or s.payload.get("skip")))
         return specs
 
     def execute(self, session, units):
@@ -543,13 +662,17 @@ class RawBarsStage(Stage):
         for unit in units:
             p = _payload(unit)
             base = {"symbol": p.get("symbol"), "asof": p.get("asof"), "symbol_basis": p.get("basis")}
+            if p.get("skip") == "ended_before_segment":
+                yield unit, Result(DONE, "ended_before_segment", p.get("reason") or "",
+                                   dict(base, ended_on=p.get("ended_on")))
+                continue
             if not p.get("symbol"):
                 yield unit, Result(PARKED, "no_defensible_symbol", p.get("reason") or "no request symbol", base)
                 continue
             if not ingestion.registry.exists(unit.security_id):
                 yield unit, Result(PARKED, "unresolved_security", f"unknown security_id {unit.security_id}", base)
                 continue
-            blocked = ingest_block_reason(session, unit.security_id, unit.start_date, unit.end_date)
+            blocked = ingest_block_reason(session, unit.security_id, unit.start_date, _request_end(unit))
             if blocked:
                 self._quality(ingestion, SymbolIngestOutcome(p["symbol"], unit.security_id, "blocked_pending_rename",
                                                              blocked, source_id=provider.source_id), unit)
@@ -563,7 +686,7 @@ class RawBarsStage(Stage):
             return
         first = next(iter(to_fetch.values()))
         before = provider.http.requests_sent
-        fetches = provider.fetch_raw_many(list(to_fetch), first.start_date.isoformat(), first.end_date.isoformat(),
+        fetches = provider.fetch_raw_many(list(to_fetch), first.start_date.isoformat(), _request_end(first).isoformat(),
                                           asof=_payload(first)["asof"])
         calls = provider.http.requests_sent - before
         for i, (sym, unit) in enumerate(to_fetch.items()):
@@ -579,6 +702,8 @@ class RawBarsStage(Stage):
                 "first_bar": outcome.first_bar, "last_bar": outcome.last_bar, "fingerprint": outcome.fingerprint,
                 "coverage_recorded": outcome.coverage_recorded,
             }
+            if p.get("request_end"):
+                evidence.update(request_end=p["request_end"], ended_on=p.get("ended_on"))
             unit_calls = calls if i == 0 else 0      # the request is counted once, on the first unit
             rows = outcome.inserted + outcome.restated
             if outcome.state == "stored":
@@ -955,6 +1080,13 @@ class SectorSicStage(Stage):
 
 
 def build_stages(ctx: BackfillContext) -> Dict[str, Stage]:
+    """Every stage the context can run. The delisting-evidence stages need ``ctx.sec`` (one
+    ``SECDownloader`` for the job) and ``cfg.delisting_evidence``; without them the plan
+    has no such units and nothing waits for them."""
     stages = [SecListsStage(ctx), OpenFigiStage(ctx), RegistryStage(ctx), RawBarsStage(ctx),
               CorporateActionsStage(ctx), ActionReconcileStage(ctx), SectorSicStage(ctx)]
-    return {s.name: s for s in stages}
+    if ctx.cfg.delisting_evidence:
+        from data.backfill.delisting import build_evidence_stages
+
+        stages += build_evidence_stages(ctx)
+    return {s.name: s for s in sorted(stages, key=lambda st: STAGE_ORDER.index(st.name))}

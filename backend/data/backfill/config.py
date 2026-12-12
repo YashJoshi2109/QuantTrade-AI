@@ -55,6 +55,12 @@ Point-in-time sector (SIC from EDGAR filing headers, stage sector_sic)
                                                         forms whose headers are read (amendments included)
     RESEARCH_BACKFILL_SECTOR_LOOKBACK_DAYS    400       headers are read from this many days before the
                                                         start date, so the sector is known on the first day
+Delisting evidence (data/backfill/delisting.py)
+    RESEARCH_BACKFILL_DELISTING_EVIDENCE      1         0 leaves out the stages ftd_tickers, form25_index,
+                                                        delisting_evidence and terminal_values
+    RESEARCH_BACKFILL_COVER_FILINGS_PER_NOTICE 3        filings whose cover page is read, at most, to link
+                                                        the issuer of a Form 25 to a security (2 SEC
+                                                        requests each, plus one for the issuer's filing list)
 """
 from __future__ import annotations
 
@@ -103,6 +109,8 @@ class BackfillConfig:
     sector_lookback_days: int = 400
     only_cusips: Tuple[str, ...] = ()
     data_dir: str = ""
+    delisting_evidence: bool = True
+    cover_filings_per_notice: int = 3
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.alpaca_safety <= 1.0:
@@ -119,6 +127,8 @@ class BackfillConfig:
             raise BackfillConfigError("insert rows and lease seconds must be positive")
         if not self.sector_forms or self.sector_lookback_days < 0:
             raise BackfillConfigError("sector forms must not be empty and the sector look-back cannot be negative")
+        if not 0 <= self.cover_filings_per_notice <= 10:
+            raise BackfillConfigError("cover filings per notice must be between 0 and 10")
 
     @property
     def alpaca_effective_calls_per_minute(self) -> int:
@@ -158,6 +168,16 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
             return date.fromisoformat(value)
         except ValueError:
             raise BackfillConfigError(f"{PREFIX}{name} must be YYYY-MM-DD") from None
+
+    def flag(name: str, default: bool) -> bool:
+        value = raw(name).lower()
+        if not value:
+            return default
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise BackfillConfigError(f"{PREFIX}{name} must be 1 or 0")
 
     def cusips(name: str) -> Tuple[str, ...]:
         value = raw(name)
@@ -200,4 +220,6 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         sector_lookback_days=num("SECTOR_LOOKBACK_DAYS", defaults.sector_lookback_days, int),
         only_cusips=cusips("ONLY_CUSIPS"),
         data_dir=raw("DATA_DIR"),
+        delisting_evidence=flag("DELISTING_EVIDENCE", defaults.delisting_evidence),
+        cover_filings_per_notice=num("COVER_FILINGS_PER_NOTICE", defaults.cover_filings_per_notice, int),
     )
