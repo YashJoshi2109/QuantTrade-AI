@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import time
 from pathlib import Path
 from typing import Optional
@@ -20,9 +21,12 @@ class YFinanceProvider(OHLCVProvider):
     """Download adjusted daily bars via yfinance.
 
     Checks raw_dir cache before hitting the network.  If a cached parquet
-    for the symbol already covers the requested date range, returns it
+    for the symbol already covers the requested date range (reaches within
+    a few business days of both ends, and has no large gaps), returns it
     immediately (no network call).  Otherwise downloads with up to 3
-    attempts and exponential backoff (2s, 4s, 8s + jitter).
+    attempts, each with a ``timeout``-second request timeout, and
+    exponential backoff between attempts (2s, 4s, each + up to 1s jitter;
+    no sleep after the last attempt).
 
     Caches normalised data to ``raw_dir/<SYMBOL>_yf.parquet``.
     """
@@ -31,8 +35,14 @@ class YFinanceProvider(OHLCVProvider):
     # yf.download(auto_adjust=True): split- and dividend-adjusted, not raw.
     price_basis = "adjusted"
 
-    def __init__(self, raw_dir: Optional[str] = None) -> None:
+    # Business-day slack allowed between the cache edges and the requested
+    # range (holidays, today's bar not yet published).
+    CACHE_EDGE_TOLERANCE_BDAYS = 3
+    MAX_ATTEMPTS = 3
+
+    def __init__(self, raw_dir: Optional[str] = None, timeout: float = 60.0) -> None:
         self.raw_dir = Path(raw_dir) if raw_dir else None
+        self.timeout = timeout
 
     # ------------------------------------------------------------------
     # Public interface
@@ -99,18 +109,34 @@ class YFinanceProvider(OHLCVProvider):
             if df.empty:
                 return None
             df["date"] = pd.to_datetime(df["date"])
-            start = pd.Timestamp(start_date)
-            end   = pd.Timestamp(end_date) if end_date else pd.Timestamp.now()
+            start = pd.Timestamp(start_date).normalize()
+            end = pd.Timestamp(end_date).normalize() if end_date else pd.Timestamp.now().normalize()
             filtered = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
-            # Accept cache if it has data and covers ≥90% of expected trading days
             if len(filtered) == 0:
                 return None
-            expected_days = len(pd.bdate_range(start_date, end_date)) * 0.9
-            if len(filtered) >= expected_days:
-                return filtered
+            if not self._cache_covers(filtered["date"], start, end):
+                return None
+            return filtered
         except Exception as e:
             log.warning("yfinance %s: cache read failed (%s), re-fetching", symbol, e)
         return None
+
+    @classmethod
+    def _cache_covers(cls, dates: pd.Series, start: pd.Timestamp, end: pd.Timestamp) -> bool:
+        """True if *dates* reach both ends of [start, end] and cover >=90% of it.
+
+        A cache that is dense but stops weeks before *end* (or starts late)
+        is rejected, so a stale cache cannot silently truncate the series.
+        """
+        bdays = pd.bdate_range(start, end)
+        if len(bdays) == 0:
+            return False
+        tol = cls.CACHE_EDGE_TOLERANCE_BDAYS
+        first_needed = bdays[min(tol, len(bdays) - 1)]
+        last_needed = bdays[max(len(bdays) - 1 - tol, 0)]
+        if dates.min() > first_needed or dates.max() < last_needed:
+            return False
+        return len(dates) >= len(bdays) * 0.9
 
     def _download_with_retry(
         self,
@@ -144,14 +170,15 @@ class YFinanceProvider(OHLCVProvider):
             return self._result(FetchStatus.ERROR, symbol, detail="yfinance not installed")
 
         last = self._result(FetchStatus.ERROR, symbol, detail="no attempt made")
-        for attempt in range(3):
+        for attempt in range(self.MAX_ATTEMPTS):
             try:
                 df = yf.download(
                     symbol,
                     start=start_date,
-                    end=end_date,
+                    end=end_date or None,
                     auto_adjust=True,
                     progress=False,
+                    timeout=self.timeout,
                 )
                 if df is not None and not df.empty:
                     log.debug("yfinance %s: downloaded on attempt %d", symbol, attempt + 1)
@@ -163,8 +190,9 @@ class YFinanceProvider(OHLCVProvider):
                 log.warning("yfinance %s attempt %d: %s", symbol, attempt + 1, e)
                 status = FetchStatus.RATE_LIMITED if self._is_rate_limit(e) else FetchStatus.ERROR
                 last = self._result(status, symbol, detail=f"{type(e).__name__}: {e}")
-            # Exponential backoff: 2s, 4s, 8s — avoids hammering API on rate-limit
-            time.sleep(2 ** (attempt + 1))
+            if attempt < self.MAX_ATTEMPTS - 1:
+                # Exponential backoff with jitter: 2s, 4s (+ up to 1s each)
+                time.sleep(2 ** (attempt + 1) + random.uniform(0, 1))
         return last
 
     @staticmethod

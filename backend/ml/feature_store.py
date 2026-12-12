@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, asdict
 import numpy as np
 import pandas as pd
 
-from ml.constants import FEATURE_COLUMNS, NUM_FEATURES
+from ml.constants import FEATURE_COLUMNS, NUM_FEATURES, SPY_DEPENDENT_COLUMNS
 from ml.dataset import compute_features, download_symbol
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,10 @@ class FeatureMetadata:
     date_range: Tuple[str, str]  # (min_date, max_date)
     computed_at: str
     stats: Dict[str, Dict[str, float]] = field(default_factory=dict)  # {col: {mean, std, min, max}}
+    # False when SPY data was unavailable: the SPY-relative columns are stored
+    # as NaN and left out of ``stats`` instead of being written as constants.
+    spy_available: bool = True
+    unavailable_columns: List[str] = field(default_factory=list)
 
 
 def _schema_hash() -> str:
@@ -104,8 +108,23 @@ class FeatureStore:
                 logger.warning(f"Feature store: {symbol} — insufficient data ({len(df) if df is not None else 0} rows)")
                 return None
 
+            # Load SPY so SPY-relative features match training
+            # (precompute_features / LSTMPredictionService pass real SPY).
+            spy_df = None
+            if symbol.upper() != "SPY":
+                try:
+                    spy_df = download_symbol("SPY", period=period)
+                except Exception as e:
+                    logger.warning(f"Feature store: SPY download failed: {e}")
+                    spy_df = None
+                if spy_df is None or spy_df.empty:
+                    spy_df = None
+            else:
+                spy_df = df
+            spy_available = spy_df is not None
+
             # Compute features
-            features = compute_features(df)
+            features = compute_features(df, spy_df)
             features = features.dropna()
 
             if len(features) < 50:
@@ -121,12 +140,27 @@ class FeatureStore:
                     features[col] = features[col].replace([np.inf, -np.inf], np.nan)
                     features[col] = features[col].fillna(features[col].median())
 
+            # Without SPY, compute_features writes neutral constants for the
+            # SPY-relative columns. Mark them unavailable (NaN) so inference
+            # fails closed on them and drift detection skips them.
+            unavailable: List[str] = []
+            if not spy_available:
+                unavailable = list(SPY_DEPENDENT_COLUMNS)
+                for col in unavailable:
+                    features[col] = np.nan
+                logger.warning(
+                    f"Feature store: {symbol} — SPY unavailable; marked {unavailable} as "
+                    "unavailable (NaN) instead of storing constants"
+                )
+
             # Store
             features.to_parquet(path, index=True)
 
             # Compute and store statistics (for drift detection baseline)
             stats = {}
             for col in FEATURE_COLUMNS:
+                if col in unavailable:
+                    continue
                 stats[col] = {
                     "mean": float(features[col].mean()),
                     "std": float(features[col].std()),
@@ -147,6 +181,8 @@ class FeatureStore:
                 date_range=(str(dates.min()), str(dates.max())),
                 computed_at=datetime.now(timezone.utc).isoformat(),
                 stats=stats,
+                spy_available=spy_available,
+                unavailable_columns=unavailable,
             )
 
             # Save stats

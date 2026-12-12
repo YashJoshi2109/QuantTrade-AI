@@ -70,6 +70,14 @@ composite_precision_weight: 0.20
 # ── Portfolio evaluation ──────────────────────────────────────────────
 transaction_cost_bps: 10.0
 
+# ── Phase 2: LightGBM baseline ────────────────────────────────────────
+use_lightgbm_baseline: true
+lgbm_n_estimators: 300
+lgbm_max_depth: 6
+lgbm_learning_rate: 0.05
+lgbm_num_leaves: 31
+lgbm_max_train_samples: 200000
+
 # ── Output ────────────────────────────────────────────────────────────
 checkpoint_dir: "ml/checkpoints"
 experiment_name: "prod_300"

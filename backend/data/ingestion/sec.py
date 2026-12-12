@@ -46,6 +46,7 @@ class SECIngestion:
             submissions_dir=config.raw_sec_submissions,
             facts_dir=config.raw_sec_companyfacts,
             filings_dir=config.raw_sec_filings,
+            request_timeout=config.sec_request_timeout,
         )
 
     # ------------------------------------------------------------------

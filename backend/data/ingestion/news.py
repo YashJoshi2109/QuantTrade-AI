@@ -35,7 +35,10 @@ class NewsIngestion:
         if self.config.use_gdelt:
             from data.providers.news.gdelt import GDELTProvider
 
-            providers.append(GDELTProvider(raw_dir=self.config.raw_news_gdelt))
+            providers.append(GDELTProvider(
+                raw_dir=self.config.raw_news_gdelt,
+                request_timeout=self.config.gdelt_request_timeout,
+            ))
         if self.config.use_finnhub:
             from data.providers.news.finnhub import FinnhubFreeProvider
             import os

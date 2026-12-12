@@ -2,9 +2,11 @@
 LSTM-based Stock Price Prediction Service.
 
 Loads trained checkpoints from backend/ml/checkpoints/ if available.
-Falls back to untrained LSTM + linear extrapolation when no checkpoint exists.
+Fails closed when no servable checkpoint exists: predict() raises
+ModelNotReadyError and the cached API returns status "not_ready" with no
+predictions. An untrained (random-weight) model is never served.
 
-Uses ensemble of LSTM + linear extrapolation with 5-minute result caching.
+Results are cached for 5 minutes.
 Single source of truth for model architecture: ml.model.LSTMPredictor
 Single source of truth for feature engineering: ml.dataset.compute_features
 """
@@ -64,13 +66,18 @@ try:
     from ml.model import LSTMPredictor as _TrainedLSTMPredictor
     from ml.dataset import compute_features as _compute_features_v2
     from ml.dataset import download_symbol as _download_symbol
-    from ml.checkpoint import find_latest_checkpoint, load_checkpoint
+    from ml.checkpoint import find_latest_checkpoint, load_checkpoint, select_checkpoint_features
     from ml.calibration import calibrated_confidence
     from ml.constants import FEATURE_COLUMNS as _FEATURE_COLUMNS_V2
-    from ml.constants import DEFAULT_CHECKPOINT_DIR, DEFAULT_CACHE_DIR, NUM_FEATURES
+    from ml.constants import DEFAULT_CHECKPOINT_DIR, DEFAULT_CACHE_DIR
+    from ml.constants import SPY_DEPENDENT_COLUMNS
     _ML_AVAILABLE = True
 except Exception as exc:  # pragma: no cover — degrades gracefully
     logger.warning("ML pipeline not available, using legacy LSTMPredictor: %s", exc)
+
+
+class ModelNotReadyError(RuntimeError):
+    """Raised when no trained, schema-valid checkpoint is loaded for serving."""
 
 
 # ---------------------------------------------------------------------------
@@ -148,8 +155,8 @@ def _calculate_bollinger(prices: pd.Series, period: int = 20) -> tuple[pd.Series
 # ---------------------------------------------------------------------------
 
 
-class NoTrainedModelError(RuntimeError):
-    """No trained checkpoint exists for the requested horizon."""
+class NoTrainedModelError(ModelNotReadyError):
+    """No governed, trained checkpoint is loaded for the requested horizon."""
 
 
 class StockPredictor:
@@ -157,13 +164,13 @@ class StockPredictor:
 
     If a trained checkpoint is found:
         - Loads trained model + persisted scaler per horizon
-        - Uses ml.dataset.compute_features (20 features) + scaler.transform() at inference
+        - Uses ml.dataset.compute_features, then selects exactly the
+          checkpoint's own saved feature_columns (feature schema is versioned
+          per checkpoint), then scaler.transform() at inference
         - Confidence comes from historical OOS calibration table
 
-    Otherwise (fallback):
-        - Uses untrained LSTMPredictor (random Xavier weights)
-        - Uses legacy 12-feature pipeline with scaler.fit_transform() per call
-        - Confidence from LSTM/linear agreement heuristic
+    Otherwise predict() raises ModelNotReadyError. There is no untrained
+    fallback: a random-weight model must never produce a served prediction.
     """
 
     _FEATURE_COLS = [
@@ -176,24 +183,20 @@ class StockPredictor:
         self._trained_models: Dict[int, Any] = {}
         self._trained_scalers: Dict[int, Any] = {}
         self._trained_calibrations: Dict[int, Any] = {}
+        self._trained_feature_columns: Dict[int, List[str]] = {}
         self._governance: Dict[int, Any] = {}   # horizon -> serving decision
         self._trained = False
 
         if _ML_AVAILABLE:
             self._load_all_checkpoints()
 
-        fallback_input_size = NUM_FEATURES if self._trained else len(self._FEATURE_COLS)
         if not self._trained:
-            logger.warning("No trained LSTM checkpoints found — using untrained fallback.")
-            self.lstm_model = LSTMPredictor(input_size=fallback_input_size)
-            self.lstm_model.eval()
-            self.scaler = MinMaxScaler()
-        else:
-            # Legacy scaler for 12-feature prepare_features() path; trained 20-feature
-            # path uses _trained_scalers[h] loaded from checkpoint.
-            self.lstm_model = LSTMPredictor(input_size=fallback_input_size)
-            self.lstm_model.eval()
-            self.scaler = MinMaxScaler()
+            logger.warning(
+                "No servable trained LSTM checkpoint loaded; predictions are not_ready "
+                "(no untrained fallback)."
+            )
+        # Scaler for the legacy 12-feature prepare_features() helper only.
+        self.scaler = MinMaxScaler()
 
     def _get_checkpoint_path(self, horizon: int) -> Optional[str]:
         """The governed checkpoint for the horizon, or None.
@@ -201,8 +204,8 @@ class StockPredictor:
         Only the version the governance registry's production pointer names
         is used, and only after its sha256 matched the version record
         (ml.governance.serving). There is no fallback to the newest file on
-        disk: without a governed model this returns None and the caller keeps
-        its existing untrained path, labelled ``model_source="untrained"``."""
+        disk: without a governed model this returns None, the horizon is not
+        loaded, and predict() raises NoTrainedModelError (not_ready)."""
         try:
             from ml.governance import serving
             decision = serving.resolve_with_own_session(
@@ -226,10 +229,15 @@ class StockPredictor:
                 if ckpt_path_str is None:
                     continue
                 ckpt_path = Path(ckpt_path_str)
-                model, scaler, metadata, calibration = load_checkpoint(ckpt_path, device="cpu")
+                # strict_features validates the checkpoint's own saved schema;
+                # inference then computes exactly metadata.feature_columns.
+                model, scaler, metadata, calibration = load_checkpoint(
+                    ckpt_path, device="cpu", strict_features=True
+                )
                 self._trained_models[h] = model
                 self._trained_scalers[h] = scaler
                 self._trained_calibrations[h] = calibration
+                self._trained_feature_columns[h] = list(metadata.feature_columns)
                 self._trained = True
                 logger.info("Loaded trained LSTM checkpoint for h=%d: %s", h, ckpt_path.name)
             except Exception as exc:
@@ -239,9 +247,9 @@ class StockPredictor:
     def is_trained(self) -> bool:
         return self._trained
 
-    # ── Legacy feature path (fallback) ─────────────────────────────────
+    # ── Legacy feature helper (not used for serving) ───────────────────
     def prepare_features(self, symbol: str, lookback_days: int = 60) -> np.ndarray:
-        """Legacy feature preparation — used only in untrained fallback mode."""
+        """Legacy 12-feature preparation. Not used to serve predictions."""
         stock = yf.Ticker(symbol)
         df = stock.history(period=f"{lookback_days}d")
         if df is None or df.empty:
@@ -266,18 +274,26 @@ class StockPredictor:
 
     # ── Trained feature path ───────────────────────────────────────────
     def _prepare_features_trained(self, symbol: str, horizon: int) -> tuple[np.ndarray, float]:
-        """Use ml.dataset.compute_features + persisted scaler.transform()."""
+        """compute_features, select the checkpoint's own columns, scaler.transform()."""
         raw_df = _download_symbol(symbol, period="2y", cache_dir=DEFAULT_CACHE_DIR)
         if raw_df is None or raw_df.empty:
             raise ValueError(f"No price data available for {symbol}")
 
+        feature_columns = self._trained_feature_columns[horizon]
         spy_df = _download_symbol("SPY", period="2y", cache_dir=DEFAULT_CACHE_DIR)
-        feat_df = _compute_features_v2(raw_df, spy_df if not spy_df.empty else None)
+        spy_ok = spy_df is not None and not spy_df.empty
+        needs_spy = [c for c in feature_columns if c in SPY_DEPENDENT_COLUMNS]
+        if needs_spy and not spy_ok:
+            # Do not serve SPY-relative features as neutral constants.
+            raise ValueError(
+                f"SPY data unavailable; checkpoint needs SPY-relative features {needs_spy}"
+            )
+        feat_df = _compute_features_v2(raw_df, spy_df if spy_ok else None)
         if feat_df.empty:
             raise ValueError(f"Insufficient feature rows for {symbol}")
 
         scaler = self._trained_scalers[horizon]
-        features = scaler.transform(feat_df.values)
+        features = scaler.transform(select_checkpoint_features(feat_df, feature_columns))
         current_price = float(raw_df["Close"].iloc[-1])
         return features, current_price
 
@@ -285,14 +301,18 @@ class StockPredictor:
     def predict(self, symbol: str, timeframe_days: int = 1) -> PricePrediction:
         """Single-horizon prediction from a *trained* checkpoint for exactly that horizon.
 
-        Raises NoTrainedModelError otherwise. Previously this (a) served the
-        closest trained horizon relabelled as the requested one (h=1 output shown
-        as "7_day"/"30_day"), and (b) with no checkpoint at all, fell back to a
+        Raises NoTrainedModelError (a ModelNotReadyError) otherwise: when no
+        governed, schema-valid checkpoint is loaded at all, or none is loaded
+        for this exact horizon. Previously this (a) served the closest trained
+        horizon relabelled as the requested one (h=1 output shown as
+        "7_day"/"30_day"), and (b) with no checkpoint at all, fell back to a
         randomly initialised LSTM whose noise reached users as high-confidence
         alerts. Neither is acceptable to show.
         """
         if not self._trained or timeframe_days not in self._trained_models:
-            raise NoTrainedModelError(f"no trained model for horizon={timeframe_days}")
+            raise NoTrainedModelError(
+                f"no trained model for horizon={timeframe_days}; prediction for {symbol} is not_ready"
+            )
         return self._predict_trained(symbol, timeframe_days, timeframe_days)
 
     def _predict_trained(self, symbol: str, timeframe_days: int, horizon_key: int) -> PricePrediction:
@@ -376,6 +396,9 @@ class StockPredictor:
         )
 
 
+# ---------------------------------------------------------------------------
+# Cached prediction API (called by stock_analysis_client)
+# ---------------------------------------------------------------------------
 
 _predictor: Optional[StockPredictor] = None
 _cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
@@ -409,8 +432,8 @@ async def predict(symbol: str, horizons: Optional[List[int]] = None) -> Dict[str
         try:
             pred = predictor.predict(symbol, timeframe_days=h)
             predictions.append(asdict(pred))
-        except NoTrainedModelError:
-            continue  # only trained horizons are served
+        except ModelNotReadyError:
+            continue  # only governed, trained horizons are served
         except Exception as exc:
             logger.warning("LSTM prediction failed for %s/%dd: %s", symbol, h, exc)
 
@@ -419,6 +442,7 @@ async def predict(symbol: str, horizons: Optional[List[int]] = None) -> Dict[str
         "generated_at": pd.Timestamp.now(tz="UTC").isoformat(),
         "predictions": predictions,
         "model_trained": predictor.is_trained,
+        "status": "ready" if predictor.is_trained else "not_ready",
     }
 
     _cache[cache_key] = (now, result)

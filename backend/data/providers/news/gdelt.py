@@ -45,8 +45,10 @@ class GDELTProvider(NewsProvider):
         raw_dir: Optional[str] = None,
         rate_limit_delay: float = 1.0,
         max_records_per_query: int = 250,
+        request_timeout: float = 30.0,
     ) -> None:
         self.raw_dir = Path(raw_dir) if raw_dir else None
+        self.request_timeout = request_timeout
         self.rate_limit_delay = rate_limit_delay
         self.max_records_per_query = max_records_per_query
 
@@ -136,7 +138,7 @@ class GDELTProvider(NewsProvider):
 
         time.sleep(self.rate_limit_delay)
         try:
-            resp = requests.get(url, timeout=30)
+            resp = requests.get(url, timeout=self.request_timeout)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:

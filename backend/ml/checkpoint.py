@@ -18,8 +18,70 @@ logger = logging.getLogger(__name__)
 
 
 class FeatureSchemaMismatch(Exception):
-    """Raised when checkpoint feature columns don't match current constants."""
+    """Raised when a checkpoint's saved feature schema cannot be served.
+
+    The feature schema is versioned per checkpoint: each checkpoint records the
+    exact ``feature_columns`` it was trained on, and inference must compute
+    exactly those columns in that order. This is raised when that schema is
+    missing, inconsistent with the model/scaler, or contains a column the
+    current feature code cannot produce.
+    """
     pass
+
+
+def validate_checkpoint_features(metadata: "CheckpointMetadata", scaler: Any = None) -> list[str]:
+    """Return the checkpoint's own feature columns, or raise FeatureSchemaMismatch.
+
+    Checks that the checkpoint carries a saved schema, that its length matches
+    the model input size (and the scaler, when it records ``n_features_in_``),
+    and that every column is one the current ``compute_features`` produces.
+    The current FEATURE_COLUMNS may be a superset: a 24-feature checkpoint stays
+    servable after the feature set grows, because inference selects only the
+    checkpoint's own columns.
+    """
+    cols = list(metadata.feature_columns or [])
+    if not cols:
+        raise FeatureSchemaMismatch(
+            "Checkpoint has no saved feature_columns; its feature schema is unknown "
+            "and it cannot be served safely."
+        )
+    if len(set(cols)) != len(cols):
+        raise FeatureSchemaMismatch(f"Checkpoint feature_columns contain duplicates: {cols}")
+    if metadata.input_size and len(cols) != metadata.input_size:
+        raise FeatureSchemaMismatch(
+            f"Checkpoint has {len(cols)} feature_columns but model input_size="
+            f"{metadata.input_size}"
+        )
+    n_in = getattr(scaler, "n_features_in_", None)
+    if n_in is not None and int(n_in) != len(cols):
+        raise FeatureSchemaMismatch(
+            f"Checkpoint scaler expects {n_in} features but feature_columns has {len(cols)}"
+        )
+    unknown = [c for c in cols if c not in FEATURE_COLUMNS]
+    if unknown:
+        raise FeatureSchemaMismatch(
+            f"Checkpoint needs features the current feature code does not produce: {unknown}"
+        )
+    return cols
+
+
+def select_checkpoint_features(features_df: Any, feature_columns: list[str]) -> Any:
+    """Return ``features_df[feature_columns]`` as a float array, failing closed.
+
+    Raises FeatureSchemaMismatch when a column is missing or any selected value
+    is NaN (for example a SPY-relative feature marked unavailable), so callers
+    never feed a model a partially-computed or placeholder feature row.
+    """
+    import numpy as np
+
+    missing = [c for c in feature_columns if c not in features_df.columns]
+    if missing:
+        raise FeatureSchemaMismatch(f"Features missing columns required by checkpoint: {missing}")
+    values = features_df[feature_columns].to_numpy(dtype=float)
+    if np.isnan(values).any():
+        bad = [c for c in feature_columns if features_df[c].isna().any()]
+        raise FeatureSchemaMismatch(f"Features unavailable (NaN) for checkpoint columns: {bad}")
+    return values
 
 
 @dataclass
@@ -66,8 +128,13 @@ def save_checkpoint(
     calibration: Any = None,
     trained_symbols: list[str] | None = None,
     horizon: int = 1,
+    feature_columns: list[str] | None = None,
 ) -> Path:
-    """Save checkpoint: model weights + scaler + metadata + calibration."""
+    """Save checkpoint: model weights + scaler + metadata + calibration.
+
+    ``feature_columns`` is the exact ordered list the model was trained on.
+    It defaults to the current FEATURE_COLUMNS.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -86,7 +153,7 @@ def save_checkpoint(
         dropout=model.dropout.p if hasattr(model, "dropout") else 0.2,
         num_attention_heads=model.encoder_blocks[0].mha.num_heads if hasattr(model, "encoder_blocks") and model.encoder_blocks else 4,
         num_encoder_blocks=len(model.encoder_blocks) if hasattr(model, "encoder_blocks") else 2,
-        feature_columns=list(FEATURE_COLUMNS),
+        feature_columns=list(feature_columns) if feature_columns is not None else list(FEATURE_COLUMNS),
         scaler_type=type(scaler).__name__.lower().replace("scaler", ""),
         target_mode=getattr(config, "target_mode", "log_return"),
         target_horizon=horizon,
@@ -117,7 +184,12 @@ def load_checkpoint(
     """Load checkpoint and reconstruct model + scaler.
 
     Returns (model, scaler, metadata, calibration).
-    Raises FeatureSchemaMismatch if feature columns don't match current constants.
+
+    With ``strict_features`` (default), the checkpoint's own saved feature
+    schema is validated (see validate_checkpoint_features) and
+    FeatureSchemaMismatch is raised if it cannot be served. The schema is NOT
+    required to equal the current FEATURE_COLUMNS: callers must compute exactly
+    ``metadata.feature_columns`` at inference.
     """
     path = Path(path)
     checkpoint = torch.load(path, map_location=device, weights_only=False)
@@ -125,13 +197,12 @@ def load_checkpoint(
     meta_dict = checkpoint["metadata"]
     metadata = CheckpointMetadata(**meta_dict)
 
-    # Validate feature schema
-    if strict_features and metadata.feature_columns:
-        if metadata.feature_columns != FEATURE_COLUMNS:
-            raise FeatureSchemaMismatch(
-                f"Checkpoint features {metadata.feature_columns} != "
-                f"current features {FEATURE_COLUMNS}"
-            )
+    # Reconstruct scaler
+    scaler = pickle.loads(checkpoint["scaler"])
+
+    # Validate the checkpoint's own feature schema (versioned per checkpoint)
+    if strict_features:
+        validate_checkpoint_features(metadata, scaler)
 
     # Reconstruct model — defaults handle pre-architecture-upgrade checkpoints
     model = LSTMPredictor(
@@ -145,9 +216,6 @@ def load_checkpoint(
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device)
     model.eval()
-
-    # Reconstruct scaler
-    scaler = pickle.loads(checkpoint["scaler"])
 
     # Reconstruct calibration
     calibration = None

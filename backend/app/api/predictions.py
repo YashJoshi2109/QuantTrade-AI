@@ -131,11 +131,15 @@ def _run_inference(symbol: str, horizon: int, decision: serving.ServingDecision)
                    f"Got {len(features_df) if features_df is not None else 0} rows, need {seq_len}.",
         )
 
-    # Select and order feature columns
-    feature_cols = metadata.feature_columns or list(features_df.columns)
+    # Select exactly the checkpoint's own feature columns (schema is versioned
+    # per checkpoint and validated by load_checkpoint). Missing or NaN-marked
+    # columns (e.g. SPY features when SPY was unavailable) fail closed.
+    from ml.checkpoint import FeatureSchemaMismatch, select_checkpoint_features  # lazy: imports torch
+
+    feature_cols = list(metadata.feature_columns)
     try:
-        X_raw = features_df[feature_cols].values[-seq_len:]  # (seq_len, n_features)
-    except KeyError as exc:
+        X_raw = select_checkpoint_features(features_df.tail(seq_len), feature_cols)
+    except FeatureSchemaMismatch as exc:
         logger.error("Feature column mismatch for %s: %s", symbol, exc)
         raise HTTPException(
             status_code=503,

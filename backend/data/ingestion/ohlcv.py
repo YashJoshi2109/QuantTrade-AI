@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import threading
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, TypeVar
 
 import pandas as pd
 
@@ -26,6 +26,39 @@ _Z_SCORE_VOL_THRESHOLD = 10.0
 _SPLIT_JUMP_THRESHOLD = 0.40        # 40 % daily return signals a split
 _STALE_DAYS = 30                    # last bar more than 30 calendar days ago
 _MIN_BARS = 252                     # minimum bar count for sufficient history
+
+_T = TypeVar("_T")
+
+
+class _CallTimeout(Exception):
+    pass
+
+
+def _call_with_timeout(fn: Callable[[], _T], timeout: float, name: str) -> _T:
+    """Run *fn* in a daemon thread and give up after *timeout* seconds.
+
+    Unlike ``with ThreadPoolExecutor(...)``, whose exit calls
+    ``shutdown(wait=True)`` and so blocks until a hung call returns, the
+    worker here is abandoned on timeout: the caller returns immediately and
+    the daemon thread cannot block interpreter exit. Providers also apply
+    their own per-request HTTP timeouts so an abandoned thread ends soon.
+    """
+    result: dict = {}
+
+    def _target() -> None:
+        try:
+            result["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - re-raised in caller
+            result["error"] = e
+
+    t = threading.Thread(target=_target, name=name, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise _CallTimeout(f"{name} exceeded {timeout:.0f}s")
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
 
 
 class OHLCVIngestion:
@@ -51,7 +84,10 @@ class OHLCVIngestion:
                 timeout=getattr(self.config, "ohlcv_stooq_timeout", 5.0),
             ))
         if self.config.use_yfinance:
-            providers.append(YFinanceProvider(raw_dir=self.config.raw_ohlcv_yfinance))
+            providers.append(YFinanceProvider(
+                raw_dir=self.config.raw_ohlcv_yfinance,
+                timeout=getattr(self.config, "ohlcv_yfinance_timeout", 60.0),
+            ))
         return providers
 
     # ------------------------------------------------------------------
@@ -106,17 +142,17 @@ class OHLCVIngestion:
                 log.error("ohlcv %s: no bars from any provider — %s", symbol, final.status.value)
             return final
 
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            fut = ex.submit(_try_providers)
-            try:
-                return fut.result(timeout=timeout)
-            except FuturesTimeoutError:
-                log.error("ohlcv %s: symbol timeout (%.0fs) exceeded — skipping", symbol, timeout)
-                return FetchResult(FetchStatus.ERROR, "timeout", symbol,
-                                   detail=f"symbol timeout ({timeout:.0f}s) exceeded")
-            except Exception as e:
-                log.error("ohlcv %s: unexpected error — %s", symbol, e)
-                return FetchResult(FetchStatus.ERROR, "ingestion", symbol, detail=f"{type(e).__name__}: {e}")
+        # The provider chain runs in a daemon thread that is abandoned on
+        # timeout, so a hung provider cannot block the batch.
+        try:
+            return _call_with_timeout(_try_providers, timeout, f"ohlcv-{symbol}")
+        except _CallTimeout:
+            log.error("ohlcv %s: symbol timeout (%.0fs) exceeded — skipping", symbol, timeout)
+            return FetchResult(FetchStatus.ERROR, "timeout", symbol,
+                               detail=f"symbol timeout ({timeout:.0f}s) exceeded")
+        except Exception as e:
+            log.error("ohlcv %s: unexpected error — %s", symbol, e)
+            return FetchResult(FetchStatus.ERROR, "ingestion", symbol, detail=f"{type(e).__name__}: {e}")
 
     def fetch_symbol(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
         """Bars for one symbol, or an empty frame.

@@ -15,6 +15,7 @@ import torch
 
 from app.services.lstm_prediction_service import (
     LSTMPredictor,
+    ModelNotReadyError,
     StockPredictor,
     PricePrediction,
     predict,
@@ -128,6 +129,24 @@ def test_prepare_features_shape(mock_yf):
     assert not np.isnan(features).any()
 
 
+_NO_CKPT = patch.object(StockPredictor, "_get_checkpoint_path", return_value=None)
+
+
+@_NO_CKPT
+def test_predict_without_checkpoint_fails_closed(_mock_path):
+    """No trained checkpoint -> ModelNotReadyError, never a random-weight prediction."""
+    predictor = StockPredictor()
+    assert predictor.is_trained is False
+    for horizon in [1, 7, 30]:
+        with pytest.raises(ModelNotReadyError):
+            predictor.predict("AAPL", timeframe_days=horizon)
+
+
+def test_untrained_fallback_removed():
+    assert not hasattr(StockPredictor, "_predict_fallback")
+    assert not hasattr(StockPredictor(), "lstm_model")
+
+
 @patch("app.services.lstm_prediction_service.yf")
 def test_untrained_predictor_refuses_to_predict(mock_yf):
     """No checkpoint → no prediction (never random-weight output)."""
@@ -139,6 +158,12 @@ def test_untrained_predictor_refuses_to_predict(mock_yf):
     predictor._trained_models = {}
     with pytest.raises(NoTrainedModelError):
         predictor.predict("AAPL", timeframe_days=7)
+
+
+def test_no_trained_model_error_is_a_model_not_ready_error():
+    from app.services.lstm_prediction_service import NoTrainedModelError
+
+    assert issubclass(NoTrainedModelError, ModelNotReadyError)
 
 
 def test_only_exact_trained_horizon_is_served():
@@ -154,8 +179,96 @@ def test_only_exact_trained_horizon_is_served():
 
 
 # ---------------------------------------------------------------------------
+# Governed-pointer gating: only the production pointer's checkpoint loads
+# ---------------------------------------------------------------------------
+
+
+def _decision(status, artifact_path=None):
+    from ml.governance import serving
+
+    return serving.ServingDecision(
+        model_name="lstm_h7", status=status, reason=status,
+        version_id="v1" if artifact_path else None, artifact_path=artifact_path,
+    )
+
+
+def test_no_governed_pointer_loads_nothing_even_with_a_checkpoint_on_disk(tmp_path):
+    """No pointer -> nothing is loaded (no newest-file fallback) and predict refuses."""
+    from ml.governance import serving
+
+    (tmp_path / "lstm_h7_latest.pt").write_bytes(b"not used")
+    with patch.object(serving, "resolve_with_own_session",
+                      return_value=_decision(serving.NO_POINTER)), \
+         patch("app.services.lstm_prediction_service.load_checkpoint") as mock_load:
+        predictor = StockPredictor()
+    mock_load.assert_not_called()
+    assert predictor.is_trained is False
+    assert predictor._governance[7]["status"] == serving.NO_POINTER
+    with pytest.raises(ModelNotReadyError):
+        predictor.predict("AAPL", timeframe_days=7)
+
+
+def test_governed_checkpoint_is_loaded_with_its_own_feature_schema(tmp_path):
+    """A governed pointer's artifact loads (strict schema) and its saved
+    feature_columns become the inference schema for that horizon only."""
+    from ml.governance import serving
+
+    ckpt = tmp_path / "v1.pt"
+
+    def resolve(model_name, **_kw):
+        if model_name == "lstm_h7":
+            return _decision(serving.GOVERNED, str(ckpt))
+        return _decision(serving.NO_POINTER)
+
+    meta = MagicMock(feature_columns=["Close", "Volume"])
+    with patch.object(serving, "resolve_with_own_session", side_effect=resolve), \
+         patch("app.services.lstm_prediction_service.load_checkpoint",
+               return_value=(MagicMock(), MagicMock(), meta, None)) as mock_load:
+        predictor = StockPredictor()
+    mock_load.assert_called_once()
+    assert mock_load.call_args.args[0] == ckpt
+    assert mock_load.call_args.kwargs.get("strict_features") is True
+    assert predictor.is_trained is True
+    assert set(predictor._trained_models) == {7}
+    assert predictor._trained_feature_columns[7] == ["Close", "Volume"]
+    with pytest.raises(ModelNotReadyError):
+        predictor.predict("AAPL", timeframe_days=1)
+
+
+def test_schema_invalid_governed_checkpoint_is_not_served(tmp_path):
+    """Governed but schema-invalid -> not loaded, predict refuses (no fallback)."""
+    from ml.checkpoint import FeatureSchemaMismatch
+    from ml.governance import serving
+
+    with patch.object(serving, "resolve_with_own_session",
+                      return_value=_decision(serving.GOVERNED, str(tmp_path / "v1.pt"))), \
+         patch("app.services.lstm_prediction_service.load_checkpoint",
+               side_effect=FeatureSchemaMismatch("no saved feature_columns")):
+        predictor = StockPredictor()
+    assert predictor.is_trained is False
+    with pytest.raises(ModelNotReadyError):
+        predictor.predict("AAPL", timeframe_days=7)
+
+
+# ---------------------------------------------------------------------------
 # Integration test: cached predict API
 # ---------------------------------------------------------------------------
+
+
+@_NO_CKPT
+def test_predict_api_not_ready_without_checkpoint(_mock_path):
+    from app.services import lstm_prediction_service as svc
+    svc._cache.clear()
+    svc._predictor = None
+    try:
+        result = asyncio.run(predict("AAPL", horizons=[1, 7]))
+    finally:
+        svc._predictor = None
+    assert result["symbol"] == "AAPL"
+    assert "generated_at" in result
+    assert result["status"] == "not_ready"
+    assert result["model_trained"] is False
+    assert result["predictions"] == []
 
 
 @patch("app.services.lstm_prediction_service.yf")
@@ -166,20 +279,25 @@ def test_predict_api_without_model_returns_nothing(mock_yf):
     svc._cache.clear()
     p = svc._get_predictor()
     p._trained, p._trained_models = False, {}
-    result = asyncio.run(predict("AAPL", horizons=[1, 7]))
+    try:
+        result = asyncio.run(predict("AAPL", horizons=[1, 7]))
+    finally:
+        svc._predictor = None
     assert result["symbol"] == "AAPL"
     assert result["predictions"] == []
     assert result["model_trained"] is False
+    assert result["status"] == "not_ready"
 
 
-@patch("app.services.lstm_prediction_service.yf")
-def test_predict_api_uses_cache(mock_yf):
-    mock_yf.Ticker.return_value = _mock_ticker("MSFT")
-
-    from app.services.lstm_prediction_service import _cache
-    _cache.clear()
-
-    r1 = asyncio.run(predict("MSFT", horizons=[1]))
-    r2 = asyncio.run(predict("MSFT", horizons=[1]))
+@_NO_CKPT
+def test_predict_api_uses_cache(_mock_path):
+    from app.services import lstm_prediction_service as svc
+    svc._cache.clear()
+    svc._predictor = None
+    try:
+        r1 = asyncio.run(predict("MSFT", horizons=[1]))
+        r2 = asyncio.run(predict("MSFT", horizons=[1]))
+    finally:
+        svc._predictor = None
     # Second call should use cache — same generated_at timestamp
     assert r1["generated_at"] == r2["generated_at"]

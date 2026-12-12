@@ -29,7 +29,7 @@ from ml.constants import DEFAULT_CONFIG_PATH, FEATURE_COLUMNS, SYMBOL_TIERS
 from ml.dataset import build_datasets, precompute_features, build_datasets_from_cache, build_datasets_with_metadata
 from ml.model import LSTMPredictor
 from ml.evaluate import compute_metrics, print_report
-from ml.baselines import run_all_baselines
+from ml.baselines import run_all_baselines, lightgbm_baseline, LightGBMResult
 from ml.calibration import build_calibration
 from ml.checkpoint import save_checkpoint, checkpoint_filename
 from ml.structured_logger import LogContext, StructuredLogger, reset_structured_logger
@@ -437,6 +437,54 @@ def train_single_horizon(config: TrainConfig, horizon: int, cached_features=None
             f"Sharpe={m.hypothetical_sharpe:.2f}"
         )
 
+    # LightGBM baseline (Phase 2 — config-gated)
+    lgbm_result: LightGBMResult | None = None
+    lgbm_val_metrics = None
+    lgbm_test_metrics = None
+    lgbm_val_ranking: RankingMetrics | None = None
+    lgbm_test_ranking: RankingMetrics | None = None
+
+    if getattr(config, "use_lightgbm_baseline", False):
+        try:
+            logger.info(f"[h={horizon}] Running LightGBM baseline...")
+            lgbm_result = lightgbm_baseline(
+                train_ds, val_ds, test_ds,
+                feature_names=list(FEATURE_COLUMNS),
+                n_estimators=getattr(config, "lgbm_n_estimators", 300),
+                max_depth=getattr(config, "lgbm_max_depth", 6),
+                learning_rate=getattr(config, "lgbm_learning_rate", 0.05),
+                num_leaves=getattr(config, "lgbm_num_leaves", 31),
+                max_train=getattr(config, "lgbm_max_train_samples", 200_000),
+            )
+            if len(lgbm_result.test_preds) > 0:
+                # Align to LSTM eval actuals (same windowed length)
+                n_val = len(lgbm_result.val_preds)
+                n_test = len(lgbm_result.test_preds)
+                lgbm_val_metrics = compute_metrics(
+                    lgbm_result.val_preds, val_eval_acts[:n_val], config.transaction_cost_bps
+                )
+                lgbm_test_metrics = compute_metrics(
+                    lgbm_result.test_preds, test_eval_acts[:n_test], config.transaction_cost_bps
+                )
+                _vd = val_dates[:n_val] if val_dates is not None and len(val_dates) >= n_val else None
+                _td = test_dates[:n_test] if test_dates is not None and len(test_dates) >= n_test else None
+                lgbm_val_ranking = compute_ranking_metrics(
+                    lgbm_result.val_preds, val_eval_acts[:n_val], dates=_vd
+                )
+                lgbm_test_ranking = compute_ranking_metrics(
+                    lgbm_result.test_preds, test_eval_acts[:n_test], dates=_td
+                )
+                logger.info(
+                    f"[h={horizon}] LightGBM — "
+                    f"val DA={lgbm_val_metrics.directional_accuracy:.1%} "
+                    f"test DA={lgbm_test_metrics.directional_accuracy:.1%} | "
+                    f"test IC={lgbm_test_ranking.spearman_ic:.4f} "
+                    f"ICIR={lgbm_test_ranking.icir:.4f} "
+                    f"P@10={lgbm_test_ranking.precision_at_10:.3f}"
+                )
+        except Exception as exc:
+            logger.warning(f"[h={horizon}] LightGBM baseline failed (non-fatal): {exc}")
+
     # Build calibration from val predictions
     calibration = build_calibration(val_preds, val_acts, n_bins=10)
 
@@ -451,6 +499,7 @@ def train_single_horizon(config: TrainConfig, horizon: int, cached_features=None
         calibration=calibration,
         trained_symbols=symbols,
         horizon=horizon,
+        feature_columns=list(FEATURE_COLUMNS),
     )
 
     # Save training artifacts (non-fatal)
@@ -467,6 +516,11 @@ def train_single_horizon(config: TrainConfig, horizon: int, cached_features=None
         test_ranking=test_ranking,
         baselines=baselines,
         split_meta=split_meta,
+        lgbm_result=lgbm_result,
+        lgbm_val_metrics=lgbm_val_metrics,
+        lgbm_test_metrics=lgbm_test_metrics,
+        lgbm_val_ranking=lgbm_val_ranking,
+        lgbm_test_ranking=lgbm_test_ranking,
     )
 
     return {
@@ -493,6 +547,11 @@ def _save_training_artifacts(
     test_ranking: RankingMetrics,
     baselines: dict,
     split_meta: dict,
+    lgbm_result: "LightGBMResult | None" = None,
+    lgbm_val_metrics=None,
+    lgbm_test_metrics=None,
+    lgbm_val_ranking: "RankingMetrics | None" = None,
+    lgbm_test_ranking: "RankingMetrics | None" = None,
 ) -> None:
     """Save training artifacts alongside checkpoint. Non-fatal — never aborts training."""
     import csv
@@ -503,12 +562,19 @@ def _save_training_artifacts(
         artifact_dir.mkdir(parents=True, exist_ok=True)
 
         # metrics.json
-        metrics_payload = {
+        metrics_payload: dict = {
             "horizon": horizon,
             "val": {**val_metrics.to_dict(), "ranking": val_ranking.to_dict()},
             "test": {**test_metrics.to_dict(), "ranking": test_ranking.to_dict()},
             "baselines": {k: v.to_dict() for k, v in baselines.items()},
         }
+        if lgbm_test_metrics is not None and lgbm_test_ranking is not None:
+            metrics_payload["lgbm"] = {
+                "val": {**lgbm_val_metrics.to_dict(), "ranking": lgbm_val_ranking.to_dict()},
+                "test": {**lgbm_test_metrics.to_dict(), "ranking": lgbm_test_ranking.to_dict()},
+                "n_train": lgbm_result.n_train if lgbm_result else 0,
+                "n_features": lgbm_result.n_features if lgbm_result else 0,
+            }
         (artifact_dir / "metrics.json").write_text(_json.dumps(metrics_payload, indent=2, default=str))
 
         # split_summary.json
@@ -524,6 +590,21 @@ def _save_training_artifacts(
 
         # signal_report.md
         _write_signal_report(artifact_dir / "signal_report.md", horizon, test_metrics, test_ranking, baselines)
+
+        # LightGBM-specific artifacts
+        if lgbm_result is not None and lgbm_result.feature_importance:
+            (artifact_dir / "feature_importance.json").write_text(
+                _json.dumps(lgbm_result.feature_importance, indent=2)
+            )
+        if lgbm_test_metrics is not None and lgbm_test_ranking is not None:
+            _write_model_comparison(
+                artifact_dir / "model_comparison.md",
+                horizon,
+                val_metrics, test_metrics, val_ranking, test_ranking,
+                lgbm_val_metrics, lgbm_test_metrics, lgbm_val_ranking, lgbm_test_ranking,
+                baselines,
+                lgbm_result.feature_importance if lgbm_result else {},
+            )
 
         logger.info("Artifacts saved to %s", artifact_dir)
     except Exception as exc:
@@ -575,6 +656,75 @@ def _write_signal_report(
             f"{m.information_coefficient:.3f} | {m.hypothetical_sharpe:.2f} |"
         )
     path.write_text("\n".join(lines) + "\n")
+
+
+def _write_model_comparison(
+    path: Path,
+    horizon: int,
+    val_metrics, test_metrics,
+    val_ranking: RankingMetrics, test_ranking: RankingMetrics,
+    lgbm_val_metrics, lgbm_test_metrics,
+    lgbm_val_ranking: RankingMetrics, lgbm_test_ranking: RankingMetrics,
+    baselines: dict,
+    feature_importance: dict,
+) -> None:
+    import datetime
+
+    def _row(name, tm, tr):
+        return (
+            f"| {name:<22} | {tm.directional_accuracy:.1%} | "
+            f"{tr.spearman_ic:+.4f} | {tr.icir:+.4f} | "
+            f"{tr.precision_at_5:.3f} | {tr.precision_at_10:.3f} | {tr.precision_at_20:.3f} | "
+            f"{tr.top_bottom_spread:+.6f} | {tm.hypothetical_sharpe:+.3f} |"
+        )
+
+    def _baseline_row(name, m):
+        return (
+            f"| {name:<22} | {m.directional_accuracy:.1%} | "
+            f"{m.information_coefficient:+.4f} | {'—':^8} | "
+            f"{'—':^5} | {'—':^5} | {'—':^5} | {'—':^11} | {m.hypothetical_sharpe:+.3f} |"
+        )
+
+    header = (
+        "| Model                  | DA     | Spearman IC | ICIR     "
+        "| P@5   | P@10  | P@20  | Spread      | Sharpe  |"
+    )
+    sep = "|" + "|".join(["-" * w for w in [24, 8, 13, 10, 7, 7, 7, 13, 9]]) + "|"
+
+    lines = [
+        f"# Model Comparison — h={horizon}",
+        "",
+        "## Test Metrics",
+        "",
+        header, sep,
+        _row("LSTM+Transformer", test_metrics, test_ranking),
+        _row("LightGBM", lgbm_test_metrics, lgbm_test_ranking),
+    ]
+    for name, m in baselines.items():
+        lines.append(_baseline_row(name, m))
+
+    lines += [
+        "",
+        "## Validation Metrics",
+        "",
+        header, sep,
+        _row("LSTM+Transformer", val_metrics, val_ranking),
+        _row("LightGBM", lgbm_val_metrics, lgbm_val_ranking),
+        "",
+    ]
+
+    if feature_importance:
+        lines += [
+            "## LightGBM Feature Importance (Top 20, by Gain)",
+            "",
+            "| Rank | Feature | Importance |",
+            "|------|---------|------------|",
+        ]
+        for rank, (feat, imp) in enumerate(list(feature_importance.items())[:20], 1):
+            lines.append(f"| {rank:4d} | {feat:<30} | {imp:>10.1f} |")
+
+    lines += ["", f"---", f"*Phase 2 — {datetime.date.today()}*", ""]
+    path.write_text("\n".join(lines))
 
 
 def train(config: TrainConfig) -> list[dict]:

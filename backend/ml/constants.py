@@ -35,14 +35,49 @@ FEATURE_COLUMNS: list[str] = [
     "Log_Return",
     "Distance_52w_High",
     "Returns_vs_SPY",
-    # New: directional-signal features
+    # Directional-signal features
     "Momentum_5",       # 5-day price rate-of-change (short-term momentum)
     "Momentum_20",      # 20-day price rate-of-change (medium-term trend)
     "Stochastic_K",     # 14-period stochastic %K (overbought/oversold)
     "Volume_Force",     # Force Index: close_change * volume (buying/selling pressure)
+    # Phase 2: Multi-horizon log-returns
+    "Log_Return_3d",    # log(close[t] / close[t-3])
+    "Log_Return_5d",    # log(close[t] / close[t-5])
+    "Log_Return_10d",   # log(close[t] / close[t-10])
+    "Log_Return_20d",   # log(close[t] / close[t-20])
+    "Log_Return_60d",   # log(close[t] / close[t-60])
+    # Phase 2: Rolling realized volatility (annualized)
+    "Volatility_5d",    # std(log_ret, 5d)  * sqrt(252)
+    "Volatility_10d",   # std(log_ret, 10d) * sqrt(252)
+    "Volatility_20d",   # std(log_ret, 20d) * sqrt(252)
+    "Volatility_60d",   # std(log_ret, 60d) * sqrt(252)
+    # Phase 2: Volume enrichment
+    "Volume_ZScore_20d",  # (volume - vol_sma20) / vol_std20, clipped to [-5, 5]
+    "Dollar_Volume_Log",  # log1p(close * volume)
+    # Phase 2: Moving average distance (normalized price deviation)
+    "MA_Dist_20",         # (close - SMA_20) / SMA_20
+    "MA_Dist_50",         # (close - SMA_50) / SMA_50
+    "MA_Dist_200",        # (close - SMA_200) / SMA_200
+    # Phase 2: Bollinger Z-score
+    "BB_ZScore",          # (close - SMA_20) / BB_std, clipped to [-5, 5]
+    # Phase 2: Gap and intraday returns (0.0 if Open unavailable)
+    "Gap_Return",         # log(open / prev_close) — overnight gap
+    "Intraday_Return",    # log(close / open) — same-day move
+    # Phase 2: SPY-relative (1.0 / 0.0 neutral fallback if SPY unavailable)
+    "Beta_SPY_20d",       # rolling 20d beta to SPY
+    "Corr_SPY_20d",       # rolling 20d correlation with SPY
 ]
 
-NUM_FEATURES = len(FEATURE_COLUMNS)  # 24
+NUM_FEATURES = len(FEATURE_COLUMNS)  # 43
+
+# Stable column index used by baselines that reference Log_Return directly.
+# Pinned here so a future reorder doesn't silently break prev_day_sign_baseline.
+LOG_RETURN_COL: int = FEATURE_COLUMNS.index("Log_Return")  # 17
+
+# Features derived from SPY. compute_features() falls back to neutral constants
+# (0.0 / 1.0 / 0.0) when SPY is missing; serving paths must not treat those
+# constants as real values (see FeatureStore.compute_and_store).
+SPY_DEPENDENT_COLUMNS: tuple[str, ...] = ("Returns_vs_SPY", "Beta_SPY_20d", "Corr_SPY_20d")
 
 # ── Symbol tiers ───────────────────────────────────────────────────────
 
