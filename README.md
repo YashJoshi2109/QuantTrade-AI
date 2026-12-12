@@ -1295,4 +1295,4 @@ DATABASE_URL=postgresql://...
 
 ## License
 
-MIT — see [LICENSE](LICENSE)
+Proprietary. Copyright (c) 2025-2026 Yash Joshi. All rights reserved. The source is visible for reference only; no right to use, copy, modify, host or distribute it is granted. See [LICENSE](LICENSE).
