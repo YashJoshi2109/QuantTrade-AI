@@ -26,7 +26,9 @@ Gate sections and where each value comes from:
     cost           ``ml.governance.adapters.from_backtest_gate_payload`` of the strategy run
     benchmark      ``benchmark_strategy_side`` of the strategy run + the equal-weight run
                    + the no-skill test
-    concentration  engine attribution; the sector share is not evaluated (reason recorded)
+    concentration  engine attribution; the sector share from the snapshot's point-in-time SIC
+                   history (``ml.pit_dataset.sectors``), unknown sectors at their worst case;
+                   not evaluated (reason recorded) when there is no sector history
     regimes        per-regime mean IC; ``correction_ic`` only when an OOS date was a correction
     robustness     the re-runs that actually ran
     data_flags     labels resting on unconfirmed actions, backtest estimates, notes
@@ -125,8 +127,11 @@ def _strategy_run(md, dataset, inp: WalkForwardInput, preds: pd.DataFrame, cfg: 
 
 
 def evaluate_candidate(dataset, md, *, config: Optional[ResearchConfig] = None, manifest=None,
-                       gate_config: Optional[GateConfig] = None, classifier=None,
+                       gate_config: Optional[GateConfig] = None, classifier=None, sectors=None,
                        progress: Optional[Callable[[str], None]] = None) -> EvaluationResult:
+    """``sectors``: a ``ml.pit_dataset.sectors.PointInTimeSectors``; by default the snapshot's own
+    sector history (``PointInTimeSectors.for_market_data(md)``), or none when its database has no
+    sector tables (the sector share is then not evaluated, with the reason)."""
     cfg = config or load_research_config()
     gcfg = gate_config or load_config()
     say = progress or (lambda _m: None)
@@ -174,7 +179,11 @@ def evaluate_candidate(dataset, md, *, config: Optional[ResearchConfig] = None, 
     naive = pf.naive_benchmark_test(preds, signals, engine, strategy_report.base_cell.headline.net["total_return"],
                                     n_draws=cfg.naive_benchmark.n_draws, alpha=cfg.naive_benchmark.alpha,
                                     seed=cfg.naive_benchmark.seed)
-    conc = pf.concentration(signals, engine)
+    if sectors is None:
+        from ml.pit_dataset.sectors import PointInTimeSectors
+
+        sectors = PointInTimeSectors.for_market_data(md)
+    conc = pf.concentration(signals, engine, sectors=sectors)
     say(f"backtests: {len(signals)} rebalances; naive p={naive['p_value']:.3f}")
 
     n_planned = int(gcfg.threshold(G11, "min_runs"))
@@ -230,7 +239,11 @@ def evaluate_candidate(dataset, md, *, config: Optional[ResearchConfig] = None, 
         if "correction_ic" not in regime_sec:
             notes.append("no out-of-sample date fell in the correction regime: correction_ic is not measured")
     conc_sec = {k: v for k, v in conc.items()}
-    notes.append(pf.SECTOR_NOT_EVALUATED)
+    if "max_sector_return_contribution" not in conc_sec:
+        notes.append(conc_sec["sector"]["reason"])
+    elif conc_sec["sector"]["n_unknown"]:
+        notes.append(f"sector: {conc_sec['sector']['n_unknown']} of {conc_sec['sector']['n_securities']} held "
+                     "securities have no known point-in-time sector and count at their worst case")
     if len(rob_runs) < n_planned:
         notes.append(f"robustness: {n_planned - len(rob_runs)} planned re-run(s) could not run")
 

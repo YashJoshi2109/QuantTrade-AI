@@ -42,9 +42,34 @@ plus its terminal proceeds plus any value still held at its last mark. These
 sum to the run's total return (the residual is reported). Return contribution
 share = a security's P&L / the total P&L (the legacy definition, which divides
 by the total whatever its sign). Frequency = share of rebalances whose target
-holds the security. There is no point-in-time sector classification in the
-security master, so the sector share is not evaluated (never a current-only
-sector list).
+holds the security.
+
+Sector share (``max_sector_return_contribution``)
+--------------------------------------------------
+Sectors come from the point-in-time SIC history (``ml.pit_dataset.sectors``,
+SIC as filed in each EDGAR header, mapped by the versioned table in
+``data.security_master.sector``). Each security is looked up on every
+rebalance date whose target holds it, as known at that date's close. A
+security with one known sector on all of those dates is attributed to it.
+Every other held security is in the ``unknown`` bucket with its reason: no
+knowable SIC, a stale one, an unclassifiable one, or a sector that changed (or
+was unknown) on some of its rebalance dates. Sector share = the sector's P&L /
+the total P&L, the same definition as the symbol share.
+
+Unknown policy (conservative). Unknown securities COUNT toward the limit, at
+their worst case: they could all belong to the largest known sector. The gate
+input is
+
+    max_sector_return_contribution = max(0, largest known sector share) + P
+
+where ``P`` is the sum of the POSITIVE shares of the unknown securities. No
+assignment of the unknown securities to sectors can give a larger sector share,
+so the gate can only be stricter than the truth, never looser. The share of the
+unknown bucket itself, the largest known sector share and the list of unknown
+securities are reported next to it. When no held security has a known sector
+the share is not evaluated (that is a missing input, not a measurement), and
+when the P&L does not attribute to securities it is not evaluated for the same
+reason as the symbol share.
 """
 from __future__ import annotations
 
@@ -61,9 +86,15 @@ from ml.research_backtest.config import BacktestConfig
 from ml.research_backtest.engine import simulate
 from ml.research_backtest.report import BacktestReport, compute_metrics, run_backtest
 
-SECTOR_NOT_EVALUATED = ("max_sector_return_contribution is not evaluated: the security master holds no "
-                        "point-in-time sector classification (SEC SIC codes are not carried into the canonical "
-                        "dataset), and a current-only sector list would be look-ahead")
+SECTOR_NOT_EVALUATED = ("max_sector_return_contribution is not evaluated: no point-in-time sector history is "
+                        "available to this evaluation (the pit_sector tables are not in the snapshot's database), "
+                        "and a current-only sector list would be look-ahead")
+SECTOR_NO_KNOWN = ("max_sector_return_contribution is not evaluated: no held security has a known point-in-time "
+                   "sector on its rebalance dates")
+SECTOR_NOT_ATTRIBUTED = ("max_sector_return_contribution is not evaluated: the total P&L is zero or the engine's "
+                         "P&L does not attribute to securities")
+UNKNOWN_SECTOR_POLICY = ("unknown securities count toward the limit at their worst case: "
+                         "max(0, largest known sector share) + sum of the positive shares of unknown securities")
 EQUAL_WEIGHT_NAME = "equal_weight_candidates"
 NAIVE_NAME = "no_skill_random_draw (random walk)"
 
@@ -162,8 +193,75 @@ def naive_benchmark_test(predictions: pd.DataFrame, strategy: Mapping[date, Mapp
             "min_attainable_p_value": 1.0 / (n_draws + 1)}
 
 
-def concentration(strategy: Mapping[date, Mapping[str, float]], engine: EngineInputs) -> Dict[str, Any]:
-    """The ``concentration`` section (symbol fields only; sector is not evaluated)."""
+def _sector_of_security(assignments: List[Any]) -> tuple:
+    """(sector or None, reason) for one security from its per-rebalance assignments."""
+    sectors = {a.sector for a in assignments}
+    known = {a.sector for a in assignments if a.known}
+    if len(sectors) == 1 and known:
+        return next(iter(known)), ""
+    if not known:
+        reasons = sorted({a.reason for a in assignments})
+        return None, ",".join(reasons) or "no_sic_history"
+    if len(known) > 1:
+        return None, "sector_changed_between_rebalances:" + "->".join(
+            a.sector for a in assignments if a.known)
+    return None, "sector_unknown_on_some_rebalances"
+
+
+def sector_concentration(strategy: Mapping[date, Mapping[str, float]], pnl: Mapping[str, float], total: float,
+                         attributes: bool, sectors: Any) -> Dict[str, Any]:
+    """Sector fields of the ``concentration`` section (see the module docstring)."""
+    held: Dict[str, List[date]] = defaultdict(list)
+    for t in sorted(strategy):
+        for sid, x in strategy[t].items():
+            if x > 0:
+                held[sid].append(t)
+    by_date: Dict[date, set] = defaultdict(set)
+    for sid, ds in held.items():
+        for t in ds:
+            by_date[t].add(sid)
+    looked: Dict[tuple, Any] = {}
+    for t, ids in by_date.items():
+        for sid, a in sectors.assign(ids, t).items():
+            looked[(sid, t)] = a
+    sector_of: Dict[str, Optional[str]] = {}
+    unknown: List[Dict[str, Any]] = []
+    for sid in sorted(set(held) | set(pnl)):
+        if sid not in held:
+            sector_of[sid], why = None, "not_held_on_any_rebalance"
+        else:
+            sector_of[sid], why = _sector_of_security([looked[(sid, t)] for t in held[sid]])
+        if sector_of[sid] is None:
+            unknown.append({"security_id": sid, "reason": why})
+    out: Dict[str, Any] = {"policy": UNKNOWN_SECTOR_POLICY, "n_securities": len(sector_of),
+                           "n_unknown": len(unknown), "lineage": sectors.lineage()}
+    if not attributes:
+        out.update(status="not_evaluated", reason=SECTOR_NOT_ATTRIBUTED, unknown_securities=unknown)
+        return {"sector": out}
+    by_sector: Dict[str, float] = defaultdict(float)
+    for sid, v in pnl.items():
+        by_sector[sector_of.get(sid) or "unknown"] += v
+    shares = {s: v / total for s, v in sorted(by_sector.items())}
+    for u in unknown:
+        u["share"] = pnl.get(u["security_id"], 0.0) / total
+    known = {s: v for s, v in shares.items() if s != "unknown"}
+    out.update(contributions=shares, unknown_securities=unknown)
+    if not known:
+        out.update(status="not_evaluated", reason=SECTOR_NO_KNOWN)
+        return {"sector": out}
+    top = max(sorted(known), key=lambda s: known[s])
+    positive_unknown = sum(u["share"] for u in unknown if u["share"] > 0)
+    bound = max(0.0, known[top]) + positive_unknown
+    out.update(status="evaluated", max_known_sector=top, max_known_sector_return_contribution=known[top],
+               unknown_sector_return_contribution=shares.get("unknown", 0.0),
+               unknown_positive_share=positive_unknown)
+    return {"sector": out, "max_sector_return_contribution": bound, "max_contribution_sector": top}
+
+
+def concentration(strategy: Mapping[date, Mapping[str, float]], engine: EngineInputs,
+                  sectors: Any = None) -> Dict[str, Any]:
+    """The ``concentration`` section. ``sectors`` (``ml.pit_dataset.sectors.PointInTimeSectors``)
+    adds the sector share; without it the sector share is not evaluated, with the reason."""
     sim = engine.simulate_base(strategy, cost_bps=0.0)
     pnl: Dict[str, float] = defaultdict(float)
     for f in sim.fills:
@@ -186,7 +284,8 @@ def concentration(strategy: Mapping[date, Mapping[str, float]], engine: EngineIn
     if n_reb:
         top = max(sorted(freq), key=lambda s: freq[s])
         sec.update({"max_symbol_frequency": freq[top] / n_reb, "max_frequency_symbol": top})
-    if abs(total) > 1e-12 and abs(residual) <= 1e-9 and pnl:
+    attributes = bool(abs(total) > 1e-12 and abs(residual) <= 1e-9 and pnl)
+    if attributes:
         shares = {s: v / total for s, v in pnl.items()}
         top = max(sorted(shares), key=lambda s: shares[s])
         sec.update({"max_symbol_return_contribution": shares[top], "max_contribution_symbol": top})
@@ -194,6 +293,8 @@ def concentration(strategy: Mapping[date, Mapping[str, float]], engine: EngineIn
         sec["symbol_return_contribution_note"] = (
             "not evaluated: the total P&L is zero or the engine's P&L does not attribute to securities "
             f"(residual {residual:.3g})")
+    if sectors is not None:
+        sec.update(sector_concentration(strategy, pnl, total, attributes, sectors))
     return sec
 
 
@@ -219,6 +320,7 @@ def benchmark_section(strategy_payload: dict, benchmark_payload: dict, naive: Di
     return merge(benchmark_strategy_side(strategy_payload), {"benchmark": side})
 
 
-__all__ = ["EQUAL_WEIGHT_NAME", "EngineInputs", "NAIVE_NAME", "SECTOR_NOT_EVALUATED", "benchmark_section",
-           "concentration", "engine_inputs", "equal_weight_signals", "naive_benchmark_test", "rebalance_dates",
+__all__ = ["EQUAL_WEIGHT_NAME", "EngineInputs", "NAIVE_NAME", "SECTOR_NOT_ATTRIBUTED", "SECTOR_NOT_EVALUATED",
+           "SECTOR_NO_KNOWN", "UNKNOWN_SECTOR_POLICY", "benchmark_section", "concentration", "engine_inputs",
+           "equal_weight_signals", "naive_benchmark_test", "rebalance_dates", "sector_concentration",
            "strategy_signals", "top_k"]

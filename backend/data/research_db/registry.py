@@ -48,6 +48,7 @@ TABLE_SETS: Tuple[TableSet, ...] = (
              depends_on=("security_master",)),
     TableSet("pit_data", "app.models.pit_data:PIT_DATA_TABLES", depends_on=("security_master",)),
     TableSet("pit_evidence", "app.models.pit_evidence:PIT_EVIDENCE_TABLES", depends_on=("security_master",)),
+    TableSet("pit_sector", "app.models.pit_sector:PIT_SECTOR_TABLES", depends_on=("security_master",)),
     # The manifests have no foreign key; they describe datasets built over pinned pit snapshots.
     TableSet("dataset_manifests", "ml.pit_dataset.models:ML_DATASET_TABLES", depends_on=("pit_data",)),
     TableSet("backfill", "data.backfill.models:BACKFILL_TABLES"),

@@ -79,6 +79,7 @@ def candidate_summary(db: Session, version_id: str) -> Dict[str, Any]:
             "naive_benchmark_p_value": _get(inputs, "benchmark", "naive_benchmark", "p_value"),
             "max_symbol_frequency": _get(inputs, "concentration", "max_symbol_frequency"),
             "max_symbol_return_contribution": _get(inputs, "concentration", "max_symbol_return_contribution"),
+            "max_sector_return_contribution": _get(inputs, "concentration", "max_sector_return_contribution"),
             "correction_ic": _get(inputs, "regimes", "correction_ic"),
             "regime_positive_fraction": _get(inputs, "regimes", "positive_fraction"),
             "robustness_runs": f"{len(runs)}/{rob.get('n_planned')}",

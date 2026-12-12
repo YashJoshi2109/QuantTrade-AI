@@ -1,4 +1,4 @@
-"""The five backfill stages, in dependency order.
+"""The seven backfill stages, in dependency order.
 
     sec_13f_lists      one unit per quarter      -> official lists (parquet on the worker's disk)
     openfigi           one unit per CUSIP batch  -> OpenFIGI answers (parquet on the worker's disk)
@@ -7,6 +7,9 @@
     corporate_actions  one unit per symbol batch and window   -> corporate action ledger (research DB)
     action_reconcile   one unit per stored raw-bars unit      -> verified / unconfirmable actions,
                                                                  unresolved intervals (pit tables)
+    sector_sic         one unit per issuer CIK and window     -> the SIC each EDGAR filing header carried
+                                                                 and the security-level SIC history
+                                                                 (pit_sector tables)
 
 Every stage has the same four parts:
 
@@ -75,9 +78,9 @@ from data.backfill.config import BackfillConfig
 from data.backfill.models import BLOCKED, DONE, PARKED, PENDING, RETRY, BackfillUnit
 from data.backfill.plan import PlanStore, Result, UnitSpec
 
-SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE = (
-    "sec_13f_lists", "openfigi", "registry", "raw_bars", "corporate_actions", "action_reconcile")
-STAGE_ORDER = (SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE)
+SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE, SECTOR = (
+    "sec_13f_lists", "openfigi", "registry", "raw_bars", "corporate_actions", "action_reconcile", "sector_sic")
+STAGE_ORDER = (SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE, SECTOR)
 PAGE_BARS = 10000                    # Alpaca's documented page limit
 SESSIONS_PER_YEAR = 252
 ACTIONS_MAX_SYMBOLS = 25             # data.ingestion.alpaca_actions.MAX_SYMBOLS
@@ -116,6 +119,7 @@ class BackfillContext:
     lists: Any = None                    # data.ingestion.security_lists.SecurityListIngestion
     alpaca_http: Any = None              # data.providers.alpaca_http.AlpacaMarketDataHttp
     alpaca_provider: Any = None          # data.providers.ohlcv.alpaca.AlpacaRawProvider
+    sec_downloader: Any = None           # data.providers.identifiers.sec_download.SECDownloader (sector_sic)
     today: Callable[[], date] = date.today
 
 
@@ -734,7 +738,173 @@ class ActionReconcileStage(Stage):
         return 2.0 * outstanding_units
 
 
+# ---------------------------------------------------------------------------
+# 7. Point-in-time sector: the SIC each EDGAR filing header carried
+# ---------------------------------------------------------------------------
+
+SECTOR_SUBMISSIONS_TTL_H = 24.0      # the submissions index grows; the older pages and headers never change
+SECTOR_HEADERS_PER_YEAR = 5          # 10-K + three 10-Q + an amendment, for the estimate only
+
+
+def _sector_ciks(session: Session) -> List[str]:
+    """Issuer CIKs the security master links to a security: validated registry CIK mappings
+    and strong CIK links (the two link kinds ``data.security_master.sector`` uses)."""
+    from sqlalchemy import inspect as sa_inspect
+
+    from data.security_master.identifiers import IdentifierType, ValidationStatus
+
+    ciks = {v for (v,) in session.query(SecurityIdentifierMapping.value).filter(
+        SecurityIdentifierMapping.id_type == IdentifierType.CIK.value,
+        SecurityIdentifierMapping.validation_status == ValidationStatus.VALIDATED.value).distinct()}
+    if sa_inspect(session.connection()).has_table("pit_cik_security_links"):
+        from app.models.pit_evidence import CikSecurityLink
+
+        ciks |= {v for (v,) in session.query(CikSecurityLink.cik).filter(
+            CikSecurityLink.confidence == "strong").distinct()}
+    return sorted(str(c).zfill(10) for c in ciks if str(c).strip().isdigit())
+
+
+class SectorSicStage(Stage):
+    """One unit per issuer CIK and window. Per unit:
+
+    1. the issuer's submissions JSON (``data.sec.gov``), used as an INDEX of
+       accessions only (its ``sic`` field is current-only and is never read),
+       plus the older pages whose date range overlaps the window
+    2. the header of every filing of ``sector_forms`` filed in the window
+       (``<accession>.hdr.sgml``) that is not stored yet, one request each
+    3. one ``pit_issuer_sic_observations`` row per header, then the
+       security-level history for the CIK (``derive_security_sic``)
+
+    All SEC requests go through the job's ``SECDownloader`` (``app.services.sec_http``:
+    7 requests/s process-wide, circuit breaker on 403/429, ``EDGAR_USER_AGENT``)
+    and its raw cache. An accession already stored is not requested again, so a
+    unit stopped by an error resumes where it stopped: what it recorded is
+    committed with the ``retry`` outcome. A header that does not exist (HTTP 404)
+    or names no block for the CIK is listed in the unit's evidence and skipped;
+    the sector reader then sees one filing fewer, never a guessed code.
+
+    The window runs from ``sector_lookback_days`` before the plan's start date
+    (so the sector is known on the first day) to the end date, pinned on the
+    first run like the bars' end date."""
+
+    name = SECTOR
+
+    def prerequisite(self, session, plan):
+        waiting = _waiting(plan, REGISTRY, self.name)
+        if waiting:
+            return waiting
+        from sqlalchemy import inspect as sa_inspect
+
+        from app.models.pit_sector import PIT_SECTOR_TABLES
+
+        have = set(sa_inspect(session.connection()).get_table_names())
+        missing = [m.__tablename__ for m in PIT_SECTOR_TABLES if m.__tablename__ not in have]
+        if missing:
+            return (f"stage {self.name} cannot start: the sector tables are missing ({', '.join(missing)}). "
+                    "Run: python -m data.research_db create")
+        return None
+
+    def window(self, plan: PlanStore) -> Tuple[date, date]:
+        cfg, key = self.ctx.cfg, f"sector_sic_end:{plan.plan_id}"
+        stored = plan.get_control(key)
+        end = date.fromisoformat(stored) if stored else None
+        if end is None or (cfg.end_date and cfg.end_date > end):
+            end = cfg.end_date or (self.ctx.today() - timedelta(days=1))
+            plan.set_control(key, end.isoformat(), "last filing date of the sector plan")
+        return cfg.start_date - timedelta(days=cfg.sector_lookback_days), end
+
+    def plan(self, session, plan):
+        start, end = self.window(plan)
+        return [UnitSpec(self.name, f"sector:{cik}:{start}:{end}", "edgar_filing_header", {"cik": cik},
+                         start_date=start, end_date=end) for cik in _sector_ciks(session)]
+
+    def execute(self, session, units):
+        import re
+
+        from data.providers.identifiers.sec_download import SECFetchError
+        from data.providers.identifiers.sec_filing_header import (header_url, page_overlaps, parse_filing_header,
+                                                                  parse_submissions_index, parse_submissions_page,
+                                                                  select_filings, submissions_page_url,
+                                                                  submissions_url)
+        from data.security_master.sector import SicObservationStore, derive_security_sic, observation_from_header
+
+        dl = self.ctx.sec_downloader
+        forms = self.ctx.cfg.sector_forms
+        for unit in units:
+            if dl is None:
+                yield unit, Result(RETRY, "error", "no SEC downloader on this worker; nothing was requested")
+                continue
+            cik = _payload(unit)["cik"]
+            start, end = unit.start_date, unit.end_date
+            before = dl.network_calls
+            store = SicObservationStore(session)
+
+            def failed(e: Exception, evidence: Dict[str, Any], rows: int = 0) -> Result:
+                m = re.search(r"retry after (\d+)", str(e))
+                return Result(RETRY, "rate_limited" if m else "error", str(e)[:1000], evidence,
+                              dl.network_calls - before, rows, retry_after_s=float(m.group(1)) if m else None)
+
+            try:
+                idx = parse_submissions_index(dl.get(submissions_url(cik), cache_name=f"sector/CIK{cik}.json",
+                                                     ttl_h=SECTOR_SUBMISSIONS_TTL_H), cik)
+                rows = list(idx.rows)
+                for page in idx.extra_files:
+                    if page_overlaps(page, start, end):
+                        rows += parse_submissions_page(dl.get(submissions_page_url(page["name"]),
+                                                              cache_name=f"sector/{page['name']}"), cik)
+            except SECFetchError as e:
+                yield unit, failed(e, {"cik": cik, "step": "submissions_index"})
+                continue
+            except ValueError as e:         # unreadable JSON: a person looks at it
+                yield unit, Result(PARKED, "index_unreadable", f"submissions index of CIK {cik}: {e}"[:1000],
+                                   {"cik": cik}, dl.network_calls - before)
+                continue
+            filings = select_filings(rows, forms, start, end)
+            stored = store.recorded_accessions(cik)
+            todo = [f for f in filings if f.accession not in stored]
+            recorded, problems, stopped = 0, [], None
+            for f in todo:
+                url = header_url(cik, f.accession)
+                try:
+                    raw = dl.get(url, cache_name=f"sector/{cik}/{f.accession}.hdr.sgml")
+                except SECFetchError as e:
+                    if "HTTP 404" in str(e):
+                        problems.append({"accession": f.accession, "reason": "header_not_found"})
+                        continue
+                    stopped = e
+                    break
+                header = parse_filing_header(raw, accession=f.accession)
+                obs, why = observation_from_header(header, cik, index_row=f, reference=url)
+                if obs is None:
+                    problems.append({"accession": f.accession, "reason": why,
+                                     "header_problems": list(header.problems)})
+                    continue
+                recorded += int(store.record(obs))
+            derived = derive_security_sic(session, [cik])
+            evidence = {"cik": cik, "window": [start.isoformat(), end.isoformat()], "filings_in_window": len(filings),
+                        "already_stored": len(filings) - len(todo), "recorded": recorded,
+                        "problems": problems[:50], "n_problems": len(problems),
+                        "security_rows_recorded": derived.recorded, "unlinked_observations": len(derived.unlinked)}
+            rows_written = recorded + derived.recorded
+            if stopped is not None:
+                yield unit, failed(stopped, {**evidence, "step": "headers"}, rows_written)
+            elif not filings:
+                yield unit, Result(DONE, "no_filings_in_window",
+                                   f"CIK {cik} filed none of {', '.join(forms)} between {start} and {end}",
+                                   evidence, dl.network_calls - before, rows_written)
+            else:
+                yield unit, Result(DONE, "stored", f"{recorded} header(s) recorded, {len(filings) - len(todo)} "
+                                   f"already stored, {len(problems)} skipped; {derived.recorded} security row(s)",
+                                   evidence, dl.network_calls - before, rows_written)
+
+    def estimate_calls(self, outstanding_units):
+        cfg = self.ctx.cfg
+        end = cfg.end_date or self.ctx.today()
+        years = max(1.0, ((end - cfg.start_date).days + cfg.sector_lookback_days) / 365.25)
+        return float(outstanding_units) * (1.0 + SECTOR_HEADERS_PER_YEAR * years)
+
+
 def build_stages(ctx: BackfillContext) -> Dict[str, Stage]:
     stages = [SecListsStage(ctx), OpenFigiStage(ctx), RegistryStage(ctx), RawBarsStage(ctx),
-              CorporateActionsStage(ctx), ActionReconcileStage(ctx)]
+              CorporateActionsStage(ctx), ActionReconcileStage(ctx), SectorSicStage(ctx)]
     return {s.name: s for s in stages}

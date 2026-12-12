@@ -21,7 +21,7 @@ from data.backfill.config import BackfillConfig
 from data.backfill.models import (BLOCKED, OUTSTANDING_STATES, PARKED, STATES, BackfillAttempt, BackfillUnit,
                                   utcnow_naive)
 from data.backfill.plan import PlanStore
-from data.backfill.stages import ACTIONS, OPENFIGI, RAW_BARS, RECONCILE, SEC_LISTS, STAGE_ORDER, Stage
+from data.backfill.stages import ACTIONS, OPENFIGI, RAW_BARS, RECONCILE, SEC_LISTS, SECTOR, STAGE_ORDER, Stage
 
 OPENFIGI_WINDOW_LIMITS = {False: 25, True: 250}     # requests per minute without / with a key
 OPENFIGI_SAFETY = 0.8
@@ -33,7 +33,7 @@ def _rate_per_minute(stage: str, cfg: BackfillConfig, openfigi_key: bool) -> Opt
         return float(cfg.alpaca_effective_calls_per_minute)
     if stage == OPENFIGI:
         return OPENFIGI_WINDOW_LIMITS[openfigi_key] * OPENFIGI_SAFETY
-    if stage == SEC_LISTS:
+    if stage in (SEC_LISTS, SECTOR):
         return float(SEC_REQUESTS_PER_MINUTE)
     return None
 
