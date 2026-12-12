@@ -1,8 +1,11 @@
 """
-Model Registry — version, promote, and manage production models.
+Model Registry — local file index of trained model versions (staging / archived).
 
-Tracks locally trained model versions with metadata (staging / archived).
-It does not decide what is production: that is ml.governance (11-gate framework).
+RESEARCH / BOOKKEEPING ONLY. This registry never holds a production model and
+cannot answer "which model is live": that is the governance registry's
+production pointer (``ml.governance.registry`` / ``ml.governance.serving``,
+11-gate framework, docs/ML_MODEL_GOVERNANCE.md). ``promote`` to production and
+``rollback`` raise ``PromotionNotAllowed``.
 
 Storage: ml/registry/
   - registry.json (index of all models)
@@ -32,7 +35,7 @@ class PromotionNotAllowed(RuntimeError):
 class ModelVersion:
     name: str
     version: int
-    stage: str  # staging, production, archived
+    stage: str  # staging or archived (production lives only in ml.governance)
     checkpoint_path: str
     experiment_run_id: Optional[str] = None
     horizon: Optional[int] = None
@@ -146,20 +149,6 @@ class ModelRegistry:
                 logger.info(f"Stage changed: {name} v{version} -> {stage}")
                 return ModelVersion(**v)
         logger.error(f"Version {version} not found for {name}")
-        return None
-
-    def get_production_model(self, name: str) -> Optional[ModelVersion]:
-        """Get the current production model."""
-        if name not in self._registry["models"]:
-            return None
-        for v in self._registry["models"][name]:
-            if v["stage"] == "production":
-                return ModelVersion(**v)
-        # Fall back to latest staging
-        versions = self._registry["models"][name]
-        if versions:
-            latest = versions[-1]
-            return ModelVersion(**latest)
         return None
 
     def list_versions(self, name: str) -> List[ModelVersion]:

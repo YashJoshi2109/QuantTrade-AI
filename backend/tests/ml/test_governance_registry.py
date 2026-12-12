@@ -621,6 +621,29 @@ def test_training_pipeline_has_no_auto_promote_stage():
     assert not hasattr(mds, "promote_model_version")
 
 
+def test_only_governance_moves_the_pointer_or_writes_the_edge_key():
+    """One promotion framework: nothing outside backend/ml/governance writes the
+    production pointer table or the Cloudflare KV serving key (workflows and
+    Lambdas included). Tests and the read-only edge worker are excluded."""
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[3]
+    allowed = {repo / "backend/ml/governance/edge.py", repo / "backend/ml/governance/registry.py",
+               repo / "backend/app/models/ml_governance.py"}
+    roots = [repo / "backend/app", repo / "backend/ml", repo / "backend/scripts", repo / "infra/lambdas",
+             repo / ".github/workflows"]
+    offenders = []
+    for root in roots:
+        for p in root.rglob("*"):
+            if p.suffix not in (".py", ".yml", ".yaml", ".sh") or p in allowed:
+                continue
+            if "tests" in p.parts or "package" in p.parts:
+                continue
+            src = p.read_text(errors="ignore")
+            if "storage/kv/namespaces" in src or "MLProductionPointer(" in src:
+                offenders.append(str(p.relative_to(repo)))
+    assert offenders == []
+
+
 @pytest.fixture
 def api(engine, Session, monkeypatch):
     from app.api import ml_runs, mlops

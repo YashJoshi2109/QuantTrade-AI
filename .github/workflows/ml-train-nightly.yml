@@ -86,9 +86,9 @@ jobs:
       ML_TRIGGER_SOURCE: github_actions
       QUANTTRADE_API_BASE: ${{ secrets.QUANTTRADE_API_BASE_URL || 'https://www.quanttrade.us' }}
       ML_CALLBACK_SECRET: ${{ secrets.ML_CALLBACK_SECRET }}
-      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-      CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
-      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      # No Cloudflare credentials: this workflow never writes the edge serving
+      # pointer. The backend writes it inside the governed promotion
+      # (backend/ml/governance/edge.py) and reports it as edge_sync.
 
     steps:
       - name: Checkout repository
@@ -332,29 +332,10 @@ jobs:
                   except Exception as e:
                       print(f"promote error (non-fatal, nothing promoted): {e}")
 
-                  # Cloudflare KV serving pointer: only after the backend confirmed the promotion.
+                  # The edge serving pointer (Cloudflare KV) is NOT written here. The backend
+                  # writes it as part of the governed promotion and returns the outcome.
                   if promoted:
-                      cf_account  = os.environ.get("CF_ACCOUNT_ID", "")
-                      cf_ns       = os.environ.get("CF_KV_NAMESPACE_ID", "")
-                      cf_token    = os.environ.get("CF_API_TOKEN", "")
-                      if cf_account and cf_ns and cf_token:
-                          now_iso = datetime.now(timezone.utc).isoformat()
-                          for h in [7]:
-                              try:
-                                  kv_resp = requests.put(
-                                      f"https://api.cloudflare.com/client/v4/accounts/{cf_account}"
-                                      f"/storage/kv/namespaces/{cf_ns}/values/model:lstm_h{h}:production",
-                                      data=json.dumps({"version": version, "avg_da": round(avg_da, 4),
-                                                       "avg_ic": round(avg_ic, 4), "promoted_at": now_iso}),
-                                      headers={"Authorization": f"Bearer {cf_token}",
-                                               "Content-Type": "application/json"},
-                                      timeout=10,
-                                  )
-                                  print(f"CF KV h={h}: HTTP {kv_resp.status_code}")
-                              except Exception as e:
-                                  print(f"CF KV write h={h} (non-fatal): {e}")
-                      else:
-                          print("CF KV not configured — skipping KV write (set CF_ACCOUNT_ID, CF_KV_NAMESPACE_ID, CF_API_TOKEN secrets)")
+                      print(f"edge_sync (written by the backend): {decision.get('edge_sync')}")
 
           PYEOF
 

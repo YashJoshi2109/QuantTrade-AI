@@ -37,7 +37,8 @@ class PipelineResult:
 
 
 class MLPipeline:
-    """Orchestrate the full ML training and deployment pipeline."""
+    """Orchestrate the ML training pipeline (train, evaluate, register as staging).
+    It never promotes or serves: production is ml.governance's decision."""
 
     def run_full_pipeline(
         self,
@@ -55,8 +56,8 @@ class MLPipeline:
         3. Check for drift (skip training if no drift and not forced)
         4. Train models for each horizon
         5. Evaluate against baselines
-        6. Register models
-        7. Auto-promote if metrics beat production
+        6. Register models (file registry, staging only)
+        7. No promotion: a version reaches production only through ml.governance
         """
         import uuid
         from ml.reproducibility import set_global_seed, get_reproducibility_info

@@ -300,6 +300,10 @@ kind and is covered by the record hash.
 | `ml/ci_gate.py` | Also checks the record carries an 11-gate report and READY implies PASS. |
 | `ml/free_data_experiment.py` gate (conditions 7 and 8 hardcoded `True`) | 7 and 8 are `None` (not evaluated); `production_candidate` is always `False`. |
 | `app/services/model_status.py` (`READY` and 8 of 10) | Needs a passing 11-gate report in the status file. |
+| `app/services/model_status.py` `ml_model_promoted()` / `ranker_servable()` decided "promoted" from the committed status file alone | Also need a governed production pointer (`ml.governance.serving`, `governed_pointer_live`). The file can only make a model look less ready. The ranker additionally needs `registry_model_name` in its record. |
+| `ml-train-nightly.yml` wrote the Cloudflare KV serving key itself after a `promoted: true` answer | Removed; the workflow has no Cloudflare credentials. The backend writes the key inside the governed promotion (`edge.governed_promote`) and returns `edge_sync`. |
+| `ml/model_registry.py` `get_production_model` (returned a stage `production` entry, else the newest staging version) and its use in `/mlops/models`, `/mlops/models/{name}/card`, `/mlops/overview` | Removed. The file registry is staging / archived bookkeeping only; `/mlops/overview` takes production from `model_versions`, which only the governance registry sets to `production`. |
+| `ml/phase9_ic.py` `production_candidate` (8 of 10) and `promotion_status.json` | `production_candidate` is always `False` (`research_candidate` carries the 8-of-10 result); the file is `research_status.json` with `research_only: true`. |
 
 ### Results produced under the old conventions
 

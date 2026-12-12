@@ -183,5 +183,5 @@ python -m ml.phase9_ic \
 ```
 
 The run writes `phase9_report.md`, `phase9_variants.json`, one
-`*_summary.json` per variant, and `promotion_status.json`. Tests are in
+`*_summary.json` per variant, and `research_status.json` (research only, never a promotion). Tests are in
 `tests/ml/test_phase9_ic.py` and `tests/data/test_sec_ingestion.py`.

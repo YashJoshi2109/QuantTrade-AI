@@ -1,4 +1,8 @@
-"""Diebold-Mariano test of the production LSTM against ARIMA(0,1,0).
+"""Diebold-Mariano test of an LSTM checkpoint against ARIMA(0,1,0).
+
+RESEARCH ONLY: it reads checkpoint files from disk (the newest by name), not
+the governed production version, and its result is a benchmark finding, not a
+promotion decision. Only ml.governance promotes or serves a model.
 
     cd backend
     python -m scripts.eval_lstm_vs_rw \
