@@ -38,19 +38,73 @@ def _flatten_windows(dataset, max_samples: int = 50000) -> tuple[np.ndarray, np.
     return np.array(X_list), np.array(y_list)
 
 
-def _last_bar(dataset, max_samples: int) -> tuple[np.ndarray, np.ndarray]:
+SAMPLE_SEED = 42
+
+
+def _sample_indices(n_total: int, max_samples: int, seed: int = SAMPLE_SEED) -> np.ndarray:
+    """Indices to use when capping a dataset at *max_samples*.
+
+    Returns all indices when the dataset fits. Otherwise draws *max_samples*
+    indices uniformly without replacement across the WHOLE dataset with a
+    fixed seed, sorted to keep time order. Training sets are built by
+    concatenating symbols, so taking a contiguous prefix would only ever
+    see the first symbols of a large universe.
+    """
+    if n_total <= max_samples:
+        return np.arange(n_total)
+    rng = np.random.default_rng(seed)
+    return np.sort(rng.choice(n_total, size=max_samples, replace=False))
+
+
+def _last_bar(dataset, max_samples: int, seed: int = SAMPLE_SEED) -> tuple[np.ndarray, np.ndarray]:
     """Extract last-bar features and targets. Feature space = n_features (not seq_len * n_features).
+
+    When ``len(dataset) > max_samples`` the rows are sampled evenly across the
+    dataset with a fixed seed (see _sample_indices), not taken as a prefix.
 
     Returns float64 arrays — required for LightGBM on Python 3.14 (float32 triggers a crash
     in lgb.Dataset.__init_from_np2d with that Python/LightGBM combination).
     """
-    n = min(len(dataset), max_samples)
     X, y = [], []
-    for i in range(n):
-        x, label = dataset[i]
+    for i in _sample_indices(len(dataset), max_samples, seed):
+        x, label = dataset[int(i)]
         X.append(x.numpy()[-1])
         y.append(label.item())
     return np.array(X, dtype=np.float64), np.array(y, dtype=np.float64)
+
+
+def make_lgbm_regressor(
+    n_estimators: int = 300,
+    max_depth: int = 6,
+    learning_rate: float = 0.05,
+    num_leaves: int = 31,
+    **overrides,
+):
+    """Shared LGBMRegressor configuration for every LightGBM model in ml/.
+
+    ``subsample`` only takes effect with ``subsample_freq > 0``; it is set to 1
+    so row bagging actually happens every iteration.
+    """
+    import lightgbm as lgb
+
+    params = dict(
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        learning_rate=learning_rate,
+        num_leaves=num_leaves,
+        subsample=0.8,
+        subsample_freq=1,
+        colsample_bytree=0.8,
+        reg_alpha=0.1,
+        reg_lambda=0.1,
+        min_child_samples=20,
+        importance_type="gain",
+        random_state=42,
+        verbose=-1,
+        n_jobs=1,  # avoid dual-OpenMP crash (torch libomp vs system libomp)
+    )
+    params.update(overrides)
+    return lgb.LGBMRegressor(**params)
 
 
 def persistence_baseline(actuals: np.ndarray) -> np.ndarray:
@@ -147,9 +201,11 @@ def lightgbm_baseline(
     Uses only the last bar of each sliding window (n_features, not seq_len×n_features)
     so the feature space is identical to FEATURE_COLUMNS.  Fitted on train only;
     predicts val and test for apples-to-apples comparison with the neural model.
+    If the train set exceeds ``max_train`` windows, a fixed-seed sample spread
+    across the whole set (all symbols) is used.
     """
     try:
-        import lightgbm as lgb
+        import lightgbm  # noqa: F401
     except ImportError:
         logger.warning("lightgbm not installed — skipping LightGBM baseline")
         empty = np.array([], dtype=np.float32)
@@ -161,20 +217,11 @@ def lightgbm_baseline(
 
     names = feature_names or [f"f{i}" for i in range(X_train.shape[1])]
 
-    model = lgb.LGBMRegressor(
+    model = make_lgbm_regressor(
         n_estimators=n_estimators,
         max_depth=max_depth,
         learning_rate=learning_rate,
         num_leaves=num_leaves,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=0.1,
-        reg_lambda=0.1,
-        min_child_samples=20,
-        importance_type="gain",
-        random_state=42,
-        verbose=-1,
-        n_jobs=1,  # avoid dual-OpenMP crash (torch libomp vs system libomp)
     )
     model.fit(X_train, y_train, feature_name=names)
 

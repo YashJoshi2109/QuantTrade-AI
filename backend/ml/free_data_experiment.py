@@ -133,22 +133,9 @@ def _generate_wf_folds(
 
 
 def _fit_lgbm(X: np.ndarray, y: np.ndarray, feature_names: list[str]) -> Any:
-    import lightgbm as lgb
-    model = lgb.LGBMRegressor(
-        n_estimators=300,
-        max_depth=6,
-        learning_rate=0.05,
-        num_leaves=31,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=0.1,
-        reg_lambda=0.1,
-        min_child_samples=20,
-        importance_type="gain",
-        random_state=42,
-        verbose=-1,
-        n_jobs=1,
-    )
+    from ml.baselines import make_lgbm_regressor
+
+    model = make_lgbm_regressor()
     model.fit(X, y, feature_name=feature_names)
     return model
 
