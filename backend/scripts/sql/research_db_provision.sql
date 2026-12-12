@@ -76,10 +76,15 @@ REVOKE ALL ON DATABASE :"prod_db" FROM quanttrade_research_rw, quanttrade_resear
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE, CREATE ON SCHEMA public TO quanttrade_research_rw;
 GRANT USAGE ON SCHEMA public TO quanttrade_research_ro;
+-- The RDS master user is not a superuser: ALTER DEFAULT PRIVILEGES FOR ROLE x needs membership in x
+-- (without it: "permission denied to change default privileges"). Take membership for these two
+-- statements only, then give it back. PostgreSQL 16+ syntax.
+GRANT quanttrade_research_rw TO CURRENT_USER WITH INHERIT TRUE, SET TRUE;
 ALTER DEFAULT PRIVILEGES FOR ROLE quanttrade_research_rw IN SCHEMA public
     GRANT SELECT ON TABLES TO quanttrade_research_ro;
 ALTER DEFAULT PRIVILEGES FOR ROLE quanttrade_research_rw IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO quanttrade_research_ro;
+REVOKE quanttrade_research_rw FROM CURRENT_USER;
 
 -- 5. Check (read the output): the research roles cannot connect to production, the application role
 --    cannot connect to research.
