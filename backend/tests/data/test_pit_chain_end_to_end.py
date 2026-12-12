@@ -1,6 +1,6 @@
 """The whole point-in-time chain in one test, offline: discovery -> security master ->
 rename reconciliation -> raw bars -> corporate actions -> total returns -> history status ->
-research backtest -> 11-gate evaluation.
+research backtest -> point-in-time sectors and concentration -> 11-gate evaluation.
 
 Every hop uses the real module of the pull request that owns it and asserts what
 it hands to the next hop, so the test fails at the seam that broke. The world is
@@ -15,6 +15,7 @@ import pytest
 
 import pit_chain_fixture as fx
 from alpaca_fake import make_http, now_fn, weekdays
+from app.models.pit_sector import PIT_SECTOR_TABLES
 from app.models.security_lifecycle import SECURITY_LIFECYCLE_TABLES, AliasTransition
 from app.models.security_master import SECURITY_MASTER_TABLES, RawPriceBar, SecurityReviewFlag
 from data.ingestion.alpaca_actions import ingest_corporate_actions
@@ -31,9 +32,13 @@ from data.security_master.research_bridge import (TotalReturnBarSource, backtest
 from data.security_master.returns import compute_total_returns, period_total_return, total_return_frame
 from data.security_master.status import (HistoryStatus, StatusEvidence, StatusStore, TerminalReturnBasis,
                                          evidence_from_fetch, universe_as_of)
+from data.security_master.sector import SectorReader, SicObservation, SicObservationStore, derive_security_sic
+from data.security_master.trading_calendar import TradingCalendar
 from ml.governance import adapters as gov
 from ml.governance import gates
-from ml.research_backtest import ExecutionMode, run_backtest, simulate
+from ml.pit_dataset.sectors import PointInTimeSectors
+from ml.research_backtest import BacktestConfig, ExecutionMode, run_backtest, simulate
+from ml.research_eval import portfolio as pf
 
 DIVIDEND_KNOWN = date(2024, 5, 20)        # the dividend record reached us three sessions after the ex-date
 SPLIT_OBSERVED = date(2024, 4, 10)        # the split was seen at the vendor before its ex-date
@@ -358,9 +363,59 @@ def hop_backtest(session, ids: dict):
     return signals, payload
 
 
-# ── hop 10: the 11 gates (#235) ───────────────────────────────────────────────
+# ── hop 10: point-in-time sectors and concentration ──────────────────────────
 
-def hop_gates(session, signals: dict, payload: dict) -> dict:
+CIK_NORTH = "9990000001"
+SECTOR_FILED = date(2023, 11, 1)
+
+
+def hop_sectors(session, ids: dict, signals: dict) -> dict:
+    north, failco, reuser, goneco = (ids[c] for c in (fx.NORTH, fx.FAILCO, fx.REUSER, fx.GONECO))
+    # NORTH's CIK link, supplied by hand like FAILCO's and GONECO's in hop 2, but known before the
+    # first signal. FAILCO's and GONECO's links are known from 2024-01-10: after SIGNAL_1.
+    SecurityRegistry(session).add_mapping(north, IdentifierMapping(
+        subject_key=f"cusip:{fx.NORTH}", id_type=IdentifierType.CIK, value=CIK_NORTH, known_at=date(2023, 12, 1),
+        source="fixture:issuer-cik-link", validation_status=ValidationStatus.VALIDATED))
+    store = SicObservationStore(session)
+    for cik, sic, accession in ((CIK_NORTH, "3674", "9990000001-23-000007"),
+                                (fx.CIK_FAILCO, "2834", "9990000002-23-000007"),
+                                (fx.CIK_GONECO, "7372", "9990000004-23-000007")):
+        assert store.record(SicObservation(cik=cik, accession=accession, form="10-K", sic=sic, filed=SECTOR_FILED,
+                                           accepted_et=datetime(2023, 11, 1, 16, 10)))
+    report = derive_security_sic(session)
+    assert (report.recorded, report.unlinked) == (3, [])
+
+    sectors = PointInTimeSectors(SectorReader(session, knowledge_date=fx.LAST_DAY), TradingCalendar())
+    first = sectors.assign(signals[SIGNAL_1], SIGNAL_1)
+    assert first[north].sector == "information_technology"
+    # The issuer filed with its SIC in November, but the link to the security was learned on
+    # 2024-01-10: on 2024-01-03 the sector is not yet known. Never back-filled.
+    assert (first[failco].reason, first[goneco].reason) == ("no_sic_history", "no_sic_history")
+    assert sectors.assign([failco], date(2024, 1, 10))[failco].sector == "health_care"
+    assert sectors.assign([reuser], SIGNAL_2)[reuser].reason == "no_sic_history"     # no CIK link at all
+    return sectors
+
+
+def hop_concentration(session, ids: dict, signals: dict, sectors) -> dict:
+    bars = TotalReturnBarSource(session, fx.SOURCE, fx.LAST_DAY)
+    engine = pf.EngineInputs(bars, bars.calendar(ids.values()), backtest_history_adapter(session, fx.LAST_DAY,
+                                                                                         fx.SOURCE),
+                             BacktestConfig())
+    conc = pf.concentration(signals, engine, sectors=sectors)
+    sec = conc["sector"]
+    assert sec["status"] == "evaluated" and conc["attribution_residual"] == pytest.approx(0.0, abs=1e-9)
+    assert conc["max_contribution_sector"] == "information_technology"            # NORTH, the only known one
+    assert {u["security_id"]: u["reason"] for u in sec["unknown_securities"]} == {
+        ids[fx.FAILCO]: "no_sic_history", ids[fx.GONECO]: "no_sic_history", ids[fx.REUSER]: "no_sic_history"}
+    positive = sum(u["share"] for u in sec["unknown_securities"] if u["share"] > 0)
+    assert conc["max_sector_return_contribution"] == pytest.approx(
+        max(0.0, sec["max_known_sector_return_contribution"]) + positive)
+    return conc
+
+
+# ── hop 11: the 11 gates (#235) ───────────────────────────────────────────────
+
+def hop_gates(session, signals: dict, payload: dict, conc: dict) -> dict:
     snapshots = [universe_as_of(session, t, status_as_of=fx.LAST_DAY, price_source=fx.SOURCE) for t in sorted(signals)]
     assert [s.status_counts for s in snapshots] == [
         {"active": 1, "missing_data": 0, "delisted": 2, "acquired_merged": 0, "bankrupt": 0, "unresolved": 0},
@@ -370,6 +425,7 @@ def hop_gates(session, signals: dict, payload: dict) -> dict:
         gov.universe_from_snapshots(snapshots, targets_by_date=signals, source="security_master:universe_as_of"),
         gov.from_backtest_gate_payload(payload),
         gov.benchmark_strategy_side(payload),
+        {"concentration": conc},
     )
     report = gates.evaluate(bundle, now=datetime(2026, 12, 3))
     return report
@@ -388,7 +444,11 @@ EXPECTED_GATES = {
     "G07_cost_adjusted_performance": ("fail", None),
     # The backtest payload has the strategy's figures and no benchmark's.
     "G08_benchmark_comparison": ("not_evaluated", "missing input 'benchmark_cumulative_return'"),
-    "G09_concentration_limits": ("not_evaluated", "missing input section 'concentration'"),
+    # Evaluated from the engine's attribution and the point-in-time sectors. Two rebalances on
+    # four names cannot meet the limits; FAILCO, of unknown sector on its signal date, counts at
+    # its worst case.
+    "G09_concentration_limits": ("fail", "max_symbol_frequency 1.0000 > 0.4; max_symbol_return_contribution "
+                                         "1.2522 > 0.2; max_sector_return_contribution 1.2522 > 0.35"),
     "G10_regime_robustness": ("not_evaluated", "missing input section 'regimes'"),
     "G11_robustness_reruns": ("not_evaluated", "missing input section 'robustness'"),
 }
@@ -403,7 +463,8 @@ def chain_session():
     from app.db.database import Base
 
     engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[m.__table__ for m in SECURITY_MASTER_TABLES + SECURITY_LIFECYCLE_TABLES])
+    Base.metadata.create_all(engine, tables=[m.__table__ for m in SECURITY_MASTER_TABLES + SECURITY_LIFECYCLE_TABLES
+                                             + PIT_SECTOR_TABLES])
     session = sessionmaker(bind=engine)()
     yield session
     session.close()
@@ -423,7 +484,9 @@ def test_point_in_time_chain_end_to_end(chain_session):
     hop_total_returns(sm_session, ids)
     hop_history_status(sm_session, ids, discovery, provider)
     signals, payload = hop_backtest(sm_session, ids)
-    report = hop_gates(sm_session, signals, payload)
+    sectors = hop_sectors(sm_session, ids, signals)
+    conc = hop_concentration(sm_session, ids, signals, sectors)
+    report = hop_gates(sm_session, signals, payload, conc)
 
     got = {g["id"]: (g["status"], g["reason"]) for g in report["gates"]}
     assert set(got) == set(EXPECTED_GATES)
@@ -442,7 +505,7 @@ def test_point_in_time_chain_end_to_end(chain_session):
     assert g07["estimated"] is True                 # the backtest's estimated flag reached the gate
 
     assert (report["verdict"], report["gates_passed"], report["gates_failed"], report["gates_not_evaluated"]) == (
-        "FAIL", 1, 1, 9)
+        "FAIL", 1, 2, 8)
     assert report["estimated_data"] is True
     assert report["estimated_sections"] == ["benchmark", "cost", "universe"]
     assert report["estimated_fields"] == ["history_status:unresolved", "unconfirmed_or_unresolved_held_at_last_mark"]

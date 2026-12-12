@@ -20,7 +20,8 @@ from data.providers.ohlcv import alpaca_adjusted_evidence as evidence_module
 from data.providers.ohlcv.alpaca import AlpacaRawProvider, NonRawRequestError
 from data.providers.ohlcv.alpaca_adjusted_evidence import AdjustedCloseEvidence, AlpacaAdjustedEvidence
 from data.security_master.action_reconcile import (ActionReconciler, UnresolvedKind, compare_actions,
-                                                   rounding_unit, step_tolerance)
+                                                   majority_places, price_rounding_unit, rounding_unit,
+                                                   step_tolerance)
 from data.security_master.corporate_actions import ActionType, CorporateActionRecord, CorporateActionStore
 from data.security_master.pit_policy import DEFAULT_POLICY, PitPolicy
 from data.security_master.quality import CoverageKind, CoverageStatus, QualityEventType, QualityStore
@@ -43,8 +44,10 @@ def series(*, split: float = 1.0, cash: float = 0.0, ex: date = EX, price: float
     """Raw closes flat at ``price`` (divided by ``split`` from ``ex``), and the adjusted
     closes a vendor would publish for a split and/or a cash dividend on ``ex``."""
     days = CAL.sessions(D0, D1)
-    raw = {d: round(price / split if d >= ex else price, decimals) for d in days}
-    raw[D0] = round(raw[D0] + 10 ** -decimals, decimals)            # one value that shows the precision
+    # Finer than cents, every value shows the precision (a last digit 1..9), as a vendor that
+    # publishes to that precision does: a lone fine value no longer sets the unit of the series.
+    tick = (lambda d: (1 + d.toordinal() % 9) * 10 ** -decimals) if decimals > 2 else (lambda d: 0.0)
+    raw = {d: round((price / split if d >= ex else price) + tick(d), decimals) for d in days}
     factor = (1.0 / split) * (1.0 - cash * split / price)           # proportional method, pre-ex days
     adj = {d: round(raw[d] * (factor if d < ex else 1.0), decimals) for d in days}
     return raw, adj
@@ -83,7 +86,7 @@ def test_a_reported_dividend_that_the_prices_reproduce_is_verified():
     assert (fact.record.action_key, fact.interval_start, fact.step_date, fact.method) == (
         "div-1", PREV, EX, "proportional")
     assert fact.observed_factor == pytest.approx(1 - 0.40 / 80.0, abs=1e-5)
-    assert fact.evidence["raw_close"] == [80.0, 80.0] and fact.evidence["tolerance"] < 1e-5
+    assert fact.evidence["raw_close"] == pytest.approx([80.0, 80.0], abs=1e-3) and fact.evidence["tolerance"] < 1e-5
     assert result.intervals_examined == len(CAL.sessions(D0, D1)) - 1
 
 
@@ -163,6 +166,31 @@ def test_a_dividend_too_small_to_confirm_and_contradicted_by_nothing_is_unconfir
     assert result.summary()["unconfirmed_error_bound"] == pytest.approx(fact.return_error_bound)
 
 
+def test_a_few_finer_prices_do_not_make_rounding_noise_of_a_cents_series_look_like_steps():
+    # Found on real Alpaca data (rehearsal, 2026-12): adjusted closes are cents, raw closes
+    # are cents with a few sub-penny prints. A unit taken from the finest value of the series
+    # was ten times too fine and opened hundreds of false blocking intervals per security.
+    days = CAL.sessions(D0, D1)
+    raw = {d: round(80.0 + 0.37 * i, 2) for i, d in enumerate(days)}
+    raw[days[3]] = round(raw[days[3]] + 0.005, 3)                   # one sub-penny print
+    factor = 0.987654                                               # a dividend before D0, nothing in range
+    adj = {d: round(c * factor, 2) for d, c in raw.items()}
+    adj[days[3]] = round(raw[days[3]] * factor, 3)                 # and its adjusted value, to a tenth of a cent
+    assert rounding_unit(list(raw.values())) == pytest.approx(1e-3)  # what the old rule used
+    result = compare(raw, adj, [])
+    assert result.unresolved == [] and result.verified == []
+    assert result.rounding_units == {"adjusted": 0.01, "raw": 0.01}
+
+
+def test_the_rounding_unit_is_per_price_and_never_finer_than_the_price_or_the_series_shows():
+    assert majority_places([80.12, 81.5, 79.0, 80.125]) == 2
+    assert majority_places([80.1234, 81.5, 79.0001, 80.0005]) == 4
+    assert price_rounding_unit(80.12, 2) == pytest.approx(0.01)
+    assert price_rounding_unit(80.125, 2) == pytest.approx(0.001)    # a sub-penny print shows its own precision
+    assert price_rounding_unit(80.0, 4) == pytest.approx(1e-4)       # a round number in a four-decimal series
+    assert price_rounding_unit(0.6128, 2) == pytest.approx(1e-4)     # below a dollar the vendor adds decimals
+
+
 def test_the_confirmable_threshold_is_the_policy_value_and_sits_at_twice_the_tolerance():
     raw, adj = series()                                             # no step at all
     tol = step_tolerance(80.0, 80.0, 80.0, 80.0, 1e-4, 1e-4)
@@ -210,7 +238,8 @@ def test_the_nvda_shaped_case_writes_the_small_dividend_as_unconfirmable_with_it
     assert [f.record.action_type for f in result.verified] == [ActionType.SPLIT] and result.unresolved == []
     (fact,) = result.unconfirmed
     assert (fact.record.cash_amount, fact.step_date) == (fx.SMALL_DIVIDEND, fx.DIVIDEND_EX)
-    assert 0 < fact.reported_effect < fact.tolerance < fact.return_error_bound < 1e-4
+    # The fixture's raw closes are cents before the split: the bound is set by cent rounding.
+    assert 0 < fact.reported_effect < fact.tolerance < fact.return_error_bound < 1e-3
 
     rows = {r.action_key: r for r in pit_session.query(CorporateAction).all()}
     assert set(rows) == {"alpaca:fixture-split", "alpaca:fixture-dividend"}

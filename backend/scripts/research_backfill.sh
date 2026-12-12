@@ -22,7 +22,15 @@
 #   ALPACA_API_KEY, ALPACA_SECRET_KEY     market data (Basic plan: 200 calls/min; the job uses 180)
 #   EDGAR_USER_AGENT                      "Name contact@example.com", required by SEC fair access
 #   OPENFIGI_API_KEY                      optional: 250 instead of 25 requests/min
+#   RESEARCH_BACKFILL_DATA_DIR            recommended: a directory OUTSIDE the checkout for the 13(f) lists,
+#                                         OpenFIGI answers and raw SEC files (vendor data never goes in git)
+#   RESEARCH_BACKFILL_ONLY_CUSIPS         optional: a pilot on a few CUSIPs (list or @file)
 # Settings: backend/data/research_db/config.py (connection) and backend/data/backfill/config.py (job).
+#
+# After the backfill (zone 06, then zone 07; both offline, both on the research database):
+#   python -m ml.pit_dataset build --every 5          pins a snapshot, builds and stores a dataset manifest
+#   python -m ml.research_eval run --snapshot-db "$RESEARCH_DATABASE_URL" --manifest-hash <hash> --out <dir>
+# Build from a clean checkout of a commit: a dirty tree fails the reproducible_code gate.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

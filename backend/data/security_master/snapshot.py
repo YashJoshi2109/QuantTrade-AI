@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -55,7 +57,8 @@ from data.security_master.corporate_actions import CorporateActionRecord, _to_re
 from data.security_master.quality import QualityStore
 from data.security_master.raw_prices import RawBar
 from data.security_master.status import SecurityHistoryStatus, StatusStore
-from data.security_master.trading_calendar import CALENDAR_EPOCH, RULESET, TradingCalendar
+from data.security_master.trading_calendar import (CALENDAR_EPOCH, RULESET, TradingCalendar,
+                                                    pinned_cache_securities)
 
 MANIFEST_SCHEMA = 1
 
@@ -148,15 +151,27 @@ PINNED_MODELS = (RawPriceBar, CorporateAction, ActionVerification, SecurityIdent
                  CoverageRetraction)
 
 
+MARK_PAGE_ROWS = 2000
+
+
 def _mark(session: Session, model, max_id: int, ids: Sequence[str], price_source: str) -> StoreMark:
     cols = [c.name for c in model.__table__.columns]
     h = hashlib.sha256(model.__tablename__.encode())
     n = 0
     q = (session.query(model).filter(model.id <= max_id, _security_filter(model, ids, price_source, session))
          .order_by(model.id))
-    for row in q.yield_per(2000):
-        h.update(("\n" + "|".join(repr(getattr(row, c)) for c in cols)).encode())
-        n += 1
+    # Keyset pages by id (same rows, same order as one ordered scan) instead of a server-side
+    # cursor: a cursor needs an open transaction, and the long zone 06/07 phases read with none
+    # open (data.research_db.session.reads_outside_transactions). Each page is a short statement.
+    last = None
+    while True:
+        page = (q if last is None else q.filter(model.id > last)).limit(MARK_PAGE_ROWS).all()
+        for row in page:
+            h.update(("\n" + "|".join(repr(getattr(row, c)) for c in cols)).encode())
+            n += 1
+        if len(page) < MARK_PAGE_ROWS:
+            break
+        last = page[-1].id
     return StoreMark(model.__tablename__, max_id, n, h.hexdigest())
 
 
@@ -234,11 +249,8 @@ class _PinnedStatusStore(StatusStore):
         self._pinned = pinned
 
     def _rows(self, security_id: str, as_of: date):
-        hw = self._pinned.high_water[SecurityStatusEvidence.__tablename__]
-        return (self.session.query(SecurityStatusEvidence)
-                .filter(SecurityStatusEvidence.id <= hw, SecurityStatusEvidence.security_id == security_id,
-                        SecurityStatusEvidence.evidence_date <= as_of)
-                .order_by(SecurityStatusEvidence.evidence_date, SecurityStatusEvidence.id).all())
+        rows = self._pinned.pinned_rows(SecurityStatusEvidence, security_id)
+        return sorted((r for r in rows if r.evidence_date <= as_of), key=lambda r: (r.evidence_date, r.id))
 
     def _reference_bar(self, security_id: str, price_source: str, as_of: date):
         bars = self._pinned.raw_bars(security_id, end=as_of)
@@ -282,24 +294,59 @@ class PinnedData:
         """Pinned version of each raw bar dated in [start, min(end, knowledge date)], oldest first."""
         self._member(security_id)
         end = min(end, self.knowledge_date) if end is not None else self.knowledge_date
-        q = self.session.query(RawPriceBar).filter(
+        dates, bars = self._pinned_series(security_id)
+        lo = bisect_left(dates, start) if start is not None else 0
+        return bars[lo:bisect_right(dates, end)]
+
+    # Pinned rows are immutable (ids at or below the high-water mark never change), so the whole
+    # pinned series of a security is read once and sliced. The dataset builder asks for the same
+    # series once per signal date; reading it from the database each time cost ~10 ms a call.
+    BAR_CACHE_SECURITIES = pinned_cache_securities()
+
+    def pinned_rows(self, model, security_id: str) -> List[Any]:
+        """Every pinned row of ``model`` for one security (id at or below the high-water mark),
+        read once per security and kept (bounded): pinned rows never change."""
+        cache: "OrderedDict[Tuple[str, str], List[Any]]" = self.__dict__.setdefault("_row_cache", OrderedDict())
+        key = (model.__tablename__, security_id)
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        rows = self.session.query(model).filter(model.id <= self.high_water[model.__tablename__],
+                                                model.security_id == security_id).all()
+        cache[key] = rows
+        if len(cache) > 4 * self.BAR_CACHE_SECURITIES:
+            cache.popitem(last=False)
+        return rows
+
+    def _pinned_series(self, security_id: str) -> Tuple[List[date], List[RawBar]]:
+        cache: "OrderedDict[str, Tuple[List[date], List[RawBar]]]" = self.__dict__.setdefault(
+            "_bar_cache", OrderedDict())
+        hit = cache.get(security_id)
+        if hit is not None:
+            cache.move_to_end(security_id)
+            return hit
+        q = self.session.query(RawPriceBar.bar_date, RawPriceBar.version, RawPriceBar.open, RawPriceBar.high,
+                               RawPriceBar.low, RawPriceBar.close, RawPriceBar.volume).filter(
             RawPriceBar.id <= self.high_water[RawPriceBar.__tablename__],
             RawPriceBar.security_id == security_id, RawPriceBar.source == self.price_source,
-            RawPriceBar.bar_date <= end)
-        if start is not None:
-            q = q.filter(RawPriceBar.bar_date >= start)
-        best: Dict[date, RawPriceBar] = {}
+            RawPriceBar.bar_date <= self.knowledge_date)
+        best: Dict[date, Any] = {}
         for r in q.all():
             if r.bar_date not in best or r.version > best[r.bar_date].version:
                 best[r.bar_date] = r
-        return [RawBar(r.bar_date, r.open, r.high, r.low, r.close, r.volume) for _, r in sorted(best.items())]
+        ordered = sorted(best.items())
+        series = ([d for d, _ in ordered], [RawBar(d, r.open, r.high, r.low, r.close, r.volume) for d, r in ordered])
+        cache[security_id] = series
+        if len(cache) > self.BAR_CACHE_SECURITIES:
+            cache.popitem(last=False)
+        return series
 
     def _latest_actions(self, security_id: str, known_by: date) -> List[CorporateAction]:
-        rows = self.session.query(CorporateAction).filter(
-            CorporateAction.id <= self.high_water[CorporateAction.__tablename__],
-            CorporateAction.security_id == security_id, CorporateAction.known_at <= known_by).all()
         best: Dict[str, CorporateAction] = {}
-        for r in rows:
+        for r in self.pinned_rows(CorporateAction, security_id):
+            if r.known_at > known_by:
+                continue
             if r.action_key not in best or r.version > best[r.action_key].version:
                 best[r.action_key] = r
         return [r for r in best.values() if not r.cancelled]
@@ -326,13 +373,10 @@ class PinnedData:
         ``revoked`` or None) and, for an unconfirmable one, the recorded bound on
         the return error it can introduce."""
         self._member(security_id)
-        hw = self.high_water[ActionVerification.__tablename__]
         latest: Dict[Tuple[str, int], ActionVerification] = {}
-        for v in (self.session.query(ActionVerification)
-                  .filter(ActionVerification.id <= hw, ActionVerification.security_id == security_id,
-                          ActionVerification.verified_on <= self.knowledge_date)
-                  .order_by(ActionVerification.id).all()):
-            latest[(v.action_key, v.action_version)] = v
+        for v in sorted(self.pinned_rows(ActionVerification, security_id), key=lambda v: v.id):
+            if v.verified_on <= self.knowledge_date:
+                latest[(v.action_key, v.action_version)] = v
         out = []
         for r in self._latest_actions(security_id, self.knowledge_date):
             if not (after < r.effective_date <= through):

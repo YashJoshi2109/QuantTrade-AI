@@ -11,6 +11,19 @@ Scope
     RESEARCH_BACKFILL_SEC_LAST_QUARTER        (unset)   last 13(f) list. Unset: the last quarter that
                                                         ended 45 days ago, pinned in the plan on the
                                                         first run. Set a later quarter to extend.
+    RESEARCH_BACKFILL_ONLY_CUSIPS             (unset)   restrict the plan to these CUSIPs: a comma- or
+                                                        space-separated list, or @path to a file with
+                                                        one per line. For a pilot or a dress rehearsal
+                                                        on a handful of securities. Unset: every
+                                                        mappable CUSIP of the stored 13(f) lists.
+
+Worker disk
+    RESEARCH_BACKFILL_DATA_DIR                (unset)   directory for the files the job keeps on the
+                                                        worker (13(f) lists, OpenFIGI answers, raw SEC
+                                                        downloads). Unset: backend/data/raw and
+                                                        backend/data/processed inside the checkout
+                                                        (git-ignored). Set it to keep vendor files
+                                                        outside the repository.
 
 Vendor limits (global to the job, see data/backfill/limits.py)
     RESEARCH_BACKFILL_ALPACA_CALLS_PER_MINUTE 200       the plan's documented limit (Basic: 200)
@@ -36,13 +49,30 @@ Batch sizes
     RESEARCH_BACKFILL_OPENFIGI_CUSIPS_PER_UNIT   100
     RESEARCH_BACKFILL_REGISTRY_CUSIPS_PER_UNIT   200
     RESEARCH_BACKFILL_ACTIONS_POLICY          observed  observed | effective_date_upper_bound
+
+Point-in-time sector (SIC from EDGAR filing headers, stage sector_sic)
+    RESEARCH_BACKFILL_SECTOR_FORMS            10-K,10-K405,10-KSB,10-KT,10-Q,10-QSB,10-QT,20-F,40-F
+                                                        forms whose headers are read (amendments included)
+    RESEARCH_BACKFILL_SECTOR_LOOKBACK_DAYS    400       headers are read from this many days before the
+                                                        start date, so the sector is known on the first day
+Delisting evidence (data/backfill/delisting.py)
+    RESEARCH_BACKFILL_DELISTING_EVIDENCE      1         0 leaves out the stages ftd_tickers, form25_index,
+                                                        delisting_evidence and terminal_values
+    RESEARCH_BACKFILL_COVER_FILINGS_PER_NOTICE 3        filings whose cover page is read, at most, to link
+                                                        the issuer of a Form 25 to a security (2 SEC
+                                                        requests each, plus one for the issuer's filing list)
 """
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from datetime import date
-from typing import Mapping, Optional
+from pathlib import Path
+from typing import Mapping, Optional, Tuple
+
+# The same default as the provider (kept literal here so the config imports nothing heavy).
+DEFAULT_SECTOR_FORMS: Tuple[str, ...] = ("10-K", "10-K405", "10-KSB", "10-KT", "10-Q", "10-QSB", "10-QT",
+                                         "20-F", "40-F")
 
 PREFIX = "RESEARCH_BACKFILL_"
 DEFAULT_START = date(2016, 1, 4)
@@ -75,6 +105,12 @@ class BackfillConfig:
     openfigi_cusips_per_unit: int = 100
     registry_cusips_per_unit: int = 200
     actions_policy: str = "observed"
+    sector_forms: Tuple[str, ...] = DEFAULT_SECTOR_FORMS
+    sector_lookback_days: int = 400
+    only_cusips: Tuple[str, ...] = ()
+    data_dir: str = ""
+    delisting_evidence: bool = True
+    cover_filings_per_notice: int = 3
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.alpaca_safety <= 1.0:
@@ -89,6 +125,10 @@ class BackfillConfig:
             raise BackfillConfigError("actions policy must be observed or effective_date_upper_bound")
         if self.insert_rows < 1 or self.lease_seconds < 1:
             raise BackfillConfigError("insert rows and lease seconds must be positive")
+        if not self.sector_forms or self.sector_lookback_days < 0:
+            raise BackfillConfigError("sector forms must not be empty and the sector look-back cannot be negative")
+        if not 0 <= self.cover_filings_per_notice <= 10:
+            raise BackfillConfigError("cover filings per notice must be between 0 and 10")
 
     @property
     def alpaca_effective_calls_per_minute(self) -> int:
@@ -98,7 +138,9 @@ class BackfillConfig:
         d = dict(self.__dict__)
         d["start_date"] = self.start_date.isoformat()
         d["end_date"] = self.end_date.isoformat() if self.end_date else None
+        d["only_cusips"] = list(self.only_cusips)
         d["alpaca_effective_calls_per_minute"] = self.alpaca_effective_calls_per_minute
+        d["sector_forms"] = list(self.sector_forms)
         return d
 
 
@@ -127,6 +169,30 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         except ValueError:
             raise BackfillConfigError(f"{PREFIX}{name} must be YYYY-MM-DD") from None
 
+    def flag(name: str, default: bool) -> bool:
+        value = raw(name).lower()
+        if not value:
+            return default
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise BackfillConfigError(f"{PREFIX}{name} must be 1 or 0")
+
+    def cusips(name: str) -> Tuple[str, ...]:
+        value = raw(name)
+        if value.startswith("@"):
+            try:
+                value = Path(value[1:]).expanduser().read_text()
+            except OSError as e:
+                raise BackfillConfigError(f"{PREFIX}{name}: cannot read {value[1:]}: {e.strerror}") from None
+        lines = [line.split("#", 1)[0] for line in value.splitlines()] or [value]
+        items = [c.strip().upper() for line in lines for c in line.replace(",", " ").split()]
+        bad = [c for c in items if len(c) != 9 or not c.isalnum()]
+        if bad:
+            raise BackfillConfigError(f"{PREFIX}{name}: not 9-character CUSIPs: {', '.join(bad[:5])}")
+        return tuple(sorted(set(items)))
+
     return BackfillConfig(
         plan_id=raw("PLAN_ID") or defaults.plan_id,
         start_date=day("START_DATE", defaults.start_date),
@@ -149,4 +215,11 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         openfigi_cusips_per_unit=num("OPENFIGI_CUSIPS_PER_UNIT", defaults.openfigi_cusips_per_unit, int),
         registry_cusips_per_unit=num("REGISTRY_CUSIPS_PER_UNIT", defaults.registry_cusips_per_unit, int),
         actions_policy=raw("ACTIONS_POLICY") or defaults.actions_policy,
+        sector_forms=tuple(f.strip().upper() for f in raw("SECTOR_FORMS").split(",") if f.strip())
+        or defaults.sector_forms,
+        sector_lookback_days=num("SECTOR_LOOKBACK_DAYS", defaults.sector_lookback_days, int),
+        only_cusips=cusips("ONLY_CUSIPS"),
+        data_dir=raw("DATA_DIR"),
+        delisting_evidence=flag("DELISTING_EVIDENCE", defaults.delisting_evidence),
+        cover_filings_per_notice=num("COVER_FILINGS_PER_NOTICE", defaults.cover_filings_per_notice, int),
     )

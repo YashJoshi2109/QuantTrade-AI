@@ -351,7 +351,7 @@ def test_the_manifest_records_everything_that_determined_the_dataset(env):
     assert body["rows"] == {"n_rows": 33, "n_securities": 6, "n_signal_dates": 8, "n_candidate_rows": 88,
                             "n_universe_rows": 57, "n_excluded_rows": 55, "n_rows_with_terminal_label": 4,
                             "n_labels_on_unconfirmed_actions": 0}
-    assert body["pit_policy"] == {"version": "pit-policy:2026-12-04.1", "max_unconfirmed_error_bound_per_period": 0.002}
+    assert body["pit_policy"] == {"version": "pit-policy:2026-12-11.1", "max_unconfirmed_error_bound_per_period": 0.002}
     assert body["exclusions"]["by_stage_and_reason"] == ds.exclusion_counts()
     assert len(body["exclusions"]["flagged"]) == 4
     assert [(q["event_type"], q["start"], q["end"]) for q in body["quality_exclusions"]] == [

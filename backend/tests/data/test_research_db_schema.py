@@ -14,7 +14,8 @@ from data.research_db.registry import TABLE_SETS, TableSet, TableSetError, resea
 from data.research_db.schema import create_research_schema, format_status, schema_status
 
 BACKEND = Path(__file__).resolve().parents[2]
-ORDER = ["security_master", "security_lifecycle", "pit_data", "pit_evidence", "dataset_manifests", "backfill"]
+ORDER = ["security_master", "security_lifecycle", "pit_data", "pit_evidence", "pit_sector", "dataset_manifests",
+         "backfill"]
 
 
 @pytest.fixture
@@ -35,6 +36,7 @@ def test_the_registered_sets_are_in_dependency_order_and_include_the_pit_tables(
     assert {"security_master", "security_raw_price_bars", "security_corporate_actions",
             "security_alias_transitions", "pit_coverage_intervals", "pit_snapshots",
             "pit_cik_security_links", "pit_terminal_evidence", "ml_dataset_manifests",
+            "pit_issuer_sic_observations", "pit_security_sic_history",
             "research_backfill_units", "research_backfill_attempts", "research_backfill_control"} <= set(names)
     assert len(names) == len(set(names))
 
@@ -159,7 +161,7 @@ def test_importing_the_app_models_loads_no_research_module():
     loaded = set(out.stdout.split())
     for mod in ("data.research_db", "data.research_db.session", "data.backfill", "data.backfill.models",
                 "app.models.security_master", "app.models.pit_data", "app.models.security_lifecycle",
-                "app.models.pit_evidence", "ml.pit_dataset.models"):
+                "app.models.pit_evidence", "app.models.pit_sector", "ml.pit_dataset.models"):
         assert mod not in loaded, mod
 
 
@@ -176,6 +178,8 @@ def test_the_evidence_and_dataset_manifest_sets_are_created_after_what_they_depe
     assert order.index("dataset_manifests") > order.index("pit_data")
     by_set = {rs.name: set(rs.table_names) for rs in resolve()}
     assert by_set["pit_evidence"] == {"pit_cik_security_links", "pit_terminal_evidence"}
+    assert order.index("pit_sector") > order.index("security_master")
+    assert by_set["pit_sector"] == {"pit_issuer_sic_observations", "pit_security_sic_history"}
     assert by_set["dataset_manifests"] == {"ml_dataset_manifests"}
 
 

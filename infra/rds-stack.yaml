@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  QuantTrade-AI primary database — AWS RDS PostgreSQL 17 (account 208638972407, us-east-2).
+  QuantTrade-AI primary database - AWS RDS PostgreSQL 17 (migrated from Neon, 2026-06-23).
   Codifies the live `quanttrade-prod` instance: t4g.small, single-AZ, gp3, pgvector, force_ssl.
   Master password is managed by RDS in Secrets Manager (ManageMasterUserPassword).
 
@@ -24,6 +24,10 @@ Parameters:
   AllocatedStorage:
     Type: Number
     Default: 20
+  MaxAllocatedStorage:
+    Type: Number
+    Default: 60
+    Description: Storage autoscaling ceiling in GiB (research DB backfill headroom)
   EngineVersion:
     Type: String
     Default: '17.9'
@@ -80,6 +84,7 @@ Resources:
       EngineVersion: !Ref EngineVersion
       DBInstanceClass: !Ref DBInstanceClass
       AllocatedStorage: !Ref AllocatedStorage
+      MaxAllocatedStorage: !Ref MaxAllocatedStorage
       StorageType: gp3
       StorageEncrypted: true
       MasterUsername: !Ref MasterUsername
@@ -97,6 +102,8 @@ Resources:
       Tags:
         - Key: Project
           Value: QuantTrade-AI
+        - Key: MigratedFrom
+          Value: Neon
 
 Outputs:
   Endpoint:
@@ -107,3 +114,4 @@ Outputs:
   ManagedSecretArn:
     Description: ARN of the RDS-managed master password secret
     Value: !GetAtt DBInstance.MasterUserSecret.SecretArn
+

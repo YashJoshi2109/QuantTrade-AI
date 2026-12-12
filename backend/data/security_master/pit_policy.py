@@ -44,7 +44,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-POLICY_VERSION = "pit-policy:2026-12-04.1"
+POLICY_VERSION = "pit-policy:2026-12-11.1"   # .1 of 12-11: per-price rounding units in action_reconcile
 
 
 @dataclass(frozen=True)

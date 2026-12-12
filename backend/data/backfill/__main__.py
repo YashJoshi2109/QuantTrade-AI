@@ -9,7 +9,8 @@
 
 Needs RESEARCH_DATABASE_URL (data/research_db/config.py) and, for the stages
 that call a vendor, ALPACA_API_KEY / ALPACA_SECRET_KEY, EDGAR_USER_AGENT and
-optionally OPENFIGI_API_KEY. Settings: data/backfill/config.py.
+optionally OPENFIGI_API_KEY. Settings: data/backfill/config.py. The delisting
+evidence stages: data/backfill/delisting.py.
 """
 from __future__ import annotations
 
@@ -26,14 +27,52 @@ from data.research_db.config import ResearchDatabaseConfigError
 from data.research_db.guard import CrossDatabaseError
 
 
+def sec_evidence_dir(free) -> str:
+    """Raw cache of the delisting-evidence stages (fails-to-deliver files, EDGAR form indexes,
+    Form 25 submissions, issuer filing lists and cover pages): next to the 13(f) lists, so
+    ``RESEARCH_BACKFILL_DATA_DIR`` moves it too."""
+    from pathlib import Path
+
+    return str(Path(free.raw_sec_13f_lists).parent / "evidence")
+
+
+def free_data_config(cfg):
+    """The file locations of the job. ``RESEARCH_BACKFILL_DATA_DIR`` moves every worker-disk
+    file the stages write (13(f) lists, OpenFIGI answers, raw SEC downloads) under one
+    directory, so vendor files can be kept outside the checkout."""
+    from data.config import FreeDataConfig
+
+    if not cfg.data_dir:
+        return FreeDataConfig()
+    from pathlib import Path
+
+    root = Path(cfg.data_dir).expanduser().resolve()
+    return FreeDataConfig(
+        raw_sec_13f_lists=str(root / "raw/sec/13f_lists"), raw_sec_ftd=str(root / "raw/sec/fails_to_deliver"),
+        raw_sec_form_index=str(root / "raw/sec/form_index"), raw_openfigi=str(root / "raw/openfigi"),
+        raw_ohlcv_alpaca=str(root / "raw/ohlcv/alpaca"), security_lists_dir=str(root / "processed/security_lists"),
+        raw_sec_filings=str(root / "raw/sec/filings"))
+
+
 def build_context(cfg, *, with_vendors: bool):
     """The pipeline objects of one job. Vendor clients are built once so their limiters are job-wide."""
     from data.backfill.stages import BackfillContext
-    from data.config import FreeDataConfig
     from data.ingestion.security_lists import SecurityListIngestion
 
-    ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(FreeDataConfig()))
+    free = free_data_config(cfg)
+    ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(free))
+    if cfg.delisting_evidence:
+        from data.providers.identifiers.sec_download import SECDownloader
+
+        # One downloader for every evidence stage: one request count, one raw cache; the
+        # limiter and the 403/429 breaker (app.services.sec_http) are process-wide.
+        ctx.sec = SECDownloader(free.sec_user_agent, sec_evidence_dir(free))
     if with_vendors:
+        from data.providers.identifiers.sec_download import SECDownloader
+
+        # sector_sic's downloader (its own raw cache; the limiter and the 403/429 breaker in
+        # app.services.sec_http are process-wide, so it shares SEC's budget with ctx.sec).
+        ctx.sec_downloader = SECDownloader(free.sec_user_agent, raw_dir=free.raw_sec_filings)
         from data.backfill.limits import ThrottledGet, alpaca_limiter
         from data.providers.alpaca_http import AlpacaCredentialsMissing, AlpacaMarketDataHttp
         from data.providers.ohlcv.alpaca import AlpacaRawProvider

@@ -42,8 +42,10 @@ from data.providers.identifiers.sec_download import SECDownloader
 
 PAGE_URL = "https://www.sec.gov/data-research/sec-markets-data/fails-deliver-data"
 SOURCE = "sec_ftd"
-_HALF_RE = re.compile(r"cnsfails(\d{4})(\d{2})([ab])\.zip$", re.I)
-_QTR_RE = re.compile(r"cnsp_sec_fails_(\d{4})q([1-4])\.zip$", re.I)
+# The page links a few re-uploaded files with a "_0" suffix (cnsfails201910a_0.zip and
+# cnsfails202308b_0.zip on 2026-12-11); without it those half months look unpublished.
+_HALF_RE = re.compile(r"cnsfails(\d{4})(\d{2})([ab])(?:_\d+)?\.zip$", re.I)
+_QTR_RE = re.compile(r"cnsp_sec_fails_(\d{4})q([1-4])(?:_\d+)?\.zip$", re.I)
 
 SYMBOL_COLUMNS = ["cusip", "symbol", "description", "first_settlement_date", "last_settlement_date", "n_days",
                   "cusip_check", "file_key", "available_at", "available_at_basis", "source"]

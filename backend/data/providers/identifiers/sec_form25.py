@@ -65,7 +65,9 @@ _REMOVAL_RE = re.compile(r"(?:at the opening of (?:business|the trading session)
 _SUSPENDED_RE = re.compile(r"suspended from trading on\s+" + _DATE)
 _EVENT_RE = re.compile(r"(?:That on|retirement on|redemption on|extinguished on)\s+" + _DATE)
 _CHECKED_RE = re.compile(r"(?:\[\s*[xX]\s*\]|[☒☑✓✔]|&#9746;|&#x2612;)\s*"
-                         r"(?:Pursuant to\s+)?17 CFR 240\.(12d2-2\s*\([abc]\)(?:\s*\(\d\))?)")
+                         r"(?:Pursuant to\s+)?17\s*CFR\s*240\.(12d2-2\s*\([abc]\)(?:\s*\(\d\))?)")
+# ``\s*`` around "CFR": real issuer forms wrap "240.12d2-2(c)" in its own tag (a line break once
+# tags are stripped) and some write "17CFR".
 _ERROR_RE = re.compile(r"filed in error|filing in error|withdraw(?:s|al of|ing)? (?:the|its) (?:original )?form 25", re.I)
 
 
@@ -116,7 +118,7 @@ class Form25Notice:
     form: str                               # 25 | 25-NSE | 25-NSE/A | 25/A
     filed: Optional[pd.Timestamp]
     accepted: Optional[pd.Timestamp]        # EDGAR acceptance time (US Eastern, naive)
-    knowable_at: Optional[pd.Timestamp]     # filing date + 1 day, the convention of sec_delisting
+    knowable_at: Optional[pd.Timestamp]     # ``form25_known_at``: from the acceptance time (else filing date + 1)
     issuer_cik: str
     issuer_name: str
     exchange_cik: str                       # "" for an issuer-filed Form 25
@@ -309,7 +311,7 @@ def parse_form25_submission(raw: bytes | str) -> Form25Notice:
             problems.append(f"missing_{name}")
     return Form25Notice(
         accession=accession, form=form, filed=filed, accepted=accepted,
-        knowable_at=(filed + pd.Timedelta(days=1)) if filed is not None else None,
+        knowable_at=form25_known_at(accepted, filed),
         issuer_cik=issuer_cik, issuer_name=issuer_name, exchange_cik=exchange_cik, exchange_name=exchange_name,
         class_text=class_text,
         classes=() if "class_list_not_delimited" in problems else split_classes(class_text), provision=provision,
@@ -317,6 +319,45 @@ def parse_form25_submission(raw: bytes | str) -> Form25Notice:
         subject_ciks=subject_ciks,
         terms_text=terms, is_amendment=is_amendment, withdraws_original=withdraws, structured=structured,
         problems=tuple(problems))
+
+
+# ---------------------------------------------------------------------------
+# When a notice is known, and when the removal takes effect
+# ---------------------------------------------------------------------------
+
+MARKET_OPEN_ET = (9, 30)            # EDGAR acceptance times are US Eastern wall-clock time
+EFFECTIVE_AFTER_FILING_DAYS = 10    # 17 CFR 240.12d2-2(d)(1): effective 10 days after the Form 25 is filed
+
+
+def form25_known_at(accepted: Optional[pd.Timestamp], filed: Optional[pd.Timestamp]) -> Optional[pd.Timestamp]:
+    """First day the notice may be used, at day granularity.
+
+    From the EDGAR acceptance time when the header gives one: the acceptance day
+    when the filing was accepted by the 09:30 ET open (it was public before that
+    day's session), otherwise the next calendar day (the zone 06 rule for filings:
+    available by 09:30 ET on the signal date). Without an acceptance time: the
+    filing date + 1 day, the convention of ``sec_delisting`` for date-only facts."""
+    if accepted is not None and not pd.isna(accepted):
+        ts = pd.Timestamp(accepted)
+        day = ts.normalize()
+        return day if (ts.hour, ts.minute, ts.second) <= (*MARKET_OPEN_ET, 0) else day + pd.Timedelta(days=1)
+    if filed is None or pd.isna(filed):
+        return None
+    return pd.Timestamp(filed).normalize() + pd.Timedelta(days=1)
+
+
+def form25_effective_date(notice: "Form25Notice") -> Tuple[Optional[pd.Timestamp], str]:
+    """(date the removal takes effect, basis). The removal date the exchange states in its
+    notice when one was read; otherwise the filing date + 10 days, the rule for a Form 25
+    (17 CFR 240.12d2-2(d)(1): the removal is effective 10 days after the form is filed).
+    (None, reason) without a filing date."""
+    removal = notice.removal_date
+    if removal is not None and not pd.isna(removal):
+        return pd.Timestamp(removal).normalize(), "stated_removal_date"
+    if notice.filed is None or pd.isna(notice.filed):
+        return None, "no filing date"
+    return (pd.Timestamp(notice.filed).normalize() + pd.Timedelta(days=EFFECTIVE_AFTER_FILING_DAYS),
+            f"filing_date_plus_{EFFECTIVE_AFTER_FILING_DAYS}_days")
 
 
 def submission_url(file_name: str) -> str:
