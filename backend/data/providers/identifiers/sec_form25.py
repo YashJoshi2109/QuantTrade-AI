@@ -65,7 +65,9 @@ _REMOVAL_RE = re.compile(r"(?:at the opening of (?:business|the trading session)
 _SUSPENDED_RE = re.compile(r"suspended from trading on\s+" + _DATE)
 _EVENT_RE = re.compile(r"(?:That on|retirement on|redemption on|extinguished on)\s+" + _DATE)
 _CHECKED_RE = re.compile(r"(?:\[\s*[xX]\s*\]|[☒☑✓✔]|&#9746;|&#x2612;)\s*"
-                         r"(?:Pursuant to\s+)?17 CFR 240\.(12d2-2\s*\([abc]\)(?:\s*\(\d\))?)")
+                         r"(?:Pursuant to\s+)?17\s*CFR\s*240\.(12d2-2\s*\([abc]\)(?:\s*\(\d\))?)")
+# ``\s*`` around "CFR": real issuer forms wrap "240.12d2-2(c)" in its own tag (a line break once
+# tags are stripped) and some write "17CFR".
 _ERROR_RE = re.compile(r"filed in error|filing in error|withdraw(?:s|al of|ing)? (?:the|its) (?:original )?form 25", re.I)
 
 
