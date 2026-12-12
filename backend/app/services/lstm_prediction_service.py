@@ -2,9 +2,11 @@
 LSTM-based Stock Price Prediction Service.
 
 Loads trained checkpoints from backend/ml/checkpoints/ if available.
-Falls back to untrained LSTM + linear extrapolation when no checkpoint exists.
+Fails closed when no servable checkpoint exists: predict() raises
+ModelNotReadyError and the cached API returns status "not_ready" with no
+predictions. An untrained (random-weight) model is never served.
 
-Uses ensemble of LSTM + linear extrapolation with 5-minute result caching.
+Results are cached for 5 minutes.
 Single source of truth for model architecture: ml.model.LSTMPredictor
 Single source of truth for feature engineering: ml.dataset.compute_features
 """
@@ -64,13 +66,18 @@ try:
     from ml.model import LSTMPredictor as _TrainedLSTMPredictor
     from ml.dataset import compute_features as _compute_features_v2
     from ml.dataset import download_symbol as _download_symbol
-    from ml.checkpoint import find_latest_checkpoint, load_checkpoint
+    from ml.checkpoint import find_latest_checkpoint, load_checkpoint, select_checkpoint_features
     from ml.calibration import calibrated_confidence
     from ml.constants import FEATURE_COLUMNS as _FEATURE_COLUMNS_V2
-    from ml.constants import DEFAULT_CHECKPOINT_DIR, DEFAULT_CACHE_DIR, NUM_FEATURES
+    from ml.constants import DEFAULT_CHECKPOINT_DIR, DEFAULT_CACHE_DIR
+    from ml.constants import SPY_DEPENDENT_COLUMNS
     _ML_AVAILABLE = True
 except Exception as exc:  # pragma: no cover — degrades gracefully
     logger.warning("ML pipeline not available, using legacy LSTMPredictor: %s", exc)
+
+
+class ModelNotReadyError(RuntimeError):
+    """Raised when no trained, schema-valid checkpoint is loaded for serving."""
 
 
 # ---------------------------------------------------------------------------
@@ -153,13 +160,13 @@ class StockPredictor:
 
     If a trained checkpoint is found:
         - Loads trained model + persisted scaler per horizon
-        - Uses ml.dataset.compute_features (20 features) + scaler.transform() at inference
+        - Uses ml.dataset.compute_features, then selects exactly the
+          checkpoint's own saved feature_columns (feature schema is versioned
+          per checkpoint), then scaler.transform() at inference
         - Confidence comes from historical OOS calibration table
 
-    Otherwise (fallback):
-        - Uses untrained LSTMPredictor (random Xavier weights)
-        - Uses legacy 12-feature pipeline with scaler.fit_transform() per call
-        - Confidence from LSTM/linear agreement heuristic
+    Otherwise predict() raises ModelNotReadyError. There is no untrained
+    fallback: a random-weight model must never produce a served prediction.
     """
 
     _FEATURE_COLS = [
@@ -172,23 +179,19 @@ class StockPredictor:
         self._trained_models: Dict[int, Any] = {}
         self._trained_scalers: Dict[int, Any] = {}
         self._trained_calibrations: Dict[int, Any] = {}
+        self._trained_feature_columns: Dict[int, List[str]] = {}
         self._trained = False
 
         if _ML_AVAILABLE:
             self._load_all_checkpoints()
 
-        fallback_input_size = NUM_FEATURES if self._trained else len(self._FEATURE_COLS)
         if not self._trained:
-            logger.warning("No trained LSTM checkpoints found — using untrained fallback.")
-            self.lstm_model = LSTMPredictor(input_size=fallback_input_size)
-            self.lstm_model.eval()
-            self.scaler = MinMaxScaler()
-        else:
-            # Legacy scaler for 12-feature prepare_features() path; trained 20-feature
-            # path uses _trained_scalers[h] loaded from checkpoint.
-            self.lstm_model = LSTMPredictor(input_size=fallback_input_size)
-            self.lstm_model.eval()
-            self.scaler = MinMaxScaler()
+            logger.warning(
+                "No servable trained LSTM checkpoint loaded; predictions are not_ready "
+                "(no untrained fallback)."
+            )
+        # Scaler for the legacy 12-feature prepare_features() helper only.
+        self.scaler = MinMaxScaler()
 
     def _get_checkpoint_path(self, horizon: int) -> Optional[str]:
         """Get best checkpoint: registry production model > latest checkpoint."""
@@ -217,10 +220,15 @@ class StockPredictor:
                 if ckpt_path_str is None:
                     continue
                 ckpt_path = Path(ckpt_path_str)
-                model, scaler, metadata, calibration = load_checkpoint(ckpt_path, device="cpu")
+                # strict_features validates the checkpoint's own saved schema;
+                # inference then computes exactly metadata.feature_columns.
+                model, scaler, metadata, calibration = load_checkpoint(
+                    ckpt_path, device="cpu", strict_features=True
+                )
                 self._trained_models[h] = model
                 self._trained_scalers[h] = scaler
                 self._trained_calibrations[h] = calibration
+                self._trained_feature_columns[h] = list(metadata.feature_columns)
                 self._trained = True
                 logger.info("Loaded trained LSTM checkpoint for h=%d: %s", h, ckpt_path.name)
             except Exception as exc:
@@ -230,9 +238,9 @@ class StockPredictor:
     def is_trained(self) -> bool:
         return self._trained
 
-    # ── Legacy feature path (fallback) ─────────────────────────────────
+    # ── Legacy feature helper (not used for serving) ───────────────────
     def prepare_features(self, symbol: str, lookback_days: int = 60) -> np.ndarray:
-        """Legacy feature preparation — used only in untrained fallback mode."""
+        """Legacy 12-feature preparation. Not used to serve predictions."""
         stock = yf.Ticker(symbol)
         df = stock.history(period=f"{lookback_days}d")
         if df is None or df.empty:
@@ -257,30 +265,43 @@ class StockPredictor:
 
     # ── Trained feature path ───────────────────────────────────────────
     def _prepare_features_trained(self, symbol: str, horizon: int) -> tuple[np.ndarray, float]:
-        """Use ml.dataset.compute_features + persisted scaler.transform()."""
+        """compute_features, select the checkpoint's own columns, scaler.transform()."""
         raw_df = _download_symbol(symbol, period="2y", cache_dir=DEFAULT_CACHE_DIR)
         if raw_df is None or raw_df.empty:
             raise ValueError(f"No price data available for {symbol}")
 
+        feature_columns = self._trained_feature_columns[horizon]
         spy_df = _download_symbol("SPY", period="2y", cache_dir=DEFAULT_CACHE_DIR)
-        feat_df = _compute_features_v2(raw_df, spy_df if not spy_df.empty else None)
+        spy_ok = spy_df is not None and not spy_df.empty
+        needs_spy = [c for c in feature_columns if c in SPY_DEPENDENT_COLUMNS]
+        if needs_spy and not spy_ok:
+            # Do not serve SPY-relative features as neutral constants.
+            raise ValueError(
+                f"SPY data unavailable; checkpoint needs SPY-relative features {needs_spy}"
+            )
+        feat_df = _compute_features_v2(raw_df, spy_df if spy_ok else None)
         if feat_df.empty:
             raise ValueError(f"Insufficient feature rows for {symbol}")
 
         scaler = self._trained_scalers[horizon]
-        features = scaler.transform(feat_df.values)
+        features = scaler.transform(select_checkpoint_features(feat_df, feature_columns))
         current_price = float(raw_df["Close"].iloc[-1])
         return features, current_price
 
     # ── Prediction ─────────────────────────────────────────────────────
     def predict(self, symbol: str, timeframe_days: int = 1) -> PricePrediction:
-        """Generate a single-horizon price prediction."""
+        """Generate a single-horizon price prediction.
+
+        Raises ModelNotReadyError when no trained checkpoint is loaded.
+        """
         # Pick the closest available trained horizon
         horizon_key = self._closest_horizon(timeframe_days) if self._trained else None
 
-        if horizon_key is not None:
-            return self._predict_trained(symbol, timeframe_days, horizon_key)
-        return self._predict_fallback(symbol, timeframe_days)
+        if horizon_key is None:
+            raise ModelNotReadyError(
+                f"No trained checkpoint loaded; prediction for {symbol} is not_ready"
+            )
+        return self._predict_trained(symbol, timeframe_days, horizon_key)
 
     def _closest_horizon(self, horizon: int) -> Optional[int]:
         if not self._trained_models:
@@ -367,65 +388,6 @@ class StockPredictor:
             model_source="trained",
         )
 
-    def _predict_fallback(self, symbol: str, timeframe_days: int) -> PricePrediction:
-        """Untrained ensemble fallback — preserves legacy behavior."""
-        features = self.prepare_features(symbol)
-
-        ticker = yf.Ticker(symbol)
-        info = ticker.info or {}
-        current_price = info.get("currentPrice") or info.get("regularMarketPrice", 0)
-        if not current_price:
-            current_price = float(features[-1, 0])
-
-        seq_len = min(60, len(features))
-        X = torch.FloatTensor(features[-seq_len:]).unsqueeze(0)
-
-        with torch.no_grad():
-            lstm_pred = self.lstm_model(X).item()
-            linear_pred = self._linear_forecast(features, timeframe_days)
-            predicted_change = lstm_pred * 0.6 + linear_pred * 0.4
-
-        predicted_price = current_price * (1 + predicted_change)
-
-        denom = max(abs(lstm_pred), abs(linear_pred), 1e-8)
-        model_agreement = 1 - abs(lstm_pred - linear_pred) / denom
-        confidence = min(0.95, max(0.3, model_agreement))
-
-        volatility = features[-30:, 0].std() if len(features) >= 30 else 0.02
-        range_low = predicted_price - (current_price * volatility * 2)
-        range_high = predicted_price + (current_price * volatility * 2)
-
-        expected_return = ((predicted_price - current_price) / current_price) * 100 if current_price else 0
-
-        if expected_return > 1:
-            direction = "UP"
-            probability_up = min(0.95, 0.5 + (expected_return / 100 * 5))
-        elif expected_return < -1:
-            direction = "DOWN"
-            probability_up = max(0.05, 0.5 + (expected_return / 100 * 5))
-        else:
-            direction = "NEUTRAL"
-            probability_up = 0.5
-
-        return PricePrediction(
-            timeframe=f"{timeframe_days}_day",
-            predicted_price=round(predicted_price, 2),
-            current_price=round(current_price, 2),
-            confidence=round(confidence, 3),
-            direction=direction,
-            probability_up=round(probability_up, 3),
-            range_low=round(range_low, 2),
-            range_high=round(range_high, 2),
-            expected_return=round(expected_return, 2),
-            model_source="untrained",
-        )
-
-    @staticmethod
-    def _linear_forecast(features: np.ndarray, days: int) -> float:
-        window = min(10, len(features))
-        recent_trend = (features[-1, 0] - features[-window, 0]) / window
-        return recent_trend * days
-
 
 # ---------------------------------------------------------------------------
 # Cached prediction API (called by stock_analysis_client)
@@ -459,18 +421,20 @@ async def predict(symbol: str, horizons: Optional[List[int]] = None) -> Dict[str
     predictor = _get_predictor()
     predictions = []
 
-    for h in horizons:
-        try:
-            pred = predictor.predict(symbol, timeframe_days=h)
-            predictions.append(asdict(pred))
-        except Exception as exc:
-            logger.warning("LSTM prediction failed for %s/%dd: %s", symbol, h, exc)
+    if predictor.is_trained:
+        for h in horizons:
+            try:
+                pred = predictor.predict(symbol, timeframe_days=h)
+                predictions.append(asdict(pred))
+            except Exception as exc:
+                logger.warning("LSTM prediction failed for %s/%dd: %s", symbol, h, exc)
 
     result = {
         "symbol": symbol,
         "generated_at": pd.Timestamp.now(tz="UTC").isoformat(),
         "predictions": predictions,
         "model_trained": predictor.is_trained,
+        "status": "ready" if predictor.is_trained else "not_ready",
     }
 
     _cache[cache_key] = (now, result)

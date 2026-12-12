@@ -15,6 +15,7 @@ import torch
 
 from app.services.lstm_prediction_service import (
     LSTMPredictor,
+    ModelNotReadyError,
     StockPredictor,
     PricePrediction,
     predict,
@@ -128,25 +129,21 @@ def test_prepare_features_shape(mock_yf):
     assert not np.isnan(features).any()
 
 
-@patch("app.services.lstm_prediction_service.yf")
-def test_predict_returns_prediction(mock_yf):
-    mock_yf.Ticker.return_value = _mock_ticker("AAPL")
-    predictor = StockPredictor()
-    pred = predictor.predict("AAPL", timeframe_days=7)
-    assert isinstance(pred, PricePrediction)
-    assert pred.direction in ("UP", "DOWN", "NEUTRAL")
-    assert 0 < pred.confidence <= 1.0
-    assert 0 < pred.probability_up <= 1.0
-    assert pred.range_low < pred.range_high
+_NO_CKPT = patch.object(StockPredictor, "_get_checkpoint_path", return_value=None)
 
 
-@patch("app.services.lstm_prediction_service.yf")
-def test_predict_multiple_horizons(mock_yf):
-    mock_yf.Ticker.return_value = _mock_ticker("AAPL")
+@_NO_CKPT
+def test_predict_without_checkpoint_fails_closed(_mock_path):
+    """No trained checkpoint -> ModelNotReadyError, never a random-weight prediction."""
     predictor = StockPredictor()
+    assert predictor.is_trained is False
     for horizon in [1, 7, 30]:
-        pred = predictor.predict("AAPL", timeframe_days=horizon)
-        assert pred.timeframe == f"{horizon}_day"
+        with pytest.raises(ModelNotReadyError):
+            predictor.predict("AAPL", timeframe_days=horizon)
+
+
+def test_untrained_fallback_removed():
+    assert not hasattr(StockPredictor, "_predict_fallback")
 
 
 # ---------------------------------------------------------------------------
@@ -154,32 +151,31 @@ def test_predict_multiple_horizons(mock_yf):
 # ---------------------------------------------------------------------------
 
 
-@patch("app.services.lstm_prediction_service.yf")
-def test_predict_api_returns_expected_format(mock_yf):
-    mock_yf.Ticker.return_value = _mock_ticker("AAPL")
-
-    # Clear cache
-    from app.services.lstm_prediction_service import _cache
-    _cache.clear()
-
-    result = asyncio.run(predict("AAPL", horizons=[1, 7]))
+@_NO_CKPT
+def test_predict_api_not_ready_without_checkpoint(_mock_path):
+    from app.services import lstm_prediction_service as svc
+    svc._cache.clear()
+    svc._predictor = None
+    try:
+        result = asyncio.run(predict("AAPL", horizons=[1, 7]))
+    finally:
+        svc._predictor = None
     assert result["symbol"] == "AAPL"
     assert "generated_at" in result
-    assert len(result["predictions"]) == 2
-    for p in result["predictions"]:
-        assert "predicted_price" in p
-        assert "confidence" in p
-        assert "direction" in p
+    assert result["status"] == "not_ready"
+    assert result["model_trained"] is False
+    assert result["predictions"] == []
 
 
-@patch("app.services.lstm_prediction_service.yf")
-def test_predict_api_uses_cache(mock_yf):
-    mock_yf.Ticker.return_value = _mock_ticker("MSFT")
-
-    from app.services.lstm_prediction_service import _cache
-    _cache.clear()
-
-    r1 = asyncio.run(predict("MSFT", horizons=[1]))
-    r2 = asyncio.run(predict("MSFT", horizons=[1]))
+@_NO_CKPT
+def test_predict_api_uses_cache(_mock_path):
+    from app.services import lstm_prediction_service as svc
+    svc._cache.clear()
+    svc._predictor = None
+    try:
+        r1 = asyncio.run(predict("MSFT", horizons=[1]))
+        r2 = asyncio.run(predict("MSFT", horizons=[1]))
+    finally:
+        svc._predictor = None
     # Second call should use cache — same generated_at timestamp
     assert r1["generated_at"] == r2["generated_at"]

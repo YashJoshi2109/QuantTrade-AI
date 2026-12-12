@@ -494,6 +494,7 @@ def train_single_horizon(config: TrainConfig, horizon: int, cached_features=None
         calibration=calibration,
         trained_symbols=symbols,
         horizon=horizon,
+        feature_columns=list(FEATURE_COLUMNS),
     )
 
     # Save training artifacts (non-fatal)

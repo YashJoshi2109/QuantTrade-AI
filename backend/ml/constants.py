@@ -74,6 +74,11 @@ NUM_FEATURES = len(FEATURE_COLUMNS)  # 43
 # Pinned here so a future reorder doesn't silently break prev_day_sign_baseline.
 LOG_RETURN_COL: int = FEATURE_COLUMNS.index("Log_Return")  # 17
 
+# Features derived from SPY. compute_features() falls back to neutral constants
+# (0.0 / 1.0 / 0.0) when SPY is missing; serving paths must not treat those
+# constants as real values (see FeatureStore.compute_and_store).
+SPY_DEPENDENT_COLUMNS: tuple[str, ...] = ("Returns_vs_SPY", "Beta_SPY_20d", "Corr_SPY_20d")
+
 # ── Symbol tiers ───────────────────────────────────────────────────────
 
 TIER_1_SYMBOLS: list[str] = [

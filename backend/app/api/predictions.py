@@ -17,7 +17,12 @@ import numpy as np
 import torch
 from fastapi import APIRouter, HTTPException, Query
 
-from ml.checkpoint import find_latest_checkpoint, load_checkpoint
+from ml.checkpoint import (
+    FeatureSchemaMismatch,
+    find_latest_checkpoint,
+    load_checkpoint,
+    select_checkpoint_features,
+)
 from ml.constants import DEFAULT_CHECKPOINT_DIR, DEFAULT_SEQ_LEN, DEFAULT_HORIZONS
 from ml.feature_store import feature_store
 
@@ -109,11 +114,13 @@ def _run_inference(symbol: str, horizon: int) -> dict:
                    f"Got {len(features_df) if features_df is not None else 0} rows, need {seq_len}.",
         )
 
-    # Select and order feature columns
-    feature_cols = metadata.feature_columns or list(features_df.columns)
+    # Select exactly the checkpoint's own feature columns (schema is versioned
+    # per checkpoint and validated by load_checkpoint). Missing or NaN-marked
+    # columns (e.g. SPY features when SPY was unavailable) fail closed.
+    feature_cols = list(metadata.feature_columns)
     try:
-        X_raw = features_df[feature_cols].values[-seq_len:]  # (seq_len, n_features)
-    except KeyError as exc:
+        X_raw = select_checkpoint_features(features_df.tail(seq_len), feature_cols)
+    except FeatureSchemaMismatch as exc:
         raise HTTPException(
             status_code=503,
             detail=f"Feature column mismatch for {symbol}: {exc}",
