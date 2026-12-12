@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  QuantTrade-AI temporary research worker - one EC2 instance that runs the offline
+  point-in-time research backfill (backend/data/backfill) against the RESEARCH database
+  on quanttrade-prod. No inbound ports (Session Manager only), IMDSv2, encrypted disk,
+  reads only the quanttrade/research secret. Working files live on the instance disk and
+  are deleted with the stack. Delete the stack when the backfill is finished.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-067a6be6010673273
+    Description: VPC of the RDS instance
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Default: subnet-005fc024ea1562ac8
+    Description: Public subnet (outbound internet for SSM, SEC, Alpaca, OpenFIGI)
+  RdsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-04419a3951e1a1251
+    Description: Security group of quanttrade-prod (stack quanttrade-rds)
+  ResearchSecretName:
+    Type: String
+    Default: quanttrade/research
+    Description: Secret with research DB roles and vendor keys
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    AllowedValues: [t4g.medium, t4g.large, t4g.xlarge, m7g.large, m7g.xlarge]
+  RootVolumeGiB:
+    Type: Number
+    Default: 40
+    MinValue: 20
+    MaxValue: 200
+  GitRef:
+    Type: String
+    Description: Full commit SHA of main to run (a clean checkout of a commit)
+    AllowedPattern: '^[0-9a-f]{40}$'
+  RepoUrl:
+    Type: String
+    Default: https://github.com/YashJoshi2109/QuantTrade-AI.git
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Resources:
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: QuantTrade research worker - no inbound, outbound only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: SSM, SEC EDGAR, Alpaca, OpenFIGI, PyPI, GitHub, RDS
+      Tags:
+        - Key: Name
+          Value: quanttrade-research-worker
+        - Key: Project
+          Value: QuantTrade-AI
+
+  # Standalone rule on the RDS security group; removed again when this stack is deleted.
+  RdsIngressFromWorker:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref WorkerSecurityGroup
+      Description: research worker (temporary, stack quanttrade-research-worker)
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: QuantTrade research worker - SSM plus read of the research secret only
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: read-research-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ResearchSecretName}-??????
+      Tags:
+        - Key: Project
+          Value: QuantTrade-AI
+
+  WorkerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WorkerRole
+
+  WorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+
+  WorkerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref WorkerInstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref WorkerSecurityGroup
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WorkerLaunchTemplate
+        Version: !GetAtt WorkerLaunchTemplate.LatestVersionNumber
+      CreditSpecification:
+        CPUCredits: standard
+      InstanceInitiatedShutdownBehavior: terminate
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref RootVolumeGiB
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: quanttrade-research-worker
+        - Key: Project
+          Value: QuantTrade-AI
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # Bootstrap: code at a pinned commit + Python env. Runs nothing against the database.
+          set -euxo pipefail
+          exec > /var/log/qt-bootstrap.log 2>&1
+          dnf install -y git python3.11 python3.11-pip python3.11-devel gcc gcc-c++ jq
+          useradd -m -s /bin/bash qt || true
+          mkdir -p /opt/qt /var/lib/qt-research /var/log/qt-backfill
+          git clone ${RepoUrl} /opt/qt/repo
+          git -C /opt/qt/repo checkout --detach ${GitRef}
+          python3.11 -m venv /opt/qt/venv
+          /opt/qt/venv/bin/pip install --upgrade pip
+          /opt/qt/venv/bin/pip install --extra-index-url https://download.pytorch.org/whl/cpu -r /opt/qt/repo/backend/requirements.txt
+          cat > /opt/qt/run-backfill.sh <<'RUN'
+          #!/bin/bash
+          # Usage: /opt/qt/run-backfill.sh <plan_id> [python -m data.backfill run options]
+          # Builds the environment from the research secret (values never printed) and runs
+          # backend/scripts/research_backfill.sh. Never sets DATABASE_URL.
+          set -euo pipefail
+          PLAN_ID="$1"; shift
+          TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+          REGION=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/region)
+          S=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id ${ResearchSecretName} --query SecretString --output text)
+          j() { printf '%s' "$S" | jq -r --arg k "$1" '.[$k] // empty'; }
+          export RESEARCH_DATABASE_URL="postgresql://$(j rw_user):$(j rw_password)@$(j host):5432/$(j dbname)?sslmode=require"
+          export ALPACA_API_KEY="$(j alpaca_api_key)" ALPACA_SECRET_KEY="$(j alpaca_secret_key)"
+          export OPENFIGI_API_KEY="$(j openfigi_api_key)" EDGAR_USER_AGENT="$(j edgar_user_agent)"
+          unset S
+          for v in ALPACA_API_KEY ALPACA_SECRET_KEY EDGAR_USER_AGENT; do
+            [ -n "$(printenv $v)" ] || { echo "secret ${ResearchSecretName} has no value for $v: nothing was run"; exit 2; }
+          done
+          export APP_ENV=research
+          export RESEARCH_BACKFILL_PLAN_ID="$PLAN_ID"
+          export RESEARCH_BACKFILL_DATA_DIR=/var/lib/qt-research
+          export RESEARCH_BACKFILL_ACTIONS_POLICY="${!RESEARCH_BACKFILL_ACTIONS_POLICY:-effective_date_upper_bound}"
+          export RESEARCH_DB_IDLE_IN_TX_TIMEOUT_MS="${!RESEARCH_DB_IDLE_IN_TX_TIMEOUT_MS:-600000}"
+          export PYTHON=/opt/qt/venv/bin/python PYTHONPATH=/opt/qt/repo/backend
+          cd /opt/qt/repo/backend
+          exec scripts/research_backfill.sh "$@"
+          RUN
+          chmod 755 /opt/qt/run-backfill.sh
+          chown -R qt:qt /opt/qt /var/lib/qt-research /var/log/qt-backfill
+          echo "bootstrap complete $(date -u +%FT%TZ) commit ${GitRef}" > /opt/qt/BOOTSTRAP_OK
+
+Outputs:
+  InstanceId:
+    Value: !Ref WorkerInstance
+  WorkerSecurityGroupId:
+    Value: !Ref WorkerSecurityGroup
