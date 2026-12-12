@@ -36,6 +36,7 @@ and last settlement date of the pair in the file, ``known_at`` = the file's
 is unambiguous about it:
 
 * the CUSIP passes its check digit
+* the symbol is not an NSCC placeholder ending in XXXX or ZZZZ (``placeholder_symbol``)
 * no other CUSIP carries the same symbol on overlapping dates in the file
   (``ticker_shared_in_file``), and the CUSIP carries no other symbol on
   overlapping dates (``cusip_two_symbols_in_file``)
@@ -108,6 +109,7 @@ address (SEC answers 403 and trips the breaker).
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -133,6 +135,10 @@ FORM25_WINDOW_BEFORE_DAYS = 365
 FORM25_WINDOW_AFTER_DAYS = 200               # a CUSIP leaves the list at the first list after it was removed
 PUBLICATION_MARGIN_DAYS = 7                  # plan a file only once it is due
 NAME_MIN_SIMILARITY = 0.5                    # validation.name_similarity: prefilter for downloads only
+# NSCC parks a symbol on a retiring or not-yet-effective CUSIP with an XXXX or ZZZZ suffix
+# ("CPACXXXX" on the old CUSIP, "CPACZZZZ" on the new one, days around a CUSIP change).
+# It is not an exchange ticker, so it is never a validated one.
+FTD_PLACEHOLDER_SYMBOL_RE = re.compile(r"^[A-Z0-9.]+(?:XXXX|ZZZZ)$")
 COVER_FORMS = frozenset({"10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A", "20-F", "20-F/A"})
 COVER_TAGGING_FROM = date(2019, 6, 15)       # cover-page dei tags start with the inline XBRL phase-in
 COVER_MAX_AGE_DAYS = 400                     # cik_link.DEFAULT_MAX_LINK_AGE_DAYS
@@ -280,6 +286,8 @@ def ftd_ticker_observations(obs: pd.DataFrame, wanted: Dict[str, str]) -> Tuple[
     by_symbol: Dict[str, List[dict]] = {}
     by_cusip: Dict[str, List[dict]] = {}
     for r in rows:
+        if FTD_PLACEHOLDER_SYMBOL_RE.match(r["symbol"] or ""):
+            continue                  # a placeholder contradicts nothing (it is not a ticker)
         by_symbol.setdefault(r["symbol"], []).append(r)
         by_cusip.setdefault(r["cusip"], []).append(r)
 
@@ -292,6 +300,8 @@ def ftd_ticker_observations(obs: pd.DataFrame, wanted: Dict[str, str]) -> Tuple[
             continue
         if not r["symbol"]:
             skipped["no_symbol"] += 1
+        elif FTD_PLACEHOLDER_SYMBOL_RE.match(r["symbol"]):
+            skipped["placeholder_symbol"] += 1
         elif r["cusip_check"] != "ok":
             skipped[f"cusip_{r['cusip_check']}"] += 1
         elif any(o["cusip"] != r["cusip"] and overlaps(o, r) for o in by_symbol[r["symbol"]]):
