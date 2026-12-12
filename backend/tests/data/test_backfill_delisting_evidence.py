@@ -71,7 +71,9 @@ def list_routes():
     links = [(f"/files/investment/13flist{q}.txt", "TXT") for q in ("2019q3", "2019q4", "2020q1")]
     return {L.INDEX_URL: fk.index_html(links),
             SEC + "/files/investment/13flist2019q3.txt": fk.txt_list(q3),
-            SEC + "/files/investment/13flist2019q4.txt": fk.txt_list(q3),
+            # never byte-identical to another quarter (a shared TXT is refused): one listed-option row more
+            SEC + "/files/investment/13flist2019q4.txt": fk.txt_list(q3 + [(ALPHA[:6] + "90" + ALPHA[8],
+                                                                           "ALPHA WIDGETS INC", "CALL")]),
             SEC + "/files/investment/13flist2020q1.txt": fk.txt_list(q1)}
 
 

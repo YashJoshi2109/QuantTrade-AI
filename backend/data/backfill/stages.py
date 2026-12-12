@@ -237,6 +237,32 @@ class SecListsStage(Stage):
             plan.set_control(key, last, "last 13(f) quarter of the plan")
         return [UnitSpec(self.name, f"13f:{q}", "sec_13f_list", {"quarter": q}) for q in self.quarters(last)]
 
+    @staticmethod
+    def _record_redone(session, unit: BackfillUnit, quarter: str, summary: dict) -> None:
+        """Another quarter's list was re-read (or parked) because it shared this quarter's TXT: its own
+        finished unit gets the new outcome in the attempt log, so the status report does not show
+        it stored from the duplicate file."""
+        from data.backfill.models import utcnow_naive
+
+        plan = None
+        for other in summary.get("redone") or []:
+            if other == quarter:
+                continue
+            row = session.query(BackfillUnit).filter_by(plan_id=unit.plan_id, unit_key=f"13f:{other}").first()
+            if row is None or row.state not in (DONE, PARKED):
+                continue
+            plan = plan or PlanStore(session, unit.plan_id)
+            parked = (summary.get("parked") or {}).get(other)
+            if parked:
+                res = Result(PARKED, parked["reason"], parked["detail"], {"evidence": parked["evidence"],
+                                                                          "found_by": f"13f:{quarter}"})
+            elif other in summary.get("stored", []):
+                res = Result(DONE, "stored_from_pdf", f"list {other} re-read from its PDF: its TXT is the file "
+                             f"of {quarter}", {"found_by": f"13f:{quarter}"})
+            else:
+                continue
+            plan.finish(row, res, utcnow_naive())
+
     def execute(self, session, units):
         lists = self.ctx.lists
         for unit in units:
@@ -245,7 +271,13 @@ class SecListsStage(Stage):
             before = downloader.network_calls
             summary = lists.ingest_13f_lists(quarter, quarter)
             calls = downloader.network_calls - before
-            if quarter in summary["stored"]:
+            self._record_redone(session, unit, quarter, summary)
+            parked = (summary.get("parked") or {}).get(quarter)
+            if parked:
+                # its TXT is another quarter's file and no usable PDF replaces it: never stored, a person looks
+                yield unit, Result(PARKED, parked["reason"], parked["detail"],
+                                   {"evidence": parked["evidence"], "redone": summary.get("redone", [])}, calls)
+            elif quarter in summary["stored"]:
                 yield unit, Result(DONE, "stored", f"list {quarter} stored", {"summary": summary}, calls)
             elif quarter in summary["skipped"]:
                 yield unit, Result(DONE, "already_stored", f"list {quarter} was already stored", {}, calls)
@@ -330,6 +362,35 @@ class OpenFigiStage(Stage):
 # 3. Registry ingest
 # ---------------------------------------------------------------------------
 
+def correct_restated_history(session: Session, rows: List[Any], today: date) -> Tuple[List[Any], List[str]]:
+    """Mapping rows re-derived after a source was corrected (a 13(f) list replaced because its TXT was
+    another quarter's file) can describe an interval the registry already holds in another version,
+    with a ``known_at`` from the source's own dates that is EARLIER than that version's. The registry
+    is append-only and refuses a version known before the latest one, and back-dating the correction
+    would rewrite what earlier point-in-time reads saw. So such a row is appended as a correction
+    known TODAY: reads with a knowledge date before today keep the old answer (what the store held
+    then), reads from today on get the corrected one. A row that is exactly a stored version (replay)
+    and a row that is not earlier are left as they are. Returns (rows, mapping keys corrected)."""
+    from dataclasses import replace
+
+    out, corrected = [], []
+    for m in rows:
+        stored = session.query(SecurityIdentifierMapping).filter_by(mapping_key=m.mapping_key).all()
+        if not stored:
+            out.append(m)
+            continue
+        exact = any(r.valid_to == m.valid_to and r.known_at == m.known_at
+                    and r.validation_status == m.validation_status.value for r in stored)
+        latest = max(stored, key=lambda r: (r.version, r.known_at))
+        if not exact and m.known_at < latest.known_at and (
+                latest.valid_to != m.valid_to or latest.validation_status != m.validation_status.value):
+            out.append(replace(m, known_at=max(today, latest.known_at)))
+            corrected.append(m.mapping_key)
+        else:
+            out.append(m)
+    return out, corrected
+
+
 class RegistryStage(Stage):
     name = REGISTRY
 
@@ -376,6 +437,7 @@ class RegistryStage(Stage):
             records = (rec.mapping_records_from_13f_list(hist[hist["cusip"].isin(batch)])
                        + rec.mapping_records_from_openfigi(mappings[mappings["cusip"].isin(batch)]))
             rows, skipped = mappings_from_discovery_records(records, security_classes=MAPPABLE_CLASSES)
+            rows, corrected = correct_restated_history(session, rows, self.ctx.today())
             report = SecurityRegistry(session).ingest(rows)
             evidence = {
                 "cusips": len(batch), "created": len(report.created), "attached": len(report.attached),
@@ -383,6 +445,7 @@ class RegistryStage(Stage):
                 "flags_raised": report.flags_raised, "rows_added": report.rows_added,
                 "rows_unchanged": report.rows_unchanged,
                 "records_skipped": dict(Counter(why for _, why in skipped)),
+                "corrections": len(corrected), "correction_sample": corrected[:5],
                 "deferred_sample": [k for k, _ in report.deferred[:5]],
                 "conflict_sample": [k for k, _ in report.conflicts[:5]],
             }

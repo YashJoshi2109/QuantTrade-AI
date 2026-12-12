@@ -42,6 +42,7 @@ raw and parsed lists internal; the test fixtures use invented rows.
 """
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import io
 import logging
@@ -84,6 +85,21 @@ class UnsupportedListFormat(ValueError):
 
 class ListMismatch(ValueError):
     """A downloaded list says it is for a different quarter than the one requested."""
+
+
+def raw_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def content_sha256(frame: pd.DataFrame) -> str:
+    """Fingerprint of a parsed list's content (CUSIP, issuer name, description, status), independent
+    of the file's bytes, line endings and row order. Two quarters with the same fingerprint carry
+    the same list."""
+    if frame is None or frame.empty:
+        return raw_sha256(b"")
+    cols = [frame[c].fillna("").astype(str) for c in ("cusip", "issuer_name", "description", "status")]
+    lines = sorted("|".join(t) for t in zip(*cols))
+    return raw_sha256("\n".join(lines).encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -394,15 +410,44 @@ class SEC13FListProvider(SecurityListProvider):
             return None
         return meta.get("run_date")
 
-    def fetch_list(self, period: str) -> pd.DataFrame:
-        """One quarter's list (``LIST_COLUMNS``).  Raises KeyError for a quarter SEC does
-        not list, ``UnsupportedListFormat`` for a scanned one."""
+    def ref(self, period: str) -> ListRef:
         year, qtr = parse_quarter(period)
         ref = self.refs().get(quarter_key(year, qtr))
         if ref is None:
             raise KeyError(f"SEC publishes no 13(f) list for {period}")
+        return ref
+
+    def txt_raw(self, period: str) -> Optional[bytes]:
+        """The quarter's raw TXT (cached), or None when SEC links no TXT for it."""
+        ref = self.ref(period)
+        return self._raw(ref, "txt") if ref.txt_url else None
+
+    def fetch_list(self, period: str, source_format: Optional[str] = None) -> pd.DataFrame:
+        """One quarter's list (``LIST_COLUMNS``).  Raises KeyError for a quarter SEC does
+        not list, ``UnsupportedListFormat`` for a scanned one.
+
+        ``source_format="pdf"`` reads the quarter's PDF even when a TXT exists (the fallback
+        when the TXT is another quarter's file, see ``SecurityListIngestion``). That path is
+        strict: the PDF must name its own Year/Qtr in the run header and yield rows, else
+        ``ListMismatch`` / ``UnsupportedListFormat``; nothing is assumed about a layout the
+        parser does not recognise."""
+        year, qtr = parse_quarter(period)
+        ref = self.ref(period)
         common = dict(year=year, qtr=qtr, publication_lag_days=self.publication_lag_days,
                       fallback_lag_days=self.fallback_lag_days)
+        if source_format == "pdf":
+            if not ref.pdf_url:
+                raise UnsupportedListFormat(f"{period}: SEC links no PDF for this quarter")
+            rows, meta = parse_pdf(self._raw(ref, "pdf"))
+            if "year" not in meta:
+                raise UnsupportedListFormat(f"{ref.pdf_url}: no 'Year: Qtr:' run header was read; the quarter "
+                                            "the PDF is for cannot be confirmed")
+            if (meta["year"], meta["qtr"]) != (year, qtr):
+                raise ListMismatch(f"{ref.pdf_url} is the list for {meta['year']}q{meta['qtr']}, not {period}")
+            if not rows:
+                raise UnsupportedListFormat(f"{ref.pdf_url}: no row was read (column header not recognised)")
+            return build_frame(rows, run_date=meta.get("run_date"), source_format="pdf",
+                               source_url=ref.pdf_url, **common)
         if ref.txt_url:
             rows, _ = parse_txt(self._raw(ref, "txt"))
             run_date = self._pdf_run_date(ref) if self.run_date_from_pdf else None

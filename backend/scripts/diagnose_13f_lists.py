@@ -40,7 +40,14 @@ def main(argv=None) -> int:
 
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--cusip", action="append", default=[], help="a CUSIP to trace (repeatable)")
+    p.add_argument("--hashes", action="store_true",
+                   help="SHA-256 of every cached raw TXT/PDF, and quarters whose TXT bytes are identical")
+    p.add_argument("--parse-pdf", action="append", default=[], metavar="QUARTER",
+                   help="parse that quarter's CACHED PDF with the PDF parser (the duplicate-TXT fallback) and "
+                        "print what it reads: run header, rows, rows by class (repeatable)")
     args = p.parse_args(argv)
+    if args.hashes or args.parse_pdf:
+        return _raw_checks(args)
 
     free = free_data_config(load_config())
     lists = SecurityListIngestion(free)
@@ -87,6 +94,45 @@ def main(argv=None) -> int:
         out, skipped = mappings_from_discovery_records(rec.mapping_records_from_13f_list(h),
                                                        security_classes=MAPPABLE_CLASSES)
         print(f"   registry adapter: {len(out)} row(s)" + (f"; skipped: {[w for _, w in skipped]}" if skipped else ""))
+    return 0
+
+
+def _raw_checks(args) -> int:
+    from data.backfill.__main__ import free_data_config
+    from data.backfill.config import load_config
+    from data.providers.identifiers.cusip import classify_security
+    from data.providers.identifiers.sec_13f_list import parse_pdf, raw_sha256
+
+    raw_dir = Path(free_data_config(load_config()).raw_sec_13f_lists)
+    if args.hashes:
+        by_sha = {}
+        for f in sorted(raw_dir.glob("13flist*.*")):
+            if f.suffix not in (".txt", ".pdf"):
+                continue
+            sha = raw_sha256(f.read_bytes())
+            by_sha.setdefault((f.suffix, sha), []).append(f.name)
+            print(f"{f.name:<24}{f.stat().st_size:>12}  {sha}")
+        dups = {k: v for k, v in by_sha.items() if len(v) > 1}
+        print("\nidentical files:" + ("" if dups else " none"))
+        for (ext, sha), names in dups.items():
+            print(f"  {ext} {sha[:16]}: {', '.join(names)}")
+    for q in args.parse_pdf:
+        f = raw_dir / f"13flist{q}.pdf"
+        if not f.exists():
+            print(f"\n{q}: no cached PDF at {f}")
+            continue
+        try:
+            rows, meta = parse_pdf(f.read_bytes())
+        except Exception as e:  # noqa: BLE001 - a report, not a pipeline step
+            print(f"\n{q}: PDF not parsed: {type(e).__name__}: {e}")
+            continue
+        classes = {}
+        for r in rows:
+            k = classify_security(r["description"], r["cusip"], r["issuer_name"])
+            classes[k] = classes.get(k, 0) + 1
+        print(f"\n{q}: pages {meta.get('n_pages')}, run header year/qtr {meta.get('year')}/{meta.get('qtr')}, "
+              f"run date {meta.get('run_date')}, rows {len(rows)}, by class {dict(sorted(classes.items()))}")
+        print(f"   first rows: {[(r['cusip'], r['issuer_name'], r['description'], r['status']) for r in rows[:3]]}")
     return 0
 
 

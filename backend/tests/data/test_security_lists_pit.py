@@ -237,15 +237,18 @@ def ingestion(tmp_path):
 def test_ingest_stores_lists_and_is_resumable(ingestion):
     ing, fake, _ = ingestion
     summary = ing.ingest_13f_lists(start="2019q4")
-    assert summary == {"stored": ["2019q4", "2020q1"], "skipped": [], "failed": {}}
+    assert summary == {"stored": ["2019q4", "2020q1"], "skipped": [], "failed": {}, "parked": {}, "redone": []}
     stored = ing.load_13f_lists()
     assert list(stored.columns) == L.LIST_COLUMNS and len(stored) == len(fk.Q1_ROWS) + len(fk.Q2_ROWS)
     manifest = ing._manifest()
-    assert manifest["2019q4"] == {"status": "done", "rows": 8, "format": "pdf", "available_at": "2020-01-10",
-                                  "available_at_basis": "run_date_plus_lag", "added": 0, "deleted": 0}
+    assert {k: v for k, v in manifest["2019q4"].items() if k != "content_sha256"} == {
+        "status": "done", "rows": 8, "format": "pdf", "available_at": "2020-01-10",
+        "available_at_basis": "run_date_plus_lag", "added": 0, "deleted": 0}
+    assert len(manifest["2019q4"]["content_sha256"]) == 64 and len(manifest["2020q1"]["txt_sha256"]) == 64
     assert manifest["2020q1"]["deleted"] == 1 and manifest["2020q1"]["added"] == 1
     n = len(fake.calls)
-    assert ing.ingest_13f_lists(start="2019q4") == {"stored": [], "skipped": ["2019q4", "2020q1"], "failed": {}}
+    assert ing.ingest_13f_lists(start="2019q4") == {"stored": [], "skipped": ["2019q4", "2020q1"], "failed": {},
+                                                       "parked": {}, "redone": []}
     assert len(fake.calls) == n                                  # nothing fetched again
 
 
