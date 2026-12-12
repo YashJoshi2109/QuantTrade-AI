@@ -45,6 +45,7 @@ venue's statement that the security did not trade, not a defect of the data).
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
@@ -56,7 +57,7 @@ from app.models.pit_data import CoverageInterval, CoverageRetraction, DataQualit
 from app.models.security_master import Security
 from data.research_db.guard import require_research_bind
 from data.security_master.raw_prices import RawPriceStore
-from data.security_master.trading_calendar import CALENDAR_EPOCH, TradingCalendar
+from data.security_master.trading_calendar import CALENDAR_EPOCH, TradingCalendar, pinned_cache_securities
 
 ANY_SOURCE = "*"                 # an event that concerns the security whatever the vendor series
 
@@ -287,6 +288,8 @@ class QualityStore:
 
         ``source`` keeps the events of that vendor series and the ones recorded
         for any series (``ANY_SOURCE``)."""
+        if self.high_water is not None:
+            return self._pinned_events(security_id, source, start, end, as_of, open_only, event_type)
         q = self._q(DataQualityEvent).filter(DataQualityEvent.security_id == security_id)
         if source is not None:
             q = q.filter(DataQualityEvent.source.in_([source, ANY_SOURCE]))
@@ -307,6 +310,51 @@ class QualityStore:
         resolutions = {r.event_id: r for r in res_q.all()}
         out = [self._event(r, resolutions.get(r.id)) for r in rows]
         return [e for e in out if e.is_open] if open_only else out
+
+    # A pinned store reads rows that can no longer change (ids at or below the high-water mark;
+    # events, resolutions, intervals and retractions are append-only), so it reads each
+    # security's rows once and applies the same filters in memory. The dataset builder asks
+    # the same questions once per signal date; each answer cost two database round trips.
+    PINNED_CACHE_SECURITIES = pinned_cache_securities()
+
+    def _pinned_cache(self, name: str, security_id: str, load):
+        cache = self.__dict__.setdefault(f"_cache_{name}", OrderedDict())
+        hit = cache.get(security_id)
+        if hit is None:
+            hit = cache[security_id] = load()
+            if len(cache) > self.PINNED_CACHE_SECURITIES:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(security_id)
+        return hit
+
+    def _pinned_events(self, security_id, source, start, end, as_of, open_only, event_type) -> List[QualityEvent]:
+        def load():
+            rows = (self._q(DataQualityEvent).filter(DataQualityEvent.security_id == security_id)
+                    .order_by(DataQualityEvent.start_date, DataQualityEvent.id).all())
+            res = {}
+            if rows:
+                for r in self._q(DataQualityResolution).filter(
+                        DataQualityResolution.event_id.in_([r.id for r in rows])).all():
+                    res[r.event_id] = r
+            return rows, res
+
+        rows, resolutions = self._pinned_cache("events", security_id, load)
+        kind = QualityEventType(event_type).value if event_type is not None else None
+        out = []
+        for r in rows:
+            if ((source is not None and r.source not in (source, ANY_SOURCE))
+                    or (kind is not None and r.event_type != kind)
+                    or (start is not None and r.end_date < start) or (end is not None and r.start_date > end)
+                    or (as_of is not None and r.known_at > as_of)):
+                continue
+            res = resolutions.get(r.id)
+            if res is not None and as_of is not None and res.resolved_on > as_of:
+                res = None
+            e = self._event(r, res)
+            if not open_only or e.is_open:
+                out.append(e)
+        return out
 
     # ----------------------------------------------------------------- coverage
 
@@ -356,6 +404,29 @@ class QualityStore:
 
     def coverage_intervals(self, security_id: str, source: str, kind: CoverageKind, *,
                            as_of: Optional[date] = None, include_retracted: bool = False) -> List[CoverageRecord]:
+        if self.high_water is not None:
+            def load():
+                rows = (self._q(CoverageInterval).filter_by(security_id=security_id)
+                        .order_by(CoverageInterval.start_date, CoverageInterval.id).all())
+                ret = {}
+                if rows:
+                    for r in self._q(CoverageRetraction).filter(
+                            CoverageRetraction.coverage_id.in_([r.id for r in rows])).all():
+                        ret[r.coverage_id] = r.retracted_on
+                return rows, ret
+
+            rows, retractions = self._pinned_cache("coverage", security_id, load)
+            want = CoverageKind(kind).value
+            out = []
+            for r in rows:
+                if r.source != source or r.kind != want or (as_of is not None and r.known_at > as_of):
+                    continue
+                on = retractions.get(r.id)
+                if on is not None and as_of is not None and on > as_of:
+                    on = None
+                if include_retracted or on is None:
+                    out.append(self._coverage(r, on))
+            return out
         q = self._q(CoverageInterval).filter_by(security_id=security_id, source=source,
                                                 kind=CoverageKind(kind).value)
         if as_of is not None:

@@ -42,6 +42,8 @@ import hashlib
 from dataclasses import dataclass
 from datetime import date, time, timedelta
 from enum import Enum
+from bisect import bisect_left, bisect_right
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 from app.services import market_calendar as _mc
@@ -118,6 +120,37 @@ SPECIAL_DAYS: Tuple[SpecialDay, ...] = (
 )
 # Kept under its old name and shape for existing callers.
 SPECIAL_CLOSURES: Dict[date, str] = {s.day: s.description for s in SPECIAL_DAYS if s.kind == "closure"}
+
+
+def pinned_cache_securities() -> int:
+    """How many securities a pinned snapshot keeps in memory (``PIT_SNAPSHOT_CACHE_SECURITIES``,
+    default 512). The dataset builder walks every member on every signal date, so a universe
+    larger than this re-reads each security from the database on every date: set it to at
+    least the universe size when memory allows (roughly 1 MB per security over ten years)."""
+    import os
+
+    raw = (os.environ.get("PIT_SNAPSHOT_CACHE_SECURITIES") or "").strip()
+    try:
+        return max(1, int(raw)) if raw else 512
+    except ValueError:
+        raise ValueError("PIT_SNAPSHOT_CACHE_SECURITIES must be a whole number") from None
+
+
+@lru_cache(maxsize=None)
+def _rule_is_session(d: date) -> bool:
+    """The base calendar rule for one day. Pure (holiday rules plus a fixed list), so it is
+    computed once per day: the dataset builder asks it tens of millions of times."""
+    return _mc.is_trading_day(d) and d not in SPECIAL_CLOSURES
+
+
+@lru_cache(maxsize=None)
+def _rule_sessions_of_year(year: int) -> Tuple[date, ...]:
+    d, out = date(year, 1, 1), []
+    while d.year == year:
+        if _rule_is_session(d):
+            out.append(d)
+        d += timedelta(days=1)
+    return tuple(out)
 _SPECIAL_BY_DAY: Dict[date, SpecialDay] = {s.day: s for s in SPECIAL_DAYS}
 
 # The exchange's published schedule, transcribed from NYSE_HOURS_2026_2028.
@@ -159,7 +192,12 @@ class TradingCalendar:
     """Full trading sessions. A subclass or a stand-in with the same methods can be injected."""
 
     def is_session(self, d: date) -> bool:
-        return _mc.is_trading_day(d) and d not in SPECIAL_CLOSURES
+        return _rule_is_session(d)
+
+    def _uses_rule(self) -> bool:
+        """True when ``is_session`` is this class's rule (not a subclass's or a stand-in's),
+        so the precomputed session lists may answer range questions."""
+        return type(self).is_session is TradingCalendar.is_session
 
     def next_session(self, d: date) -> date:
         """First session strictly after ``d``."""
@@ -177,6 +215,12 @@ class TradingCalendar:
 
     def sessions(self, start: date, end: date) -> List[date]:
         """Sessions in [start, end], oldest first."""
+        if self._uses_rule() and start <= end:
+            out: List[date] = []
+            for year in range(start.year, end.year + 1):
+                days = _rule_sessions_of_year(year)
+                out.extend(days[bisect_left(days, start):bisect_right(days, end)])
+            return out
         out, d = [], start
         while d <= end:
             if self.is_session(d):

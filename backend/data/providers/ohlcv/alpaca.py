@@ -74,6 +74,20 @@ _ASOF_RE = re.compile(r"^(-|\d{4}-\d{2}-\d{2})$")
 _COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "source", "feed", "adjustment"]
 
 
+_INVALID_SYMBOL_RE = re.compile(r"invalid symbols?:\s*([A-Za-z0-9.,\-\s]+)", re.I)
+
+
+def _rejected_symbols(status: Optional[int], error: Optional[str], sent: List[str]) -> List[str]:
+    """The symbols an HTTP 400 names as invalid, limited to the ones that were sent."""
+    if status != 400 or not error:
+        return []
+    m = _INVALID_SYMBOL_RE.search(str(error))
+    if not m:
+        return []
+    named = {s.strip().upper() for s in m.group(1).replace(" ", ",").split(",") if s.strip()}
+    return [s for s in sent if s in named]
+
+
 class NonRawRequestError(ValueError):
     """Something tried to send a bars request that is not ``adjustment=raw``."""
 
@@ -313,11 +327,27 @@ class AlpacaRawProvider(OHLCVProvider):
                 out[sym] = fail(sym, problem)
             return out
 
-        params = self._bar_params(",".join(valid), start, end, asof)
-        paged = self._request_pages(params)
+        # A 400 naming symbols the vendor rejects ("invalid symbol: X") says nothing about the
+        # others in the list: those symbols get NOT_FOUND and the request is sent again without
+        # them (bounded: each pass removes at least one symbol). Otherwise one bad ticker would
+        # fail every symbol batched with it, on every retry, until all of them were parked.
+        while True:
+            params = self._bar_params(",".join(valid), start, end, asof)
+            paged = self._request_pages(params)
+            last = paged.last
+            rejected = _rejected_symbols(last.status, last.error, valid) if not last.ok else []
+            if not rejected:
+                break
+            for sym in rejected:
+                out[sym] = fail(sym, f"HTTP 400: the vendor rejected the symbol ({last.error}); the other "
+                                f"symbols of the request were sent again without it", FetchStatus.NOT_FOUND,
+                                http_status=400, request=params, pages=0, http_requests=paged.requests,
+                                pagination_complete=False)
+            valid = [s for s in valid if s not in rejected]
+            if not valid:
+                return out
         meta = dict(request=params, pages=len(paged.pages), http_requests=paged.requests,
                     pagination_complete=paged.complete)
-        last = paged.last
         if not last.ok or not paged.complete:
             code = last.status
             if not last.ok and code == 404:
