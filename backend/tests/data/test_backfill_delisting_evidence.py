@@ -26,7 +26,7 @@ from sqlalchemy import create_engine
 
 import identifier_fakes as fk
 from alpaca_fake import Company, FakeAlpaca, make_http, now_fn
-from evidence_fakes import cover_instance, form25_nse, nyse_style_notice, submissions_json
+from evidence_fakes import company_tickers_exchange, cover_instance, form25_nse, nyse_style_notice, submissions_json
 from app.models.security_master import (RawPriceBar, SecurityIdentifierMapping, SecurityReviewFlag,
                                         SecurityStatusEvidence)
 from data.backfill.config import BackfillConfig, load_config
@@ -71,7 +71,9 @@ def list_routes():
     links = [(f"/files/investment/13flist{q}.txt", "TXT") for q in ("2019q3", "2019q4", "2020q1")]
     return {L.INDEX_URL: fk.index_html(links),
             SEC + "/files/investment/13flist2019q3.txt": fk.txt_list(q3),
-            SEC + "/files/investment/13flist2019q4.txt": fk.txt_list(q3),
+            # never byte-identical to another quarter (a shared TXT is refused): one listed-option row more
+            SEC + "/files/investment/13flist2019q4.txt": fk.txt_list(q3 + [(ALPHA[:6] + "90" + ALPHA[8],
+                                                                           "ALPHA WIDGETS INC", "CALL")]),
             SEC + "/files/investment/13flist2020q1.txt": fk.txt_list(q1)}
 
 
@@ -130,6 +132,12 @@ def form25_routes(cover_filed: str = "2019-11-05", cash: bool = True):
         {"directory": {"item": [{"name": "beta-20190930.htm"}, {"name": "beta-20190930_htm.xml"}]}}).encode()
     routes[instance_url(CIK_BETA, TENQ_ACC, "beta-20190930_htm.xml")] = cover_instance(
         CIK_BETA, "BETA HOLDINGS CORP", [("Common Stock, $0.01 par value", "BETA", "NYSE")], doc_type="10-Q")
+    # SEC's current ticker file (cik_candidates): today the symbol BETA belongs to the other company.
+    routes["https://www.sec.gov/files/company_tickers_exchange.json"] = company_tickers_exchange(
+        [(int(CIK_OTHER), "NEWBETA INC", "BETA", "NYSE")])
+    # that candidate's filings all come after the plan: nothing to read, nothing linked
+    routes[f"https://data.sec.gov/submissions/CIK{CIK_OTHER}.json"] = submissions_json(
+        CIK_OTHER, [("10-K", "2021-03-01", "9990000077-21-000001", "")])
     return routes
 
 
@@ -233,9 +241,12 @@ def test_an_ended_security_flows_from_evidence_to_bars_to_zone06_and_g03_passes(
                      .filter_by(security_id=beta, id_type="ticker", source="sec_ftd", validation_status="validated"))
     assert windows == [(date(2019, 11, 1), date(2019, 11, 14), date(2019, 12, 5)),
                        (date(2020, 2, 18), date(2020, 2, 28), date(2020, 3, 20))]
-    assert not s.query(SecurityIdentifierMapping).filter_by(security_id=alpha, source="sec_ftd").count()  # still listed
+    # ALPHA is still listed: its fails-to-deliver row validates its ticker too (every security of the plan)
+    assert [(m.value, m.valid_from, m.valid_to) for m in s.query(SecurityIdentifierMapping)
+            .filter_by(security_id=alpha, source="sec_ftd")] == [("ALPH", date(2019, 11, 4), date(2019, 11, 4))]
     ftd = {u.unit_key: u for u in world.units(FTD_TICKERS)}
-    assert ftd["ftd:201911a"].last_outcome == "ingested" and ftd["ftd:201912a"].last_outcome == "no_file"
+    assert ftd["ftd:all:201911a"].last_outcome == "ingested" and ftd["ftd:all:201912a"].last_outcome == "no_file"
+    assert json.loads(ftd["ftd:all:201911a"].evidence)["securities_in_plan"] == 2
     assert all(u.state == DONE for u in ftd.values())
 
     # Only the Form 25 of a company named like an ended security was fetched; the link is a cover page.
@@ -329,8 +340,16 @@ def test_the_stages_refuse_before_any_request_when_the_sec_user_agent_has_no_con
 def test_only_cusips_restricts_the_ended_securities(tmp_path):
     w = World(tmp_path, only_cusips=(ALPHA,))
     w.job().run()
-    assert w.units(FTD_TICKERS) == [] and w.units(FORM25_INDEX) == [] and w.units(DELISTING) == []
-    assert not [c for c in w.sec.calls if "fails-deliver" in c or "full-index" in c]
+    # no ended security in the plan: no Form 25 work at all
+    assert w.units(FORM25_INDEX) == [] and w.units(DELISTING) == []
+    assert not [c for c in w.sec.calls if "full-index" in c]
+    # the fails-to-deliver files are still read, for the live security only (the plan's bar range)
+    ftd = [u for u in w.units(FTD_TICKERS) if u.last_outcome == "ingested"]
+    assert ftd and {json.loads(u.evidence)["securities_in_plan"] for u in ftd} == {1}
+    s = w.factory()
+    assert {sid for (sid,) in s.query(SecurityIdentifierMapping.security_id).filter_by(source="sec_ftd")} == {
+        w.sid(s, ALPHA)}
+    s.close()
     w.engine.dispose()
 
 
@@ -464,6 +483,7 @@ def test_the_switch_and_the_cover_filing_bound_are_read_from_the_environment():
     assert not {FTD_TICKERS, FORM25_INDEX, DELISTING, TERMINAL} & set(stages)
     on = build_stages(BackfillContext(cfg=load_config({}), sec=object()))
     # sector_sic (#248) runs after terminal_values: it needs delisting_evidence's strong CIK links.
-    assert list(on)[3:6] == [FTD_TICKERS, FORM25_INDEX, DELISTING] and list(on)[-2:] == [TERMINAL, "sector_sic"]
+    assert list(on)[3:6] == [FTD_TICKERS, FORM25_INDEX, DELISTING]
+    assert list(on)[-4:] == [TERMINAL, "cik_candidates", "cik_cover_links", "sector_sic"]
     assert TERMINAL in build_stages(BackfillContext(cfg=load_config({})))           # no SEC client: no SEC stages
     assert FTD_TICKERS not in build_stages(BackfillContext(cfg=load_config({})))

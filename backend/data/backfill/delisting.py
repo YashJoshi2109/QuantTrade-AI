@@ -8,20 +8,33 @@ current one), so an ended security had neither a status nor bars.
 
 The stages, in order (``STAGE_ORDER`` in ``data.backfill.stages``)::
 
-    ftd_tickers          one unit per fails-to-deliver file   -> validated, effective-dated tickers
+    ftd_tickers          one unit per fails-to-deliver file   -> validated, effective-dated tickers of
+                                                                  EVERY security of the plan (live and ended)
     form25_index         one unit per EDGAR quarterly index    -> candidate Form 25 / 25-NSE filings
     delisting_evidence   one unit per candidate filing         -> CIK links (cover pages), delisted
                                                                   status evidence, Form 25 cash terms
     (raw_bars, corporate_actions, action_reconcile)
     terminal_values      one unit per terminal security        -> terminal value evidence
 
-Which securities ("ended candidates")
--------------------------------------
-A security of the registry whose 13(f) CUSIP left the lists: the newest stored
-list does not show it, or shows it as DELETED. Only these are looked at, and
-``RESEARCH_BACKFILL_ONLY_CUSIPS`` restricts them like every other stage. Each
-candidate has a window around the last list that showed it; only the
-fails-to-deliver files and EDGAR quarters that overlap a window are planned.
+Which securities
+----------------
+``ftd_tickers`` validates tickers for every security of the plan
+(``ftd_scope``: each registry security with a CUSIP mapping, restricted by
+``RESEARCH_BACKFILL_ONLY_CUSIPS``). Fails-to-deliver files list live securities
+as much as ended ones, and a live security whose OpenFIGI answer was ambiguous
+(or missing) otherwise has no ticker the symbol rule may use: the pilot parked
+JNJ as ``no_defensible_symbol`` for that reason. The files planned are those
+overlapping the plan's bar range (start date to end date) when the plan has a
+live security, plus the window of each ended candidate. Each file is one unit:
+it is downloaded and parsed ONCE and applied to every security of the plan, so
+the request count does not grow with the number of securities (about 24 files
+a year, about 265 for 2016-01 to 2026-11, plus the page that lists them).
+
+The Form 25 stages look only at "ended candidates": securities of the registry
+whose 13(f) CUSIP left the lists (the newest stored list does not show it, or
+shows it as DELETED), restricted by ``RESEARCH_BACKFILL_ONLY_CUSIPS`` like every
+other stage. Each candidate has a window around the last list that showed it;
+only the EDGAR quarters that overlap a window are planned.
 
 Validated historical tickers (``ftd_tickers``)
 ----------------------------------------------
@@ -32,8 +45,8 @@ existing validation standard for a ticker: the discovery adapter
 VALIDATED ticker row, and ``ticker_intervals`` calls it ``observed``. This stage
 writes the same row (source ``sec_ftd``, ``valid_from``/``valid_to`` = the first
 and last settlement date of the pair in the file, ``known_at`` = the file's
-``available_at``), only for a candidate's CUSIP, and only when the file itself
-is unambiguous about it:
+``available_at``), only for a CUSIP of a security of the plan, and only when the
+file itself is unambiguous about it:
 
 * the CUSIP passes its check digit
 * the symbol is not an NSCC placeholder ending in XXXX or ZZZZ (``placeholder_symbol``)
@@ -223,6 +236,27 @@ def ended_candidates(session: Session, lists: Any, only: Sequence[str] = ()) -> 
     return out
 
 
+def ftd_scope(session: Session, only: Sequence[str] = ()) -> Dict[str, str]:
+    """CUSIP -> security ID for every security of the plan whose fails-to-deliver rows may give
+    it a validated ticker: each CUSIP the registry maps (latest version not rejected, any
+    source: the 13(f) list or OpenFIGI's answer for a listed CUSIP) to exactly one security.
+    A CUSIP on two security IDs is left out: which one a row is about is not ours to decide here.
+    ``only`` (``RESEARCH_BACKFILL_ONLY_CUSIPS``) restricts it."""
+    q = session.query(SecurityIdentifierMapping).filter(SecurityIdentifierMapping.id_type == "cusip")
+    if only:
+        q = q.filter(SecurityIdentifierMapping.value.in_(sorted(set(only))))
+    latest: Dict[Tuple[str, str], SecurityIdentifierMapping] = {}
+    for r in q.all():
+        k = (r.security_id, r.mapping_key)
+        if k not in latest or r.version > latest[k].version:
+            latest[k] = r
+    owners: Dict[str, Set[str]] = {}
+    for r in latest.values():
+        if r.validation_status != "rejected":
+            owners.setdefault(r.value, set()).add(r.security_id)
+    return {c: next(iter(sids)) for c, sids in sorted(owners.items()) if len(sids) == 1}
+
+
 def _union_overlaps(windows: Sequence[Tuple[date, date]], lo: date, hi: date) -> bool:
     return any(a <= hi and lo <= b for a, b in windows)
 
@@ -320,9 +354,26 @@ def record_ticker_conflicts(session: Session, tickers: Sequence[str]) -> int:
 
     if not tickers:
         return 0
+    # Only a ticker that two securities hold validated rows of can conflict. Asking that first
+    # keeps the interval build small: with every security of the plan in scope a file has
+    # thousands of tickers, nearly all held by one security only.
+    from sqlalchemy import distinct, func
+
+    wanted = sorted(set(tickers))
+    shared: Set[str] = set()
+    for i in range(0, len(wanted), 500):
+        shared |= {v for v, n in session.query(SecurityIdentifierMapping.value,
+                                               func.count(distinct(SecurityIdentifierMapping.security_id)))
+                   .filter(SecurityIdentifierMapping.id_type == "ticker",
+                           SecurityIdentifierMapping.validation_status == "validated",
+                           SecurityIdentifierMapping.value.in_(wanted[i:i + 500]))
+                   .group_by(SecurityIdentifierMapping.value) if n > 1}
+    if not shared:
+        return 0
+    tickers = sorted(shared)
     sids = sorted({sid for (sid,) in session.query(SecurityIdentifierMapping.security_id)
                    .filter(SecurityIdentifierMapping.id_type == "ticker",
-                           SecurityIdentifierMapping.value.in_(sorted(set(tickers))))})
+                           SecurityIdentifierMapping.value.in_(tickers))})
     obs = [o for o in observations_from_registry(session, sids) if o.ticker in set(tickers)]
     raised = 0
     for c in build_ticker_intervals(obs, max_gap_days=0, max_edge_days=0).conflicts:
@@ -337,7 +388,21 @@ def record_ticker_conflicts(session: Session, tickers: Sequence[str]) -> int:
 
 
 class FtdTickersStage(_SecStage):
+    """One unit per fails-to-deliver file, applied to every security of the plan (module
+    docstring). Unit keys are ``ftd:all:<file>``: before 2026-12-12 the stage covered only
+    ended securities under keys ``ftd:<file>``; those finished units stay as they are and the
+    same files are applied again to the whole plan from the raw cache (no new download)."""
+
     name = FTD_TICKERS
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self._scope: Optional[Dict[str, str]] = None
+
+    def scope(self, session) -> Dict[str, str]:
+        if self._scope is None:
+            self._scope = ftd_scope(session, self.ctx.cfg.only_cusips)
+        return self._scope
 
     def _area(self) -> CacheArea:
         return CacheArea(self.ctx.sec, "fails_to_deliver")
@@ -346,16 +411,31 @@ class FtdTickersStage(_SecStage):
         return (_waiting(plan, REGISTRY, self.name) or self._lists_refusal(plan)
                 or _ua_refusal(self.name, plan, self.ctx.sec))
 
-    def plan(self, session, plan):
+    def windows(self, session) -> List[Tuple[date, date]]:
+        """Date ranges whose files are planned: the bar range when a live security is in the plan,
+        and the window of each ended candidate (which may reach before the start date)."""
         cands = self.candidates(session)
-        if not cands:
-            return []
         windows = [c.window(FTD_WINDOW_BEFORE_DAYS, FTD_WINDOW_AFTER_DAYS) for c in cands.values()]
+        ended = {cu for c in cands.values() for cu in c.cusips}
+        if any(cu not in ended for cu in self.scope(session)):
+            cfg = self.ctx.cfg
+            windows.append((cfg.start_date, cfg.end_date or self.ctx.today()))
+        return windows
+
+    def plan(self, session, plan):
+        if not self.scope(session):
+            return []
+        windows = self.windows(session)
+        if not windows:
+            return []
         due = self.ctx.today() - timedelta(days=PUBLICATION_MARGIN_DAYS)
         lo, hi = min(a for a, _ in windows), max(b for _, b in windows)
-        return [UnitSpec(self.name, f"ftd:{key}", FTD_SOURCE, {"key": key}, start_date=a, end_date=b)
+        return [UnitSpec(self.name, f"ftd:all:{key}", FTD_SOURCE, {"key": key}, start_date=a, end_date=b)
                 for key, a, b, sched in half_month_keys(lo, hi)
                 if sched <= due and _union_overlaps(windows, a, b)]
+
+    def estimate_calls(self, outstanding_units):
+        return float(outstanding_units)          # one zip per file; the listing page is cached for a day
 
     def execute(self, session, units):
         from data.providers.identifiers.sec_download import SECFetchError
@@ -364,7 +444,7 @@ class FtdTickersStage(_SecStage):
         from data.security_master.registry import SecurityRegistry
 
         provider = SECFailsToDeliverProvider(downloader=self._area())
-        wanted = {cu: c.security_id for c in self.candidates(session).values() for cu in c.cusips}
+        wanted = self.scope(session)
         registry = SecurityRegistry(session)
         for unit in units:
             key = _payload(unit)["key"]
@@ -402,8 +482,9 @@ class FtdTickersStage(_SecStage):
                         "candidate_pairs": len(kept) + sum(skipped.values()),
                         "kept": len(kept), "skipped": dict(skipped), "added": added, "conflict_flags": flags,
                         "available_at": str(obs["available_at"].iloc[0].date()) if len(obs) else None}
-            yield unit, Result(DONE, "ingested", f"{len(kept)} ticker window(s) of ended securities kept, {added} new, "
-                               f"{sum(skipped.values())} skipped", evidence, calls, added)
+            evidence["securities_in_plan"] = len(wanted)
+            yield unit, Result(DONE, "ingested", f"{len(kept)} ticker window(s) of the plan's securities kept, "
+                               f"{added} new, {sum(skipped.values())} skipped", evidence, calls, added)
 
 
 # ---------------------------------------------------------------------------
@@ -743,5 +824,5 @@ def build_evidence_stages(ctx) -> List[Stage]:
 
 __all__ = ["CacheArea", "DELISTING", "DelistingEvidenceStage", "EndedCandidate", "FORM25_INDEX", "FTD_TICKERS",
            "Form25IndexStage", "FtdTickersStage", "SEC_EVIDENCE_STAGES", "TERMINAL", "TerminalValuesStage",
-           "build_evidence_stages", "cover_filings", "ended_candidates", "ftd_ticker_observations",
+           "build_evidence_stages", "cover_filings", "ended_candidates", "ftd_scope", "ftd_ticker_observations",
            "half_month_keys", "match_candidates", "record_ticker_conflicts"]
