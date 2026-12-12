@@ -98,6 +98,17 @@ def test_issuer_filed_form25_reads_the_checked_box_and_refuses_to_split_wrapped_
         parse_form25_submission(b"<SEC-HEADER>\nCONFORMED SUBMISSION TYPE:\t10-K\n</SEC-HEADER>")
 
 
+def test_issuer_form25_checkbox_is_read_when_the_rule_number_sits_in_its_own_tag():
+    # Real layout: the glyph in one table cell, "Pursuant to 17 CFR <FONT>240.12d2-2(c),</FONT>" in the next.
+    raw = form25_issuer(accession="a-3", filed="2024-03-15", cik=CIK_ONE, name="FIXTURE WIDGETS INC",
+                        class_lines=["Common Stock, $0.01 par value"]).decode("latin-1")
+    raw = raw.replace("<P>Pursuant to 17 CFR 240.12d2-2(c),",
+                      '<P>Pursuant to 17 CFR <FONT STYLE="white-space:nowrap">240.12d2-2(c),</FONT>')
+    n = parse_form25_submission(raw.encode("latin-1"))
+    assert n.provision is PROVISIONS["c"] and n.provision_source == "html_checkbox"
+    assert "missing_provision" not in n.problems
+
+
 def test_cash_terms_are_read_only_when_unambiguous():
     assert parse_cash_terms(REAL_CASH_SENTENCE).cash_per_share == 50.0
     assert parse_cash_terms("Each share of X Common Stock was converted into the right to receive USD 1,048.25 "

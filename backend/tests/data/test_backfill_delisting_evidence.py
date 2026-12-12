@@ -373,6 +373,20 @@ def test_fails_to_deliver_rows_are_kept_only_when_the_file_does_not_contradict_t
         ("BETA", date(2019, 11, 1), date(2019, 11, 14))] and not skipped
 
 
+def test_fails_to_deliver_placeholder_symbols_are_never_validated_tickers():
+    # The real layout around a CUSIP change: the old CUSIP's symbol gets an XXXX suffix and the
+    # new CUSIP trades as ZZZZ until it takes the symbol over.
+    new = fk.cusip("00820K10")
+    lines = [ftd_line("20191101", BETA, "BETA", "B"), ftd_line("20191108", BETA, "BETA", "B"),
+             ftd_line("20191105", BETA, "BETAXXXX", "B"),            # inside BETA's window on the same CUSIP
+             ftd_line("20191101", new, "BETAZZZZ", "N"), ftd_line("20191112", new, "BETA", "N")]
+    rows, newest = parse_ftd_zip(fk.ftd_zip({"f.txt": ((2019, 11, 29), lines)}))
+    obs = symbol_observations(rows, FtdRef("201911a", "u", pd.Timestamp("2019-11-30")), newest)
+    kept, skipped = ftd_ticker_observations(obs, {BETA: "S1", new: "S2"})
+    assert sorted((r["cusip"], r["symbol"]) for r in kept) == sorted([(BETA, "BETA"), (new, "BETA")])
+    assert dict(skipped) == {"placeholder_symbol": 2}
+
+
 @pytest.fixture
 def reg(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path}/r.db")

@@ -289,6 +289,17 @@ def test_ftd_index_and_schedule():
     assert refs["2004q4"].url.startswith("https://www.sec.gov/files/data/frequently-requested")
 
 
+def test_ftd_index_reads_reuploaded_files_with_a_suffix():
+    # The real page links two half months as "<name>_0.zip" (seen 2026-12-11).
+    html = ('<a href="/files/data/fails-deliver-data/cnsfails201910a_0.zip">x</a>'
+            '<a href="/files/data/fails-deliver-data/cnsfails201910b.zip">x</a>'
+            '<a href="/files/data/other/fails-deliver-data/cnsfails202308b_0.zip">x</a>')
+    refs = ftd.parse_ftd_index(html)
+    assert list(refs) == ["201910a", "201910b", "202308b"]
+    assert refs["201910a"].url.endswith("/cnsfails201910a_0.zip")
+    assert refs["202308b"].scheduled == pd.Timestamp("2023-09-15")
+
+
 def test_ftd_rows_and_availability():
     reuse_a, reuse_b = fk.cusip("02000Q10"), fk.cusip("02100R10")
     z = fk.ftd_zip({"cnsfails201001a.txt": ((2010, 1, 21), [
