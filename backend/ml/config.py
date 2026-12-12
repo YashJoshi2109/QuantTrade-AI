@@ -83,12 +83,69 @@ class TrainConfig:
     composite_ic_weight: float = 0.50
     composite_precision_weight: float = 0.20
 
+    # ── Phase 2: LightGBM baseline ─────────────────────────────────────
+    use_lightgbm_baseline: bool = False
+    lgbm_n_estimators: int = 300
+    lgbm_max_depth: int = 6
+    lgbm_learning_rate: float = 0.05
+    lgbm_num_leaves: int = 31
+    lgbm_max_train_samples: int = 200_000
+
     # ── Output ─────────────────────────────────────────────────────────
     checkpoint_dir: str = str(DEFAULT_CHECKPOINT_DIR)
     experiment_name: str = "default"
 
     # ── Portfolio / evaluation ─────────────────────────────────────────
     transaction_cost_bps: float = 10.0  # basis points per trade
+    slippage_bps: float = 5.0
+    top_k_long: int = 20               # long-only portfolio size
+
+    # ── Phase 3: Walk-forward parameters ──────────────────────────────
+    wf_test_days: int = 63             # test window per fold (trading days)
+    promo_min_ic: float = 0.03         # minimum mean fold Spearman IC for promotion
+    promo_min_ic_hit_rate: float = 0.55  # minimum IC > 0 day fraction for promotion
+
+    # ── Phase 4: Risk control parameters ──────────────────────────────
+    max_sector_weight: float = 0.25       # max fraction of portfolio in one GICS sector
+    max_industry_weight: float = 0.15     # max fraction of portfolio in one GICS industry
+    min_sector_count: int = 4             # min symbols per sector for sector-neutral backtest
+    promo_max_symbol_freq: float = 0.40   # max fraction of periods a single symbol appears in top-K
+    promo_max_sector_contribution: float = 0.35  # max fraction of return from one sector
+
+    # ── Phase 5: Symbol concentration control ─────────────────────────
+    max_symbol_rebalance_frequency: float = 0.40
+    max_consecutive_rebalances_per_symbol: int = 3
+    max_slots_per_symbol_rolling_window: int = 3
+    max_slots_per_symbol_rolling_periods: int = 6
+
+    # ── Phase 5: Regime-aware features ────────────────────────────────
+    use_regime_features: bool = False
+    use_vix_features: bool = False
+
+    # ── Phase 5: Regime halt ───────────────────────────────────────────
+    enable_regime_halt: bool = False
+    regime_halt_spy_20d_return_threshold: float = -0.05
+    regime_halt_vol_threshold: float = 0.30
+    regime_halt_action: str = "skip_new_entries"
+
+    # ── Phase 6: Overlay parameters ────────────────────────────────────────
+    overlay_vol_scale_high_vol: float = 0.75
+    overlay_vol_scale_correction: float = 0.50
+    overlay_dd_scale_threshold_mild: float = -0.08
+    overlay_dd_scale_threshold_severe: float = -0.12
+    overlay_dd_scale_mild: float = 0.50
+    run_feature_ablation: bool = False
+    rebuild_max_period_cache: bool = False
+    min_symbols_for_7y_wf: int = 150
+
+    # ── Phase 7: Final targeted research ──────────────────────────────────────
+    p7_strict_max_consecutive: int = 2
+    p7_strict_max_rolling_9: int = 3
+    p7_min_sector_count: int = 5
+    p7_run_history_check: bool = False
+
+    # ── Phase 8: Final confirmation ────────────────────────────────────────────
+    max_single_symbol_weight: float = 0.05  # max position weight; rest to cash
 
     def get_threshold_bps(self, horizon: int) -> int:
         """Return neutral-zone threshold in bps for a given horizon. 0 = disabled."""

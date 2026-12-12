@@ -341,6 +341,74 @@ class TestBuildDatasetsWithMetadata:
         assert len(val_ds) > 0
         assert len(test_ds) > 0
 
+    def test_split_summary_has_sequence_length_and_validation_mode(self):
+        cached = _make_cached_features()
+        _, _, _, _, meta = build_datasets_with_metadata(
+            cached, horizon=7, seq_len=30, val_days=40, test_days=40
+        )
+        ss = meta["split_summary"]
+        assert "sequence_length" in ss
+        assert "validation_mode" in ss
+        assert ss["sequence_length"] == 30
+        assert ss["validation_mode"] == "days"
+
+    def test_split_summary_unique_symbols_per_split(self):
+        cached = _make_cached_features()
+        _, _, _, _, meta = build_datasets_with_metadata(
+            cached, horizon=7, seq_len=30, val_days=40, test_days=40
+        )
+        ss = meta["split_summary"]
+        for split in ("train", "val", "test"):
+            assert "unique_symbols" in ss[split], f"Missing unique_symbols in {split}"
+            assert ss[split]["unique_symbols"] > 0
+
+    def test_split_summary_start_end_date_keys(self):
+        """Each split must have start_date/end_date, not legacy dates.min/max."""
+        cached = _make_cached_features()
+        _, _, _, _, meta = build_datasets_with_metadata(
+            cached, horizon=7, seq_len=30, val_days=40, test_days=40
+        )
+        ss = meta["split_summary"]
+        for split in ("train", "val", "test"):
+            assert "start_date" in ss[split], f"Missing start_date in {split}"
+            assert "end_date" in ss[split], f"Missing end_date in {split}"
+            assert "dates" not in ss[split], f"Legacy 'dates' key still present in {split}"
+            # Dates should be non-null strings
+            assert ss[split]["start_date"] is not None
+            assert ss[split]["end_date"] is not None
+
+    def test_per_symbol_splits_in_metadata(self):
+        """per_symbol_splits must be present and contain one entry per symbol."""
+        cached = _make_cached_features(n_symbols=3)
+        _, _, _, _, meta = build_datasets_with_metadata(
+            cached, horizon=7, seq_len=30, val_days=40, test_days=40
+        )
+        assert "per_symbol_splits" in meta
+        splits = meta["per_symbol_splits"]
+        assert len(splits) == 3
+        for entry in splits:
+            assert "symbol" in entry
+            assert "train_start" in entry
+            assert "train_end" in entry
+
+    def test_no_date_overlap_per_symbol(self):
+        """For each symbol with all three splits, train_end < val_start <= val_end < test_start."""
+        cached = _make_cached_features(n_symbols=3, n_bars=400)
+        _, _, _, _, meta = build_datasets_with_metadata(
+            cached, horizon=7, seq_len=30, val_days=40, test_days=40
+        )
+        for entry in meta["per_symbol_splits"]:
+            if entry.get("note") == "train_only: insufficient rows for val/test split":
+                continue
+            sym = entry["symbol"]
+            train_end = entry["train_end"]
+            val_s = entry["val_start"]
+            val_e = entry["val_end"]
+            test_s = entry["test_start"]
+            assert train_end < val_s, f"{sym}: train_end {train_end} >= val_start {val_s}"
+            assert val_s <= val_e, f"{sym}: val_start {val_s} > val_end {val_e}"
+            assert val_e < test_s, f"{sym}: val_end {val_e} >= test_start {test_s}"
+
 
 # ── Baselines ─────────────────────────────────────────────────────────────
 

@@ -6,13 +6,25 @@ All baselines accept flattened feature windows and return predictions.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 
 import numpy as np
 from sklearn.linear_model import LinearRegression
 
 from ml.evaluate import EvalMetrics, compute_metrics
+from ml.constants import LOG_RETURN_COL
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class LightGBMResult:
+    """Predictions and feature importance from the LightGBM baseline."""
+    val_preds: np.ndarray
+    test_preds: np.ndarray
+    feature_importance: dict[str, float] = field(default_factory=dict)
+    n_train: int = 0
+    n_features: int = 0
 
 
 def _flatten_windows(dataset, max_samples: int = 50000) -> tuple[np.ndarray, np.ndarray]:
@@ -24,6 +36,21 @@ def _flatten_windows(dataset, max_samples: int = 50000) -> tuple[np.ndarray, np.
         X_list.append(x.numpy().flatten())
         y_list.append(y.item())
     return np.array(X_list), np.array(y_list)
+
+
+def _last_bar(dataset, max_samples: int) -> tuple[np.ndarray, np.ndarray]:
+    """Extract last-bar features and targets. Feature space = n_features (not seq_len * n_features).
+
+    Returns float64 arrays — required for LightGBM on Python 3.14 (float32 triggers a crash
+    in lgb.Dataset.__init_from_np2d with that Python/LightGBM combination).
+    """
+    n = min(len(dataset), max_samples)
+    X, y = [], []
+    for i in range(n):
+        x, label = dataset[i]
+        X.append(x.numpy()[-1])
+        y.append(label.item())
+    return np.array(X, dtype=np.float64), np.array(y, dtype=np.float64)
 
 
 def persistence_baseline(actuals: np.ndarray) -> np.ndarray:
@@ -41,8 +68,7 @@ def prev_day_sign_baseline(dataset) -> np.ndarray:
     preds = []
     for i in range(len(dataset)):
         x, _ = dataset[i]
-        # Log_Return is feature column 17
-        prev_return = float(x.numpy()[-1, 17])
+        prev_return = float(x.numpy()[-1, LOG_RETURN_COL])
         preds.append(prev_return)
     return np.array(preds)
 
@@ -57,8 +83,7 @@ def momentum_baseline(dataset, lookback: int = 10) -> np.ndarray:
     preds = []
     for i in range(len(dataset)):
         x, _ = dataset[i]
-        # Log_Return is column index 17 in FEATURE_COLUMNS
-        returns = x.numpy()[-lookback:, 17]  # Log_Return column
+        returns = x.numpy()[-lookback:, LOG_RETURN_COL]
         preds.append(float(np.mean(returns)))
     return np.array(preds)
 
@@ -66,19 +91,9 @@ def momentum_baseline(dataset, lookback: int = 10) -> np.ndarray:
 def linear_regression_baseline(
     train_dataset, test_dataset, max_train: int = 5000
 ) -> np.ndarray:
-    """sklearn LinearRegression on flattened feature windows (last bar only)."""
-    def _last_bar_features(dataset, max_samples):
-        n = min(len(dataset), max_samples)
-        X_list, y_list = [], []
-        for i in range(n):
-            x, y = dataset[i]
-            X_list.append(x.numpy()[-1])
-            y_list.append(y.item())
-        return np.array(X_list), np.array(y_list)
-
-    X_train, y_train = _last_bar_features(train_dataset, max_train)
-    X_test, y_test = _last_bar_features(test_dataset, max_samples=len(test_dataset))
-
+    """sklearn LinearRegression on last-bar features."""
+    X_train, y_train = _last_bar(train_dataset, max_train)
+    X_test, _ = _last_bar(test_dataset, len(test_dataset))
     model = LinearRegression()
     model.fit(X_train, y_train)
     return model.predict(X_test)
@@ -99,17 +114,8 @@ def xgboost_baseline(
         return np.array([])
 
     # Use only the last bar of each window (much smaller feature space)
-    def _last_bar_features(dataset, max_samples):
-        n = min(len(dataset), max_samples)
-        X_list, y_list = [], []
-        for i in range(n):
-            x, y = dataset[i]
-            X_list.append(x.numpy()[-1])  # last bar only
-            y_list.append(y.item())
-        return np.array(X_list), np.array(y_list)
-
-    X_train, y_train = _last_bar_features(train_dataset, max_train)
-    X_test, y_test = _last_bar_features(test_dataset, max_samples=len(test_dataset))
+    X_train, y_train = _last_bar(train_dataset, max_train)
+    X_test, _ = _last_bar(test_dataset, len(test_dataset))
 
     model = XGBRegressor(
         n_estimators=100,
@@ -123,6 +129,72 @@ def xgboost_baseline(
     )
     model.fit(X_train, y_train)
     return model.predict(X_test)
+
+
+def lightgbm_baseline(
+    train_dataset,
+    val_dataset,
+    test_dataset,
+    feature_names: list[str] | None = None,
+    n_estimators: int = 300,
+    max_depth: int = 6,
+    learning_rate: float = 0.05,
+    num_leaves: int = 31,
+    max_train: int = 200_000,
+) -> LightGBMResult:
+    """LightGBM regressor baseline on last-bar features.
+
+    Uses only the last bar of each sliding window (n_features, not seq_len×n_features)
+    so the feature space is identical to FEATURE_COLUMNS.  Fitted on train only;
+    predicts val and test for apples-to-apples comparison with the neural model.
+    """
+    try:
+        import lightgbm as lgb
+    except ImportError:
+        logger.warning("lightgbm not installed — skipping LightGBM baseline")
+        empty = np.array([], dtype=np.float32)
+        return LightGBMResult(val_preds=empty, test_preds=empty)
+
+    X_train, y_train = _last_bar(train_dataset, max_train)
+    X_val, _ = _last_bar(val_dataset, len(val_dataset))
+    X_test, _ = _last_bar(test_dataset, len(test_dataset))
+
+    names = feature_names or [f"f{i}" for i in range(X_train.shape[1])]
+
+    model = lgb.LGBMRegressor(
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        learning_rate=learning_rate,
+        num_leaves=num_leaves,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_alpha=0.1,
+        reg_lambda=0.1,
+        min_child_samples=20,
+        importance_type="gain",
+        random_state=42,
+        verbose=-1,
+        n_jobs=1,  # avoid dual-OpenMP crash (torch libomp vs system libomp)
+    )
+    model.fit(X_train, y_train, feature_name=names)
+
+    importance = dict(sorted(
+        zip(names, model.feature_importances_.tolist()),
+        key=lambda kv: -kv[1],
+    ))
+
+    logger.info(
+        f"LightGBM trained: {len(X_train)} samples, {X_train.shape[1]} features, "
+        f"top feature: {next(iter(importance))}"
+    )
+
+    return LightGBMResult(
+        val_preds=model.predict(X_val).astype(np.float32),
+        test_preds=model.predict(X_test).astype(np.float32),
+        feature_importance=importance,
+        n_train=len(X_train),
+        n_features=X_train.shape[1],
+    )
 
 
 def run_all_baselines(

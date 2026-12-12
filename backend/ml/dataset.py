@@ -209,17 +209,37 @@ def compute_features(df: pd.DataFrame, spy_df: pd.DataFrame | None = None) -> pd
     high_52w = close.rolling(252, min_periods=1).max()
     out["Distance_52w_High"] = (close - high_52w) / high_52w
 
-    # Returns vs SPY (relative strength)
+    # Returns vs SPY (relative strength) + Phase 2: rolling beta / correlation
     if spy_df is not None and "Close" in spy_df.columns and len(spy_df) > 1:
         spy_ret = np.log(spy_df["Close"] / spy_df["Close"].shift(1))
         stock_ret = out["Log_Return"]
         # Align indices
         aligned = pd.DataFrame({"stock": stock_ret, "spy": spy_ret}).reindex(out.index)
+        _n_total = len(aligned)
+        _n_missing = int(aligned["spy"].isna().sum())
+        _missing_ratio = _n_missing / _n_total if _n_total > 0 else 0.0
+        if _missing_ratio > 0.05:
+            logger.warning(
+                f"SPY alignment: {_n_missing}/{_n_total} dates missing ({_missing_ratio:.1%}). "
+                "Missing SPY dates fill with 0 in Returns_vs_SPY. "
+                "Check that SPY data_period covers the full symbol history."
+            )
+        else:
+            logger.debug(
+                f"SPY alignment: {_n_total - _n_missing}/{_n_total} dates aligned "
+                f"({_missing_ratio:.2%} missing)"
+            )
         out["Returns_vs_SPY"] = (aligned["stock"] - aligned["spy"]).fillna(0)
+        _cov20 = aligned["stock"].rolling(20).cov(aligned["spy"])
+        _var_spy = aligned["spy"].rolling(20).var().replace(0, np.nan)
+        out["Beta_SPY_20d"] = (_cov20 / _var_spy).fillna(1.0).clip(-3, 3)
+        out["Corr_SPY_20d"] = aligned["stock"].rolling(20).corr(aligned["spy"]).fillna(0.0)
     else:
         out["Returns_vs_SPY"] = 0.0
+        out["Beta_SPY_20d"] = 1.0
+        out["Corr_SPY_20d"] = 0.0
 
-    # New directional features
+    # Directional features
     out["Momentum_5"] = close.pct_change(5) * 100
     out["Momentum_20"] = close.pct_change(20) * 100
     low_14 = low.rolling(14).min()
@@ -229,6 +249,50 @@ def compute_features(df: pd.DataFrame, spy_df: pd.DataFrame | None = None) -> pd
     force_raw = (close - close.shift(1)) * volume
     out["Volume_Force"] = force_raw.rolling(13).mean() / (close * volume.replace(0, np.nan)).rolling(13).mean().replace(0, np.nan)
     out["Volume_Force"] = out["Volume_Force"].replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    # ── Phase 2: Multi-horizon log-returns ─────────────────────────────
+    _lr = out["Log_Return"]
+    out["Log_Return_3d"] = np.log(close / close.shift(3))
+    out["Log_Return_5d"] = np.log(close / close.shift(5))
+    out["Log_Return_10d"] = np.log(close / close.shift(10))
+    out["Log_Return_20d"] = np.log(close / close.shift(20))
+    out["Log_Return_60d"] = np.log(close / close.shift(60))
+
+    # ── Phase 2: Rolling realized volatility (annualized) ──────────────
+    _sqrt252 = np.sqrt(252)
+    for _d in [5, 10, 20, 60]:
+        out[f"Volatility_{_d}d"] = _lr.rolling(_d).std().fillna(0) * _sqrt252
+
+    # ── Phase 2: Volume enrichment ─────────────────────────────────────
+    _vol_std20 = volume.rolling(20).std().replace(0, np.nan)
+    out["Volume_ZScore_20d"] = ((volume - out["Volume_SMA_20"]) / _vol_std20).fillna(0).clip(-5, 5)
+    out["Dollar_Volume_Log"] = np.log1p(close * volume)
+
+    # ── Phase 2: Moving average distance ───────────────────────────────
+    _sma200 = close.rolling(200).mean()
+    out["MA_Dist_20"] = ((close - bb_mid) / bb_mid.replace(0, np.nan)).fillna(0)
+    out["MA_Dist_50"] = ((close - out["SMA_50"]) / out["SMA_50"].replace(0, np.nan)).fillna(0)
+    out["MA_Dist_200"] = ((close - _sma200) / _sma200.replace(0, np.nan)).fillna(0)
+
+    # ── Phase 2: Bollinger Z-score ──────────────────────────────────────
+    out["BB_ZScore"] = ((close - bb_mid) / bb_std.replace(0, np.nan)).fillna(0).clip(-5, 5)
+
+    # ── Phase 2: Gap and intraday (0.0 if Open unavailable) ─────────────
+    if "Open" in df.columns:
+        _open = df["Open"].astype(float)
+        out["Gap_Return"] = (
+            np.log(_open / close.shift(1).replace(0, np.nan))
+            .replace([np.inf, -np.inf], 0)
+            .fillna(0)
+        )
+        out["Intraday_Return"] = (
+            np.log(close / _open.replace(0, np.nan))
+            .replace([np.inf, -np.inf], 0)
+            .fillna(0)
+        )
+    else:
+        out["Gap_Return"] = 0.0
+        out["Intraday_Return"] = 0.0
 
     # Ensure column order matches FEATURE_COLUMNS exactly
     out = out[FEATURE_COLUMNS]
@@ -347,6 +411,18 @@ def precompute_features(
 
     cache_dir = Path(cache_dir)
     spy_df = download_symbol("SPY", period=data_period, cache_dir=cache_dir)
+    if spy_df is None or spy_df.empty:
+        logger.warning(
+            "SPY download returned no data — Returns_vs_SPY, Beta_SPY_20d, Corr_SPY_20d "
+            "will be fallback constants (0.0 / 1.0 / 0.0). "
+            "Phase 2 SPY-relative features are INACTIVE."
+        )
+        spy_df = None
+    else:
+        logger.info(
+            f"SPY loaded: {len(spy_df)} bars "
+            f"({spy_df.index[0].date()} to {spy_df.index[-1].date()})"
+        )
     all_data = download_bulk(symbols, period=data_period, cache_dir=cache_dir)
 
     symbol_features: dict[str, pd.DataFrame] = {}
@@ -522,6 +598,7 @@ def build_datasets_with_metadata(
             negative_count:      training samples with return < -threshold
             neutral_count:       training samples dropped (|return| < threshold)
     """
+    all_symbols: list[str] = []
     all_features: list[np.ndarray] = []
     all_targets: list[np.ndarray] = []   # log_return targets (used for training + val/test eval)
     all_dates: list[np.ndarray] = []     # date per row (for split summary)
@@ -540,6 +617,7 @@ def build_datasets_with_metadata(
         if len(feat_arr) < min_rows:
             continue
 
+        all_symbols.append(sym)
         all_features.append(feat_arr)
         all_targets.append(tgt_arr)
         all_dates.append(date_arr)
@@ -558,7 +636,13 @@ def build_datasets_with_metadata(
     val_date_arrays, test_date_arrays = [], []
     train_date_arrays: list[np.ndarray] = []
 
-    for feat_arr, tgt_arr, date_arr in zip(all_features, all_targets, all_dates):
+    # Per-split symbol tracking for governance reporting
+    train_symbols: set[str] = set()
+    val_symbols: set[str] = set()
+    test_symbols: set[str] = set()
+    per_symbol_splits: list[dict] = []   # per-symbol date boundaries for non-overlap audit
+
+    for sym, feat_arr, tgt_arr, date_arr in zip(all_symbols, all_features, all_targets, all_dates):
         n = len(feat_arr)
 
         if validation_mode == "ratio":
@@ -575,6 +659,17 @@ def build_datasets_with_metadata(
             train_feats.append(feat_arr)
             train_tgts.append(tgt_arr)
             train_date_arrays.append(date_arr)
+            train_symbols.add(sym)
+            per_symbol_splits.append({
+                "symbol": sym,
+                "train_start": str(date_arr[0])[:10],
+                "train_end": str(date_arr[-1])[:10],
+                "val_start": None,
+                "val_end": None,
+                "test_start": None,
+                "test_end": None,
+                "note": "train_only: insufficient rows for val/test split",
+            })
             continue
 
         train_feats.append(feat_arr[:val_start])
@@ -586,6 +681,19 @@ def build_datasets_with_metadata(
         test_feats.append(feat_arr[test_start:])
         test_tgts.append(tgt_arr[test_start:])
         test_date_arrays.append(date_arr[test_start:])
+        train_symbols.add(sym)
+        val_symbols.add(sym)
+        test_symbols.add(sym)
+        per_symbol_splits.append({
+            "symbol": sym,
+            "train_start": str(date_arr[0])[:10],
+            "train_end": str(date_arr[val_start - 1])[:10],
+            "val_start": str(date_arr[val_start])[:10],
+            "val_end": str(date_arr[test_start - 1])[:10],
+            "test_start": str(date_arr[test_start])[:10],
+            "test_end": str(date_arr[-1])[:10],
+            "note": None,
+        })
 
     train_f = np.concatenate(train_feats, axis=0)
     train_t = np.concatenate(train_tgts, axis=0)
@@ -642,28 +750,51 @@ def build_datasets_with_metadata(
     val_f = scaler.transform(val_f)
     test_f = scaler.transform(test_f)
 
-    def _date_range(arr: np.ndarray) -> dict:
+    def _date_range(arr: np.ndarray) -> tuple[str | None, str | None]:
         if len(arr) == 0:
-            return {"min": None, "max": None}
-        return {"min": str(np.min(arr))[:10], "max": str(np.max(arr))[:10]}
+            return None, None
+        return str(np.min(arr))[:10], str(np.max(arr))[:10]
+
+    train_start, train_end = _date_range(train_dates_all)
+    val_start_date, val_end_date = _date_range(val_dates_all)
+    test_start_date, test_end_date = _date_range(test_dates_all)
 
     split_summary = {
         "horizon": horizon,
-        "symbols": len(all_features),
-        "train": {"rows": len(train_f), "dates": _date_range(train_dates_all)},
-        "val":   {"rows": len(val_f),   "dates": _date_range(val_dates_all)},
-        "test":  {"rows": len(test_f),  "dates": _date_range(test_dates_all)},
+        "sequence_length": seq_len,
+        "validation_mode": validation_mode,
+        "symbols_with_valid_features": len(all_features),
+        "train": {
+            "rows": len(train_f),
+            "unique_symbols": len(train_symbols),
+            "start_date": train_start,
+            "end_date": train_end,
+            "neutral_rows_dropped": neutral_count,
+        },
+        "val": {
+            "rows": len(val_f),
+            "unique_symbols": len(val_symbols),
+            "start_date": val_start_date,
+            "end_date": val_end_date,
+            "neutral_rows_dropped": 0,
+        },
+        "test": {
+            "rows": len(test_f),
+            "unique_symbols": len(test_symbols),
+            "start_date": test_start_date,
+            "end_date": test_end_date,
+            "neutral_rows_dropped": 0,
+        },
         "threshold_bps": threshold_bps,
-        "neutral_dropped": neutral_count,
         "positive_train": positive_count,
         "negative_train": negative_count,
     }
 
     logger.info(
         f"[h={horizon}] Dataset — train: {len(train_f)} "
-        f"({split_summary['train']['dates']['min']} → {split_summary['train']['dates']['max']}), "
-        f"val: {len(val_f)} ({split_summary['val']['dates']['min']} → {split_summary['val']['dates']['max']}), "
-        f"test: {len(test_f)} ({split_summary['test']['dates']['min']} → {split_summary['test']['dates']['max']})"
+        f"({train_start} → {train_end}), "
+        f"val: {len(val_f)} ({val_start_date} → {val_end_date}), "
+        f"test: {len(test_f)} ({test_start_date} → {test_end_date})"
     )
 
     metadata = {
@@ -675,6 +806,7 @@ def build_datasets_with_metadata(
         "positive_count": positive_count,
         "negative_count": negative_count,
         "neutral_count": neutral_count,
+        "per_symbol_splits": per_symbol_splits,
     }
 
     return (

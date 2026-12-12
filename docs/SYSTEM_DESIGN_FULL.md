@@ -348,7 +348,7 @@ sequenceDiagram
 
 ## 6. Data Architecture (Hot / Warm / Cold)
 
-```mermaid
+```graphviz
 flowchart LR
     REQ["📥 Incoming\nRequest"]
 
@@ -804,3 +804,4 @@ mindmap
 | ⑥ SERVICE MESH | ❌ Direct Docker network | Add Envoy or use AWS App Mesh |
 | ⑦ DATA LAYER | ✅ Hot/Warm/Cold | Add Neon read replica for heavy read traffic |
 
+​
