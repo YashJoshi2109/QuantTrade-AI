@@ -123,10 +123,8 @@ class TrainConfig:
     use_vix_features: bool = False
 
     # ── Phase 5: Regime halt ───────────────────────────────────────────
-    enable_regime_halt: bool = False
     regime_halt_spy_20d_return_threshold: float = -0.05
     regime_halt_vol_threshold: float = 0.30
-    regime_halt_action: str = "skip_new_entries"
 
     # ── Phase 6: Overlay parameters ────────────────────────────────────────
     overlay_vol_scale_high_vol: float = 0.75
@@ -141,7 +139,6 @@ class TrainConfig:
     # ── Phase 7: Final targeted research ──────────────────────────────────────
     p7_strict_max_consecutive: int = 2
     p7_strict_max_rolling_9: int = 3
-    p7_min_sector_count: int = 5
     p7_run_history_check: bool = False
 
     # ── Phase 8: Final confirmation ────────────────────────────────────────────
