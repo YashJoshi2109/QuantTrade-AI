@@ -49,6 +49,13 @@ Batch sizes
     RESEARCH_BACKFILL_OPENFIGI_CUSIPS_PER_UNIT   100
     RESEARCH_BACKFILL_REGISTRY_CUSIPS_PER_UNIT   200
     RESEARCH_BACKFILL_ACTIONS_POLICY          observed  observed | effective_date_upper_bound
+
+Delisting evidence (data/backfill/delisting.py)
+    RESEARCH_BACKFILL_DELISTING_EVIDENCE      1         0 leaves out the stages ftd_tickers, form25_index,
+                                                        delisting_evidence and terminal_values
+    RESEARCH_BACKFILL_COVER_FILINGS_PER_NOTICE 3        filings whose cover page is read, at most, to link
+                                                        the issuer of a Form 25 to a security (2 SEC
+                                                        requests each, plus one for the issuer's filing list)
 """
 from __future__ import annotations
 
@@ -91,6 +98,8 @@ class BackfillConfig:
     actions_policy: str = "observed"
     only_cusips: Tuple[str, ...] = ()
     data_dir: str = ""
+    delisting_evidence: bool = True
+    cover_filings_per_notice: int = 3
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.alpaca_safety <= 1.0:
@@ -105,6 +114,8 @@ class BackfillConfig:
             raise BackfillConfigError("actions policy must be observed or effective_date_upper_bound")
         if self.insert_rows < 1 or self.lease_seconds < 1:
             raise BackfillConfigError("insert rows and lease seconds must be positive")
+        if not 0 <= self.cover_filings_per_notice <= 10:
+            raise BackfillConfigError("cover filings per notice must be between 0 and 10")
 
     @property
     def alpaca_effective_calls_per_minute(self) -> int:
@@ -144,6 +155,16 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         except ValueError:
             raise BackfillConfigError(f"{PREFIX}{name} must be YYYY-MM-DD") from None
 
+    def flag(name: str, default: bool) -> bool:
+        value = raw(name).lower()
+        if not value:
+            return default
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise BackfillConfigError(f"{PREFIX}{name} must be 1 or 0")
+
     def cusips(name: str) -> Tuple[str, ...]:
         value = raw(name)
         if value.startswith("@"):
@@ -182,4 +203,6 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         actions_policy=raw("ACTIONS_POLICY") or defaults.actions_policy,
         only_cusips=cusips("ONLY_CUSIPS"),
         data_dir=raw("DATA_DIR"),
+        delisting_evidence=flag("DELISTING_EVIDENCE", defaults.delisting_evidence),
+        cover_filings_per_notice=num("COVER_FILINGS_PER_NOTICE", defaults.cover_filings_per_notice, int),
     )

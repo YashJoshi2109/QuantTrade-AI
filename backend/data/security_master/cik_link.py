@@ -61,7 +61,10 @@ a link learned late makes the event knowable late, never early.
 
 Applying a Form 25 (``apply_form25_notices``) keeps the existing meaning of a
 Form 25 in the status store: ``delisted``, failure not confirmed. The rule
-provision goes into the note. An amendment is never a delisting; one that says
+provision goes into the note. The evidence is dated by when the notice was
+known (``sec_form25.form25_known_at``: the EDGAR acceptance time) and carries
+the date the removal took effect (``sec_form25.form25_effective_date``: the
+removal date the exchange states, else the filing date + 10 days). An amendment is never a delisting; one that says
 the original was filed in error records ``active`` evidence for the same
 securities.
 """
@@ -79,6 +82,7 @@ from data.research_db.guard import require_research_bind
 
 from app.models.pit_evidence import CikSecurityLink
 from app.models.security_master import Security
+from data.providers.identifiers.sec_form25 import EFFECTIVE_AFTER_FILING_DAYS, form25_effective_date
 from data.providers.identifiers.security_class import (UNKNOWN, SecurityClass, classes_named, classify_class,
                                                        same_class)
 from data.security_master.adapters import _to_date
@@ -450,12 +454,14 @@ def status_evidence_from_form25(notice: Any, match: LinkMatch, *,
             HistoryStatus.ACTIVE, source, evidence_date,
             note=f"{notice.form}: the exchange states the original notice was filed in error; "
                  f"the class remains listed. Link: {match.rule} via {match.link.source}")
-    removal = _to_date(notice.removal_date)
-    effective = removal or _to_date(notice.filed)
+    effective_ts, basis = form25_effective_date(notice)
+    effective = _to_date(effective_ts)
     failure = bool(treat_exchange_initiated_as_failure and prov is not None and prov.code == "b")
+    when = ("the stated removal date" if basis == "stated_removal_date" else
+            f"the filing date + {EFFECTIVE_AFTER_FILING_DAYS} days (no removal date read; 17 CFR 240.12d2-2(d)(1))")
     note = (f"{notice.form} {prov.cfr if prov else 'provision not read'}: "
             f"{prov.meaning if prov else 'filed by the ' + notice.initiated_by}; initiated by {notice.initiated_by}; "
-            f"effective date is the {'stated removal date' if removal else 'filing date (no removal date read)'}; "
+            f"known from the EDGAR acceptance time ({notice.accepted}); effective date is {when}; "
             f"class {match.named_class.text!r} matched by {match.rule} via {match.link.source} "
             f"observed {match.link.observed_on}; failure {'set by caller policy' if failure else 'not confirmed'}")
     return StatusEvidence(HistoryStatus.DELISTED, source, evidence_date, effective_date=effective, note=note,

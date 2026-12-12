@@ -9,7 +9,8 @@
 
 Needs RESEARCH_DATABASE_URL (data/research_db/config.py) and, for the stages
 that call a vendor, ALPACA_API_KEY / ALPACA_SECRET_KEY, EDGAR_USER_AGENT and
-optionally OPENFIGI_API_KEY. Settings: data/backfill/config.py.
+optionally OPENFIGI_API_KEY. Settings: data/backfill/config.py. The delisting
+evidence stages: data/backfill/delisting.py.
 """
 from __future__ import annotations
 
@@ -24,6 +25,15 @@ from data.backfill.config import BackfillConfigError, load_config
 from data.backfill.stages import STAGE_ORDER
 from data.research_db.config import ResearchDatabaseConfigError
 from data.research_db.guard import CrossDatabaseError
+
+
+def sec_evidence_dir(free) -> str:
+    """Raw cache of the delisting-evidence stages (fails-to-deliver files, EDGAR form indexes,
+    Form 25 submissions, issuer filing lists and cover pages): next to the 13(f) lists, so
+    ``RESEARCH_BACKFILL_DATA_DIR`` moves it too."""
+    from pathlib import Path
+
+    return str(Path(free.raw_sec_13f_lists).parent / "evidence")
 
 
 def free_data_config(cfg):
@@ -48,7 +58,14 @@ def build_context(cfg, *, with_vendors: bool):
     from data.backfill.stages import BackfillContext
     from data.ingestion.security_lists import SecurityListIngestion
 
-    ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(free_data_config(cfg)))
+    free = free_data_config(cfg)
+    ctx = BackfillContext(cfg=cfg, lists=SecurityListIngestion(free))
+    if cfg.delisting_evidence:
+        from data.providers.identifiers.sec_download import SECDownloader
+
+        # One downloader for every evidence stage: one request count, one raw cache; the
+        # limiter and the 403/429 breaker (app.services.sec_http) are process-wide.
+        ctx.sec = SECDownloader(free.sec_user_agent, sec_evidence_dir(free))
     if with_vendors:
         from data.backfill.limits import ThrottledGet, alpaca_limiter
         from data.providers.alpaca_http import AlpacaCredentialsMissing, AlpacaMarketDataHttp

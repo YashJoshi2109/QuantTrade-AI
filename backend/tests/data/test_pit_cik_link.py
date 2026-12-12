@@ -71,7 +71,8 @@ def test_form25_nse_body_gives_exchange_class_provision_and_dates():
     assert n.class_text == "Common Stock" and n.classes == ("Common Stock",) and n.structured
     assert n.provision is PROVISIONS["b"] and n.provision_source == "xml"
     assert n.provision.initiated_by == "exchange" and n.provision.voluntary is False
-    assert n.removal_date == pd.Timestamp("2024-03-25") and n.knowable_at == pd.Timestamp("2024-03-16")
+    # accepted 09:15 ET on the filing date, before the open: known that day (sec_form25.form25_known_at)
+    assert n.removal_date == pd.Timestamp("2024-03-25") and n.knowable_at == pd.Timestamp("2024-03-15")
     assert n.problems == ()
 
 
@@ -145,9 +146,9 @@ def test_an_unambiguous_link_applies_the_notice_as_delisted_with_the_provision_i
     assert rep.applied == [("9990000901-24-000001", sid, "delisted")]
     st = StatusStore(s).status_as_of(sid, AS_OF)
     assert st.status is HistoryStatus.DELISTED and not st.failure_confirmed and not st.confirmed_failure
-    assert st.effective_date == date(2024, 3, 25) and st.evidence_date == date(2024, 3, 16)
+    assert st.effective_date == date(2024, 3, 25) and st.evidence_date == date(2024, 3, 15)
     assert "12d2-2(b)" in st.note and "initiated by exchange" in st.note
-    assert StatusStore(s).status_as_of(sid, date(2024, 3, 15)).status is HistoryStatus.UNRESOLVED
+    assert StatusStore(s).status_as_of(sid, date(2024, 3, 14)).status is HistoryStatus.UNRESOLVED
     assert apply_form25_notices(s, [notice_b()]).unchanged == 1
 
 
