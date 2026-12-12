@@ -11,14 +11,20 @@
     action_reconcile   one unit per stored raw-bars unit      -> verified / unconfirmable actions,
                                                                  unresolved intervals (pit tables)
     terminal_values    one unit per terminal security         -> terminal value evidence
+    cik_candidates     one unit per plan                      -> candidate issuer CIKs of every security
+                                                                 (SEC's current ticker file: a download
+                                                                 prefilter, never evidence)
+    cik_cover_links    one unit per candidate issuer          -> STRONG CIK links from cover pages, dated
+                                                                 by filing (live securities)
     sector_sic         one unit per issuer CIK and window     -> the SIC each EDGAR filing header carried
                                                                  and the security-level SIC history
                                                                  (pit_sector tables). After
-                                                                 delisting_evidence, whose strong CIK
-                                                                 links it also uses.
+                                                                 delisting_evidence and cik_cover_links,
+                                                                 whose strong CIK links it uses.
 
 The four evidence stages are in ``data.backfill.delisting`` (its docstring has
-the sources, the known-at and effective-date rules and the ticker validation).
+the sources, the known-at and effective-date rules and the ticker validation);
+the two CIK-link stages in ``data.backfill.cik_links``.
 
 Every stage has the same four parts:
 
@@ -101,12 +107,15 @@ SEC_LISTS, OPENFIGI, REGISTRY, RAW_BARS, ACTIONS, RECONCILE, SECTOR = (
 # data.backfill.delisting (names repeated here so the order is in one place without an import cycle)
 FTD_TICKERS, FORM25_INDEX, DELISTING, TERMINAL = (
     "ftd_tickers", "form25_index", "delisting_evidence", "terminal_values")
+# data.backfill.cik_links
+CIK_CANDIDATES, COVER_LINKS = "cik_candidates", "cik_cover_links"
 # sector_sic is last: it needs the registry's CIK mappings AND the strong CIK links that
-# delisting_evidence records from cover pages, nothing in the backfill reads its output, and it is
-# the longest SEC crawl (one header request per periodic filing per issuer), so running it after
-# the bars keeps it from delaying the price data.
+# delisting_evidence (ended securities) and cik_cover_links (live securities) record from cover
+# pages, nothing in the backfill reads its output, and it is the longest SEC crawl (one header
+# request per periodic filing per issuer), so running it after the bars keeps it from delaying the
+# price data. The two CIK-link stages run just before it, after the bars, for the same reason.
 STAGE_ORDER = (SEC_LISTS, OPENFIGI, REGISTRY, FTD_TICKERS, FORM25_INDEX, DELISTING, RAW_BARS, ACTIONS, RECONCILE,
-               TERMINAL, SECTOR)
+               TERMINAL, CIK_CANDIDATES, COVER_LINKS, SECTOR)
 TERMINAL_STATUSES = ("delisted", "acquired_merged", "bankrupt")
 PAGE_BARS = 10000                    # Alpaca's documented page limit
 SESSIONS_PER_YEAR = 252
@@ -453,14 +462,18 @@ def choose_request_symbols(session: Session, newest_list: Optional[date] = None,
     newest list is stored with an open interval from its FIRST list, so when no CUSIP was
     added recently (a pilot on long-listed securities) the registry's newest first-seen
     date is years old and every OpenFIGI ticker would be refused as stale."""
-    rows = (session.query(SecurityIdentifierMapping)
-            .filter(SecurityIdentifierMapping.id_type.in_(["ticker", "cusip"])).all())
-    latest: Dict[Tuple[str, str], SecurityIdentifierMapping] = {}
+    # Plain column rows, not ORM objects: with fails-to-deliver windows for every security of the plan
+    # the registry holds on the order of a million ticker rows on the full universe.
+    m = SecurityIdentifierMapping
+    rows = (session.query(m.security_id, m.mapping_key, m.version, m.id_type, m.value, m.exchange, m.source,
+                          m.validation_status, m.valid_from, m.valid_to)
+            .filter(m.id_type.in_(["ticker", "cusip"])).all())
+    latest: Dict[Tuple[str, str], Any] = {}
     for r in rows:
         k = (r.security_id, r.mapping_key)
         if k not in latest or r.version > latest[k].version:
             latest[k] = r
-    by_sid: Dict[str, List[SecurityIdentifierMapping]] = {}
+    by_sid: Dict[str, List[Any]] = {}
     for r in latest.values():
         if r.validation_status != "rejected":
             by_sid.setdefault(r.security_id, []).append(r)
@@ -480,14 +493,14 @@ def choose_request_symbols(session: Session, newest_list: Optional[date] = None,
         for key in {(r.value, r.exchange or "") for r in rs if observation(r)}:
             seen[key] += 1
 
-    validated_by_value: Dict[str, List[SecurityIdentifierMapping]] = {}
+    validated_by_value: Dict[str, List[Any]] = {}
     for rs in by_sid.values():
         for r in rs:
             if r.id_type == "ticker" and r.validation_status == "validated":
                 validated_by_value.setdefault(r.value, []).append(r)
     terminal_on = ended_on_dates(session, as_of)
 
-    def holders(r: SecurityIdentifierMapping, last: Optional[date]) -> List[str]:
+    def holders(r: Any, last: Optional[date]) -> List[str]:
         """Other securities with a validated row of the same ticker (exchange compatible) whose
         dates overlap ``r``'s, from its start to ``last`` (None: open-ended). Overlapping
         validated rows contradict each other, so neither is used to pick a vendor symbol."""
@@ -965,9 +978,11 @@ class SectorSicStage(Stage):
     name = SECTOR
 
     def prerequisite(self, session, plan):
-        # delisting_evidence records strong CIK links from cover pages; planning before it has
-        # finished would leave those issuers out of this run (no-op when that stage is not built).
-        waiting = _waiting(plan, REGISTRY, self.name) or _waiting(plan, DELISTING, self.name)
+        # delisting_evidence and cik_cover_links record strong CIK links from cover pages; planning
+        # before they have finished would leave those issuers out of this run (no-op for a stage
+        # that is not built: it has no units).
+        waiting = (_waiting(plan, REGISTRY, self.name) or _waiting(plan, DELISTING, self.name)
+                   or _waiting(plan, CIK_CANDIDATES, self.name) or _waiting(plan, COVER_LINKS, self.name))
         if waiting:
             return waiting
         from sqlalchemy import inspect as sa_inspect
@@ -1092,12 +1107,13 @@ class SectorSicStage(Stage):
 
 def build_stages(ctx: BackfillContext) -> Dict[str, Stage]:
     """Every stage the context can run. The delisting-evidence stages need ``ctx.sec`` (one
-    ``SECDownloader`` for the job) and ``cfg.delisting_evidence``; without them the plan
-    has no such units and nothing waits for them."""
+    ``SECDownloader`` for the job) and ``cfg.delisting_evidence``; the CIK-link stages also
+    ``cfg.cover_links``. Without them the plan has no such units and nothing waits for them."""
     stages = [SecListsStage(ctx), OpenFigiStage(ctx), RegistryStage(ctx), RawBarsStage(ctx),
               CorporateActionsStage(ctx), ActionReconcileStage(ctx), SectorSicStage(ctx)]
     if ctx.cfg.delisting_evidence:
+        from data.backfill.cik_links import build_cik_link_stages
         from data.backfill.delisting import build_evidence_stages
 
-        stages += build_evidence_stages(ctx)
+        stages += build_evidence_stages(ctx) + build_cik_link_stages(ctx)
     return {s.name: s for s in sorted(stages, key=lambda st: STAGE_ORDER.index(st.name))}

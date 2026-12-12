@@ -64,9 +64,23 @@ def cusip_history(observations: pd.DataFrame) -> pd.DataFrame:
     * ``bad_check_digit``          the CUSIP fails its check digit and is not an option row
     * ``option_pseudo_cusip``      a CALL/PUT row of the list, not a security identifier
     * ``issuer_name_changed``      the issuer name differs between two consecutive lists
-    * ``possible_cusip_reuse``     a name change where the two names share no word
+    * ``issuer_renamed_unrelated_words``  a name change where the two names share no word
+                                   ("FACEBOOK INC" -> "META PLATFORMS INC") while the CUSIP stayed
+                                   on every list in between: a rename of the same security.
+                                   Information only, not a reason to hold the CUSIP back
+    * ``possible_cusip_reuse``     a name change where the two names share no word AND the CUSIP
+                                   was not continuously listed across it: the row with the new name
+                                   comes after a gap in the ingested lists, after a list that marked
+                                   the CUSIP DELETED, or is itself marked ADDED. A CUSIP can only be
+                                   given to another security after it was retired, and a retired
+                                   security leaves the list, so a continuous run of lists is the
+                                   same security under a new name
     * ``reappeared_after_gap``     absent from at least one ingested list in between
     * ``relisted_after_deletion``  present again after a list marked it DELETED
+
+    Before 2026-12-12 every name change with no common word was ``possible_cusip_reuse``. That
+    held back real renames (FB -> META, CUSIP 30303M102): the registry dropped the CUSIP's
+    13(f) record, so the security was on "no 13(f) list" for the symbol rule.
     """
     if observations.empty:
         return pd.DataFrame(columns=HISTORY_COLUMNS)
@@ -84,6 +98,9 @@ def cusip_history(observations: pd.DataFrame) -> pd.DataFrame:
     o["_changed"] = changed & (o["_sim"] < 1.0)
     o["_gap"] = prev_rank.notna() & (o["_rank"] - prev_rank > 1)
     o["_relisted"] = prev_status.eq("DELETED")
+    unrelated = changed & (o["_sim"] == 0.0)
+    o["_reuse"] = unrelated & (o["_gap"] | o["_relisted"] | o["status"].eq("ADDED"))
+    o["_renamed"] = unrelated & ~o["_reuse"]
     o["_deleted_q"] = o["quarter"].where(o["status"] == "DELETED")
     g = o.groupby("cusip", sort=True)
     h = g.agg(
@@ -96,6 +113,7 @@ def cusip_history(observations: pd.DataFrame) -> pd.DataFrame:
         description_last=("description", "last"), security_class=("security_class", "last"),
         cusip_check=("cusip_check", "last"), is_mappable=("is_mappable", "last"),
         _changed=("_changed", "any"), _gap=("_gap", "any"), _relisted=("_relisted", "any"),
+        _reuse=("_reuse", "any"), _renamed=("_renamed", "any"),
     ).reset_index()
     h["deleted_quarter"] = h["deleted_quarter"].fillna("")
     option = h["security_class"].isin(["option_call", "option_put"])
@@ -108,7 +126,9 @@ def cusip_history(observations: pd.DataFrame) -> pd.DataFrame:
             f.append(str(r["cusip_check"]))
         if r["_changed"]:
             f.append("issuer_name_changed")
-            if r["min_name_similarity"] == 0.0:
+            if r["_renamed"]:
+                f.append("issuer_renamed_unrelated_words")
+            if r["_reuse"]:
                 f.append("possible_cusip_reuse")
         if r["_gap"]:
             f.append("reappeared_after_gap")

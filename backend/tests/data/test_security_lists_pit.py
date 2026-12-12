@@ -161,14 +161,25 @@ def test_history_flags_rename_reuse_gap_and_relisting():
     renamed = fk.cusip("01100L10")
     gap = fk.cusip("01200M10")
     back = fk.cusip("01300N10")
+    rebrand = fk.cusip("01400P10")         # FACEBOOK -> META: no common word, listed throughout
+    later = fk.cusip("01500Q10")           # a new name after the CUSIP was absent from a list
     q1 = frame([(reused, "OLD MINING CORP", "COM"), (renamed, "DEUTSCHE BANK AG", "COM"), (gap, "GAP CO", "COM"),
-                (back, "BACK INC", "COM", "DELETED")], 2019, 1, "2019-04-02")
-    q2 = frame([(reused, "OLD MINING CORP", "COM"), (renamed, "DEUTSCHE BK AG", "COM")], 2019, 2, "2019-07-02")
-    q3 = frame([(reused, "BRIGHT SOFTWARE INC", "COM"), (renamed, "DEUTSCHE BK AG", "COM"), (gap, "GAP CO", "COM"),
-                (back, "BACK INC", "COM", "ADDED")], 2019, 3, "2019-10-02")
+                (back, "BACK INC", "COM", "DELETED"), (rebrand, "FACEBOOK FIXTURE INC", "CL A"),
+                (later, "FADING THINGS CORP", "COM")], 2019, 1, "2019-04-02")
+    q2 = frame([(reused, "OLD MINING CORP", "COM"), (renamed, "DEUTSCHE BK AG", "COM"),
+                (rebrand, "METAVERSE PLATFORMS INC", "CL A")], 2019, 2, "2019-07-02")
+    q3 = frame([(reused, "BRIGHT SOFTWARE INC", "COM", "ADDED"), (renamed, "DEUTSCHE BK AG", "COM"),
+                (gap, "GAP CO", "COM"), (back, "BACK INC", "COM", "ADDED"),
+                (rebrand, "METAVERSE PLATFORMS INC", "CL A"), (later, "SHINY NEW LABS INC", "COM")],
+               2019, 3, "2019-10-02")
     h = v.cusip_history(pd.concat([q1, q2, q3])).set_index("cusip")
+    # a name with no common word on a row the list marks ADDED: the CUSIP was retired and given out again
     assert h.loc[reused, "history_flags"] == "issuer_name_changed;possible_cusip_reuse"
     assert h.loc[reused, "min_name_similarity"] == 0.0 and h.loc[reused, "n_issuer_names"] == 2
+    assert h.loc[later, "history_flags"] == "issuer_name_changed;possible_cusip_reuse;reappeared_after_gap"
+    # a rename while listed on every list in between is the same security (FB -> META)
+    assert h.loc[rebrand, "history_flags"] == "issuer_name_changed;issuer_renamed_unrelated_words"
+    assert h.loc[rebrand, "min_name_similarity"] == 0.0
     assert h.loc[renamed, "history_flags"] == "issuer_name_changed"
     assert h.loc[gap, "history_flags"] == "reappeared_after_gap"
     assert set(h.loc[back, "history_flags"].split(";")) == {"reappeared_after_gap", "relisted_after_deletion"}

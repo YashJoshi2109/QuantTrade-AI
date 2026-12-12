@@ -57,10 +57,17 @@ Point-in-time sector (SIC from EDGAR filing headers, stage sector_sic)
                                                         start date, so the sector is known on the first day
 Delisting evidence (data/backfill/delisting.py)
     RESEARCH_BACKFILL_DELISTING_EVIDENCE      1         0 leaves out the stages ftd_tickers, form25_index,
-                                                        delisting_evidence and terminal_values
+                                                        delisting_evidence and terminal_values (and the
+                                                        two CIK-link stages, which need ftd_tickers)
     RESEARCH_BACKFILL_COVER_FILINGS_PER_NOTICE 3        filings whose cover page is read, at most, to link
                                                         the issuer of a Form 25 to a security (2 SEC
                                                         requests each, plus one for the issuer's filing list)
+CIK links of live securities (data/backfill/cik_links.py, stages cik_candidates and cik_cover_links)
+    RESEARCH_BACKFILL_COVER_LINKS             1         0 leaves the two stages out (sector_sic then sees only
+                                                        the links delisting_evidence records)
+    RESEARCH_BACKFILL_COVER_LINK_SPACING_DAYS 365       at most this many days between two strong cover-page
+                                                        links of an issuer (1..400; a link serves 400 days)
+    RESEARCH_BACKFILL_COVER_LINK_MAX_READS    24        cover pages read per issuer, at most
 """
 from __future__ import annotations
 
@@ -111,6 +118,9 @@ class BackfillConfig:
     data_dir: str = ""
     delisting_evidence: bool = True
     cover_filings_per_notice: int = 3
+    cover_links: bool = True
+    cover_link_spacing_days: int = 365
+    cover_link_max_reads: int = 24
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.alpaca_safety <= 1.0:
@@ -129,6 +139,10 @@ class BackfillConfig:
             raise BackfillConfigError("sector forms must not be empty and the sector look-back cannot be negative")
         if not 0 <= self.cover_filings_per_notice <= 10:
             raise BackfillConfigError("cover filings per notice must be between 0 and 10")
+        if not 1 <= self.cover_link_spacing_days <= 400:
+            raise BackfillConfigError("cover link spacing must be between 1 and 400 days (a link serves 400 days)")
+        if not 0 <= self.cover_link_max_reads <= 200:
+            raise BackfillConfigError("cover link max reads must be between 0 and 200")
 
     @property
     def alpaca_effective_calls_per_minute(self) -> int:
@@ -222,4 +236,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> BackfillConfig:
         data_dir=raw("DATA_DIR"),
         delisting_evidence=flag("DELISTING_EVIDENCE", defaults.delisting_evidence),
         cover_filings_per_notice=num("COVER_FILINGS_PER_NOTICE", defaults.cover_filings_per_notice, int),
+        cover_links=flag("COVER_LINKS", defaults.cover_links),
+        cover_link_spacing_days=num("COVER_LINK_SPACING_DAYS", defaults.cover_link_spacing_days, int),
+        cover_link_max_reads=num("COVER_LINK_MAX_READS", defaults.cover_link_max_reads, int),
     )

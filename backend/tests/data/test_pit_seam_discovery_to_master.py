@@ -151,7 +151,7 @@ def test_a_cusip_deleted_and_listed_again_is_not_closed_at_its_last_sighting(sm_
 def test_possible_cusip_reuse_is_reported_and_creates_no_id(sm_session):
     obs = pd.concat([
         fx.list_frame([(fx.NORTH, "NORTH FIXTURE CORP", "COM")], 2023, 4, "2024-01-03"),
-        fx.list_frame([(fx.NORTH, "ZEBRA UNRELATED HOLDINGS", "COM")], 2024, 1, "2024-04-02"),
+        fx.list_frame([(fx.NORTH, "ZEBRA UNRELATED HOLDINGS", "COM", "ADDED")], 2024, 1, "2024-04-02"),
     ], ignore_index=True)
     (record,) = list_records(obs, "2024-08-01")
     assert "possible_cusip_reuse" in record.flags and record.validation_status == "ok"
