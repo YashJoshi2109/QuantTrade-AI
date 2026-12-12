@@ -44,8 +44,10 @@ class SECEdgarProvider(SECProvider):
         submissions_dir: Optional[str] = None,
         facts_dir: Optional[str] = None,
         filings_dir: Optional[str] = None,
+        request_timeout: float = 30.0,
     ) -> None:
         self.user_agent = user_agent
+        self.request_timeout = request_timeout
         self.rate_limit_delay = rate_limit_delay
         self.max_retries = max_retries
         self.submissions_dir = Path(submissions_dir) if submissions_dir else None
@@ -212,7 +214,7 @@ class SECEdgarProvider(SECProvider):
         for attempt in range(self.max_retries):
             time.sleep(self.rate_limit_delay)
             try:
-                resp = requests.get(url, headers=headers, timeout=30)
+                resp = requests.get(url, headers=headers, timeout=self.request_timeout)
                 if resp.status_code == 429:
                     wait = 2 ** attempt
                     log.warning("sec_edgar: 429 rate-limited, retrying in %ds (attempt %d)", wait, attempt + 1)
@@ -235,7 +237,8 @@ class SECEdgarProvider(SECProvider):
         for attempt in range(self.max_retries):
             time.sleep(self.rate_limit_delay)
             try:
-                resp = requests.get(url, headers=headers, timeout=60)
+                # Filing documents are larger than JSON API responses: allow 2x.
+                resp = requests.get(url, headers=headers, timeout=self.request_timeout * 2)
                 if resp.status_code == 429:
                     wait = 2 ** attempt
                     log.warning("sec_edgar: 429 on text fetch, retrying in %ds", wait)
