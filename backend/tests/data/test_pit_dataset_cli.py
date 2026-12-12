@@ -99,3 +99,32 @@ def test_the_pinned_caches_answer_exactly_what_the_database_answers(env):
         assert pinned.raw_bars(sid, start=date(2024, 5, 13), end=date(2024, 5, 24)) == \
             [b for b in full if date(2024, 5, 13) <= b.bar_date <= date(2024, 5, 24)]
         assert pinned.raw_bars(sid, end=date(2030, 1, 1)) == full
+
+
+def test_snapshot_marks_read_in_pages_hash_exactly_like_one_ordered_scan(env, monkeypatch):
+    """The marks are read in keyset pages (no server-side cursor, so no open transaction is
+    needed); any page size gives the same counts and hashes."""
+    from data.security_master import snapshot as snap
+
+    world_ids = tuple(sorted({sid for (sid,) in env.query(CoverageInterval.security_id)}))
+    universe = snap.UniverseDefinition("all", world_ids)
+    whole = snap.SnapshotStore(env).create(knowledge_date=fx.KNOWLEDGE, price_source=fx.SOURCE, universe=universe)
+    assert max(m.rows for m in whole.stores) > 7            # several pages below
+    monkeypatch.setattr(snap, "MARK_PAGE_ROWS", 7)
+    paged = snap.SnapshotStore(env).create(knowledge_date=fx.KNOWLEDGE, price_source=fx.SOURCE, universe=universe)
+    assert paged.stores == whole.stores and paged.snapshot_id == whole.snapshot_id
+    env.rollback()
+
+
+def test_reads_outside_transactions_refuses_pending_writes_and_ends_its_transaction(env):
+    from app.models.security_master import Security
+    from data.research_db.session import reads_outside_transactions
+
+    env.add(Security(security_id="QS999999999", origin_source="test"))
+    with pytest.raises(RuntimeError, match="pending writes"):
+        with reads_outside_transactions(env):
+            pass
+    env.rollback()
+    with reads_outside_transactions(env) as s:
+        assert s.query(CoverageInterval).count() > 0
+    assert not env.in_transaction()

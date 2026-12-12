@@ -192,3 +192,30 @@ def research_session(factory: Optional[ResearchSessionFactory] = None) -> Iterat
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def reads_outside_transactions(session: Any) -> Iterator[Any]:
+    """Run a long read-and-compute phase with NO transaction open between its statements.
+
+    The research role ends a session that sits idle inside a transaction for longer than
+    ``idle_in_transaction_session_timeout`` (60 s: ``scripts/sql/research_db_provision.sql`` and
+    ``RESEARCH_DB_IDLE_IN_TX_TIMEOUT_MS``). Zone 06 builds a dataset and zone 07 trains models
+    between their reads, for far longer than that. Inside this block the session's connection
+    is in autocommit mode: every read is its own statement, nothing is held between them, and
+    the compute in between can take as long as it needs. The reads are of pinned snapshots,
+    which never change below their high-water marks, so reading them in separate statements
+    loses nothing.
+
+    Read only. The session's current transaction is committed first, and the block refuses to
+    start while the session has pending writes. When it ends, the session transaction is
+    closed and the connection goes back with its isolation level reset; writes go in a normal
+    transaction after it."""
+    if session.new or session.dirty or session.deleted:
+        raise RuntimeError("reads_outside_transactions: the session has pending writes; commit them first")
+    session.commit()
+    session.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+    try:
+        yield session
+    finally:
+        session.rollback()

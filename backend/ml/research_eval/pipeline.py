@@ -298,20 +298,27 @@ def evaluate_stored_dataset(session, manifest_hash: str, *, config: Optional[Res
     """Evaluate a dataset recorded in ``ml_dataset_manifests``: the manifest is loaded and
     verified, the dataset is rebuilt from it (both hashes must match) over its pinned
     snapshot, and evaluated. Datasets built with SEC filing frames need those frames and
-    are refused here."""
+    are refused here.
+
+    Only reads, and holds no transaction while it trains: the whole evaluation runs inside
+    ``reads_outside_transactions`` (autocommit), because the research role ends a session
+    left idle in a transaction for 60 s and training between reads takes far longer. The
+    session must have no pending writes; its open transaction, if any, is committed first."""
+    from data.research_db.session import reads_outside_transactions
     from data.security_master.market_data import PointInTimeMarketData
     from data.security_master.snapshot import SnapshotStore
     from ml.pit_dataset.adapter import rebuild_from_manifest
     from ml.pit_dataset.manifest import DatasetManifestStore
 
-    manifest = DatasetManifestStore(session).load(manifest_hash)
-    if manifest.body["external_inputs"]["sec_filings_sha256"] is not None:
-        raise ValueError("this dataset was built with SEC filing frames; rebuild it with them and call "
-                         "evaluate_candidate directly")
-    dataset = rebuild_from_manifest(session, manifest)
-    md = PointInTimeMarketData(session, SnapshotStore(session).load(manifest.snapshot_id))
-    return evaluate_candidate(dataset, md, config=config, manifest=manifest, gate_config=gate_config,
-                              progress=progress)
+    with reads_outside_transactions(session):
+        manifest = DatasetManifestStore(session).load(manifest_hash)
+        if manifest.body["external_inputs"]["sec_filings_sha256"] is not None:
+            raise ValueError("this dataset was built with SEC filing frames; rebuild it with them and call "
+                             "evaluate_candidate directly")
+        dataset = rebuild_from_manifest(session, manifest)
+        md = PointInTimeMarketData(session, SnapshotStore(session).load(manifest.snapshot_id))
+        return evaluate_candidate(dataset, md, config=config, manifest=manifest, gate_config=gate_config,
+                                  progress=progress)
 
 
 # ── local registration ───────────────────────────────────────────────────────

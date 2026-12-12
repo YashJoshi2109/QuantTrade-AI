@@ -151,15 +151,27 @@ PINNED_MODELS = (RawPriceBar, CorporateAction, ActionVerification, SecurityIdent
                  CoverageRetraction)
 
 
+MARK_PAGE_ROWS = 2000
+
+
 def _mark(session: Session, model, max_id: int, ids: Sequence[str], price_source: str) -> StoreMark:
     cols = [c.name for c in model.__table__.columns]
     h = hashlib.sha256(model.__tablename__.encode())
     n = 0
     q = (session.query(model).filter(model.id <= max_id, _security_filter(model, ids, price_source, session))
          .order_by(model.id))
-    for row in q.yield_per(2000):
-        h.update(("\n" + "|".join(repr(getattr(row, c)) for c in cols)).encode())
-        n += 1
+    # Keyset pages by id (same rows, same order as one ordered scan) instead of a server-side
+    # cursor: a cursor needs an open transaction, and the long zone 06/07 phases read with none
+    # open (data.research_db.session.reads_outside_transactions). Each page is a short statement.
+    last = None
+    while True:
+        page = (q if last is None else q.filter(model.id > last)).limit(MARK_PAGE_ROWS).all()
+        for row in page:
+            h.update(("\n" + "|".join(repr(getattr(row, c)) for c in cols)).encode())
+            n += 1
+        if len(page) < MARK_PAGE_ROWS:
+            break
+        last = page[-1].id
     return StoreMark(model.__tablename__, max_id, n, h.hexdigest())
 
 

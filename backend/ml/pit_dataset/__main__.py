@@ -72,23 +72,33 @@ def build(session, *, knowledge_date: Optional[date], start: Optional[date], end
         knowledge_date=knowledge, price_source=price_source,
         universe=UniverseDefinition(universe_name, ids,
                                     f"every security with raw bars from {price_source} in the research database"))
-    md = PointInTimeMarketData(session, snapshot)
-    # The label needs horizon sessions after the signal; the features need their history first.
-    lo = start or first_bar
-    hi = end or knowledge
-    dates = _sessions(md.calendar, lo, hi, every)
-    if not dates:
-        raise ValueError(f"no trading session between {lo} and {hi}")
-    progress(f"snapshot {snapshot.snapshot_id[:12]}: {len(ids)} securities, knowledge date {knowledge}; "
-             f"{len(dates)} signal dates {dates[0]}..{dates[-1]} (every {every} session(s))")
-    ds = build_dataset(md, dates, config=config)
-    t_build = time.monotonic() - t0
-    report = evaluate_dataset_integrity(ds, ds.manifest, md)
-    stored = DatasetManifestStore(session).save(ds.manifest) if save else False
+    # No transaction stays open while the dataset is built (hours on full data): the research
+    # role ends a session idle in a transaction after 60 s. The snapshot is committed now (it is
+    # content-addressed and idempotent, so a failed build leaves nothing wrong behind); a dry
+    # run discards it, since the build reads the stores through the manifest's high-water
+    # marks, not through the snapshot row.
     if save:
         session.commit()
     else:
         session.rollback()
+    from data.research_db.session import reads_outside_transactions
+
+    with reads_outside_transactions(session):
+        md = PointInTimeMarketData(session, snapshot)
+        # The label needs horizon sessions after the signal; the features need their history first.
+        lo = start or first_bar
+        hi = end or knowledge
+        dates = _sessions(md.calendar, lo, hi, every)
+        if not dates:
+            raise ValueError(f"no trading session between {lo} and {hi}")
+        progress(f"snapshot {snapshot.snapshot_id[:12]}: {len(ids)} securities, knowledge date {knowledge}; "
+                 f"{len(dates)} signal dates {dates[0]}..{dates[-1]} (every {every} session(s))")
+        ds = build_dataset(md, dates, config=config)
+        t_build = time.monotonic() - t0
+        report = evaluate_dataset_integrity(ds, ds.manifest, md)
+    stored = DatasetManifestStore(session).save(ds.manifest) if save else False
+    if save:
+        session.commit()
     return {
         "snapshot_id": snapshot.snapshot_id, "knowledge_date": str(knowledge), "securities": len(ids),
         "signal_dates": len(dates), "first_signal": str(dates[0]), "last_signal": str(dates[-1]),
