@@ -166,28 +166,39 @@ def build_ticker_intervals(
         build.intervals.append(TickerInterval(o.security_id, o.ticker, o.exchange, o.first, o.last, OBSERVED,
                                               o.known_at, o.source, "dates the source shows"))
 
+    # Indexes so the conflict search and the blockers compare only observations that share a
+    # ticker or a security, not every pair (the registry holds one window per FTD file).
+    by_ticker: Dict[str, List[int]] = {}
+    by_security: Dict[str, List[int]] = {}
+    for i, o in enumerate(observed):
+        by_ticker.setdefault(o.ticker, []).append(i)
+        by_security.setdefault(o.security_id, []).append(i)
+
     # ---- conflicts: the same ticker observed for two securities on overlapping dates
+    # (pairs visited in the order of ``observed``, as a full pairwise scan would)
+    pairs = sorted((i, j) for idx in by_ticker.values() for n, i in enumerate(idx) for j in idx[n + 1:])
     seen = set()
-    for i, a in enumerate(observed):
-        for b in observed[i + 1:]:
-            if a.ticker != b.ticker or a.security_id == b.security_id or not _exchange_compatible(a.exchange, b.exchange):
-                continue
-            ov = _overlap(a.first, a.last, b.first, b.last)
-            if ov is None:
-                continue
-            ids = tuple(sorted((a.security_id, b.security_id)))
-            key = (a.ticker, ov, ids)
-            if key not in seen:
-                seen.add(key)
-                build.conflicts.append(ObservationConflict(a.ticker, ov[0], ov[1], ids,
-                                                           tuple(sorted({a.source, b.source}))))
+    for i, j in pairs:
+        a, b = observed[i], observed[j]
+        if a.security_id == b.security_id or not _exchange_compatible(a.exchange, b.exchange):
+            continue
+        ov = _overlap(a.first, a.last, b.first, b.last)
+        if ov is None:
+            continue
+        ids = tuple(sorted((a.security_id, b.security_id)))
+        key = (a.ticker, ov, ids)
+        if key not in seen:
+            seen.add(key)
+            build.conflicts.append(ObservationConflict(a.ticker, ov[0], ov[1], ids,
+                                                       tuple(sorted({a.source, b.source}))))
 
     def blockers(o: TickerObservation) -> List[TickerObservation]:
         """Observations that contradict extending ``o``'s pair over other dates."""
-        return [x for x in observed
-                if (x.security_id == o.security_id and x.ticker != o.ticker)
-                or (x.security_id != o.security_id and x.ticker == o.ticker
-                    and _exchange_compatible(x.exchange, o.exchange))]
+        idx = sorted({i for i in by_security.get(o.security_id, ()) if observed[i].ticker != o.ticker}
+                     | {i for i in by_ticker.get(o.ticker, ())
+                        if observed[i].security_id != o.security_id
+                        and _exchange_compatible(observed[i].exchange, o.exchange)})
+        return [observed[i] for i in idx]
 
     groups: Dict[Tuple[str, str, str], List[TickerObservation]] = {}
     for o in observed:
