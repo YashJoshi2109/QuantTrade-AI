@@ -88,7 +88,8 @@ def parse_ftd_zip(data: bytes) -> Tuple[pd.DataFrame, Optional[pd.Timestamp]]:
             stamp = pd.Timestamp(*info.date_time[:3])
             newest = stamp if newest is None or stamp > newest else newest
             rows = []
-            for line in z.read(info).decode("latin-1").splitlines():
+            # Some 2015 files carry NUL bytes inside fields; PostgreSQL text cannot hold them.
+            for line in z.read(info).decode("latin-1").replace("\x00", "").splitlines():
                 p = line.split("|")
                 if len(p) < 6 or not p[0].isdigit():
                     continue                      # header, trailer or blank
