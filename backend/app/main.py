@@ -180,6 +180,14 @@ def _create_db_tables():
             ensure_symbol_lifecycle_columns(engine)
         except Exception as e:
             print(f"⚠️ symbols lifecycle column migration failed (run scripts/add_symbol_lifecycle_columns.py): {e}")
+        try:
+            # pgvector extension + copilot_answer_cache (own metadata: a missing
+            # extension must not abort the shared create_all). Fails soft: the
+            # cache reports itself unavailable and every lookup is a miss.
+            from app.models.copilot_answer_cache import ensure_answer_cache_storage
+            ensure_answer_cache_storage(engine)
+        except Exception as e:
+            print(f"⚠️ copilot answer cache storage not created (run scripts/create_copilot_answer_cache_table.py): {e}")
     except Exception as e:
         error_msg = str(e)
         if "already exists" in error_msg or "DuplicateTable" in error_msg:
