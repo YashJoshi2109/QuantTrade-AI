@@ -14,6 +14,7 @@ Cost rules (enforced here, documented in PROBE_DOCS / the PR):
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,10 @@ from typing import Any, Dict, List, Optional
 from app.services import provider_meter as pm
 from app.services.system_status import (DEGRADED, DOWN, NOT_CONFIGURED, OK, Probe, ProbeContext, ProbeResult,
                                         fmt_age, quota, worst)
+
+logger = logging.getLogger(__name__)
+
+_REDIS_LAST: Dict[str, int] = {}     # previous probe's evicted_keys (this process)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -222,6 +227,47 @@ async def probe_postgres(ctx: ProbeContext) -> ProbeResult:
     return ProbeResult(status, detail, latency_ms=ms, meta=cmeta)
 
 
+_EXTRAS_EVERY_S = 30.0
+
+
+async def _redis_extras(r) -> Dict[str, Any]:
+    """INFO memory/stats + today's ai-cache byte counter, under one short timeout, re-read at most every 30 s.
+    Failures are cached for the same interval so a slow node is not hammered."""
+    now = time.time()
+    if now - _REDIS_LAST.get("at", 0.0) < _EXTRAS_EVERY_S and "reading" in _REDIS_LAST:
+        return _REDIS_LAST["reading"]
+    _REDIS_LAST["at"] = now
+
+    async def _read() -> Dict[str, Any]:
+        from app.services import ai_guard
+        mem = await r.info("memory")
+        stats = await r.info("stats")
+        raw = await r.get(ai_guard._k("cachebytes", ai_guard._day()))
+        return {"mem": mem, "stats": stats, "raw": raw}
+
+    try:        # INFO is O(1); never scan keys in a probe
+        got = await asyncio.wait_for(_read(), _env_float("REDIS_EXTRAS_TIMEOUT_S", 1.0))
+        used, cap = int(got["mem"].get("used_memory", 0)), int(got["mem"].get("maxmemory", 0))
+        evicted = int(got["stats"].get("evicted_keys", 0))
+        rd: Dict[str, Any] = {"ok": True, "used": used, "cap": cap, "evicted": evicted,
+                              "prev_evicted": _REDIS_LAST.get("evicted")}
+        _REDIS_LAST["evicted"] = evicted
+        try:
+            from app.services import ai_guard
+            today = int(got["raw"] or 0)
+            cs = ai_guard.cache_stats()
+            rd["ai_bytes"] = today
+            rd["ai_cache"] = (f" · ai cache today: {today / 1048576:.1f}/{ai_guard._cache_redis_daily_budget() / 1048576:.0f} MB, "
+                              f"refused {cs['oversize_refused']} oversize / {cs['budget_refused']} budget")
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception as e:  # noqa: BLE001  (includes TimeoutError)
+        logger.debug("redis extras unavailable: %s", type(e).__name__)
+        rd = {"ok": False}
+    _REDIS_LAST["reading"] = rd
+    return rd
+
+
 async def probe_redis(ctx: ProbeContext) -> ProbeResult:
     r = ctx.redis
     if r is None:
@@ -232,7 +278,30 @@ async def probe_redis(ctx: ProbeContext) -> ProbeResult:
     except Exception as e:
         return ProbeResult(DOWN, f"PING failed: {type(e).__name__}", latency_ms=_ms(t0))
     ms = _ms(t0)
-    return ProbeResult(OK if ms < 200 else DEGRADED, f"PING in {ms:.1f} ms", latency_ms=ms)
+    status = OK if ms < 200 else DEGRADED          # PING alone decides ok/down; the extras below can only add detail
+    detail = f"PING in {ms:.1f} ms"
+    meta: Dict[str, Any] = {}
+    rd = await _redis_extras(r)
+    if not rd.get("ok"):
+        detail += " · memory stats unavailable"
+    else:
+        used, cap, evicted, prev = rd["used"], rd["cap"], rd["evicted"], rd.get("prev_evicted")
+        meta.update({"used_memory": used, "maxmemory": cap, "evicted_keys": evicted})
+        if cap > 0:
+            pct = round(100.0 * used / cap, 1)
+            meta["used_pct"] = pct
+            detail += f" · memory {used / 1048576:.0f}/{cap / 1048576:.0f} MB ({pct:.0f}%) · evicted_keys {evicted}"
+            if pct >= _env_float("REDIS_MEMORY_WARN_PCT", 85.0):
+                status = DEGRADED
+                detail += " · memory near maxmemory"
+                if prev is not None and evicted > prev:
+                    detail += f", {evicted - prev} keys evicted since the last probe"
+        else:
+            detail += f" · memory {used / 1048576:.0f} MB (no maxmemory) · evicted_keys {evicted}"
+        if rd.get("ai_cache"):
+            detail += rd["ai_cache"]
+            meta["ai_cache_bytes_today"] = rd["ai_bytes"]
+    return ProbeResult(status, detail, latency_ms=ms, meta=meta)
 
 
 async def probe_email(ctx: ProbeContext) -> ProbeResult:
